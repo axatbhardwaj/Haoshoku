@@ -413,7 +413,7 @@ it("reuses a stable custom shell CLI without replacing its working harness PATH"
 				? { exitCode: 0, stdout: "t3 v0.1.0" }
 				: capture(command, options);
 	expect((await configureAxstack(f.axstack)).ok).toBe(true);
-	expect(paths).toEqual([f.axstack.env.PATH, f.axstack.env.PATH]);
+	expect(paths).toEqual([f.axstack.env.PATH, f.axstack.env.PATH, f.axstack.env.PATH]);
 	expect(f.events.some((s) => s.startsWith("npm --global"))).toBe(false);
 });
 
@@ -447,7 +447,7 @@ for (const origin of ["managed npm", "unmanaged file", "archive alias"]) {
 					? { exitCode: 127, stdout: "" }
 					: capture(command, options);
 			expect((await configureAxstack(f.axstack)).ok).toBe(true);
-			expect(f.events.filter((s) => s.startsWith("harness:"))).toEqual(["harness:claude", "harness:codex"]);
+			expect(f.events.filter((s) => s.startsWith("harness:"))).toEqual(["harness:claude", "harness:codex", "harness:antigravity"]);
 			expect(snapshot()).toEqual(before);
 			expect(lookups).toBe(0);
 			expect(f.events.some((s) => s.startsWith("npm ") || s === "node --version")).toBe(false);
@@ -461,7 +461,7 @@ it("reuses a newer stable CLI without downgrade comparison while the service sti
 	f.state.npmVersion = "0.2.0";
 	f.axstack.latestStableImpl = async () => { throw new Error("must not look up T3 for reuse"); };
 	expect((await configureAxstack(f.axstack)).ok).toBe(true);
-	expect(f.events.filter((s) => s.startsWith("harness:"))).toHaveLength(2);
+	expect(f.events.filter((s) => s.startsWith("harness:"))).toHaveLength(3);
 	expect(await configureTailscaleT3(f.tailscale)).toBe(false);
 	expect(fs.readFileSync(f.cli, "utf8")).toBe("custom native CLI");
 	expect(f.events.some((s) => s.startsWith("npm --global") || s.includes(" service install"))).toBe(false);
@@ -519,7 +519,7 @@ it("carries the validated service PATH into harness and service invocations", as
 	};
 	expect((await configureAxstack(f.axstack)).ok).toBe(true);
 	const servicePath = `${f.home}/.local/bin:${f.home}/.bun/bin:${f.home}/.local/share/mise/shims:/usr/local/bin:/usr/bin:/bin`;
-	expect(harnessPaths).toEqual([servicePath, servicePath]);
+	expect(harnessPaths).toEqual([servicePath, servicePath, servicePath]);
 	const run = f.tailscale.runCommandImpl,
 		servicePaths = [];
 	f.tailscale.runCommandImpl = async (command, options) => {
