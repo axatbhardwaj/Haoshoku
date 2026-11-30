@@ -9,7 +9,7 @@ import {
 } from "../src/helpers/configure_agents.js";
 
 describe("AGENT_TARGETS manifest", () => {
-	it("covers claude, codex, opencode and antigravity", () => {
+	it("covers claude, codex, opencode and antigravity without harness drift", () => {
 		expect(AGENT_TARGETS).toEqual([
 			{ src: "PROFILE.md", destDir: ".claude", dest: "CLAUDE.md" },
 			{ src: "PROFILE.md", destDir: ".codex", dest: "AGENTS.md" },
@@ -22,9 +22,13 @@ describe("AGENT_TARGETS manifest", () => {
 				src: "PROFILE.md",
 				destDir: ".gemini",
 				dest: "GEMINI.md",
-				append: "GEMINI.append.md",
 			},
 		]);
+		expect(
+			fs.existsSync(
+				path.join(import.meta.dir, "..", "configs/agent-profile/GEMINI.append.md"),
+			),
+		).toBe(false);
 	});
 });
 
@@ -128,7 +132,6 @@ describe("shared agent profile round trip", () => {
 
 	it("preserves each existing Axstack block across profile resyncs", async () => {
 		fs.writeFileSync(path.join(srcDir, "PROFILE.md"), "UPDATED\n");
-		fs.writeFileSync(path.join(srcDir, "GEMINI.append.md"), "HARNESS\n");
 		for (const target of AGENT_TARGETS) {
 			const live = path.join(home, target.destDir, target.dest);
 			fs.mkdirSync(path.dirname(live), { recursive: true });
@@ -138,7 +141,7 @@ describe("shared agent profile round trip", () => {
 		for (const target of AGENT_TARGETS) {
 			const live = path.join(home, target.destDir, target.dest);
 			expect(fs.readFileSync(live, "utf8")).toBe(
-				`${target.append ? "UPDATED\n\nHARNESS" : "UPDATED"}\n\n${axstackBlock}\n`,
+				`UPDATED\n\n${axstackBlock}\n`,
 			);
 		}
 		const before = AGENT_TARGETS.map((t) =>
@@ -177,10 +180,10 @@ describe("shared agent profile round trip", () => {
 		});
 	}
 
-	it("deploys PROFILE.md verbatim to claude, codex and opencode", async () => {
+	it("deploys PROFILE.md verbatim to claude, codex, opencode and antigravity", async () => {
 		fs.writeFileSync(path.join(srcDir, "PROFILE.md"), "SHARED");
 		await syncAgentsConfig({ srcDir, home });
-		for (const target of AGENT_TARGETS.filter((t) => !t.append)) {
+		for (const target of AGENT_TARGETS) {
 			expect(
 				fs.readFileSync(path.join(home, target.destDir, target.dest), "utf-8"),
 			).toBe("SHARED");
@@ -247,21 +250,18 @@ describe("shared agent profile round trip", () => {
 		}
 	});
 
-	it("appends the harness note only to the Antigravity profile", async () => {
-		fs.writeFileSync(path.join(srcDir, "PROFILE.md"), "SHARED");
-		fs.writeFileSync(path.join(srcDir, "GEMINI.append.md"), "ANTIGRAVITY-ONLY");
-		await syncAgentsConfig({ srcDir, home });
-		expect(
-			fs.readFileSync(path.join(home, ".gemini", "GEMINI.md"), "utf-8"),
-		).toBe("SHARED\n\nANTIGRAVITY-ONLY");
-		expect(
-			fs.readFileSync(path.join(home, ".claude", "CLAUDE.md"), "utf-8"),
-		).toBe("SHARED");
+	it("keeps CLAUDE.md, AGENTS.md and GEMINI.md byte-for-byte identical after bundled sync", async () => {
+		await syncAgentsConfig({ home });
+		const claude = fs.readFileSync(path.join(home, ".claude", "CLAUDE.md"), "utf8");
+		const codex = fs.readFileSync(path.join(home, ".codex", "AGENTS.md"), "utf8");
+		const gemini = fs.readFileSync(path.join(home, ".gemini", "GEMINI.md"), "utf8");
+		expect(codex).toBe(claude);
+		expect(gemini).toBe(claude);
+		expect(gemini).not.toContain("## Antigravity model routing");
 	});
 
 	it("skips a second sync when every destination is already in sync", async () => {
 		fs.writeFileSync(path.join(srcDir, "PROFILE.md"), "SHARED");
-		fs.writeFileSync(path.join(srcDir, "GEMINI.append.md"), "ANTIGRAVITY-ONLY");
 		await syncAgentsConfig({ srcDir, home });
 		await syncAgentsConfig({ srcDir, home });
 		expect(fs.existsSync(path.join(home, ".gemini", "GEMINI.md.bak"))).toBe(
