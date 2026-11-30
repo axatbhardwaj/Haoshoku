@@ -314,7 +314,7 @@ describe("configureAxstack", () => {
 		};
 		expect((await configureAxstack(options)).ok).toBe(true);
 		expect(fs.readlinkSync(alias)).toBe("/usr/bin/t3");
-		expect(calls).toEqual(["/usr/bin/t3", "/test/bin/bun", "/test/bin/bun"]);
+		expect(calls).toEqual(["/usr/bin/t3", "/test/bin/bun", "/test/bin/bun", "/test/bin/bun"]);
 		const mtime = fs.lstatSync(alias).mtimeMs;
 		expect((await configureAxstack(options)).ok).toBe(true);
 		expect(fs.lstatSync(alias).mtimeMs).toBe(mtime);
@@ -488,6 +488,7 @@ describe("configureAxstack", () => {
 		expect(invocations).toEqual([
 			[...common, "claude", "--yes"],
 			[...common, "codex", "--yes"],
+			[...common, "antigravity", "--yes"],
 		]);
 	});
 
@@ -597,7 +598,7 @@ describe("configureAxstack", () => {
 			action: "kept-user-managed",
 			version: `${LATEST_VERSION}-abc123`,
 		});
-		expect(invocations).toHaveLength(2);
+		expect(invocations).toHaveLength(3);
 		expect(invocations[0]).toContain(target.cli);
 		expect(invocations[0]).toContain(target.release);
 		expect(fs.readFileSync(target.shim)).toEqual(before);
@@ -661,16 +662,17 @@ describe("configureAxstack", () => {
 
 		expect(result.release.action).toBe("kept");
 		expect(extractions).toBe(0);
-		expect(invocations).toHaveLength(2);
+		expect(invocations).toHaveLength(3);
 		expect(fs.readFileSync(target.cli)).toEqual(before);
 	});
 
 	it.each([
 		{ failed: ["claude"] },
 		{ failed: ["codex"] },
-		{ failed: ["claude", "codex"] },
+		{ failed: ["antigravity"] },
+		{ failed: ["claude", "codex", "antigravity"] },
 		{ failed: [] },
-	])("summarizes only failed Axstack harnesses (%j) and attempts both", async ({
+	])("summarizes only failed Axstack harnesses (%j) and attempts all three", async ({
 		failed,
 	}) => {
 		const home = makeHome();
@@ -694,7 +696,7 @@ describe("configureAxstack", () => {
 					: { exitCode: 0, stderr: "", stdout: "installed" };
 			},
 		});
-		expect(harnesses).toEqual(["claude", "codex"]);
+		expect(harnesses).toEqual(["claude", "codex", "antigravity"]);
 		expect(result.ok).toBe(failed.length === 0);
 		const summary = [];
 		run.finish(0, (line) => summary.push(line));
@@ -703,7 +705,7 @@ describe("configureAxstack", () => {
 		else {
 			expect(nextSteps).toContain("Next steps:");
 			expect(nextSteps.match(/haoshoku --axstack/g)).toHaveLength(1);
-			for (const harness of ["claude", "codex"]) {
+			for (const harness of ["claude", "codex", "antigravity"]) {
 				expect(result.harnesses[harness].ok).toBe(!failed.includes(harness));
 				if (failed.includes(harness))
 					expect(nextSteps).toContain(`${harness} instruction conflict`);
@@ -722,7 +724,7 @@ describe("checkAxstack", () => {
 		const target = releasePaths(home);
 		fs.mkdirSync(target.binDir, { recursive: true });
 		fs.writeFileSync(target.shim, `exec bun "${target.cli}" "$@"\n`);
-		for (const harness of [".claude", ".agents"]) {
+		for (const harness of [".claude", ".agents", ".gemini/config"]) {
 			if (present) {
 				const rolesPath = path.join(home, harness, "skills/axstack/roles.json");
 				fs.mkdirSync(path.dirname(rolesPath), { recursive: true });
@@ -735,7 +737,7 @@ describe("checkAxstack", () => {
 			runner: async () => ({ exitCode: 0, stderr: "", stdout: "ok" }),
 		});
 		expect(report.ok).toBe(true);
-		for (const harness of ["claude", "codex"]) {
+		for (const harness of ["claude", "codex", "antigravity"]) {
 			expect(report.roles[harness].present).toBe(present);
 			expect(fs.existsSync(report.roles[harness].path)).toBe(present);
 			if (present)
@@ -769,9 +771,10 @@ describe("checkAxstack", () => {
 			},
 		});
 
-		expect(calls).toHaveLength(3);
+		expect(calls).toHaveLength(4);
 		expect(calls[1]).toContain(release);
 		expect(calls[2]).toContain(release);
+		expect(calls[3]).toContain(release);
 	});
 
 	it("skips every command when the shim is missing", async () => {
@@ -867,11 +870,16 @@ describe("checkAxstack", () => {
 				path: path.join(home, ".agents/skills/axstack/roles.json"),
 				present: false,
 			},
+			antigravity: {
+				path: path.join(home, ".gemini/config/skills/axstack/roles.json"),
+				present: false,
+			},
 		});
-		expect(report.lines).toHaveLength(6);
-		expect(report.lines[4]).toContain(report.roles.claude.path);
-		expect(report.lines[5]).toContain(report.roles.codex.path);
-		expect(calls).toHaveLength(3);
+		expect(report.lines).toHaveLength(8);
+		expect(report.lines[5]).toContain(report.roles.claude.path);
+		expect(report.lines[6]).toContain(report.roles.codex.path);
+		expect(report.lines[7]).toContain(report.roles.antigravity.path);
+		expect(calls).toHaveLength(4);
 	});
 });
 
