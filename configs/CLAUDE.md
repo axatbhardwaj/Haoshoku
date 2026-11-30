@@ -26,7 +26,7 @@ Template configuration files copied to user's `~/.config/` during setup.
 | `claude/`       | Claude Code compact personal policy (copied) | Modifying policy backup/restore       |
 | `codex/`        | Codex compact personal policy | Modifying deployed Codex agent guidance   |
 | `t3/`          | Importable T3 Aurora theme snapshot (not deployed by setup) | Editing the T3 theme |
-| `agent-profile/` | Shared T3 Code profile (PROFILE.md) deployed to Claude, Codex, Opencode and Antigravity, plus harness-specific appendices (e.g. GEMINI.append.md) | Modifying the single configurable agent identity |
+| `agent-profile/` | Shared T3 Code profile (PROFILE.md) deployed verbatim to Claude, Codex, Opencode and Antigravity | Modifying the single configurable agent identity |
 | `hermes-relay/` | Immutable Hermes runtime bootstrap pin | Updating the Hermes runtime pin |
 | `hyprmoncfg/`   | Authored monitor/workspace profile JSON consumed by hyprmoncfg; Haoshoku NEVER writes generated `monitors.lua` | Modifying monitor layouts or monitor-bound workspace rules without crossing the hyprmoncfg ownership boundary |
 | `kde/`          | KDE Ocean theme bundle (5 components)   | Modifying KDE theme deployment            |
