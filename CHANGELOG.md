@@ -1,5 +1,9 @@
 # Changelog
 
+## 12.10.9 - 2026-11-30
+
+- Keep `~/.gemini/GEMINI.md`, `~/.claude/CLAUDE.md`, and `~/.codex/AGENTS.md` byte-for-byte in sync by removing the stale `GEMINI.append.md` override and adding `antigravity` to `haoshoku --axstack` and `--axstack-check`.
+
 ## 12.10.8 - 2026-11-25
 
 - Blur the chat behind expanded Mermaid diagrams so underlying labels and arrows stay out of the reading area.

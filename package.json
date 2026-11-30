@@ -1,6 +1,6 @@
 {
   "name": "haoshoku",
-  "version": "12.10.8",
+  "version": "12.10.9",
   "module": "haoshoku.js",
   "type": "module",
   "bin": {
