@@ -14,15 +14,6 @@ const AGENT_PROFILE_DIR = path.join(PROJECT_ROOT, "configs", "agent-profile");
 
 export { AGENT_TARGETS };
 
-/** Build the exact bytes a target destination should hold. */
-function targetContent(srcDir, target) {
-	const profile = fs.readFileSync(path.join(srcDir, target.src), "utf8");
-	if (!target.append) return profile;
-	const appendPath = path.join(srcDir, target.append);
-	if (!fs.existsSync(appendPath)) return profile;
-	return `${profile.replace(/\s+$/, "")}\n\n${fs.readFileSync(appendPath, "utf8")}`;
-}
-
 /** Deploy the shared profile from the bundle to all four agent homes. */
 export async function syncAgentsConfig(options = {}) {
 	const { srcDir = AGENT_PROFILE_DIR, home = HOME } = options;
@@ -37,7 +28,7 @@ export async function syncAgentsConfig(options = {}) {
 	for (const target of AGENT_TARGETS) {
 		const destPath = path.join(home, target.destDir, target.dest);
 		fs.mkdirSync(path.dirname(destPath), { recursive: true });
-		syncAgentInstructions(srcPath, destPath, targetContent(srcDir, target));
+		syncAgentInstructions(srcPath, destPath);
 		log.info(`Copied PROFILE.md to ${target.destDir}/${target.dest}`);
 	}
 
