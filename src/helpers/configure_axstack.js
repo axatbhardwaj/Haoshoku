@@ -11,6 +11,12 @@ import { runCommand, runCommandCapture, log } from "../common/utils.js";
 import { latestT3Stable, meetsT3Floor } from "./t3_tailscale.js";
 
 const VERSION_PATTERN = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z][0-9A-Za-z.-]*)?$/;
+export const AXSTACK_HARNESSES = ["claude", "codex", "antigravity"];
+const AXSTACK_ROLE_DIRS = [
+	["claude", ".claude"],
+	["codex", ".agents"],
+	["antigravity", ".gemini/config"],
+];
 
 async function latestRelease(fetcher) {
 	const response = await fetcher("https://registry.npmjs.org/axstack/latest");
@@ -142,10 +148,9 @@ function failedResult(reason, action = "kept", version = null) {
 		`Axstack setup incomplete: ${reason}. Resolve this prerequisite, then run haoshoku --axstack.`,
 	);
 	return {
-		harnesses: {
-			claude: { ok: false, reason },
-			codex: { ok: false, reason },
-		},
+		harnesses: Object.fromEntries(
+			AXSTACK_HARNESSES.map((harness) => [harness, { ok: false, reason }]),
+		),
 		ok: false,
 		release: { action, version },
 	};
@@ -192,10 +197,9 @@ export async function configureAxstack(options = {}) {
 		const reason = `kept newer ${installedVersion}`;
 		log.info(`Axstack: ${reason}.`);
 		return {
-			harnesses: {
-				claude: { ok: true, reason },
-				codex: { ok: true, reason },
-			},
+			harnesses: Object.fromEntries(
+				AXSTACK_HARNESSES.map((harness) => [harness, { ok: true, reason }]),
+			),
 			ok: true,
 			release: { action: "kept-newer", version: installedVersion },
 		};
@@ -321,7 +325,7 @@ export async function configureAxstack(options = {}) {
 		}
 	}
 	const harnesses = {};
-	for (const harness of ["claude", "codex"]) {
+	for (const harness of AXSTACK_HARNESSES) {
 		const args = [
 			cliPath,
 			"install",
@@ -363,11 +367,12 @@ export async function configureAxstack(options = {}) {
 			`Fleet policy setup incomplete: ${error.message}. Resolve the policy conflict, then run haoshoku --axstack.`,
 		);
 	}
-	const ok = harnesses.claude.ok && harnesses.codex.ok && fleetRouting.ok;
+	const harnessesOk = AXSTACK_HARNESSES.every((h) => harnesses[h].ok);
+	const ok = harnessesOk && fleetRouting.ok;
 	log[ok ? "success" : "warning"](
-		`Axstack ${latestVersion} ${releaseAction}; Claude ${harnesses.claude.ok ? "ok" : "failed"}; Codex ${harnesses.codex.ok ? "ok" : "failed"}.`,
+		`Axstack ${latestVersion} ${releaseAction}; Claude ${harnesses.claude.ok ? "ok" : "failed"}; Codex ${harnesses.codex.ok ? "ok" : "failed"}; Antigravity ${harnesses.antigravity.ok ? "ok" : "failed"}.`,
 	);
-	if (!harnesses.claude.ok || !harnesses.codex.ok) {
+	if (!harnessesOk) {
 		const failures = Object.entries(harnesses)
 			.filter(([, result]) => !result.ok)
 			.map(([harness, result]) => `${harness}: ${result.reason}`)
@@ -425,7 +430,7 @@ export async function checkAxstack(options = {}) {
 	};
 	const version = await run(["--version"]);
 	const harnesses = {};
-	for (const harness of ["claude", "codex"]) {
+	for (const harness of AXSTACK_HARNESSES) {
 		harnesses[harness] = await run([
 			"check",
 			"--bundle",
@@ -435,10 +440,7 @@ export async function checkAxstack(options = {}) {
 		]);
 	}
 	const roles = {};
-	for (const [harness, directory] of [
-		["claude", ".claude"],
-		["codex", ".agents"],
-	]) {
+	for (const [harness, directory] of AXSTACK_ROLE_DIRS) {
 		const rolesPath = path.join(
 			home,
 			directory,
@@ -451,8 +453,10 @@ export async function checkAxstack(options = {}) {
 	const lines = [
 		`shim: ${shim.present ? "present" : "missing"}; version: ${shim.version ?? "unresolved"}`,
 		`axstack --version: ${version.ok ? version.reason : `failed — ${version.reason}`}`,
-		`claude check: ${harnesses.claude.ok ? "ok" : "failed"} — ${harnesses.claude.reason}`,
-		`codex check: ${harnesses.codex.ok ? "ok" : "failed"} — ${harnesses.codex.reason}`,
+		...AXSTACK_HARNESSES.map(
+			(harness) =>
+				`${harness} check: ${harnesses[harness].ok ? "ok" : "failed"} — ${harnesses[harness].reason}`,
+		),
 		...Object.entries(roles).map(
 			([harness, role]) =>
 				`${harness} roles readback: ${role.present ? "present" : "missing"} — ${role.path}`,
@@ -466,8 +470,7 @@ export async function checkAxstack(options = {}) {
 			shim.present &&
 			Boolean(shim.version) &&
 			version.ok &&
-			harnesses.claude.ok &&
-			harnesses.codex.ok,
+			AXSTACK_HARNESSES.every((harness) => harnesses[harness].ok),
 		roles,
 		shim,
 		version,
