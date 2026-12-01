@@ -3,7 +3,7 @@
 	"theme": {
 		"name": "aurora",
 		"repository": "https://github.com/axatbhardwaj/omarchy-aurora-theme.git",
-		"revision": "013dea543647ec7250fa62cf12ba6d430b13042e",
+		"revision": "95bcf1855c8c907c7bec8d2596c34667d2a984cb",
 		"legacyRevisions": []
 	},
 	"background": "0-aurora-lake.jpg",
