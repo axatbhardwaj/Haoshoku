@@ -31,3 +31,40 @@ jobs:
           persist-credentials: false
       - name: Render inline T3 report fixture over two backdrops
         run: node tests/report_glass/check.js
+
+  aurora-bundle:
+    # Bundled Aurora theme and wallpaper must equal the canonical theme repo
+    # at the immutable pinned commit; never fetches a moving branch.
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Compare bundled Aurora bytes with the pinned theme commit
+        shell: bash
+        run: |
+          set -euo pipefail
+          manifest=configs/omarchy/appearance.json
+          repo=$(jq -er '.theme.repository' "$manifest")
+          rev=$(jq -er '.theme.revision' "$manifest")
+          bg=$(jq -er '.background' "$manifest")
+          if [ "$repo" != "https://github.com/axatbhardwaj/omarchy-aurora-theme.git" ]; then
+            echo "::error file=$manifest::theme.repository is not the canonical Aurora repo"; exit 1
+          fi
+          if ! [[ "$rev" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error file=$manifest::theme.revision is not a full commit SHA"; exit 1
+          fi
+          if ! [[ "$bg" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]]; then
+            echo "::error file=$manifest::background is not a plain file name"; exit 1
+          fi
+          src="https://raw.githubusercontent.com/axatbhardwaj/omarchy-aurora-theme/$rev"
+          tmp=$(mktemp -d)
+          curl -fsSL --proto '=https' --retry 3 "$src/t3code.json" -o "$tmp/theme"
+          curl -fsSL --proto '=https' --retry 3 "$src/backgrounds/$bg" -o "$tmp/wallpaper"
+          status=0
+          cmp configs/t3/omarchy-current.json "$tmp/theme" ||
+            { echo "::error file=configs/t3/omarchy-current.json::differs from t3code.json at $rev"; status=1; }
+          cmp configs/t3/aurora.jpg "$tmp/wallpaper" ||
+            { echo "::error file=configs/t3/aurora.jpg::differs from backgrounds/$bg at $rev"; status=1; }
+          exit "$status"
