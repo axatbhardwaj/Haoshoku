@@ -1,5 +1,9 @@
 # Changelog
 
+## 12.10.10 - 2026-12-01
+
+- Show the Aurora lake in T3 issue details and shared workspace panels, including read-only and loading views.
+
 ## 12.10.9 - 2026-11-30
 
 - Keep `~/.gemini/GEMINI.md`, `~/.claude/CLAUDE.md`, and `~/.codex/AGENTS.md` byte-for-byte in sync by removing the stale `GEMINI.append.md` override and adding `antigravity` to `haoshoku --axstack` and `--axstack-check`.
