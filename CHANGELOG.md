@@ -1,5 +1,11 @@
 # Changelog
 
+## 12.10.10 - 2026-12-01
+
+- Show the Aurora lake behind T3 issue details and the standalone Issues, Pull Requests and Workflows pages, including the issue beside an open run.
+- Apply the same background to Home, Welcome, linked threads and empty workspaces.
+- Check the bundled Aurora theme and wallpaper against their pinned commit in CI.
+
 ## 12.10.9 - 2026-11-30
 
 - Keep `~/.gemini/GEMINI.md`, `~/.claude/CLAUDE.md`, and `~/.codex/AGENTS.md` byte-for-byte in sync by removing the stale `GEMINI.append.md` override and adding `antigravity` to `haoshoku --axstack` and `--axstack-check`.

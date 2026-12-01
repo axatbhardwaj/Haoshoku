@@ -5,7 +5,7 @@ import path from "node:path";
 
 import { configureOmarchyAppearance } from "../src/helpers/configure_omarchy_appearance.js";
 
-const SHIPPED_REVISION = "013dea543647ec7250fa62cf12ba6d430b13042e";
+const SHIPPED_REVISION = "024b54c5322b3195b35c2d61b0d962dfaded6165";
 const REVISION = "e7600f5e2bf248ee976059f9a11a13c4856f7138";
 const LEGACY_REVISION = "42845dc048632425bc566b993f25145f05e840f1";
 const PRIOR_REVISION = "29356fb68d2070d847a259de0f310b055df55823";
