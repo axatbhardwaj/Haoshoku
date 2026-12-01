@@ -2,7 +2,8 @@
 
 ## 12.10.10 - 2026-12-01
 
-- Show the Aurora lake in T3 issue details and shared workspace panels, including read-only and loading views.
+- Show the Aurora lake behind T3 issue details and the standalone Issues, Pull Requests and Workflows pages, including the issue beside an open run.
+- Check the bundled Aurora theme and wallpaper against their pinned commit in CI.
 
 ## 12.10.9 - 2026-11-30
 
