@@ -7,5 +7,5 @@ GitHub Actions CI/CD workflows.
 | File                 | What                               | When to read                              |
 | -------------------- | ---------------------------------- | ----------------------------------------- |
 | `publish-to-npm.yml` | Automates NPM package publishing   | Modifying the release process             |
-| `ci.yml`             | Dockerized checks plus host-Chrome report glass check on PRs and `stable` pushes | Changing CI checks |
+| `ci.yml`             | Runs the Bun suite, renders the glass report in Chrome and compares the bundled Aurora theme and wallpaper with their pinned commit on PRs and `stable` pushes | Changing CI checks |
 | `release-binary.yml` | Builds and attaches Linux binaries on published releases | Changing binary releases |
