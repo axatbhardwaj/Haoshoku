@@ -193,6 +193,14 @@ agent-launch authority.
 
 ## Holds
 
+- Never park for confirmation on already-delegated streams, routine CI/lint/lockfile
+  unblocks for your own PRs, or review repair rounds and reversible technical
+  choices where advisers agree or one option is clearly recommended — take the
+  recommended path, act, and report what you did.
+- Park only on the merge-ready stop list (migrations, auth, secrets, money paths,
+  prod config), irreversible external or destructive actions, or missing external
+  facts only a human has (e.g. store signing keys or naming a human reviewer).
+
 When a run you drive parks on my decision or hits a serious risk, state the
 hold in its T3 thread (what you need, PR URL, where to act) and park there.
 Send no Telegram or Hermes alerts. My scheduled sweep thread on axat-vps,
