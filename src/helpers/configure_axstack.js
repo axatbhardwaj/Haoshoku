@@ -324,6 +324,16 @@ export async function configureAxstack(options = {}) {
 			return failedResult(reason, releaseAction, latestVersion);
 		}
 	}
+	const axnetLoad = await installAxnetLoad({
+		bunPath,
+		releasePackage,
+		binDir,
+		runner,
+		env: harnessEnv,
+	});
+	if (!axnetLoad.ok) {
+		log.warning(`axnet-load build failed: ${axnetLoad.reason}`);
+	}
 	const harnesses = {};
 	for (const harness of AXSTACK_HARNESSES) {
 		const args = [
@@ -383,6 +393,7 @@ export async function configureAxstack(options = {}) {
 		);
 	}
 	return {
+		axnetLoad,
 		harnesses,
 		fleetRouting,
 		ok,
@@ -391,6 +402,44 @@ export async function configureAxstack(options = {}) {
 			version: keepInstalled ? installedVersion : latestVersion,
 		},
 	};
+}
+
+
+async function installAxnetLoad({ bunPath, releasePackage, binDir, runner, env }) {
+	const entry = path.join(releasePackage, "tools", "axnet-load", "axnet-load.js");
+	const dest = path.join(binDir, "axnet-load");
+	if (!fs.existsSync(entry)) {
+		return { ok: true, action: "skipped", path: dest, reason: "not in release" };
+	}
+	fs.mkdirSync(binDir, { recursive: true });
+	const staging = path.join(binDir, `.axnet-load.tmp-${process.pid}-${Date.now()}`);
+	try {
+		const result = await runner(
+			bunPath,
+			[
+				"build",
+				"--compile",
+				"--bytecode",
+				"--target=bun-linux-x64",
+				entry,
+				"--outfile",
+				staging,
+			],
+			{ env },
+		);
+		if (result.exitCode !== 0) {
+			return { ok: false, action: "failed", path: dest, reason: commandReason(result) };
+		}
+		if (fs.existsSync(staging)) {
+			fs.chmodSync(staging, 0o755);
+			fs.renameSync(staging, dest);
+		}
+		return { ok: true, action: "installed", path: dest, reason: "compiled" };
+	} catch (error) {
+		return { ok: false, action: "failed", path: dest, reason: error?.message ?? String(error) };
+	} finally {
+		if (fs.existsSync(staging)) fs.rmSync(staging, { force: true });
+	}
 }
 
 export async function checkAxstack(options = {}) {

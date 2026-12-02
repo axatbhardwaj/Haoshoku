@@ -138,6 +138,10 @@ operation before relying on unattended use. Do not assume credentials or timers 
 SSH users: `xzat` on io, iobook, iobox and iosatellite; `root` on axat-vps.
 Managed aliases live in `~/.ssh/config.d/haoshoku-fleet`. The fleet manifest
 is available at `~/.config/haoshoku/fleet.json`.
+Before launching a new thread or driver on axnet, run `axnet-load` (or `axnet-load --json`)
+to check 1/5/15-minute load/CPU, disk IOPS, I/O stall PSI and available RAM across all hosts;
+launch on its recommended routing-pool host (`axat-vps`, `iobox`, `iosatellite`, `io`) with headroom.
+
 
 ## MCP access
 
