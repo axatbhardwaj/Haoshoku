@@ -22,7 +22,7 @@ describe("fleet manifest", () => {
 		expect(lookupHost("io")?.role).toBe("control");
 		expect(lookupHost("iobook")?.role).toBe("access");
 		expect(lookupHost("iobox")?.role).toBe("worker");
-		expect(lookupHost("axat-vps")?.role).toBe("worker");
+		expect(lookupHost("axat-vps")?.role).toBe("control");
 		expect(loadFleet().tailnet).toBe("tail140c22.ts.net");
 		expect(lookupHost("io")?.deviceType).toBe("pc");
 		expect(lookupHost("iobook")?.deviceType).toBe("laptop");
