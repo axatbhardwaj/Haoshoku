@@ -1,5 +1,6 @@
 {
 	"schemaVersion": 1,
+	"intakeRouting": true,
 	"hosts": [
 		{
 			"id": "axat-vps",
@@ -21,7 +22,7 @@
 		},
 		{
 			"id": "io",
-			"environmentId": "23060c89-1cf4-4174-912b-46e0bf14ac17",
+			"environmentId": "84d5d408-3cc1-4d32-8cea-51fde55203dc",
 			"fallbackLimitBp": 8500,
 			"capabilities": {}
 		},
@@ -32,10 +33,26 @@
 			"capabilities": {}
 		}
 	],
-	"pool": ["axat-vps", "iobox", "iosatellite"],
-	"defaultOrder": ["axat-vps", "iobox", "iosatellite", "io", "iobook"],
+	"pool": [
+		"axat-vps",
+		"iobox",
+		"iosatellite"
+	],
+	"defaultOrder": [
+		"axat-vps",
+		"iobox",
+		"iosatellite",
+		"io",
+		"iobook"
+	],
 	"taskOrders": {
-		"playwright": ["iosatellite", "axat-vps", "iobox", "io", "iobook"]
+		"playwright": [
+			"iosatellite",
+			"axat-vps",
+			"iobox",
+			"io",
+			"iobook"
+		]
 	},
 	"balanceLimitBp": 5000,
 	"routes": [
@@ -66,7 +83,7 @@
 		{
 			"id": "axat-vps-to-io",
 			"originEnvironmentId": "e7396ed4-18a6-4e8b-9dfa-efc00fb38932",
-			"environmentId": "23060c89-1cf4-4174-912b-46e0bf14ac17",
+			"environmentId": "84d5d408-3cc1-4d32-8cea-51fde55203dc",
 			"kind": "remote",
 			"enabled": false,
 			"evidence": null
@@ -106,7 +123,7 @@
 		{
 			"id": "iobox-to-io",
 			"originEnvironmentId": "13673cd7-7b66-4d5c-a544-798ebdff8e57",
-			"environmentId": "23060c89-1cf4-4174-912b-46e0bf14ac17",
+			"environmentId": "84d5d408-3cc1-4d32-8cea-51fde55203dc",
 			"kind": "remote",
 			"enabled": false,
 			"evidence": null
@@ -146,7 +163,7 @@
 		{
 			"id": "iosatellite-to-io",
 			"originEnvironmentId": "410afa8b-991d-4327-ad58-0330d4660030",
-			"environmentId": "23060c89-1cf4-4174-912b-46e0bf14ac17",
+			"environmentId": "84d5d408-3cc1-4d32-8cea-51fde55203dc",
 			"kind": "remote",
 			"enabled": false,
 			"evidence": null
@@ -161,7 +178,7 @@
 		},
 		{
 			"id": "io-to-axat-vps",
-			"originEnvironmentId": "23060c89-1cf4-4174-912b-46e0bf14ac17",
+			"originEnvironmentId": "84d5d408-3cc1-4d32-8cea-51fde55203dc",
 			"environmentId": "e7396ed4-18a6-4e8b-9dfa-efc00fb38932",
 			"kind": "remote",
 			"enabled": false,
@@ -169,7 +186,7 @@
 		},
 		{
 			"id": "io-to-iobox",
-			"originEnvironmentId": "23060c89-1cf4-4174-912b-46e0bf14ac17",
+			"originEnvironmentId": "84d5d408-3cc1-4d32-8cea-51fde55203dc",
 			"environmentId": "13673cd7-7b66-4d5c-a544-798ebdff8e57",
 			"kind": "remote",
 			"enabled": false,
@@ -177,7 +194,7 @@
 		},
 		{
 			"id": "io-to-iosatellite",
-			"originEnvironmentId": "23060c89-1cf4-4174-912b-46e0bf14ac17",
+			"originEnvironmentId": "84d5d408-3cc1-4d32-8cea-51fde55203dc",
 			"environmentId": "410afa8b-991d-4327-ad58-0330d4660030",
 			"kind": "remote",
 			"enabled": false,
@@ -185,15 +202,15 @@
 		},
 		{
 			"id": "io-to-io",
-			"originEnvironmentId": "23060c89-1cf4-4174-912b-46e0bf14ac17",
-			"environmentId": "23060c89-1cf4-4174-912b-46e0bf14ac17",
+			"originEnvironmentId": "84d5d408-3cc1-4d32-8cea-51fde55203dc",
+			"environmentId": "84d5d408-3cc1-4d32-8cea-51fde55203dc",
 			"kind": "local",
 			"enabled": false,
 			"evidence": null
 		},
 		{
 			"id": "io-to-iobook",
-			"originEnvironmentId": "23060c89-1cf4-4174-912b-46e0bf14ac17",
+			"originEnvironmentId": "84d5d408-3cc1-4d32-8cea-51fde55203dc",
 			"environmentId": "f6ccfabe-fdd5-4cb8-b9cc-bcab6c6e44be",
 			"kind": "remote",
 			"enabled": false,
@@ -226,7 +243,7 @@
 		{
 			"id": "iobook-to-io",
 			"originEnvironmentId": "f6ccfabe-fdd5-4cb8-b9cc-bcab6c6e44be",
-			"environmentId": "23060c89-1cf4-4174-912b-46e0bf14ac17",
+			"environmentId": "84d5d408-3cc1-4d32-8cea-51fde55203dc",
 			"kind": "remote",
 			"enabled": false,
 			"evidence": null

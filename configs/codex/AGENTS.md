@@ -79,8 +79,11 @@ use the threads as consultants if you want to do something which aligns with it 
 Every subagent, delegated worker, reviewer, or cross-harness dispatch (Claude,
 Codex, or any other agent) goes through T3 Code orchestration (the `t3-code`
 MCP: `delegate_task`, `t3_thread_launch`, schedules) so all agent work is
-visible and tracked in T3. The driver is a T3 thread. Do not use a harness's
-native subagent tools (Claude Agent tool, Codex spawn, etc.) for delegated work.
+visible and tracked in T3. The driver is a T3 thread. Orchestrator spins Drivers
+(child threads) via `delegate_task` by default; use `t3_thread_launch` only when
+the user asks for a separate top-level thread to chat in directly. Do not use a
+harness's native subagent tools (Claude Agent tool, Codex spawn, etc.) for
+delegated work.
 
 
 ## Browser and device testing

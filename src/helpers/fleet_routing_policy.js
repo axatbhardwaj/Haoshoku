@@ -21,13 +21,17 @@ export function validatePolicy(bytes) {
 	require(
 		keys(config, [
 			"schemaVersion",
+			"intakeRouting",
 			"hosts",
 			"pool",
 			"defaultOrder",
 			"taskOrders",
 			"balanceLimitBp",
 			"routes",
-		]) && config.schemaVersion === 1,
+		]) &&
+			config.schemaVersion === 1 &&
+			(config.intakeRouting === undefined ||
+				typeof config.intakeRouting === "boolean"),
 	);
 	require(
 		Array.isArray(config.hosts) &&
