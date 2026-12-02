@@ -223,6 +223,9 @@ describe("shared agent profile round trip", () => {
 			expect(deployed, relativePath).toContain("`reasoningEffort: high`");
 			expect(deployed, relativePath).not.toContain("gpt-6.1-terra");
 			expect(deployed).toContain("device_open");
+			expect(deployed).toContain(
+				"io and axat-vps = control centers (may work locally or hand work to the workers).",
+			);
 			expect(deployed).toMatch(
 				/control center|no real work|never hand work to another host/i,
 			);

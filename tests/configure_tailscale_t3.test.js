@@ -20,10 +20,10 @@ import {
 } from "./configure_tailscale_t3/fixture.js";
 describe("Arch T3 over Tailscale", () => {
 	it.each([
-		["io", "pc", ["iobook"]],
-		["iobook", "laptop", ["io"]],
-		["iobox", "iobox", ["io", "iobook"]],
-		["iosatellite", "iosatellite", ["io", "iobook"]],
+		["io", "pc", ["iobook", "axat-vps"]],
+		["iobook", "laptop", ["io", "axat-vps"]],
+		["iobox", "iobox", ["io", "iobook", "axat-vps"]],
+		["iosatellite", "iosatellite", ["io", "iobook", "axat-vps"]],
 	])("provisions fresh %s without opening desktop and mints other client links", async (hostname, deviceType, clients) => {
 		const f = fixture({ fresh: true, loggedOut: false });
 		Object.assign(f.options, { hostname, deviceType });

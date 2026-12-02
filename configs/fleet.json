@@ -36,7 +36,7 @@
 		},
 		{
 			"hostname": "axat-vps",
-			"role": "worker",
+			"role": "control",
 			"os": "debian",
 			"sshUser": "root",
 			"transport": "openssh",
