@@ -10,10 +10,6 @@ Preferences:
   absolutely necessary.
 - Tools are there to help. If a tool fits the task, use it freely — don't ask
   first.
-- Use Playwright MCP for browser navigation, inspection, interaction, and UI
-  testing instead of T3 Code's built-in web browser. Keep T3 agent browser
-  access disabled; do not use its `preview_*` browser tools or re-enable it
-  unless I explicitly ask.
 - Keep commits around 200 lines, use semantic commit messages, and prefer
   granular commits that are easy to recover or cherry-pick.
 - single commit should have a single file do not bundle multiple files in single commit
@@ -88,7 +84,7 @@ delegated work.
 
 ## Browser and device testing
 
-Use Codex Sol (`gpt-6.2-sol`) at high reasoning for delegated Playwright
+Use Codex Sol (`gpt-6.2-sol`) at high reasoning for delegated browser and Playwright
 automation, Android Emulator and iOS Simulator testing, and interactive UI
 simulations. Bind the model and `reasoningEffort: high` explicitly through T3
 `delegate_task`. Confirm availability in the destination catalog and report an
@@ -96,7 +92,8 @@ unavailable model rather than silently substituting. This preference applies
 to the automation worker; keep coding, diagnosis and review on their existing
 role models.
 
-Use Playwright MCP for browser work. For Android/iOS, use T3 `device_list`,
+Use T3 Code's built-in `preview_*` browser (or Playwright MCP when needed) for
+browser work. For Android/iOS, use T3 `device_list`,
 `device_open`, its returned `agent-device` command, and `device_screenshot`
 so testing is visible in the Device panel. Report unavailable platforms;
 never claim browser mobile emulation proves native Android or iOS behavior.
