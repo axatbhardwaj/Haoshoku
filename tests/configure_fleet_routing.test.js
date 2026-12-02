@@ -152,6 +152,12 @@ describe("validation before deployment", () => {
 			},
 		],
 		[
+			"invalid intakeRouting type",
+			(c) => {
+				c.intakeRouting = "yes";
+			},
+		],
+		[
 			"session contents",
 			(c) => {
 				c.hosts[0].capabilities.auth = {
