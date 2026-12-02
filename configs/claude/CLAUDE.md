@@ -112,9 +112,9 @@ on Arch hosts and OpenSSH to axat-vps.
 
 Roles:
 
-- io = control center (may work locally or hand work to the workers).
+- io and axat-vps = control centers (may work locally or hand work to the workers).
 - iobook and my phone = access points (keep me informed and let me steer; no real work).
-- iobox, iosatellite and axat-vps = workers (do the work locally and never hand work to another host).
+- iobox and iosatellite = workers (do the work locally and never hand work to another host).
   Subagents and reviewers via T3 on the same host are fine.
 - iosatellite = Test device run all the playwright tests there or any kind of testing there of the final feture , PR work e.t.c 
 
