@@ -160,10 +160,10 @@ describe("findActiveModeFlags", () => {
 		expect(result).toContain("audio");
 	});
 
-	it("treats device type and monitor deployment as mutually exclusive modes", () => {
+	it("treats device type and workspace deployment as mutually exclusive modes", () => {
 		expect(
-			findActiveModeFlags({ deviceType: "laptop", monitors: true }),
-		).toEqual(["deviceType", "monitors"]);
+			findActiveModeFlags({ deviceType: "laptop", workspaces: true }),
+		).toEqual(["deviceType", "workspaces"]);
 		expect(findActiveModeFlags({ deviceType: "" })).toEqual(["deviceType"]);
 	});
 
@@ -173,19 +173,15 @@ describe("findActiveModeFlags", () => {
 
 		expect(command.opts()["34Migrate"]).toBe(true);
 		expect(MODE_FLAGS).toEqual(
-			expect.arrayContaining([
-				"34Migrate",
-				"omarchyPlugins",
-				"hyprmoncfgBackup",
-			]),
+			expect.arrayContaining(["34Migrate", "omarchyPlugins", "omarchyBar"]),
 		);
 		expect(
 			findActiveModeFlags({
 				"34Migrate": true,
 				omarchyPlugins: true,
-				hyprmoncfgBackup: true,
+				omarchyBar: true,
 			}),
-		).toEqual(["hyprmoncfgBackup", "omarchyPlugins", "34Migrate"]);
+		).toEqual(["omarchyPlugins", "omarchyBar", "34Migrate"]);
 	});
 
 	it("covers every Commander one-shot option and excludes only --os", () => {
