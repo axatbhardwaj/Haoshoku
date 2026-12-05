@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Gaming workspace: monitor-role slot 2, where games and Omakade gather.
+# Gaming workspace: slot 4 of the middle monitor, where games and Omakade gather.
 #
 #   haoshoku-gaming-workspace toggle
 #   haoshoku-gaming-workspace place -- <command...>
@@ -15,9 +15,18 @@
 #
 # Cycling between games on the workspace needs nothing from this script: Omarchy
 # already binds ALT+TAB to cyclenext, which is workspace-local.
+#
+# The slot lives on Omarchy's native per-monitor workspace blocks. The monitor is
+# picked by geometry exactly as workspaces.lua picks it: connected non-mirror
+# monitors sorted by x, then name; the middle one of three or more, the second of
+# two, the only one of one.
 
 WORKSPACE_ID=
-RESOLVER="$(dirname -- "$(readlink -f -- "${BASH_SOURCE[0]}")")/haoshoku-workspace-target"
+GAMING_SLOT=4
+# Pre-4.6 overlays put games on slot 2. Until the 4.6 workspaces.lua is live in
+# this Hyprland instance -- the old overlay is still deployed, or its reload was
+# deferred -- games stay there, so Omakade and games move to slot 4 together.
+LEGACY_GAMING_SLOT=2
 
 # Overridable so the test suite can point at a hyprctl that does not exist and prove
 # the watcher's failure is survivable.
@@ -42,6 +51,47 @@ SUDO="${HAOSHOKU_GW_SUDO:-sudo}"
 
 lua_string() {
   jq -Rnr --arg value "$1" '$value | @json'
+}
+
+# The slot the running desktop uses for games: 4 once workspaces.lua has marked
+# itself live in this Hyprland instance and no pre-4.6 overlay is deployed.
+gaming_slot() {
+  local overlay="${XDG_CONFIG_HOME:-$HOME/.config}/hypr/haoshoku/workspaces.lua"
+  local marker="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/hypr/${HYPRLAND_INSTANCE_SIGNATURE:-}/haoshoku-gaming-slot"
+  if [ -n "${HYPRLAND_INSTANCE_SIGNATURE:-}" ] \
+    && [ "$(cat "$marker" 2>/dev/null)" = "$GAMING_SLOT" ] \
+    && [ -r "$overlay" ] && ! grep -q 'workspace_targets' "$overlay"; then
+    printf '%s\n' "$GAMING_SLOT"
+  else
+    printf '%s\n' "$LEGACY_GAMING_SLOT"
+  fi
+}
+
+# The gaming workspace id, from Omarchy's monitor block state and the connected
+# monitors. Fails rather than guess when the monitor has no unique block.
+resolve_workspace() {
+  local state="${XDG_STATE_HOME:-$HOME/.local/state}/omarchy/monitors/workspaces"
+  local slot monitors
+  [ -r "$state" ] || { echo "Omarchy monitor workspace state missing: $state" >&2; return 1; }
+  slot="$(gaming_slot)"
+  monitors="$("$HYPRCTL" monitors -j 2>/dev/null)" || return 1
+  jq -ner --argjson slot "$slot" --argjson monitors "$monitors" --rawfile state "$state" '
+    [$monitors[] | select(.disabled != true and (.mirrorOf // "none") == "none")]
+      | sort_by(.x, .name) as $sorted
+    | ($sorted | length) as $count
+    | (if $count == 0 then error("no connected monitor")
+       elif $count <= 2 then $sorted[$count - 1]
+       else $sorted[(($count + 1) / 2 | floor) - 1] end) as $target
+    | [$state | split("\n")[] | select(length > 0) | split("\t")
+        | select(length >= 2 and .[1] == $target.name) | .[0] | tonumber] as $blocks
+    | if ($blocks | length) == 1 then $blocks[0] * 10 + $slot
+      else error("no unique native workspace block for " + $target.name) end
+  '
+}
+
+# Exits 0 when Omakade is mapped in <clients-json-file>.
+omakade_mapped() {
+  jq -e 'any(.[]?; type == "object" and .class? == "io.github.tsouth89.Omakade")' "$1" >/dev/null 2>&1
 }
 
 dispatch() {
@@ -159,7 +209,7 @@ watch_and_place() {
   while [ "$SECONDS" -lt "$deadline" ]; do
     kill -0 "$root" 2>/dev/null || return 0
 
-    if WORKSPACE_ID="$("$RESOLVER" 2 2>/dev/null)" && "$HYPRCTL" clients -j >"$clients" 2>/dev/null; then
+    if WORKSPACE_ID="$(resolve_workspace 2>/dev/null)" && "$HYPRCTL" clients -j >"$clients" 2>/dev/null; then
       # Recollected each pass: the window-owning process often appears late.
       if address="$(match_client_for_pids "$clients" $(collect_descendants "$root"))"; then
         # Deliberately does not stop at the first hit. Elden Ring puts up an
@@ -183,8 +233,11 @@ EOF
   done
 }
 
+# Toggling in launches Omakade there when it is not mapped yet; toggling out
+# launches nothing. An unreadable client list skips the launch rather than
+# risk a second copy.
 cmd_toggle() {
-  WORKSPACE_ID="$("$RESOLVER" 2)" || return 1
+  WORKSPACE_ID="$(resolve_workspace)" || return 1
   local state target
   state="$(mktemp 2>/dev/null)" || state=""
   # shellcheck disable=SC2064
@@ -194,8 +247,13 @@ cmd_toggle() {
     "$HYPRCTL" activeworkspace -j >"$state" 2>/dev/null || : >"$state"
   fi
   target="$(toggle_target "$state")"
-  dispatch_focus_workspace "$target"
-  haoshoku-special-workspace numbered-login 2 omakade
+  dispatch_focus_workspace "$target" || return 1
+  [ "$target" != previous ] && [ -n "$state" ] || return 0
+  "$HYPRCTL" clients -j >"$state" 2>/dev/null || return 0
+  omakade_mapped "$state" && return 0
+  local launch
+  launch="$(lua_string "[workspace $WORKSPACE_ID silent] uwsm-app -- omakade")"
+  dispatch "hl.dsp.exec_cmd($launch)"
 }
 
 # Forward a signal to the launched process and everything under it, preserving the
@@ -266,7 +324,7 @@ cmd_place() {
   local game=$!
 
   local watcher=""
-  if [ -n "$clients" ] && WORKSPACE_ID="$("$RESOLVER" 2)"; then
+  if [ -n "$clients" ] && WORKSPACE_ID="$(resolve_workspace)"; then
     watch_and_place "$game" "$clients" >/dev/null 2>&1 &
     watcher=$!
   fi
