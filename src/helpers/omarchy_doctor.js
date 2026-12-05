@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import { homedir } from "node:os";
 import path from "node:path";
+import { isDeepStrictEqual } from "node:util";
 
 import { isEngineeringWorker } from "../common/device_type.js";
 import {
@@ -14,6 +15,12 @@ import {
 } from "../common/omarchy_version.js";
 import { PROJECT_ROOT } from "../common/paths.js";
 import { readDeviceType } from "../common/utils.js";
+import {
+	BAR_SECTIONS,
+	parseBarManifest,
+	readLiveBar,
+	readPluginSnapshot,
+} from "./configure_omarchy_bar.js";
 import {
 	OMAKADE_AUTOSTART_LINE,
 	STEAM_AUTOSTART_LINE,
@@ -30,6 +37,9 @@ const DOCTOR_COMMANDS = new Set([
 	"omarchy version",
 	"omarchy icons current",
 	"omarchy icons list",
+	"omarchy plugin list --json",
+	"systemctl --user is-active hyprmoncfgd.service",
+	"hyprctl configerrors",
 ]);
 
 /** Capabilities each role needs; workers only apply version and appearance. */
@@ -61,6 +71,10 @@ const LEGACY_FILES = [
 	".local/bin/haoshoku-workspace-target",
 	".local/bin/haoshoku-primary-app",
 ];
+const RETIRED_PLUGINS = ["xzat.tray", "crmne.hyprmoncfg"];
+
+const isObject = (value) =>
+	value !== null && typeof value === "object" && !Array.isArray(value);
 
 function createContext({ home, fsImpl, runImpl, env }) {
 	const findings = [];
@@ -325,6 +339,264 @@ function checkSwapRegistry(ctx, projectRoot, omarchyPath) {
 	}
 }
 
+/** Live layout entries with their section, normalized to `{ section, id, entry }`. */
+function liveEntries(bar) {
+	const layout = isObject(bar.layout) ? bar.layout : {};
+	return Object.entries(layout).flatMap(([section, entries]) =>
+		(Array.isArray(entries) ? entries : [])
+			.map((entry) => ({
+				section,
+				entry,
+				id: typeof entry === "string" ? entry : entry?.id,
+			}))
+			.filter(({ id }) => typeof id === "string"),
+	);
+}
+
+function checkLegacyBarKeys(ctx, bar, entries, clones) {
+	if ("transparent" in bar) {
+		ctx.add(
+			"schema-drift",
+			"bar",
+			"shell.json still has the pre-4.6 transparent key.",
+			"bar.transparent",
+		);
+	}
+	const trays = entries.filter(
+		({ id }) => (clones.get(id) ?? id) === "omarchy.tray",
+	);
+	if (
+		trays.some(({ entry }) => isObject(entry) && "embeddedWidgets" in entry)
+	) {
+		ctx.add(
+			"schema-drift",
+			"bar",
+			"The tray entry still has the legacy embedded widget list.",
+			"omarchy.tray.embeddedWidgets",
+		);
+	}
+}
+
+/** Personal bar choices, reported by widget id or key name, never by value. */
+function checkBarPreferences(ctx, manifest, bar, entries, clones) {
+	const personal = (message, evidence) =>
+		ctx.add("personal", "bar", message, evidence);
+	if ((bar.position ?? "top") !== manifest.position)
+		personal("Bar position differs from the manifest.", "position");
+	const background =
+		bar.background ?? (bar.transparent === false ? "opaque" : "none");
+	if (background !== manifest.background)
+		personal("Bar background differs from the manifest.", "background");
+
+	const declared = new Map(
+		BAR_SECTIONS.flatMap((section) =>
+			manifest.widgets[section].map((id) => [id, section]),
+		),
+	);
+	const effective = (id) =>
+		entries.find((e) => e.id === id) ??
+		entries.find((e) => clones.get(e.id) === id);
+	for (const [id, section] of declared) {
+		const live = effective(id);
+		if (!live) personal("Declared widget is missing from the bar.", id);
+		else if (live.section !== section)
+			personal("Declared widget sits in another section.", id);
+	}
+	for (const section of BAR_SECTIONS) {
+		const wanted = manifest.widgets[section].filter(
+			(id) => effective(id)?.section === section,
+		);
+		const order = entries
+			.filter((e) => e.section === section)
+			.map((e) => (declared.has(e.id) ? e.id : clones.get(e.id)))
+			.filter((id) => wanted.includes(id));
+		if (!isDeepStrictEqual([...new Set(order)], wanted))
+			personal("Widget order differs from the manifest.", section);
+	}
+	for (const { id, entry } of entries) {
+		const source = clones.get(id);
+		const duplicate = source && entries.some((e) => e.id === source);
+		if (!declared.has(id) && (!declared.has(source) || duplicate))
+			personal("Live-only bar widget.", id);
+		if (!isObject(entry)) continue;
+		const managed =
+			manifest.settings[source ?? id] ?? manifest.settings[id] ?? {};
+		for (const key of Object.keys(entry)) {
+			if (key === "id" || key === "embeddedWidgets") continue;
+			if (key in managed) {
+				if (!isDeepStrictEqual(entry[key], managed[key]))
+					personal("Managed widget setting differs.", `${source ?? id}.${key}`);
+			} else personal("Undeclared per-widget setting.", `${id}.${key}`);
+		}
+	}
+	for (const [id, values] of Object.entries(manifest.settings)) {
+		const live = effective(id);
+		for (const key of Object.keys(values)) {
+			if (live && !(isObject(live.entry) && key in live.entry))
+				personal("Managed widget setting is unset.", `${id}.${key}`);
+		}
+	}
+}
+
+function checkPluginInventory(ctx, projectRoot, snapshot, entries) {
+	const absent = [
+		...new Set(
+			entries.map(({ id }) => id).filter((id) => !snapshot.ids.has(id)),
+		),
+	];
+	if (absent.length > 0) {
+		ctx.add(
+			"broken",
+			"bar",
+			"The bar shows widgets whose plugin is not installed.",
+			absent.join(", "),
+		);
+	}
+	let catalog;
+	try {
+		catalog = new Set(
+			JSON.parse(
+				ctx.read(path.join(projectRoot, "common", "omarchy-plugins.json")),
+			).map(({ id }) => id),
+		);
+	} catch {
+		return ctx.add(
+			"unverified",
+			"plugins",
+			"common/omarchy-plugins.json is unreadable.",
+		);
+	}
+	for (const id of snapshot.ids) {
+		if (RETIRED_PLUGINS.includes(id))
+			ctx.add("personal", "plugins", "Retired plugin is still installed.", id);
+		else if (!id.startsWith("omarchy.") && !catalog.has(id))
+			ctx.add(
+				"personal",
+				"plugins",
+				"Plugin installed outside the manifest.",
+				id,
+			);
+	}
+}
+
+async function checkBar(ctx, projectRoot, capabilities) {
+	const live = readLiveBar(
+		ctx.fsImpl,
+		path.join(ctx.home, ".config", "omarchy", "shell.json"),
+	);
+	if (!live.ok) {
+		return ctx.add(
+			"broken",
+			"bar",
+			"shell.json is malformed; Omarchy cannot read the bar.",
+			"~/.config/omarchy/shell.json",
+		);
+	}
+	const snapshot = capabilities.bar
+		? await readPluginSnapshot((argv) => runDoctorCommand(ctx, argv), ctx.env)
+		: { ok: false, reason: "bar capability is missing" };
+	if (!snapshot.ok) {
+		ctx.add(
+			"unverified",
+			"plugins",
+			"Omarchy plugin inventory is unavailable or incomplete (headless or still starting).",
+			snapshot.reason,
+		);
+	}
+	if (!live.shell)
+		return ctx.add(
+			"unverified",
+			"bar",
+			"shell.json is absent; the bar has not been written yet.",
+		);
+	let manifest;
+	try {
+		manifest = parseBarManifest(
+			ctx.read(path.join(projectRoot, "configs", "omarchy", "bar.json")),
+		);
+	} catch {
+		return ctx.add(
+			"unverified",
+			"bar",
+			"configs/omarchy/bar.json is unreadable.",
+		);
+	}
+	const clones = snapshot.ok ? snapshot.clones : new Map();
+	const entries = liveEntries(live.bar);
+	checkLegacyBarKeys(ctx, live.bar, entries, clones);
+	checkBarPreferences(ctx, manifest, live.bar, entries, clones);
+	if (snapshot.ok) checkPluginInventory(ctx, projectRoot, snapshot, entries);
+}
+
+async function checkMonitors(ctx, hypr) {
+	const overrides = ctx.read(path.join(hypr, "hyprmoncfg-monitors.lua"));
+	if (
+		!overrides ||
+		!/omarchy_monitor_panel_settings\s*=\s*false/.test(overrides)
+	)
+		return;
+	const result = await runDoctorCommand(ctx, [
+		"systemctl",
+		"--user",
+		"is-active",
+		"hyprmoncfgd.service",
+	]);
+	const state = result.stdout.trim();
+	if (["inactive", "failed"].includes(state)) {
+		ctx.add(
+			"broken",
+			"monitors",
+			"hyprmoncfg-monitors.lua disables Omarchy monitor settings but hyprmoncfgd is not running.",
+			"~/.config/hypr/hyprmoncfg-monitors.lua",
+		);
+	} else if (["active", "activating", "reloading"].includes(state)) {
+		ctx.add(
+			"schema-drift",
+			"monitors",
+			"Retired hyprmoncfg still owns monitor settings; see README/omarchy-workspaces.md.",
+			"hyprmoncfgd.service",
+		);
+	} else {
+		ctx.add(
+			"unverified",
+			"monitors",
+			"User systemd is unavailable; hyprmoncfgd state is unknown.",
+			`exit ${result.exitCode}`,
+		);
+	}
+}
+
+async function checkConfigErrors(ctx, role) {
+	if (!ctx.env.HYPRLAND_INSTANCE_SIGNATURE) {
+		if (role === "desktop") {
+			ctx.add(
+				"unverified",
+				"hyprland",
+				"No Hyprland session; config errors were not checked.",
+				"HYPRLAND_INSTANCE_SIGNATURE unset",
+			);
+		}
+		return;
+	}
+	const result = await runDoctorCommand(ctx, ["hyprctl", "configerrors"]);
+	if (result.exitCode !== 0) {
+		ctx.add(
+			"unverified",
+			"hyprland",
+			"hyprctl could not reach Hyprland (stale session?).",
+			`exit ${result.exitCode}`,
+		);
+	} else if (result.stdout.trim()) {
+		const count = result.stdout.trim().split("\n").length;
+		ctx.add(
+			"broken",
+			"hyprland",
+			"Hyprland reports config errors; run hyprctl configerrors.",
+			`${count} line(s)`,
+		);
+	}
+}
+
 /**
  * Classify live Omarchy drift without changing anything. Returns
  * `{ findings: [{ class, area, message, evidence }] }`; a host without Omarchy
@@ -367,7 +639,10 @@ export async function runOmarchyDoctor({
 		}
 		checkLegacyFiles(ctx);
 		checkSwapRegistry(ctx, projectRoot, omarchyPath);
+		await checkBar(ctx, projectRoot, capabilities);
+		await checkMonitors(ctx, hypr);
 	}
+	await checkConfigErrors(ctx, role);
 	return { findings: ctx.findings };
 }
 
