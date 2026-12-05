@@ -60,9 +60,20 @@ hl = {
   on = function(name, fn) events[name] = events[name] or {}; table.insert(events[name], fn) end,
   timer = function(fn, options) table.insert(timers, { fn = fn, options = options }) end,
   exec_cmd = function(command) table.insert(obs.exec, command) end,
+  -- Hyprland 0.57 merges a registration into the enabled rule with the same
+  -- selector string and returns that shared handle (WorkspaceRuleManager).
   workspace_rule = function(rule)
-    local handle = { rule = rule, enabled = true }
+    for _, handle in ipairs(handles) do
+      if handle.enabled and handle.rule.workspace == rule.workspace then
+        for key, value in pairs(rule) do handle.rule[key] = value end
+        return handle
+      end
+    end
+    local copy = {}
+    for key, value in pairs(rule) do copy[key] = value end
+    local handle = { rule = copy, enabled = true }
     function handle:set_enabled(value) self.enabled = value end
+    function handle:is_enabled() return self.enabled end
     table.insert(handles, handle)
     return handle
   end,
