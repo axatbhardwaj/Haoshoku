@@ -161,7 +161,7 @@ deferred by a timer. `SUPER+Return` keeps `xdg-terminal-exec`.
 Retired with OM-4, and not to be restored: `haoshoku-special-workspace`,
 `haoshoku-workspace-target`, `haoshoku-primary-app`, `workspace_targets.lua`,
 `primary_app.lua`, `workspace-monitors-*`, `voa_desk.lua`, the assistants,
-Twitch, YouTube, JioHotstar, Crunchyroll, Re:ANIME, Netflix, X, browser-flux,
+Twitch, YouTube, JioHotstar, Crunchyroll, Re:ANIME, Netflix, X,
 Haki and agents workspaces, and the `SUPER+F1..F10` favorites. Deploy backs
 those files up to `~/.config/haoshoku/backups/` before pruning them, and only
 once no caller remains and a running Hyprland reloads cleanly.

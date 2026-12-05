@@ -69,7 +69,6 @@ describe("Omarchy 4.6 single workspaces.lua", () => {
 			"reanime",
 			"netflix",
 			"special:x",
-			"browser-flux",
 			"haki",
 			"agents",
 		])

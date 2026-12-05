@@ -422,6 +422,50 @@ report(obs.window_rules)`);
 			{ match: "^folio-chooser$", float: true, pin: true, center: true },
 		]);
 	});
+
+	luaIt(
+		"toggles the special:browser-flux overlay on SUPER + B and routes chromium-flux",
+		() => {
+			const result = run(`${threeMonitors}
+load_workspaces()
+report(obs.window_rules)
+press("SUPER + B")
+report(obs)
+reset()
+windows = {
+  { class = "chromium-flux", address = "0xbr", workspace = { id = 31, name = "31" } },
+}
+press("SUPER + B")
+report(obs)
+reset()
+visible_special["special:browser-flux"] = "DP-1"
+press("SUPER + B")
+report(obs)`);
+			const [windowRules, coldLaunch, gather, hide] = result.reports;
+			expect(
+				windowRules.find((rule) => rule.match === "^chromium-flux$"),
+			).toEqual({
+				match: "^chromium-flux$",
+				workspace: "special:browser-flux",
+			});
+			expect(coldLaunch.exec).toEqual([
+				"[workspace special:browser-flux silent] uwsm-app -- haoshoku-chromium-flux",
+			]);
+			expect(coldLaunch.toggles).toEqual(["browser-flux"]);
+			expect(gather.moves).toEqual([
+				{
+					follow: false,
+					window: "address:0xbr",
+					workspace: "special:browser-flux",
+				},
+			]);
+			expect(gather.exec).toEqual({});
+			expect(gather.toggles).toEqual(["browser-flux"]);
+			expect(hide.moves).toEqual({});
+			expect(hide.exec).toEqual({});
+			expect(hide.toggles).toEqual(["browser-flux"]);
+		},
+	);
 });
 
 describe("workspaces.lua runtime essentials", () => {
@@ -457,7 +501,6 @@ report(obs.exec)`);
 		() => {
 			const retired = [
 				"SUPER + I",
-				"SUPER + B",
 				"SUPER + Y",
 				"SUPER + J",
 				"SUPER + R",
