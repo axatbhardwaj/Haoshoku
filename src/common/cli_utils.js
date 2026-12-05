@@ -38,8 +38,6 @@ export const MODE_FLAGS = [
 	"gamingSplitLock",
 	"gamingSteamAutostart",
 	"gamingOmakadeAutostart",
-	"monitors",
-	"hyprmoncfgBackup",
 	"omarchyPlugins",
 	"kdeConnectCommands",
 	"omarchyBar",
