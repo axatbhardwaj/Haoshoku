@@ -177,6 +177,9 @@ const editShell = (f, edit) => {
 	edit(shell);
 	fs.writeFileSync(shellPath(f), JSON.stringify(shell));
 };
+/** The late loader block hyprmoncfg appends to hyprland.lua. */
+const HYPRMONCFG_LOADER =
+	'dofile(os.getenv("HOME") .. "/.config/hypr/hyprmoncfg-monitors.lua")\n';
 const classes = (findings) => findings.map((finding) => finding.class);
 const only = (findings, cls) =>
 	findings.filter((finding) => finding.class === cls);
@@ -312,6 +315,61 @@ describe("runOmarchyDoctor on a desktop", () => {
 		]);
 	});
 
+	it("classifies overlay requires with trailing comments or other Lua spellings", async () => {
+		const f = fixture();
+		fs.appendFileSync(
+			path.join(f.hypr, "haoshoku", "bindings.lua"),
+			[
+				'require("hypr.haoshoku.voa_desk") -- SUPER + V',
+				"require('hypr.haoshoku.my_tweaks') -- mine",
+				"require [[hypr.haoshoku.other_tweaks]]",
+				'-- require("hypr.haoshoku.commented_out")',
+				"",
+			].join("\n"),
+		);
+		const { findings } = await f.run();
+
+		expect(findings.map((x) => [x.class, x.evidence])).toEqual([
+			["schema-drift", 'require("hypr.haoshoku.voa_desk")'],
+			["personal", 'require("hypr.haoshoku.my_tweaks")'],
+			["personal", 'require("hypr.haoshoku.other_tweaks")'],
+		]);
+	});
+
+	it("accepts single-quoted and commented overlay loaders in hyprland.lua", async () => {
+		const f = fixture();
+		fs.writeFileSync(
+			path.join(f.hypr, "hyprland.lua"),
+			[
+				'require("default.hypr.main")',
+				"require('hypr.haoshoku.bindings') -- Haoshoku overlays",
+				'require "hypr.haoshoku.workspaces"',
+				'require("hypr.haoshoku.voa_desk") -- retired',
+				'-- require("hypr.haoshoku.ignored")',
+				"",
+			].join("\n"),
+		);
+		const { findings } = await f.run();
+
+		expect(findings.map((x) => [x.class, x.evidence])).toEqual([
+			["schema-drift", 'require("hypr.haoshoku.voa_desk")'],
+		]);
+	});
+
+	it("is broken when an overlay loader in hyprland.lua is commented out", async () => {
+		const f = fixture();
+		fs.writeFileSync(
+			path.join(f.hypr, "hyprland.lua"),
+			'-- require("hypr.haoshoku.bindings")\nrequire("hypr.haoshoku.workspaces")\n',
+		);
+		const { findings } = await f.run();
+
+		expect(findings).toEqual([
+			expect.objectContaining({ class: "broken", area: "hyprland.lua" }),
+		]);
+		expect(findings[0].evidence).toContain("bindings");
+	});
+
 	it("classifies another local hypr.haoshoku require as personal", async () => {
 		const f = fixture();
 		fs.appendFileSync(
@@ -350,12 +408,13 @@ describe("runOmarchyDoctor on a desktop", () => {
 		);
 	});
 
-	it("is broken when hyprmoncfg disables panel settings while its daemon is inactive", async () => {
+	it("is broken when a loaded hyprmoncfg override disables panel settings while its daemon is inactive", async () => {
 		const f = fixture();
 		write(
 			path.join(f.hypr, "hyprmoncfg-monitors.lua"),
 			"omarchy_monitor_panel_settings = false\n",
 		);
+		fs.appendFileSync(path.join(f.hypr, "hyprland.lua"), HYPRMONCFG_LOADER);
 		const inactive = await f.run();
 		expect(inactive.findings).toContainEqual(
 			expect.objectContaining({ class: "broken", area: "monitors" }),
@@ -370,6 +429,40 @@ describe("runOmarchyDoctor on a desktop", () => {
 		expect(only(noBus.findings, "broken")).toEqual([]);
 		expect(noBus.findings).toContainEqual(
 			expect.objectContaining({ class: "unverified", area: "monitors" }),
+		);
+	});
+
+	it("reports an unloaded hyprmoncfg override as a leftover, not broken", async () => {
+		const f = fixture();
+		write(
+			path.join(f.hypr, "hyprmoncfg-monitors.lua"),
+			"omarchy_monitor_panel_settings = false\n",
+		);
+		fs.appendFileSync(
+			path.join(f.hypr, "hyprland.lua"),
+			`-- ${HYPRMONCFG_LOADER}`,
+		);
+		const { findings } = await f.run();
+
+		expect(only(findings, "broken")).toEqual([]);
+		expect(findings).toEqual([
+			expect.objectContaining({ class: "schema-drift", area: "monitors" }),
+		]);
+		expect(doctorExitCode(findings)).toBe(0);
+	});
+
+	it("ignores a commented-out panel-settings override", async () => {
+		const f = fixture();
+		write(
+			path.join(f.hypr, "hyprmoncfg-monitors.lua"),
+			"-- omarchy_monitor_panel_settings = false\n--[[\nomarchy_monitor_panel_settings = false\n]]\n",
+		);
+		fs.appendFileSync(path.join(f.hypr, "hyprland.lua"), HYPRMONCFG_LOADER);
+		const { findings } = await f.run();
+
+		expect(findings).toEqual([]);
+		expect(f.calls.map((call) => call.command)).not.toContain(
+			"systemctl --user is-active hyprmoncfgd.service",
 		);
 	});
 
@@ -544,6 +637,23 @@ describe("runOmarchyDoctor on engineering workers", () => {
 			expect(commands).not.toContain("omarchy plugin list --json");
 			expect(commands).not.toContain(
 				"systemctl --user is-active hyprmoncfgd.service",
+			);
+		});
+	}
+
+	for (const deviceType of ["iobox", "iosatellite"]) {
+		it(`never runs the desktop configerrors check on a signed-in ${deviceType}`, async () => {
+			const f = fixture({ deviceType });
+			f.outputs["hyprctl configerrors"] = {
+				exitCode: 0,
+				stdout: "line 1: bad\n",
+			};
+			const { findings } = await f.run();
+
+			expect(findings).toEqual([]);
+			expect(doctorExitCode(findings)).toBe(0);
+			expect(f.calls.map((call) => call.command)).not.toContain(
+				"hyprctl configerrors",
 			);
 		});
 	}
