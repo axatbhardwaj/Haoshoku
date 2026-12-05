@@ -75,5 +75,6 @@ warp-terminal-bin
 windsurf
 t3code-bin
 tailscale
+omarchy-meeting-recorder-bin
 
 yaru-icon-theme
