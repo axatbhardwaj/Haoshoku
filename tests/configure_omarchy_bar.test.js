@@ -677,7 +677,7 @@ describe("shipped Omarchy bar", () => {
 });
 
 describe("Arch setup bar outcome", () => {
-	it("surfaces a partial bar outcome in the setup summary", async () => {
+	async function setupSummary(barOutcome) {
 		const { runCachyOSSetup } = await import("../src/os_scripts/cachyos.js");
 		const { log } = await import("../src/common/utils.js");
 		const warnings = [];
@@ -705,12 +705,7 @@ describe("Arch setup bar outcome", () => {
 				configureOmarchyPluginsImpl: noop,
 				configureOmarchyDictationImpl: noop,
 				configureKdeConnectCommandsImpl: noop,
-				configureOmarchyBarImpl: async () => ({
-					status: "refused",
-					changed: true,
-					partial: true,
-					unconverged: ["widget omarchy.tray"],
-				}),
+				configureOmarchyBarImpl: async () => barOutcome,
 				configureOmazedImpl: noop,
 				configureOmarchyAppearanceImpl: noop,
 			});
@@ -718,11 +713,32 @@ describe("Arch setup bar outcome", () => {
 			log.warning = originalWarning;
 		}
 
-		const summary = warnings.find((message) =>
-			message.startsWith("Arch setup finished"),
-		);
+		return warnings.find((message) => message.startsWith("Arch setup finished"));
+	}
+
+	it("surfaces a partial bar outcome in the setup summary", async () => {
+		const summary = await setupSummary({
+			status: "refused",
+			changed: true,
+			partial: true,
+			unconverged: ["widget omarchy.tray"],
+		});
+
 		expect(summary).toContain("Omarchy bar partially applied");
 		expect(summary).toContain("widget omarchy.tray");
+	});
+
+	it("names uninstalled bar plugins in the setup summary", async () => {
+		const summary = await setupSummary({
+			status: "refused",
+			changed: false,
+			partial: true,
+			unconverged: [],
+			missingPlugins: ["white.nights"],
+		});
+
+		expect(summary).toContain("Omarchy bar partially applied");
+		expect(summary).toContain("white.nights not installed");
 	});
 });
 
