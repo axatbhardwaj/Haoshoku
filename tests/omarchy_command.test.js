@@ -312,6 +312,29 @@ function bindings(name, code, at) {
 	return found;
 }
 
+/** Members of an object literal, or null when `text` is not exactly one. */
+function objectMembers(text) {
+	const t = text.trim();
+	if (t[0] !== "{" || expressionEnd(t, 1, "") !== t.length - 1) return null;
+	return splitArgs(t.slice(1, -1)).map((member) => {
+		if (member.startsWith("...")) return { spread: member.slice(3).trim() };
+		const key = member.match(/^(?:(["'`])([\w$]+)\1|([\w$]+))\s*:/);
+		if (key)
+			return {
+				key: key[2] ?? key[3],
+				value: member.slice(key[0].length).trim(),
+			};
+		if (/^[\w$]+$/.test(member)) return { key: member, value: member };
+		return {}; // Computed key or method: it may set any key.
+	});
+}
+
+/** Whether a later member can replace `key`: any spread, computed key or `key` itself. */
+const overrides = (members, key) =>
+	members.some(
+		(m) => m.spread !== undefined || m.key === undefined || m.key === key,
+	);
+
 /** Whether an argument expression at `at` is (or holds) an omarchy* command. */
 function isOmarchyCommand(expr, code, at, depth = 0) {
 	const text = expr.replace(/^await\s+/, "").trim();
@@ -325,6 +348,11 @@ function isOmarchyCommand(expr, code, at, depth = 0) {
 			at,
 			depth + 1,
 		);
+	if (text[0] === "{") {
+		// Bun.spawn({ cmd }): only the executable, cmd[0], matters.
+		const cmd = objectMembers(text)?.findLast((m) => m.key === "cmd");
+		return Boolean(cmd) && isOmarchyCommand(cmd.value, code, at, depth + 1);
+	}
 	if (/^[\w$]+$/.test(text))
 		return bindings(text, code, at).some(([source, where]) =>
 			isOmarchyCommand(source, code, where, depth + 1),
@@ -333,7 +361,79 @@ function isOmarchyCommand(expr, code, at, depth = 0) {
 	return [...text.matchAll(LITERAL)].some((m) => OMARCHY_COMMAND.test(m[2]));
 }
 
-/** Names that inject the system OMARCHY_PATH, directly or through another such name. */
+/** Whether `text` is exactly one call to a guarded name. */
+function isGuardCall(text, guarded) {
+	const call = text.trim().match(/^([\w$]+)\s*\(/);
+	return (
+		Boolean(call) &&
+		guarded.has(call[1]) &&
+		expressionEnd(text.trim(), call[0].length, "") === text.trim().length - 1
+	);
+}
+
+/** An env is guarded when it is a guard call, or a guard spread nothing later overrides. */
+function envGuarded(value, guarded) {
+	if (isGuardCall(value, guarded)) return true;
+	const members = objectMembers(value);
+	const last = members?.findLastIndex(
+		(m) => m.spread !== undefined && isGuardCall(m.spread, guarded),
+	);
+	return last >= 0 && !overrides(members.slice(last + 1), "OMARCHY_PATH");
+}
+
+/** Whether an options object passes a guarded `env` that nothing later overrides. */
+function optionsGuarded(args, guarded) {
+	return args.some((arg) => {
+		const members = objectMembers(arg);
+		const env = members?.findLastIndex((m) => m.key === "env");
+		return (
+			env >= 0 &&
+			!overrides(members.slice(env + 1), "env") &&
+			envGuarded(members[env].value, guarded)
+		);
+	});
+}
+
+/** Calls to launcher-like functions (not declarations or binary lookups). */
+function spawnerCalls(code) {
+	const calls = [];
+	walk(code, 0, (c, open) => {
+		if (c !== "(") return false;
+		const before = code
+			.slice(0, open)
+			.match(/(function\s*\*?\s*)?([\w$]+)\s*$/);
+		const callee = before?.[2] ?? "";
+		if (before?.[1] || LOOKUP.test(callee) || !SPAWNER.test(callee))
+			return false;
+		const close = expressionEnd(code, open + 1, "");
+		calls.push({
+			callee,
+			open,
+			call: code.slice(open - callee.length, close + 1),
+			args: splitArgs(code.slice(open + 1, close)),
+		});
+		return false;
+	});
+	return calls;
+}
+
+/** Whether a guard call in `body` survives: not a spread that later members override. */
+function hasEffectiveGuard(body, guarded) {
+	const calls = new RegExp(`\\b(?:${[...guarded].join("|")})\\s*\\(`, "g");
+	return [...body.matchAll(calls)].some((m) => {
+		if (!/\.\.\.\s*$/.test(body.slice(0, m.index))) return true;
+		const callEnd = expressionEnd(body, m.index + m[0].length, "") + 1;
+		const later = splitArgs(
+			body.slice(callEnd, expressionEnd(body, callEnd, "")),
+		).map((member) => objectMembers(`{${member}}`)?.[0] ?? {});
+		return !overrides(later, "OMARCHY_PATH");
+	});
+}
+
+/**
+ * Names that inject the system OMARCHY_PATH: launch wrappers whose own launch
+ * passes a guarded env, and env helpers that return a surviving guard call.
+ */
 function guardedNames(code) {
 	const definitions = [];
 	for (const m of code.matchAll(/\b(?:const|let|var)\s+([\w$]+)\s*=/g)) {
@@ -356,12 +456,21 @@ function guardedNames(code) {
 	const guarded = new Set(["omarchyEnv", "runOmarchy"]);
 	for (let grew = true; grew; ) {
 		grew = false;
-		const calls = new RegExp(`\\b(?:${[...guarded].join("|")})\\s*\\(`);
-		for (const [name, body] of definitions)
-			if (!guarded.has(name) && calls.test(body)) {
+		for (const [name, body] of definitions) {
+			if (guarded.has(name)) continue;
+			const launches = spawnerCalls(body);
+			const isGuard =
+				launches.length > 0
+					? launches.some(
+							({ callee, args }) =>
+								guarded.has(callee) || optionsGuarded(args, guarded),
+						)
+					: hasEffectiveGuard(body, guarded);
+			if (isGuard) {
 				guarded.add(name);
 				grew = true;
 			}
+		}
 	}
 	return guarded;
 }
@@ -370,35 +479,22 @@ function guardedNames(code) {
 function findOmarchyCalls(source) {
 	const code = stripComments(source);
 	const guarded = guardedNames(code);
-	const guardCall = new RegExp(`\\b(?:${[...guarded].join("|")})\\s*\\(`);
-	const calls = [];
-	walk(code, 0, (c, open) => {
-		if (c !== "(") return false;
-		const before = code
-			.slice(0, open)
-			.match(/(function\s*\*?\s*)?([\w$]+)\s*$/);
-		const callee = before?.[2] ?? "";
-		// Declarations, lookups and non-launching calls are not invocations.
-		if (before?.[1] || LOOKUP.test(callee) || !SPAWNER.test(callee))
-			return false;
-		const close = expressionEnd(code, open + 1, "");
-		const args = splitArgs(code.slice(open + 1, close));
-		if (!args.some((arg) => isOmarchyCommand(arg, code, open))) return false;
-		// checkOmarchy*'s captureCommandImpl receives options already built by omarchyEnv.
-		const gateForwarded =
-			/captureCommandImpl:\s*async\s*\([^)]*\boptions\s*\)\s*=>\s*(?:await\s+)?[\w$.]*$/.test(
-				code.slice(Math.max(0, open - 200), open),
-			) && args.at(-1) === "options";
-		calls.push({
-			call: code.slice(open - callee.length, close + 1),
-			guarded:
-				guarded.has(callee) ||
-				gateForwarded ||
-				args.some((arg) => guardCall.test(arg)),
+	return spawnerCalls(code)
+		.filter(({ args, open }) =>
+			args.some((arg) => isOmarchyCommand(arg, code, open)),
+		)
+		.map(({ callee, open, call, args }) => {
+			// checkOmarchy*'s captureCommandImpl receives options already built by omarchyEnv.
+			const gateForwarded =
+				/captureCommandImpl:\s*async\s*\([^)]*\boptions\s*\)\s*=>\s*(?:await\s+)?[\w$.]*$/.test(
+					code.slice(Math.max(0, open - 200), open),
+				) && args.at(-1) === "options";
+			return {
+				call,
+				guarded:
+					guarded.has(callee) || gateForwarded || optionsGuarded(args, guarded),
+			};
 		});
-		return false;
-	});
-	return calls;
 }
 
 function findUnguardedOmarchyCalls(source) {
@@ -488,6 +584,48 @@ describe("static OMARCHY_PATH guard predicate", () => {
 		).toBe(0);
 	});
 
+	it("rejects an env whose OMARCHY_PATH a later spread or key can override", () => {
+		const call = (options) =>
+			unguarded(`await runCommand("omarchy update -y", ${options});`);
+		expect(call("{ env: { ...omarchyEnv(env), ...env } }")).toBe(1);
+		expect(call("{ env: { ...omarchyEnv(env), OMARCHY_PATH: shim } }")).toBe(1);
+		expect(call("{ env: { ...omarchyEnv(env), [key]: shim } }")).toBe(1);
+		expect(call("{ env: omarchyEnv(env), ...options }")).toBe(1);
+		expect(call("{ env: live ? omarchyEnv(env) : env }")).toBe(1);
+		expect(call("{ env: { ...env, ...omarchyEnv(env) } }")).toBe(0);
+		expect(
+			call("{ env: { ...omarchyEnv(env), HOME: home }, check: true }"),
+		).toBe(0);
+		const wrapper = (env) =>
+			`const run = (c) => runCommandImpl(c, { env: ${env} });\nawait run("omarchy-x");`;
+		expect(unguarded(wrapper("{ ...omarchyEnv(env), ...env }"))).toBe(1);
+		expect(unguarded(wrapper("{ ...env, ...omarchyEnv(env) }"))).toBe(0);
+		const cachyos = fs.readFileSync(
+			path.resolve(import.meta.dir, "..", "src", "os_scripts", "cachyos.js"),
+			"utf8",
+		);
+		expect(
+			unguarded(
+				`${cachyos}\nrunCommand("omarchy update -y", { env: { ...omarchyEnv(env), ...env } });\n`,
+			),
+		).toBe(1);
+	});
+
+	it("reads only cmd[0] of Bun's object-form spawn", () => {
+		expect(
+			unguarded('Bun.spawn({ cmd: ["omarchy", "version"], env: getEnv() });'),
+		).toBe(1);
+		expect(
+			unguarded(
+				'Bun.spawn({ cwd: dir(), cmd: ["omarchy-bar"], env: omarchyEnv(getEnv()) });',
+			),
+		).toBe(0);
+		expect(unguarded('Bun.spawn({ cmd: ["echo", "omarchy"], env });')).toBe(0);
+		expect(
+			unguarded('Bun.spawn({ cmd: [tool(), "omarchy update -y"], env });'),
+		).toBe(0);
+	});
+
 	it("flags quoted and unquoted inline OMARCHY_PATH assignments", () => {
 		const inline = (code) => findInlineOmarchyPath(code).length;
 		expect(inline('const e = { ...env, OMARCHY_PATH: "/x" };')).toBe(1);
@@ -516,15 +654,18 @@ describe("static OMARCHY_PATH guard", () => {
 			.filter(({ source }) => findOmarchyCalls(source).length > 0)
 			.map(({ file }) => file)
 			.sort();
-		expect(callers).toEqual([
-			"common/omarchy_version.js",
-			"helpers/configure_omarchy_appearance.js",
-			"helpers/configure_omarchy_dictation.js",
-			"helpers/configure_omarchy_plugins.js",
-			"helpers/migrate_omarchy_3_to_4.js",
-			"os_scripts/cachyos.js",
-			"os_scripts/cachyos/packages.js",
-		]);
+		// New guarded callers may appear; the known ones must stay detected.
+		expect(callers).toEqual(
+			expect.arrayContaining([
+				"common/omarchy_version.js",
+				"helpers/configure_omarchy_appearance.js",
+				"helpers/configure_omarchy_dictation.js",
+				"helpers/configure_omarchy_plugins.js",
+				"helpers/migrate_omarchy_3_to_4.js",
+				"os_scripts/cachyos.js",
+				"os_scripts/cachyos/packages.js",
+			]),
+		);
 	});
 
 	it("leaves no omarchy* call in src/ without the shared runner or omarchyEnv", () => {
