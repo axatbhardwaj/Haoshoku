@@ -21,7 +21,7 @@ const swaps = JSON.parse(
 	fs.readFileSync(repo("configs/omarchy/keybinding-swaps.json"), "utf8"),
 ).swaps;
 
-/** The doctor's whole command surface; anything else fails the test. */
+/** The doctor's whole command surface, as exact argv; anything else fails the test. */
 const ALLOWED = new Set([
 	"omarchy version",
 	"omarchy icons current",
@@ -30,11 +30,6 @@ const ALLOWED = new Set([
 	"systemctl --user is-active hyprmoncfgd.service",
 	"hyprctl configerrors",
 ]);
-const ALLOWED_PREFIXES = [
-	"omarchy bar position",
-	"omarchy bar background",
-	"omarchy bar get",
-];
 
 const WRITE =
 	/^(?:write|append|mkdir|mkdtemp|rm|unlink|rename|copy|cp|symlink|link|chmod|chown|truncate|utimes|futimes|lchown|lutimes|open|createWriteStream)/;
@@ -142,22 +137,23 @@ function fixture({ deviceType = "pc" } = {}) {
 		"hyprctl configerrors": { exitCode: 0, stdout: "" },
 	};
 	const calls = [];
+	// Recorded here, outside the doctor's own catch, so a swallowed throw
+	// still fails the test.
+	const violations = [];
 	const binaries = new Set(CAPABILITY_BINARIES);
 	const runImpl = async (argv, options = {}) => {
 		const command = argv.join(" ");
 		calls.push({ command, env: options.env });
-		if (
-			!ALLOWED.has(command) &&
-			!ALLOWED_PREFIXES.some((p) => command.startsWith(p))
-		) {
+		if (!ALLOWED.has(command)) {
+			violations.push(command);
 			throw new Error(
 				`omarchy doctor ran a non-allowlisted command: ${command}`,
 			);
 		}
 		return { stderr: "", ...(outputs[command] ?? { exitCode: 1, stdout: "" }) };
 	};
-	const run = (overrides = {}) =>
-		runOmarchyDoctor({
+	const run = async (overrides = {}) => {
+		const result = await runOmarchyDoctor({
 			home,
 			projectRoot,
 			omarchyPath,
@@ -169,6 +165,9 @@ function fixture({ deviceType = "pc" } = {}) {
 			deviceType,
 			...overrides,
 		});
+		expect(violations).toEqual([]);
+		return result;
+	};
 	return { root, home, hypr, omarchyPath, outputs, calls, binaries, run };
 }
 
