@@ -15,7 +15,14 @@ const SHIPPED_MANIFEST = path.join(
 	"common",
 	"omarchy-plugins.json",
 );
-const SECTIONS = ["left", "centerBegin", "center", "centerEnd", "right", "tray"];
+const SECTIONS = [
+	"left",
+	"centerBegin",
+	"center",
+	"centerEnd",
+	"right",
+	"tray",
+];
 const CLOCK_FORMAT = "ddd d MMM HH:mm";
 const tempRoots = [];
 
@@ -31,7 +38,9 @@ function declaredIds(bar) {
 function stockPlugins(extra = []) {
 	const ids = new Set([
 		...declaredIds(shippedBar()),
-		...JSON.parse(fs.readFileSync(SHIPPED_MANIFEST, "utf8")).map(({ id }) => id),
+		...JSON.parse(fs.readFileSync(SHIPPED_MANIFEST, "utf8")).map(
+			({ id }) => id,
+		),
 		"omarchy.mv7plus",
 		"superwhisper.panel",
 	]);
@@ -70,10 +79,11 @@ function fakeOmarchy({
 		fs.existsSync(liveShellPath)
 			? JSON.parse(fs.readFileSync(liveShellPath, "utf8"))
 			: { version: 1 };
+	const idOf = (entry) => (typeof entry === "string" ? entry : entry?.id);
 	const findEntry = (layout, id) =>
 		Object.values(layout)
 			.flat()
-			.find((entry) => entry.id === id);
+			.find((entry) => idOf(entry) === id);
 
 	async function run(argv) {
 		calls.push(argv.join(" "));
@@ -90,8 +100,13 @@ function fakeOmarchy({
 			plugin.enabled = false;
 			for (const section of Object.keys(layout)) {
 				layout[section] = layout[section].flatMap((entry) => {
-					if (entry.id !== args[0]) return [entry];
-					return plugin.clonedFrom ? [{ ...entry, id: plugin.clonedFrom }] : [];
+					if (idOf(entry) !== args[0]) return [entry];
+					if (!plugin.clonedFrom) return [];
+					return [
+						typeof entry === "string"
+							? plugin.clonedFrom
+							: { ...entry, id: plugin.clonedFrom },
+					];
 				});
 			}
 		} else if (verb === "position") {
@@ -105,19 +120,23 @@ function fakeOmarchy({
 			if (!findEntry(layout, args[0])) {
 				layout[flags.section] ??= [];
 				const entries = layout[flags.section];
-				const after = entries.findIndex(({ id }) => id === flags.after);
-				entries.splice(
-					after === -1 ? entries.length : after + 1,
-					0,
-					{ id: args[0] },
-				);
+				const after = entries.findIndex((entry) => idOf(entry) === flags.after);
+				entries.splice(after === -1 ? entries.length : after + 1, 0, {
+					id: args[0],
+				});
 			}
 		} else if (verb === "set") {
 			if (dropSets) return ok;
 			const [id, key, value, ...rest] = args;
 			const entry = findEntry(layout, id);
 			if (!entry) return { exitCode: 1, stdout: "", stderr: "not on bar" };
-			entry[key] = rest.includes("--json") ? JSON.parse(value) : value;
+			const parsed = rest.includes("--json") ? JSON.parse(value) : value;
+			if (typeof entry === "string") {
+				for (const section of Object.keys(layout)) {
+					const index = layout[section].indexOf(entry);
+					if (index !== -1) layout[section][index] = { id, [key]: parsed };
+				}
+			} else entry[key] = parsed;
 		} else {
 			return { exitCode: 2, stdout: "", stderr: `unexpected ${argv}` };
 		}
@@ -129,7 +148,8 @@ function fakeOmarchy({
 	return {
 		run,
 		calls,
-		mutations: () => calls.filter((call) => call !== "omarchy plugin list --json"),
+		mutations: () =>
+			calls.filter((call) => call !== "omarchy plugin list --json"),
 	};
 }
 
@@ -137,8 +157,19 @@ function makeFixture({ bar, manifest, shell, omarchy = {} } = {}) {
 	const root = fs.mkdtempSync(path.join(os.tmpdir(), "haoshoku-omarchy-bar-"));
 	tempRoots.push(root);
 	const repoBarPath = path.join(root, "repo", "configs", "omarchy", "bar.json");
-	const manifestPath = path.join(root, "repo", "common", "omarchy-plugins.json");
-	const liveShellPath = path.join(root, "home", ".config", "omarchy", "shell.json");
+	const manifestPath = path.join(
+		root,
+		"repo",
+		"common",
+		"omarchy-plugins.json",
+	);
+	const liveShellPath = path.join(
+		root,
+		"home",
+		".config",
+		"omarchy",
+		"shell.json",
+	);
 	fs.mkdirSync(path.dirname(repoBarPath), { recursive: true });
 	fs.mkdirSync(path.dirname(manifestPath), { recursive: true });
 	fs.writeFileSync(
@@ -154,7 +185,9 @@ function makeFixture({ bar, manifest, shell, omarchy = {} } = {}) {
 		fs.mkdirSync(path.dirname(liveShellPath), { recursive: true });
 		fs.writeFileSync(
 			liveShellPath,
-			typeof shell === "string" ? shell : `${JSON.stringify(shell, null, "\t")}\n`,
+			typeof shell === "string"
+				? shell
+				: `${JSON.stringify(shell, null, "\t")}\n`,
 		);
 	}
 	const cli = fakeOmarchy({ liveShellPath, ...omarchy });
@@ -209,7 +242,10 @@ function ioShell() {
 					{ id: "omarchy.keyboard-layout" },
 					{ id: "omarchy.weather" },
 					{ id: "xzat.clock", format: "HH:mm" },
-					{ id: "omarchy.elsewhen", cities: [{ name: "London", zone: "Europe/London" }] },
+					{
+						id: "omarchy.elsewhen",
+						cities: [{ name: "London", zone: "Europe/London" }],
+					},
 					{ id: "io.github.woogy7.vitals" },
 					{ id: "omarchy.system-update" },
 				],
@@ -284,7 +320,9 @@ describe("configureOmarchyBar", () => {
 			"omarchy bar put white.nights --section tray --after omarchy.monitor",
 			`omarchy bar set omarchy.clock format ${CLOCK_FORMAT}`,
 		]);
-		expect(fixture.cli.calls.some((call) => call.includes(" move "))).toBe(false);
+		expect(fixture.cli.calls.some((call) => call.includes(" move "))).toBe(
+			false,
+		);
 		expect(fixture.live().bar.background).toBe("glassy");
 	});
 
@@ -320,7 +358,9 @@ describe("configureOmarchyBar", () => {
 			`omarchy bar set xzat.clock format ${CLOCK_FORMAT}`,
 		]);
 		const { bar, plugins, idle } = fixture.live();
-		const ids = Object.values(bar.layout).flat().map(({ id }) => id);
+		const ids = Object.values(bar.layout)
+			.flat()
+			.map(({ id }) => id);
 		expect(bar.layout.right[0]).toEqual({ id: "omarchy.tray" });
 		expect(ids).not.toContain("xzat.tray");
 		expect(ids).not.toContain("omarchy.agents");
@@ -330,9 +370,9 @@ describe("configureOmarchyBar", () => {
 		expect(bar.layout.center.find(({ id }) => id === "xzat.clock").format).toBe(
 			CLOCK_FORMAT,
 		);
-		expect(bar.layout.center.find(({ id }) => id === "omarchy.elsewhen").cities).toEqual(
-			[{ name: "London", zone: "Europe/London" }],
-		);
+		expect(
+			bar.layout.center.find(({ id }) => id === "omarchy.elsewhen").cities,
+		).toEqual([{ name: "London", zone: "Europe/London" }]);
 		expect(plugins).toEqual([{ id: "keep.me", enabled: true }]);
 		expect(idle).toEqual({ screensaver: 150, lock: 300 });
 
@@ -382,7 +422,11 @@ describe("configureOmarchyBar", () => {
 		const result = await configureOmarchyBar(fixture.opts);
 
 		expect(result).toEqual(
-			expect.objectContaining({ status: "refused", changed: true, partial: true }),
+			expect.objectContaining({
+				status: "refused",
+				changed: true,
+				partial: true,
+			}),
 		);
 		expect(result.unconverged).toContain("widget omarchy.tray");
 		expect(fixture.warnings.join("\n")).toContain("did not converge");
@@ -394,7 +438,11 @@ describe("configureOmarchyBar", () => {
 		const result = await configureOmarchyBar(fixture.opts);
 
 		expect(result).toEqual(
-			expect.objectContaining({ status: "refused", changed: true, partial: true }),
+			expect.objectContaining({
+				status: "refused",
+				changed: true,
+				partial: true,
+			}),
 		);
 		expect(result.unconverged).toEqual(["setting omarchy.clock.format"]);
 	});
@@ -530,7 +578,12 @@ describe("backupOmarchyBar", () => {
 	});
 
 	it("skips when the live shell file is missing, unparseable or has no bar", async () => {
-		for (const shell of [undefined, "{ broken\n", { version: 1 }, { version: 1, bar: [] }]) {
+		for (const shell of [
+			undefined,
+			"{ broken\n",
+			{ version: 1 },
+			{ version: 1, bar: [] },
+		]) {
 			const fixture = makeFixture({ shell });
 			const before = fs.readFileSync(fixture.repoBarPath);
 
@@ -547,7 +600,9 @@ describe("backupOmarchyBar", () => {
 
 		await backupOmarchyBar(fixture.opts);
 
-		expect(fs.readFileSync(fixture.repoBarPath)).toEqual(fs.readFileSync(SHIPPED_BAR));
+		expect(fs.readFileSync(fixture.repoBarPath)).toEqual(
+			fs.readFileSync(SHIPPED_BAR),
+		);
 	});
 });
 
@@ -606,14 +661,18 @@ describe("shipped Omarchy bar", () => {
 
 	it("no longer bundles the xzat.tray plugin", () => {
 		expect(
-			fs.existsSync(path.join(PROJECT_ROOT, "configs", "omarchy", "plugins", "xzat.tray")),
+			fs.existsSync(
+				path.join(PROJECT_ROOT, "configs", "omarchy", "plugins", "xzat.tray"),
+			),
 		).toBe(false);
-		expect(fs.existsSync(path.join(PROJECT_ROOT, "tests", "omarchy_tray_model.test.js"))).toBe(
-			false,
-		);
-		expect(fs.readFileSync(path.join(PROJECT_ROOT, "biome.json"), "utf8")).not.toContain(
-			"xzat.tray",
-		);
+		expect(
+			fs.existsSync(
+				path.join(PROJECT_ROOT, "tests", "omarchy_tray_model.test.js"),
+			),
+		).toBe(false);
+		expect(
+			fs.readFileSync(path.join(PROJECT_ROOT, "biome.json"), "utf8"),
+		).not.toContain("xzat.tray");
 	});
 });
 
@@ -659,8 +718,143 @@ describe("Arch setup bar outcome", () => {
 			log.warning = originalWarning;
 		}
 
-		const summary = warnings.find((message) => message.startsWith("Arch setup finished"));
+		const summary = warnings.find((message) =>
+			message.startsWith("Arch setup finished"),
+		);
 		expect(summary).toContain("Omarchy bar partially applied");
 		expect(summary).toContain("widget omarchy.tray");
+	});
+});
+
+/** A shell whose bar already matches the shipped manifest; entries as strings or objects. */
+function convergedShell({ form = "object", omit = [] } = {}) {
+	const bar = shippedBar();
+	const layout = {};
+	for (const section of SECTIONS) {
+		layout[section] = bar.widgets[section]
+			.filter((id) => !omit.includes(id))
+			.map((id) => {
+				if (id === "omarchy.clock") return { id, format: CLOCK_FORMAT };
+				return form === "string" ? id : { id };
+			});
+	}
+	return {
+		version: 1,
+		bar: { position: bar.position, background: bar.background, layout },
+	};
+}
+
+describe("string-form layout entries", () => {
+	it("treats string entries as present and leaves a converged bar untouched", async () => {
+		const fixture = makeFixture({ shell: convergedShell({ form: "string" }) });
+		const before = fs.readFileSync(fixture.liveShellPath);
+
+		const result = await configureOmarchyBar(fixture.opts);
+
+		expect(result).toEqual(
+			expect.objectContaining({ status: "configured", changed: false }),
+		);
+		expect(fixture.cli.mutations()).toEqual([]);
+		expect(fs.readFileSync(fixture.liveShellPath)).toEqual(before);
+	});
+
+	it("backs up string entries, including string-form clones", async () => {
+		const shell = ioShell();
+		for (const section of SECTIONS) {
+			shell.bar.layout[section] = shell.bar.layout[section].map((entry) =>
+				Object.keys(entry).length === 1 ? entry.id : entry,
+			);
+		}
+		const fixture = makeFixture({
+			shell,
+			omarchy: { plugins: stockPlugins(IO_CLONES) },
+		});
+
+		const result = await backupOmarchyBar(fixture.opts);
+
+		expect(result.status).toBe("backed-up");
+		const captured = JSON.parse(fs.readFileSync(fixture.repoBarPath, "utf8"));
+		expect(captured.widgets).toEqual({
+			...shippedBar().widgets,
+		});
+		expect(captured.settings).toEqual({ "omarchy.clock": { format: "HH:mm" } });
+	});
+
+	it("deploys a clone-bearing backup onto a clean second home", async () => {
+		const first = makeFixture({
+			shell: ioShell(),
+			omarchy: { plugins: stockPlugins(IO_CLONES) },
+		});
+		await backupOmarchyBar(first.opts);
+		const second = makeFixture({
+			bar: fs.readFileSync(first.repoBarPath, "utf8"),
+		});
+
+		const result = await configureOmarchyBar(second.opts);
+
+		expect(result).toEqual(
+			expect.objectContaining({ status: "configured", changed: true }),
+		);
+		const { bar } = second.live();
+		expect(bar.background).toBe("opaque");
+		expect(bar.layout.right.map(({ id }) => id)).toEqual(
+			shippedBar().widgets.right,
+		);
+		expect(
+			bar.layout.center.find(({ id }) => id === "omarchy.clock").format,
+		).toBe("HH:mm");
+	});
+});
+
+describe("declared widgets whose plugin is not installed", () => {
+	const withoutWhiteNights = () =>
+		stockPlugins().filter(({ id }) => id !== "white.nights");
+
+	it("refuses instead of reporting success when the missing plugin is the only drift", async () => {
+		const fixture = makeFixture({
+			shell: convergedShell({ omit: ["white.nights"] }),
+			omarchy: { plugins: withoutWhiteNights() },
+		});
+
+		const result = await configureOmarchyBar(fixture.opts);
+
+		expect(result).toEqual(
+			expect.objectContaining({
+				status: "refused",
+				changed: false,
+				partial: true,
+				missingPlugins: ["white.nights"],
+			}),
+		);
+		expect(fixture.cli.mutations()).toEqual([]);
+		expect(result.message).toContain("white.nights");
+	});
+
+	it("verifies the applied mutations without waiting on the missing plugin", async () => {
+		let sleeps = 0;
+		const fixture = makeFixture({ omarchy: { plugins: withoutWhiteNights() } });
+
+		const result = await configureOmarchyBar({
+			...fixture.opts,
+			sleepImpl: async () => {
+				sleeps += 1;
+			},
+		});
+
+		expect(result).toEqual(
+			expect.objectContaining({
+				status: "refused",
+				changed: true,
+				partial: true,
+				missingPlugins: ["white.nights"],
+				unconverged: [],
+			}),
+		);
+		expect(sleeps).toBe(0);
+		expect(result.message).toContain("haoshoku --omarchy-plugins");
+		expect(result.message).not.toContain("omarchy-shell running");
+		expect(
+			fixture.cli.calls.some((call) => call.includes("white.nights")),
+		).toBe(false);
 	});
 });
