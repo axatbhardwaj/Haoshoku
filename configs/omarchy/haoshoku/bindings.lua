@@ -15,15 +15,7 @@
 local keyboard = require("default.hypr.keyboard")
 local slash = keyboard.key("SLASH")
 
--- Omarchy defaults displaced by the bindings below.
-hl.unbind("SUPER + F")
-o.bind(
-  "SUPER + CTRL + SHIFT + F",
-  "Full screen",
-  hl.dsp.window.fullscreen({ mode = "fullscreen" })
-)
-hl.unbind("SUPER + J")
-o.bind("SUPER + CTRL + SHIFT + J", "Toggle window split", hl.dsp.layout("togglesplit"))
+-- Omarchy default displaced by SUPER + T (T3 Code, in the workspace module).
 hl.unbind("SUPER + T")
 o.bind(
   "SUPER + CTRL + SHIFT + T",
@@ -34,12 +26,8 @@ o.bind(
 -- SUPER+Q already closes the window.
 hl.unbind("SUPER + W")
 
--- The X launcher is superseded, not relocated: the workspace toggle owns it.
-hl.unbind("SUPER + SHIFT + X")
-
 -- Applications
 o.bind("SUPER + E", "File manager", { omarchy = "files" })
-o.bind("SUPER + N", "Show/focus/hide Netflix workspace", "haoshoku-special-workspace netflix")
 -- Always open a new Zed window on SUPER+Z, rather than focusing an existing one.
 o.bind("SUPER + Z", "Zed", { launch = "zeditor --new" })
 o.rebind("SUPER + SHIFT + D", "Docker", { tui = "lazydocker" })
@@ -48,15 +36,12 @@ o.rebind("SUPER + SHIFT + W", "Typora", { launch = "typora --enable-wayland-ime"
 -- Deploy restores the stock bindings template, so personal deletion alone is
 -- not durable: these stock launchers are deliberately deleted AND unbound.
 -- Three are actively harmful if resurrected because the workspace module routes
--- them into hidden special workspaces:
+-- them into hidden overlays:
 --   SUPER SHIFT M      Spotify   -- launches invisibly into special:music
 --   SUPER SHIFT SLASH  1Password -- launches invisibly into special:1password
 --   SUPER SHIFT G      Signal    -- focuswindow reveals special:communication
---     with no way to dismiss it, which reads as a broken workspace toggle.
--- The stock SUPER SHIFT A ChatGPT web app is separately deleted and unbound;
--- Meta+I owns native Codex Desktop, with login-time placement by the helper.
--- SUPER SHIFT X is likewise deleted-and-unbound above because its special
--- workspace toggle owns that key.
+--     with no way to dismiss it, which reads as a broken overlay toggle.
+-- The stock SUPER SHIFT A ChatGPT web app is separately deleted and unbound.
 hl.unbind("SUPER + ALT + RETURN")
 hl.unbind("SUPER + SHIFT + A")
 hl.unbind("SUPER + SHIFT + C")
@@ -104,10 +89,10 @@ o.bind(
   "omarchy-launch-webapp \"https://x.com/compose/post\""
 )
 
--- CTRL SHIFT SUPER + G belongs to the communication special workspace (Signal
--- + WhatsApp), bound in the workspace module. Google Messages used the same
--- modifier set spelled SUPER SHIFT CTRL, so one keypress fired both binds and
--- toggled the workspace back off. Launch Google Messages from Walker.
+-- SUPER CTRL SHIFT + G is where the workspace module relocates stock window
+-- grouping (SUPER + G opens the communication overlay). Google Messages used
+-- the same modifier set spelled SUPER SHIFT CTRL, so one keypress would fire
+-- both binds. Launch Google Messages from Walker.
 hl.unbind("SUPER + SHIFT + CTRL + G")
 
 -- Add extra bindings here, for example:
