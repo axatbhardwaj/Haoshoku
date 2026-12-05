@@ -1,8 +1,12 @@
 import fs from "node:fs";
 import path from "node:path";
+import { omarchyEnv, runOmarchy } from "../common/omarchy_command.js";
+import {
+	checkOmarchyAtLeast,
+	checkOmarchyV4,
+	probeOmarchyCapabilities,
+} from "../common/omarchy_version.js";
 import { PROJECT_ROOT } from "../common/paths.js";
-import { omarchyEnv } from "../common/omarchy_command.js";
-import { checkOmarchyV4 } from "../common/omarchy_version.js";
 import { log } from "../common/utils.js";
 
 const DEFAULT_MANIFEST_PATH = path.join(
@@ -15,22 +19,7 @@ const THEME_NAME_PATTERN = /^[a-z0-9][a-z0-9-]*$/;
 const REVISION_PATTERN = /^[0-9a-f]{40}$/;
 const BACKGROUND_PATTERN = /^[^/\\\n]+\.(?:jpe?g|png|webp)$/i;
 
-async function runCaptured(argv, { cwd, env = process.env } = {}) {
-	const child = Bun.spawn(argv, {
-		cwd,
-		env,
-		stdout: "pipe",
-		stderr: "pipe",
-	});
-	const [stdout, stderr, exitCode] = await Promise.all([
-		new Response(child.stdout).text(),
-		new Response(child.stderr).text(),
-		child.exited,
-	]);
-	return { exitCode, stdout, stderr };
-}
-
-function validIconTheme(name) {
+function validIconName(name) {
 	return (
 		typeof name === "string" &&
 		name === name.trim() &&
@@ -40,11 +29,11 @@ function validIconTheme(name) {
 
 export async function configureGtkIconTheme(
 	name,
-	{ env = process.env, runCommandImpl = runCaptured, logImpl = log } = {},
+	{ env = process.env, runCommandImpl = runOmarchy, logImpl = log } = {},
 ) {
-	if (!validIconTheme(name)) {
+	if (!validIconName(name)) {
 		logImpl.warning(
-			"Specify an installed GTK icon theme by directory name, e.g. Yaru-olive.",
+			"Specify an installed GTK icon theme by directory name, e.g. Papirus-Dark.",
 		);
 		return false;
 	}
@@ -90,11 +79,11 @@ export async function configureGtkIconTheme(
 
 function validateManifest(manifest) {
 	if (manifest?.schemaVersion !== 1) return "schemaVersion must be 1";
-	if (
-		Object.hasOwn(manifest, "iconTheme") &&
-		!validIconTheme(manifest.iconTheme)
-	) {
-		return "iconTheme must be an icon theme directory name, e.g. Yaru-olive";
+	if (Object.hasOwn(manifest, "iconTheme")) {
+		return "iconTheme is no longer supported; declare an Omarchy iconSet (haoshoku --icon-theme remains the manual GTK override)";
+	}
+	if (Object.hasOwn(manifest, "iconSet") && !validIconName(manifest.iconSet)) {
+		return "iconSet must be an Omarchy icon set name, e.g. Papercraft";
 	}
 	if (Object.hasOwn(manifest, "style")) {
 		return "style is no longer supported; remove it to use the declared theme";
@@ -153,6 +142,70 @@ function isLocalRepository(value) {
 	);
 }
 
+function iconSlug(name) {
+	return name
+		.trim()
+		.toLowerCase()
+		.replace(/[^a-z0-9]+/g, "-")
+		.replace(/^-+|-+$/g, "");
+}
+
+/**
+ * Resolve the declared icon set to Omarchy's listed spelling before any
+ * mutation. Returns the listed name, or a refusal status.
+ */
+async function resolveIconSet(
+	iconSet,
+	{ runCommandImpl, env, whichImpl, logImpl },
+) {
+	const capabilities = probeOmarchyCapabilities({ whichImpl, env });
+	if (!capabilities.icons) {
+		logImpl.warning(
+			`Omarchy icon sets need: ${capabilities.missing.icons.join(", ")}.`,
+		);
+		return { status: "refused" };
+	}
+	const listed = await commandOk(runCommandImpl, ["omarchy", "icons", "list"], {
+		env,
+	});
+	const match =
+		listed.exitCode === 0 &&
+		listed.stdout
+			.split("\n")
+			.map((line) => line.trim())
+			.find((line) => line && iconSlug(line) === iconSlug(iconSet));
+	if (!match) {
+		logImpl.warning(
+			`Omarchy icon set ${iconSet} is not available from omarchy icons list.`,
+		);
+		return { status: "invalid-icon-set" };
+	}
+	return { name: match };
+}
+
+/** Apply the resolved icon set unless Omarchy already reports it current. */
+async function applyIconSet(name, { runCommandImpl, env, logImpl }) {
+	const current = await commandOk(
+		runCommandImpl,
+		["omarchy", "icons", "current"],
+		{ env },
+	);
+	if (current.exitCode === 0 && iconSlug(current.stdout) === iconSlug(name)) {
+		logImpl.dim(`Omarchy icon set ${name} already active — skipping`);
+		return true;
+	}
+	const result = await commandOk(
+		runCommandImpl,
+		["omarchy", "icons", "set", name],
+		{ env },
+	);
+	if (result.exitCode !== 0) {
+		logImpl.warning(`Appearance command failed: omarchy icons set ${name}`);
+		return false;
+	}
+	return true;
+}
+
 async function commandOk(runCommandImpl, argv, options = {}) {
 	try {
 		return await runCommandImpl(argv, options);
@@ -175,9 +228,10 @@ export async function configureOmarchyAppearance({
 	manifest,
 	manifestPath = DEFAULT_MANIFEST_PATH,
 	home = process.env.HOME,
-	runCommandImpl = runCaptured,
+	runCommandImpl = runOmarchy,
 	logImpl = log,
 	env = process.env,
+	whichImpl = Bun.which,
 	versionResult,
 	nowImpl = Date.now,
 	renameImpl = fs.renameSync,
@@ -197,17 +251,32 @@ export async function configureOmarchyAppearance({
 		return { status: "invalid-manifest", installed: false };
 	}
 
-	const gate = await checkOmarchyV4({
+	const gateOptions = {
 		captureCommandImpl: async (_command, options) =>
 			await runCommandImpl(["omarchy", "version"], options),
 		env,
 		logImpl,
 		versionResult,
-	});
+	};
+	const gate = appearance.iconSet
+		? await checkOmarchyAtLeast({ major: 4, minor: 6, ...gateOptions })
+		: await checkOmarchyV4(gateOptions);
 	if (!gate.ok) return { status: "refused", installed: false };
 
 	const { name, repository, revision, legacyRevisions = [] } = appearance.theme;
 	const commandEnv = { ...env, HOME: home };
+	const omarchyCommandEnv = omarchyEnv(commandEnv);
+	let iconSet;
+	if (appearance.iconSet) {
+		const resolved = await resolveIconSet(appearance.iconSet, {
+			runCommandImpl,
+			env: omarchyCommandEnv,
+			whichImpl,
+			logImpl,
+		});
+		if (!resolved.name) return { status: resolved.status, installed: false };
+		iconSet = resolved.name;
+	}
 	const themesPath = path.join(home, ".config", "omarchy", "themes");
 	const themePath = path.join(themesPath, name);
 	let installed = false;
@@ -409,10 +478,10 @@ export async function configureOmarchyAppearance({
 		}
 	}
 	if (
-		appearance.iconTheme &&
-		!(await configureGtkIconTheme(appearance.iconTheme, {
-			env: commandEnv,
+		iconSet &&
+		!(await applyIconSet(iconSet, {
 			runCommandImpl,
+			env: omarchyCommandEnv,
 			logImpl,
 		}))
 	) {
@@ -423,7 +492,9 @@ export async function configureOmarchyAppearance({
 			themePath,
 		};
 	}
-	logImpl.success(`Applied Omarchy theme ${name}, background, and font.`);
+	logImpl.success(
+		`Applied Omarchy theme ${name}, background, font${iconSet ? `, and icon set ${iconSet}` : ""}.`,
+	);
 	return {
 		status: "configured",
 		installed,
