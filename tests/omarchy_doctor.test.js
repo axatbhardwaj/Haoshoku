@@ -229,4 +229,148 @@ describe("runOmarchyDoctor on a desktop", () => {
 			expect.objectContaining({ class: "broken", area: "version" }),
 		);
 	});
+
+	it("is broken when a required capability binary is missing, naming it", async () => {
+		const f = fixture();
+		f.binaries.delete("folio");
+		const { findings } = await f.run();
+
+		const capability = findings.find(
+			(finding) => finding.area === "capability",
+		);
+		expect(capability).toEqual(expect.objectContaining({ class: "broken" }));
+		expect(capability.evidence).toContain("folio");
+	});
+
+	it("is broken when hyprland.lua lacks an overlay require", async () => {
+		const f = fixture();
+		fs.writeFileSync(
+			path.join(f.hypr, "hyprland.lua"),
+			'require("hypr.haoshoku.bindings")\n',
+		);
+		const { findings } = await f.run();
+
+		expect(findings).toContainEqual(
+			expect.objectContaining({ class: "broken", area: "hyprland.lua" }),
+		);
+	});
+
+	it("is broken when a deployed overlay differs from the repo or calls nautilus", async () => {
+		const f = fixture();
+		const bindings = path.join(f.hypr, "haoshoku", "bindings.lua");
+		fs.appendFileSync(
+			bindings,
+			'o.bind("SUPER + E", "Files", { launch = "nautilus" })\n',
+		);
+		const { findings } = await f.run();
+
+		const overlay = only(findings, "broken").filter(
+			(x) => x.area === "bindings.lua",
+		);
+		expect(overlay.length).toBeGreaterThanOrEqual(1);
+		expect(JSON.stringify(overlay)).toContain("nautilus");
+	});
+
+	it("accepts the configure_gaming autostart lines in workspaces.lua", async () => {
+		const f = fixture();
+		fs.appendFileSync(
+			path.join(f.hypr, "haoshoku", "workspaces.lua"),
+			'o.exec_on_start("[workspace special:steam silent] uwsm-app -- steam")\no.launch_on_start("omakade")\n',
+		);
+		const { findings } = await f.run();
+
+		expect(findings).toEqual([]);
+	});
+
+	it("classifies the retired voa_desk module as schema-drift, not broken", async () => {
+		const f = fixture();
+		fs.appendFileSync(
+			path.join(f.hypr, "haoshoku", "bindings.lua"),
+			'require("hypr.haoshoku.voa_desk")\n',
+		);
+		write(path.join(f.hypr, "haoshoku", "voa_desk.lua"), "-- voa desk\n");
+		const { findings } = await f.run();
+
+		expect(only(findings, "broken")).toEqual([]);
+		const drift = only(findings, "schema-drift");
+		expect(drift.map((x) => x.evidence).join("\n")).toContain("voa_desk");
+		expect(drift.length).toBe(2);
+		expect(doctorExitCode(findings)).toBe(0);
+	});
+
+	it("classifies extra hyprland.lua requires, keeping the dictation module", async () => {
+		const f = fixture();
+		fs.appendFileSync(
+			path.join(f.hypr, "hyprland.lua"),
+			'require("hypr.haoshoku.dictation")\nrequire("hypr.haoshoku.voa_desk")\nrequire("hypr.haoshoku.workspace_targets")\nrequire("hypr.haoshoku.my_tweaks")\n',
+		);
+		const { findings } = await f.run();
+
+		expect(findings.map((x) => [x.class, x.evidence])).toEqual([
+			["schema-drift", 'require("hypr.haoshoku.voa_desk")'],
+			["schema-drift", 'require("hypr.haoshoku.workspace_targets")'],
+			["personal", 'require("hypr.haoshoku.my_tweaks")'],
+		]);
+	});
+
+	it("classifies another local hypr.haoshoku require as personal", async () => {
+		const f = fixture();
+		fs.appendFileSync(
+			path.join(f.hypr, "haoshoku", "bindings.lua"),
+			'require("hypr.haoshoku.my_tweaks")\n',
+		);
+		const { findings } = await f.run();
+
+		expect(classes(findings)).toEqual(["personal"]);
+		expect(findings[0].evidence).toContain("my_tweaks");
+	});
+
+	it("reports stale pre-4.6 workspace files as schema-drift", async () => {
+		const f = fixture();
+		write(path.join(f.hypr, "haoshoku", "workspace_targets.lua"), "-- old\n");
+		write(
+			path.join(f.home, ".local", "bin", "haoshoku-special-workspace"),
+			"#!/bin/sh\n",
+		);
+		const { findings } = await f.run();
+
+		expect(classes(findings)).toEqual(["schema-drift", "schema-drift"]);
+	});
+
+	it("is broken for non-whitespace configerrors and clean for whitespace-only", async () => {
+		const f = fixture();
+		f.outputs["hyprctl configerrors"] = { exitCode: 0, stdout: "  \n\t\n" };
+		expect((await f.run()).findings).toEqual([]);
+
+		f.outputs["hyprctl configerrors"] = {
+			exitCode: 0,
+			stdout: "line 4: bad\n",
+		};
+		expect((await f.run()).findings).toContainEqual(
+			expect.objectContaining({ class: "broken", area: "hyprland" }),
+		);
+	});
+
+	it("is broken when hyprmoncfg disables panel settings while its daemon is inactive", async () => {
+		const f = fixture();
+		write(
+			path.join(f.hypr, "hyprmoncfg-monitors.lua"),
+			"omarchy_monitor_panel_settings = false\n",
+		);
+		const inactive = await f.run();
+		expect(inactive.findings).toContainEqual(
+			expect.objectContaining({ class: "broken", area: "monitors" }),
+		);
+
+		f.outputs["systemctl --user is-active hyprmoncfgd.service"] = {
+			exitCode: 1,
+			stdout: "",
+			stderr: "Failed to connect to bus",
+		};
+		const noBus = await f.run();
+		expect(only(noBus.findings, "broken")).toEqual([]);
+		expect(noBus.findings).toContainEqual(
+			expect.objectContaining({ class: "unverified", area: "monitors" }),
+		);
+	});
 });
