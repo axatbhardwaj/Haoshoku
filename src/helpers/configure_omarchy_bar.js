@@ -115,10 +115,11 @@ async function readPluginSnapshot(runOmarchyImpl, env) {
 	} catch {
 		return { ok: false, reason: "plugin list returned invalid JSON" };
 	}
-	if (
-		!Array.isArray(plugins) ||
-		!plugins.some(({ id } = {}) => String(id).startsWith("omarchy."))
-	) {
+	if (!Array.isArray(plugins)) {
+		return { ok: false, reason: "plugin list is not a JSON array" };
+	}
+	plugins = plugins.filter((plugin) => typeof plugin?.id === "string");
+	if (!plugins.some(({ id }) => id.startsWith("omarchy."))) {
 		return { ok: false, reason: "plugin list has no first-party plugin ids" };
 	}
 	const clones = new Map(
