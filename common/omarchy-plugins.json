@@ -34,5 +34,10 @@
 		"url": "https://github.com/ssupt/omarchy-audio-control.git",
 		"manualAuth": null,
 		"disableOnInstall": ["omarchy.audio"]
+	},
+	{
+		"id": "jankeesvw.meeting-recorder",
+		"localPath": "/usr/share/omarchy-meeting-recorder/plugin",
+		"manualAuth": null
 	}
 ]
