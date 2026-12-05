@@ -41,7 +41,6 @@ describe("iobox full setup", () => {
 			configureTailscaleT3Impl: record("tailscale-t3", true),
 			configureFleetSshImpl: record("fleet-ssh", true),
 			configureBraveManagedPoliciesImpl: record("brave-policies"),
-			configureHyprmoncfgImpl: record("monitors"),
 			configureOmarchyWorkspacesImpl: record("workspaces"),
 			configureOmarchyPluginsImpl: record("plugins"),
 			configureOmarchyDictationImpl: async (options) => calls.push(["dictation", options]),
@@ -241,7 +240,6 @@ it.each([
 					return true;
 				},
 				configureBraveManagedPoliciesImpl: async () => {},
-				configureHyprmoncfgImpl: async () => {},
 				configureOmarchyWorkspacesImpl: async () => {},
 				configureOmarchyPluginsImpl: async () => {},
 				configureOmarchyDictationImpl: async () => {},
