@@ -90,7 +90,7 @@ describe("gaming autostart CLI", () => {
 
 		expect(result.exitCode).toBe(0);
 		expect(fs.readFileSync(overlayPath, "utf8")).toContain(
-			'o.exec_on_start("haoshoku-special-workspace numbered-login 2 omakade")',
+			'o.launch_on_start("omakade")',
 		);
 	});
 

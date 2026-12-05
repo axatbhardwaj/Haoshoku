@@ -24,11 +24,9 @@ active theme.
 
 ## Splits
 
-Ghostty has no Kitty-style session files. The Haki and agents top/bottom
-splits live in `configs/scripts/haoshoku-special-workspace` as tmux
-one-liners (`ensure_ghostty`), using the GTK-valid `com.haoshoku.haki` and
-`com.haoshoku.agents` window classes while keeping the `haoshoku-haki` and
-`haoshoku-agents` tmux session names.
+Ghostty has no Kitty-style session files. The Haki and agents tmux splits
+that lived in `haoshoku-special-workspace` were retired with it (OM-4). The
+dedicated workspace Ghostty keeps the GTK-valid class `com.haoshoku.ws7`.
 
 ## Notes
 

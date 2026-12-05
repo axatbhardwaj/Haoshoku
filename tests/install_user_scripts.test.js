@@ -4,7 +4,6 @@ import os from "node:os";
 import path from "node:path";
 
 import * as userScripts from "../src/helpers/install_user_scripts.js";
-import { workspaceTargetFixture } from "./workspace_target_fixtures.js";
 
 let tmpHome;
 let tmpProjectRoot;
@@ -449,53 +448,34 @@ describe("installUserScripts — .bak behavior for pre-existing different files"
 	});
 });
 
-describe("deployed stable T3 launcher", () => {
-	it("launches stable after installing scripts and keeps custom app preferences on rerun", async () => {
-		workspaceTargetFixture(tmpHome);
+describe("retired workspace helpers", () => {
+	const retired = [
+		"haoshoku-special-workspace",
+		"haoshoku-workspace-target",
+		"haoshoku-primary-app",
+	];
+
+	it("stops shipping them but leaves deployed copies for the --workspaces cleanup gate", async () => {
 		const bin = path.join(tmpHome, ".local/bin");
-		const config = path.join(tmpHome, ".config/haoshoku/primary-app");
 		fs.mkdirSync(bin, { recursive: true });
-		for (const app of ["t3code", "my-editor"]) {
-			fs.writeFileSync(path.join(bin, app), "#!/bin/sh\nexit 0\n", {
-				mode: 0o755,
-			});
+		for (const name of retired)
+			fs.writeFileSync(path.join(bin, name), "#!/bin/sh\n# local edit\n");
+
+		await userScripts.installUserScripts({
+			home: tmpHome,
+			projectRoot: path.resolve(import.meta.dir, ".."),
+		});
+
+		for (const name of retired) {
+			expect(
+				fs.existsSync(
+					path.resolve(import.meta.dir, "../configs/scripts", name),
+				),
+				name,
+			).toBe(false);
+			expect(fs.readFileSync(path.join(bin, name), "utf8"), name).toBe(
+				"#!/bin/sh\n# local edit\n",
+			);
 		}
-		fs.writeFileSync(
-			path.join(bin, "hyprctl"),
-			`#!/bin/sh
-if [ "$1 $2" = "clients -j" ]; then echo '[]';
-elif [ "$1 $2" = "monitors -j" ]; then echo '[{"name":"DP-1"}]';
-else echo "$2" >> "$HOME/dispatches"; fi
-`,
-			{ mode: 0o755 },
-		);
-		const deploy = () =>
-			userScripts.installUserScripts({
-				home: tmpHome,
-				projectRoot: path.resolve(import.meta.dir, ".."),
-			});
-		const launch = () =>
-			Bun.spawnSync([path.join(bin, "haoshoku-primary-app"), "login"], {
-				env: {
-					...process.env,
-					HOME: tmpHome,
-					XDG_CONFIG_HOME: path.join(tmpHome, ".config"),
-					XDG_STATE_HOME: path.join(tmpHome, ".local/state"),
-					PATH: `${bin}:${process.env.PATH}`,
-				},
-			});
-		await deploy();
-		expect(launch().exitCode).toBe(0);
-		expect(fs.readFileSync(path.join(tmpHome, "dispatches"), "utf8")).toContain(
-			'uwsm-app -- t3code")',
-		);
-		fs.mkdirSync(path.dirname(config), { recursive: true });
-		fs.writeFileSync(config, "my-editor\ncustom.Editor\n");
-		await deploy();
-		expect(fs.readFileSync(config, "utf8")).toBe("my-editor\ncustom.Editor\n");
-		expect(launch().exitCode).toBe(0);
-		expect(fs.readFileSync(path.join(tmpHome, "dispatches"), "utf8")).toContain(
-			'uwsm-app -- my-editor")',
-		);
 	});
 });

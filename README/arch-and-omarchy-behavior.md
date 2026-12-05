@@ -51,26 +51,22 @@ The Arch setup:
   nothing and leaves device-specific audio unset;
 - without interactive confirmation—including piped stdin—Haoshoku declines real
   user decisions immediately and does not treat input as answers;
-- adds a device-routed behavior-only Lua workspace overlay. Omarchy 4.6 owns
+- adds a behavior-only Lua workspace overlay. Omarchy 4.6 owns
   monitor geometry natively through its monitor settings UI and
   `omarchy-hyprland-monitor-*`, plus per-monitor blocks and number keys;
   Haoshoku never writes `~/.config/hypr/monitors.lua` and no longer installs
-  hyprmoncfg ([retirement runbook](omarchy-workspaces.md#retire-hyprmoncfg-for-omarchy-46-native-monitors)). Only
-  hostname io with the PC device route uses three physical monitor roles and
-  five local slots; other desktop routes keep ten single-monitor app slots.
+  hyprmoncfg ([retirement runbook](omarchy-workspaces.md#retire-hyprmoncfg-for-omarchy-46-native-monitors)). One
+  `workspaces.lua` places apps on every desktop by monitor position (leftmost,
+  middle, rightmost), never by host or connector name.
   See [workspace policy and migration](omarchy-workspaces.md);
-- adds two-key special-workspace toggles under `Super`: A Haki (the tagged Warp
-  `haki` tab), I AI assistants (Claude Desktop and Codex Desktop) on ordinary
-  workspace 1,
-  M music, O 1Password, G communication, B Brave Origin (the single Flux
-  browser; use Brave Containers inside it for multiple accounts),
-  S Steam, and `Super+Shift+X` X (`Super+Shift+S` stashes the focused window,
-  `Super+Alt+S` toggles the stash workspace);
-  see the canonical swaps JSON above for every Omarchy default relocated or
-  superseded to make room;
-- starts Steam silently in special:steam at login and binds `Super+F2` to
-  Omakade on demand, keeping `Super+Shift+G` as the gaming-workspace toggle
-  that ensures Omakade. Steam login autostart is configurable
+- adds pure-Lua overlays under `Super`: O 1Password, M music, G communication
+  (Signal and WhatsApp) and S Steam. One press gathers and shows an overlay,
+  the next hides it (`Super+Shift+S` stashes the focused window, `Super+Alt+S`
+  shows the stash). See the canonical swaps JSON above for every Omarchy
+  default relocated or superseded to make room;
+- starts Steam silently in special:steam at login. `Super+Shift+G` toggles the
+  middle monitor's gaming slot 4 and launches Omakade there on demand. Steam
+  login autostart is configurable
   (`~/.config/haoshoku/gaming.json` defaults to Steam on, Omakade off):
   `haoshoku --gaming-steam-autostart enabled|disabled` and
   `haoshoku --gaming-omakade-autostart enabled|disabled`. Use
@@ -80,7 +76,7 @@ The Arch setup:
   once `haoshoku --gaming-split-lock` has installed its narrow sudoers rule
   (Division 2 otherwise sits near 50 fps with an idle CPU and GPU);
 - uses one Brave Origin profile, `~/.config/brave-haoshoku/flux`, for all
-  managed browser and web-app launches, including WhatsApp, Notion and Netflix;
+  managed browser and web-app launches, including WhatsApp and Notion;
   existing Brave/Chromium profile data is left untouched without migration;
 - installs packaged Omazed and safely points Zed at its generated theme so Zed
   follows the active Omarchy palette. Haoshoku never runs Omazed's manual

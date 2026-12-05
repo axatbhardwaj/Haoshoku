@@ -488,7 +488,9 @@ describe("seeded configs/mimeapps/ (in-tree static config)", () => {
 			`Exec=haoshoku-chromium-flux --app=https://web.whatsapp.com/`,
 		);
 		expect(desktop).toContain("Type=Application");
-		expect(desktop).toContain("StartupWMClass=brave-web.whatsapp.com__-Default");
+		expect(desktop).toContain(
+			"StartupWMClass=brave-web.whatsapp.com__-Default",
+		);
 	});
 
 	it.each([
@@ -535,27 +537,31 @@ describe("seeded configs/mimeapps/ (in-tree static config)", () => {
 		]);
 	});
 
-	it("deploys a Twitch launcher through the special-workspace helper", async () => {
+	it("retires the Twitch launcher that called the special-workspace helper", async () => {
+		const applications = path.join(tmpHome, ".local", "share", "applications");
+		fs.mkdirSync(applications, { recursive: true });
+		fs.writeFileSync(
+			path.join(applications, "twitch.desktop"),
+			"[Desktop Entry]\nExec=haoshoku-special-workspace twitch\n",
+		);
+
 		await mimeapps.syncMimeappsConfig({
 			home: tmpHome,
 			projectRoot: PROJECT_ROOT,
 		});
 
-		const desktop = fs.readFileSync(
-			path.join(
-				tmpHome,
-				".local",
-				"share",
-				"applications",
-				"twitch.desktop",
-			),
-			"utf8",
+		expect(fs.existsSync(path.join(applications, "twitch.desktop"))).toBe(
+			false,
 		);
-		expect(desktop).toContain("Name=Twitch");
-		expect(desktop).toContain("Exec=haoshoku-special-workspace twitch");
-		expect(desktop).toContain(
-			"StartupWMClass=brave-www.twitch.tv__-Default",
+		const execLines = fs.readdirSync(applications).flatMap((file) =>
+			fs
+				.readFileSync(path.join(applications, file), "utf8")
+				.split("\n")
+				.filter((line) => line.startsWith("Exec=")),
 		);
+		expect(
+			execLines.filter((line) => line.includes("special-workspace")),
+		).toEqual([]);
 	});
 
 	it("restores the working WhatsApp Exec on every later mimeapps sync", async () => {

@@ -29,6 +29,5 @@ Haki is a dormant legacy two-pane layout: Claude above a fresh Codex pane below.
 Omarchy no longer binds it to `Meta+A`.
 `tab_configs/agents.toml` remains the separate Claude-only contract.
 
-These files are no longer deployed or launched by normal setup. The active
-equivalents are the `haki`/`agents` tmux splits in
-`configs/scripts/haoshoku-special-workspace`.
+These files are no longer deployed or launched by normal setup. Their Ghostty
+`haki`/`agents` successors were retired with `haoshoku-special-workspace` (OM-4).

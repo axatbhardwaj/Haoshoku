@@ -2,10 +2,10 @@
 	"schema_version": 2,
 	"swaps": [
 		{
-			"config_file": "configs/omarchy/haoshoku/workspaces-pc.lua",
+			"config_file": "configs/omarchy/haoshoku/workspaces.lua",
 			"key_combination_taken": "SUPER, G",
 			"hl_unbind": "hl.unbind(\"SUPER + G\")",
-			"previous_binding": "bindd = SUPER, G, Toggle window grouping, togglegroup",
+			"previous_binding": "o.bind(\"SUPER + G\", \"Toggle window grouping\", hl.dsp.group.toggle())",
 			"moved_from_dispatcher": "togglegroup",
 			"moved_from_arg": "",
 			"moved_to": "SUPER CTRL SHIFT, G",
@@ -14,10 +14,10 @@
 			"reason": "displaced_by_workspace_toggle"
 		},
 		{
-			"config_file": "configs/omarchy/haoshoku/workspaces-pc.lua",
+			"config_file": "configs/omarchy/haoshoku/workspaces.lua",
 			"key_combination_taken": "SUPER, O",
 			"hl_unbind": "hl.unbind(\"SUPER + O\")",
-			"previous_binding": "bindd = SUPER, O, Pop window out (float & pin), exec, omarchy-hyprland-window-pop",
+			"previous_binding": "o.bind(\"SUPER + O\", \"Pop window out (float & pin)\", \"omarchy-hyprland-window-pop\")",
 			"moved_from_dispatcher": "exec",
 			"moved_from_arg": "omarchy-hyprland-window-pop",
 			"moved_to": "SUPER CTRL SHIFT, O",
@@ -26,10 +26,10 @@
 			"reason": "displaced_by_workspace_toggle"
 		},
 		{
-			"config_file": "configs/omarchy/haoshoku/workspaces-pc.lua",
+			"config_file": "configs/omarchy/haoshoku/workspaces.lua",
 			"key_combination_taken": "SUPER, S",
 			"hl_unbind": "hl.unbind(\"SUPER + S\")",
-			"previous_binding": "bindd = SUPER, S, Toggle scratchpad, togglespecialworkspace, scratchpad",
+			"previous_binding": "o.bind(\"SUPER + S\", \"Toggle scratchpad\", hl.dsp.workspace.toggle_special(\"scratchpad\"))",
 			"moved_from_dispatcher": "togglespecialworkspace",
 			"moved_from_arg": "scratchpad",
 			"moved_to": "SUPER CTRL SHIFT, S",
@@ -38,46 +38,40 @@
 			"reason": "displaced_by_workspace_toggle"
 		},
 		{
-			"config_file": "configs/omarchy/haoshoku/workspaces-pc.lua",
+			"config_file": "configs/omarchy/haoshoku/workspaces.lua",
 			"key_combination_taken": "SUPER SHIFT, S",
 			"hl_unbind": "hl.unbind(\"SUPER + SHIFT + S\")",
-			"previous_binding": "bindd = SUPER SHIFT, S, Google Maps, exec, omarchy-launch-or-focus-webapp \"Google Maps\" \"https://maps.google.com/\"",
-			"moved_from_dispatcher": "exec",
-			"moved_from_arg": "omarchy-launch-or-focus-webapp \"Google Maps\" \"https://maps.google.com/\"",
+			"previous_binding": "o.bind(\"SUPER + SHIFT + S\", \"Google Maps\", { webapp = \"https://maps.google.com/\", focus = true })",
+			"moved_from_dispatcher": "webapp",
+			"moved_from_arg": "https://maps.google.com/",
 			"reason": "superseded_by_workspace_toggle"
 		},
 		{
-			"config_file": "configs/omarchy/haoshoku/workspaces-io.lua",
+			"config_file": "configs/omarchy/haoshoku/workspaces.lua",
 			"key_combination_taken": "SUPER, L",
 			"hl_unbind": "hl.unbind(\"SUPER + L\")",
-			"previous_binding": "bindd = SUPER, L, Toggle workspace layout, exec, omarchy-hyprland-workspace-layout-toggle",
+			"previous_binding": "o.bind(\"SUPER + L\", \"Cycle workspace layout\", \"omarchy-hyprland-workspace-layout-toggle\")",
 			"moved_from_dispatcher": "exec",
 			"moved_from_arg": "omarchy-hyprland-workspace-layout-toggle",
 			"reason": "reclaimed_by_overlay"
 		},
 		{
-			"config_file": "configs/omarchy/haoshoku/bindings.lua",
-			"key_combination_taken": "SUPER, F",
-			"hl_unbind": "hl.unbind(\"SUPER + F\")",
-			"previous_binding": "bindd = SUPER, F, Full screen, fullscreen, 0",
-			"moved_from_dispatcher": "fullscreen",
-			"moved_from_arg": "0",
-			"moved_to": "SUPER CTRL SHIFT, F",
-			"moved_to_dispatcher": "fullscreen",
-			"moved_to_arg": "0",
-			"reason": "displaced_by_workspace_toggle"
+			"config_file": "configs/omarchy/haoshoku/workspaces.lua",
+			"key_combination_taken": "SUPER, M",
+			"hl_unbind": "hl.unbind(\"SUPER + M\")",
+			"previous_binding": "o.bind(\"SUPER + M\", \"Minimize window to the dock\", \"omarchy-hyprland-window-minimize\")",
+			"moved_from_dispatcher": "exec",
+			"moved_from_arg": "omarchy-hyprland-window-minimize",
+			"reason": "reclaimed_by_overlay"
 		},
 		{
-			"config_file": "configs/omarchy/haoshoku/bindings.lua",
-			"key_combination_taken": "SUPER, J",
-			"hl_unbind": "hl.unbind(\"SUPER + J\")",
-			"previous_binding": "bindd = SUPER, J, Toggle window split, layoutmsg, togglesplit",
-			"moved_from_dispatcher": "layoutmsg",
-			"moved_from_arg": "togglesplit",
-			"moved_to": "SUPER CTRL SHIFT, J",
-			"moved_to_dispatcher": "layoutmsg",
-			"moved_to_arg": "togglesplit",
-			"reason": "displaced_by_workspace_toggle"
+			"config_file": "configs/omarchy/haoshoku/workspaces.lua",
+			"key_combination_taken": "SUPER ALT, S",
+			"hl_unbind": "hl.unbind(\"SUPER + ALT + S\")",
+			"previous_binding": "o.bind(\"SUPER + ALT + S\", \"Move window to scratchpad\", hl.dsp.window.move({ workspace = \"special:scratchpad\", follow = false }))",
+			"moved_from_dispatcher": "movetoworkspacesilent",
+			"moved_from_arg": "special:scratchpad",
+			"reason": "reclaimed_by_overlay"
 		},
 		{
 			"config_file": "configs/omarchy/haoshoku/bindings.lua",
@@ -99,15 +93,6 @@
 			"moved_from_dispatcher": "killactive",
 			"moved_from_arg": "",
 			"reason": "deleted_by_user"
-		},
-		{
-			"config_file": "configs/omarchy/haoshoku/bindings.lua",
-			"key_combination_taken": "SUPER SHIFT, X",
-			"hl_unbind": "hl.unbind(\"SUPER + SHIFT + X\")",
-			"previous_binding": "bindd = SUPER SHIFT, X, X, exec, omarchy-launch-webapp \"https://x.com/\"",
-			"moved_from_dispatcher": "exec",
-			"moved_from_arg": "omarchy-launch-webapp \"https://x.com/\"",
-			"reason": "superseded_by_workspace_toggle"
 		},
 		{
 			"config_file": "configs/omarchy/haoshoku/bindings.lua",
@@ -271,141 +256,6 @@
 			"previous_binding": "bindd = SUPER SHIFT, P, Google Photos, exec, omarchy-launch-or-focus-webapp \"Google Photos\" \"https://photos.google.com/\"",
 			"moved_from_dispatcher": "exec",
 			"moved_from_arg": "omarchy-launch-or-focus-webapp \"Google Photos\" \"https://photos.google.com/\"",
-			"reason": "deleted_by_user"
-		},
-		{
-			"config_file": "configs/omarchy/haoshoku/workspaces-io.lua",
-			"key_combination_taken": "SUPER, code:15",
-			"hl_unbind": "hl.unbind(\"SUPER + code:15\")",
-			"previous_binding": "o.bind(\"SUPER + code:15\", \"Native workspace slot 6\", o.workspaces.focus(6))",
-			"moved_from_dispatcher": "o.workspaces.focus",
-			"moved_from_arg": "6",
-			"reason": "deleted_by_user"
-		},
-		{
-			"config_file": "configs/omarchy/haoshoku/workspaces-io.lua",
-			"key_combination_taken": "SUPER SHIFT, code:15",
-			"hl_unbind": "hl.unbind(\"SUPER + SHIFT + code:15\")",
-			"previous_binding": "o.bind(\"SUPER + SHIFT + code:15\", \"Native workspace slot 6\", o.workspaces.move_window(6))",
-			"moved_from_dispatcher": "o.workspaces.move_window",
-			"moved_from_arg": "6",
-			"reason": "deleted_by_user"
-		},
-		{
-			"config_file": "configs/omarchy/haoshoku/workspaces-io.lua",
-			"key_combination_taken": "SUPER SHIFT ALT, code:15",
-			"hl_unbind": "hl.unbind(\"SUPER + SHIFT + ALT + code:15\")",
-			"previous_binding": "o.bind(\"SUPER + SHIFT + ALT + code:15\", \"Native workspace slot 6\", o.workspaces.move_window(6, false))",
-			"moved_from_dispatcher": "o.workspaces.move_window",
-			"moved_from_arg": "6, false",
-			"reason": "deleted_by_user"
-		},
-		{
-			"config_file": "configs/omarchy/haoshoku/workspaces-io.lua",
-			"key_combination_taken": "SUPER, code:16",
-			"hl_unbind": "hl.unbind(\"SUPER + code:16\")",
-			"previous_binding": "o.bind(\"SUPER + code:16\", \"Native workspace slot 7\", o.workspaces.focus(7))",
-			"moved_from_dispatcher": "o.workspaces.focus",
-			"moved_from_arg": "7",
-			"reason": "deleted_by_user"
-		},
-		{
-			"config_file": "configs/omarchy/haoshoku/workspaces-io.lua",
-			"key_combination_taken": "SUPER SHIFT, code:16",
-			"hl_unbind": "hl.unbind(\"SUPER + SHIFT + code:16\")",
-			"previous_binding": "o.bind(\"SUPER + SHIFT + code:16\", \"Native workspace slot 7\", o.workspaces.move_window(7))",
-			"moved_from_dispatcher": "o.workspaces.move_window",
-			"moved_from_arg": "7",
-			"reason": "deleted_by_user"
-		},
-		{
-			"config_file": "configs/omarchy/haoshoku/workspaces-io.lua",
-			"key_combination_taken": "SUPER SHIFT ALT, code:16",
-			"hl_unbind": "hl.unbind(\"SUPER + SHIFT + ALT + code:16\")",
-			"previous_binding": "o.bind(\"SUPER + SHIFT + ALT + code:16\", \"Native workspace slot 7\", o.workspaces.move_window(7, false))",
-			"moved_from_dispatcher": "o.workspaces.move_window",
-			"moved_from_arg": "7, false",
-			"reason": "deleted_by_user"
-		},
-		{
-			"config_file": "configs/omarchy/haoshoku/workspaces-io.lua",
-			"key_combination_taken": "SUPER, code:17",
-			"hl_unbind": "hl.unbind(\"SUPER + code:17\")",
-			"previous_binding": "o.bind(\"SUPER + code:17\", \"Native workspace slot 8\", o.workspaces.focus(8))",
-			"moved_from_dispatcher": "o.workspaces.focus",
-			"moved_from_arg": "8",
-			"reason": "deleted_by_user"
-		},
-		{
-			"config_file": "configs/omarchy/haoshoku/workspaces-io.lua",
-			"key_combination_taken": "SUPER SHIFT, code:17",
-			"hl_unbind": "hl.unbind(\"SUPER + SHIFT + code:17\")",
-			"previous_binding": "o.bind(\"SUPER + SHIFT + code:17\", \"Native workspace slot 8\", o.workspaces.move_window(8))",
-			"moved_from_dispatcher": "o.workspaces.move_window",
-			"moved_from_arg": "8",
-			"reason": "deleted_by_user"
-		},
-		{
-			"config_file": "configs/omarchy/haoshoku/workspaces-io.lua",
-			"key_combination_taken": "SUPER SHIFT ALT, code:17",
-			"hl_unbind": "hl.unbind(\"SUPER + SHIFT + ALT + code:17\")",
-			"previous_binding": "o.bind(\"SUPER + SHIFT + ALT + code:17\", \"Native workspace slot 8\", o.workspaces.move_window(8, false))",
-			"moved_from_dispatcher": "o.workspaces.move_window",
-			"moved_from_arg": "8, false",
-			"reason": "deleted_by_user"
-		},
-		{
-			"config_file": "configs/omarchy/haoshoku/workspaces-io.lua",
-			"key_combination_taken": "SUPER, code:18",
-			"hl_unbind": "hl.unbind(\"SUPER + code:18\")",
-			"previous_binding": "o.bind(\"SUPER + code:18\", \"Native workspace slot 9\", o.workspaces.focus(9))",
-			"moved_from_dispatcher": "o.workspaces.focus",
-			"moved_from_arg": "9",
-			"reason": "deleted_by_user"
-		},
-		{
-			"config_file": "configs/omarchy/haoshoku/workspaces-io.lua",
-			"key_combination_taken": "SUPER SHIFT, code:18",
-			"hl_unbind": "hl.unbind(\"SUPER + SHIFT + code:18\")",
-			"previous_binding": "o.bind(\"SUPER + SHIFT + code:18\", \"Native workspace slot 9\", o.workspaces.move_window(9))",
-			"moved_from_dispatcher": "o.workspaces.move_window",
-			"moved_from_arg": "9",
-			"reason": "deleted_by_user"
-		},
-		{
-			"config_file": "configs/omarchy/haoshoku/workspaces-io.lua",
-			"key_combination_taken": "SUPER SHIFT ALT, code:18",
-			"hl_unbind": "hl.unbind(\"SUPER + SHIFT + ALT + code:18\")",
-			"previous_binding": "o.bind(\"SUPER + SHIFT + ALT + code:18\", \"Native workspace slot 9\", o.workspaces.move_window(9, false))",
-			"moved_from_dispatcher": "o.workspaces.move_window",
-			"moved_from_arg": "9, false",
-			"reason": "deleted_by_user"
-		},
-		{
-			"config_file": "configs/omarchy/haoshoku/workspaces-io.lua",
-			"key_combination_taken": "SUPER, code:19",
-			"hl_unbind": "hl.unbind(\"SUPER + code:19\")",
-			"previous_binding": "o.bind(\"SUPER + code:19\", \"Native workspace slot 10\", o.workspaces.focus(10))",
-			"moved_from_dispatcher": "o.workspaces.focus",
-			"moved_from_arg": "10",
-			"reason": "deleted_by_user"
-		},
-		{
-			"config_file": "configs/omarchy/haoshoku/workspaces-io.lua",
-			"key_combination_taken": "SUPER SHIFT, code:19",
-			"hl_unbind": "hl.unbind(\"SUPER + SHIFT + code:19\")",
-			"previous_binding": "o.bind(\"SUPER + SHIFT + code:19\", \"Native workspace slot 10\", o.workspaces.move_window(10))",
-			"moved_from_dispatcher": "o.workspaces.move_window",
-			"moved_from_arg": "10",
-			"reason": "deleted_by_user"
-		},
-		{
-			"config_file": "configs/omarchy/haoshoku/workspaces-io.lua",
-			"key_combination_taken": "SUPER SHIFT ALT, code:19",
-			"hl_unbind": "hl.unbind(\"SUPER + SHIFT + ALT + code:19\")",
-			"previous_binding": "o.bind(\"SUPER + SHIFT + ALT + code:19\", \"Native workspace slot 10\", o.workspaces.move_window(10, false))",
-			"moved_from_dispatcher": "o.workspaces.move_window",
-			"moved_from_arg": "10, false",
 			"reason": "deleted_by_user"
 		},
 		{

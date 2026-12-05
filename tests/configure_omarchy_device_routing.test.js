@@ -44,7 +44,7 @@ afterEach(() => {
 });
 
 describe("Omarchy deviceType routing", () => {
-	it("deploys the laptop Lua workspace profile after setup records laptop", async () => {
+	it("deploys the shared Lua workspace module after setup records laptop", async () => {
 		const home = makeHome();
 		const startedAt = performance.now();
 		const result = await runCachyOSSetup({
@@ -87,23 +87,19 @@ describe("Omarchy deviceType routing", () => {
 					"configs",
 					"omarchy",
 					"haoshoku",
-					"workspaces-laptop.lua",
+					"workspaces.lua",
 				),
 			),
 		);
 	});
 
 	for (const scenario of [
-		{ name: "pc", config: JSON.stringify({ deviceType: "pc" }), variant: "pc" },
-		{
-			name: "laptop",
-			config: JSON.stringify({ deviceType: "laptop" }),
-			variant: "laptop",
-		},
-		{ name: "unset", config: undefined, variant: "pc" },
-		{ name: "malformed", config: "{not-json\n", variant: "pc" },
+		{ name: "pc", config: JSON.stringify({ deviceType: "pc" }) },
+		{ name: "laptop", config: JSON.stringify({ deviceType: "laptop" }) },
+		{ name: "unset", config: undefined },
+		{ name: "malformed", config: "{not-json\n" },
 	]) {
-		it(`deploys the ${scenario.variant} Lua profile for ${scenario.name} deviceType`, async () => {
+		it(`deploys the shared Lua workspace module for ${scenario.name} deviceType`, async () => {
 			const home = makeHome(scenario.config);
 			await configureOmarchyWorkspaces({ home, ...v4Dependencies });
 
@@ -114,7 +110,7 @@ describe("Omarchy deviceType routing", () => {
 						"configs",
 						"omarchy",
 						"haoshoku",
-						`workspaces-${scenario.variant}.lua`,
+						"workspaces.lua",
 					),
 				),
 			);

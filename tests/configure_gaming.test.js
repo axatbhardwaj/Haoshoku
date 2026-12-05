@@ -144,6 +144,39 @@ describe("applyGamingAutostartToText", () => {
 		expect(result.text).toBe(BASE_LUA);
 	});
 
+	it("replaces the legacy slot-2 Omakade login helper with a placement-ruled launch", () => {
+		const legacyLine =
+			'o.exec_on_start("haoshoku-special-workspace numbered-login 2 omakade")';
+		const legacy = BASE_LUA.replace(
+			STEAM_AUTOSTART_LINE,
+			`${STEAM_AUTOSTART_LINE}\n${legacyLine}`,
+		);
+
+		const result = applyGamingAutostartToText(legacy, {
+			steamAutostart: true,
+			omakadeAutostart: true,
+		});
+
+		expect(OMAKADE_AUTOSTART_LINE).toBe('o.launch_on_start("omakade")');
+		expect(result.text).not.toContain(legacyLine);
+		expect(result.text.split("\n")).toContain(OMAKADE_AUTOSTART_LINE);
+		expect(
+			applyGamingAutostartToText(legacy, DEFAULT_GAMING_CONFIG).text,
+		).not.toContain(legacyLine);
+	});
+
+	it("leaves the shipped workspaces.lua unchanged under the default policy", () => {
+		const shipped = fs.readFileSync(
+			path.join(import.meta.dir, "../configs/omarchy/haoshoku/workspaces.lua"),
+			"utf8",
+		);
+
+		expect(applyGamingAutostartToText(shipped, DEFAULT_GAMING_CONFIG)).toEqual({
+			changed: false,
+			text: shipped,
+		});
+	});
+
 	it("is a no-op when the overlay already matches the policy", () => {
 		expect(applyGamingAutostartToText(BASE_LUA, DEFAULT_GAMING_CONFIG)).toEqual(
 			{ changed: false, text: BASE_LUA },

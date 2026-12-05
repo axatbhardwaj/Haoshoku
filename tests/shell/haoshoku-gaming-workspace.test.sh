@@ -91,9 +91,11 @@ is "missing file defaults to the gaming workspace" \
 TD="$(mktemp -d)"
 trap 'rm -rf "$TD"' EXIT
 export XDG_CONFIG_HOME="$TD/config" XDG_STATE_HOME="$TD/state"
-mkdir -p "$XDG_CONFIG_HOME/haoshoku" "$XDG_STATE_HOME/omarchy" "$TD/target-bin"
-for slot in {1..10}; do printf '%s\tDP-1\t%s\n' "$slot" "$slot"; done > "$XDG_CONFIG_HOME/haoshoku/workspace-monitors"
-printf '0\tDP-1\tDP-1\n' > "$XDG_STATE_HOME/omarchy/monitor-workspaces"
+# No HYPRLAND_INSTANCE_SIGNATURE here, so the script keeps the legacy gaming slot 2;
+# Omarchy's native state puts DP-1 on block 0, which makes that workspace 2.
+unset HYPRLAND_INSTANCE_SIGNATURE
+mkdir -p "$XDG_STATE_HOME/omarchy/monitors" "$TD/target-bin"
+printf '0\tDP-1\tDP-1\n' > "$XDG_STATE_HOME/omarchy/monitors/workspaces"
 cat > "$TD/target-bin/hyprctl" <<'EOS'
 #!/bin/sh
 printf '[{"name":"DP-1"}]\n'
@@ -101,13 +103,30 @@ EOS
 chmod +x "$TD/target-bin/hyprctl"
 export PATH="$TD/target-bin:$PATH"
 
+echo "cutover_live"
+
+# Only the running compositor's binds may switch games to slot 4. jq 1.6 exits 0
+# for `jq -e` on empty input, so an empty or failed reply must still mean legacy.
+printf '#!/bin/sh\nexit 0\n' > "$TD/binds-empty"
+printf '#!/bin/sh\nexit 1\n' > "$TD/binds-failing"
+cat > "$TD/binds-live" <<'EOS'
+#!/bin/sh
+echo '[{"description":"Toggle gaming slot 4"}]'
+EOS
+chmod +x "$TD/binds-empty" "$TD/binds-failing" "$TD/binds-live"
+is "an empty binds reply is not a live cutover" \
+   "1" "$(HYPRCTL="$TD/binds-empty"; cutover_live && echo 0 || echo 1)"
+is "a failing binds query is not a live cutover" \
+   "1" "$(HYPRCTL="$TD/binds-failing"; cutover_live && echo 0 || echo 1)"
+is "the slot-4 bind description is a live cutover" \
+   "0" "$(HYPRCTL="$TD/binds-live"; cutover_live && echo 0 || echo 1)"
+
 echo "toggle (mktemp failure)"
 
 toggle_dispatch="$(
   (
     mktemp() { return 1; }
     dispatch() { printf '%s\n' "$*"; }
-    haoshoku-special-workspace() { :; }
     cmd_toggle
   ) 2>/dev/null
 )"
@@ -121,13 +140,11 @@ toggle_out_calls="$(
     mktemp() { printf '%s\n' "$TD/toggle-state"; }
     toggle_target() { printf '%s\n' "previous"; }
     dispatch() { printf 'focus %s\n' "$*"; }
-    haoshoku-special-workspace() { printf 'login %s\n' "$*"; }
-    HYPRCTL=true
     cmd_toggle
   )
 )"
-is "toggling out still ensures Omakade on workspace 2" \
-   $'focus hl.dsp.focus({ workspace = "previous" })\nlogin numbered-login 2 omakade' \
+is "toggling out launches nothing" \
+   'focus hl.dsp.focus({ workspace = "previous" })' \
    "$toggle_out_calls"
 
 echo "collect_descendants"
@@ -189,7 +206,9 @@ echo "place (window placement)"
 # address onto the focused workspace -- what gamescope does on the way to the game.
 cat > "$TD/placing-hyprctl" <<EOS
 #!/usr/bin/env bash
-if [ "\$1 \$2" = "clients -j" ]; then
+if [ "\$1 \$2" = "monitors -j" ]; then
+  printf '[{"name":"DP-1"}]\n'
+elif [ "\$1 \$2" = "clients -j" ]; then
   pid=\$(cat "\$PID_FILE" 2>/dev/null) || exit 1
   printf x >> "\$POLL_COUNT"; polls=\$(wc -c < "\$POLL_COUNT")
   touch "\$MOVED"

@@ -31,11 +31,16 @@ describe("--workspaces CLI mode", () => {
 		expect(result.exitCode).toBe(0);
 		const help = result.stdout.toString().replace(/\s+/g, " ");
 		expect(help).toContain(
-			"--workspaces Deploy the Lua workspace overlays and app helpers, create ~/.config/haoshoku/primary-app, and register the overlay requires in ~/.config/hypr/hyprland.lua",
+			"--workspaces Deploy the Omarchy binding and workspace overlays plus the gaming helper, register the overlay requires in ~/.config/hypr/hyprland.lua, and back up then retire legacy workspace files once nothing uses them",
 		);
 		expect(help).not.toContain("monitors.conf");
 		expect(help).not.toContain("hyprland.conf");
 		expect(help).not.toContain("source =");
+		expect(help).not.toContain("primary-app");
+		expect(help).toContain(
+			"--gaming-omakade-autostart <state> Set Omakade login autostart; it opens on gaming slot 4 (enabled or disabled)",
+		);
+		expect(help).not.toContain("on workspace 2");
 	});
 
 	it("deploys workspace configuration through the real CLI wiring", () => {
@@ -73,17 +78,20 @@ describe("--workspaces CLI mode", () => {
 		fs.mkdirSync(path.join(tmpProjectRoot, "configs", "scripts"), {
 			recursive: true,
 		});
-		for (const name of [
-			"haoshoku-special-workspace",
-			"haoshoku-primary-app",
-			"haoshoku-workspace-target",
-			"haoshoku-gaming-workspace",
-		]) {
-			fs.copyFileSync(
-				path.join(PROJECT_ROOT, "configs", "scripts", name),
-				path.join(tmpProjectRoot, "configs", "scripts", name),
-			);
-		}
+		fs.copyFileSync(
+			path.join(
+				PROJECT_ROOT,
+				"configs",
+				"scripts",
+				"haoshoku-gaming-workspace",
+			),
+			path.join(
+				tmpProjectRoot,
+				"configs",
+				"scripts",
+				"haoshoku-gaming-workspace",
+			),
+		);
 
 		fs.copyFileSync(CLI, path.join(tmpProjectRoot, "haoshoku.js"));
 		fs.symlinkSync(
@@ -101,6 +109,7 @@ describe("--workspaces CLI mode", () => {
 					...isolatedEnv,
 					HOME: tmpHome,
 					PATH: `${fakeBin}:${isolatedEnv.PATH}`,
+					XDG_RUNTIME_DIR: path.join(tmpHome, "run"),
 				},
 				stderr: "pipe",
 				stdout: "pipe",
@@ -116,7 +125,7 @@ describe("--workspaces CLI mode", () => {
 					"configs",
 					"omarchy",
 					"haoshoku",
-					"workspaces-pc.lua",
+					"workspaces.lua",
 				),
 				"utf8",
 			),

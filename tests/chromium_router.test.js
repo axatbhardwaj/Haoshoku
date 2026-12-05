@@ -11,7 +11,7 @@ const browserRouter = path.join(
 	"haoshoku-browser",
 );
 
-describe("haoshoku-browser default-browser routing", () => {
+describe("haoshoku-browser direct Brave Origin routing", () => {
 	let directory;
 	let call;
 
@@ -32,17 +32,29 @@ if [[ "$1 $2" == "clients -j" ]]; then
 fi
 `,
 		);
+		const braveOrigin = path.join(directory, "brave-origin");
 		fs.writeFileSync(
-			specialWorkspace,
+			braveOrigin,
 			`#!/usr/bin/env bash
 printf '%s\\0' "$@" > "$ROUTER_CALL"
 `,
 		);
-		fs.chmodSync(hyprctl, 0o755);
-		fs.chmodSync(specialWorkspace, 0o755);
-		fs.copyFileSync(
+		// The retired helper must never be reached, even while still installed.
+		fs.writeFileSync(
 			specialWorkspace,
+			`#!/usr/bin/env bash
+touch "$ROUTER_CALL.legacy"
+`,
+		);
+		fs.chmodSync(hyprctl, 0o755);
+		fs.chmodSync(braveOrigin, 0o755);
+		fs.chmodSync(specialWorkspace, 0o755);
+		fs.writeFileSync(
 			path.join(directory, "haoshoku-chromium-flux"),
+			`#!/usr/bin/env bash
+printf '%s\\0' flux-wrapper "$@" > "$ROUTER_CALL"
+`,
+			{ mode: 0o755 },
 		);
 	});
 
@@ -83,8 +95,14 @@ printf '%s\\0' "$@" > "$ROUTER_CALL"
 	}
 
 	function forwardedArguments() {
+		expect(fs.existsSync(`${call}.legacy`)).toBe(false);
 		return fs.readFileSync(call, "utf8").split("\0").filter(Boolean);
 	}
+
+	const fluxLaunch = () => [
+		`--user-data-dir=${directory}/.config/brave-haoshoku/flux`,
+		"--class=chromium-flux",
+	];
 
 	// A focused legacy custom profile must not divert URLs away from Flux.
 	it("routes multiple URLs to Flux despite a more recently focused custom profile", async () => {
@@ -100,7 +118,12 @@ printf '%s\\0' "$@" > "$ROUTER_CALL"
 			],
 			{
 				chromiumProfiles: [
-					{ id: "flux", class: "chromium-flux", monitor: "DP-1", default: true },
+					{
+						id: "flux",
+						class: "chromium-flux",
+						monitor: "DP-1",
+						default: true,
+					},
 					{ id: "research", class: "chromium-research", monitor: "DP-2" },
 				],
 			},
@@ -108,8 +131,7 @@ printf '%s\\0' "$@" > "$ROUTER_CALL"
 
 		expect(result.exitCode).toBe(0);
 		expect(forwardedArguments()).toEqual([
-			"browser",
-			"flux",
+			...fluxLaunch(),
 			"https://research.example/portfolio",
 			"https://research.example/trade?pair=ETH%2FUSD",
 		]);
@@ -142,8 +164,7 @@ printf '%s\\0' "$@" > "$ROUTER_CALL"
 
 		expect(result.exitCode).toBe(0);
 		expect(forwardedArguments()).toEqual([
-			"browser",
-			"flux",
+			...fluxLaunch(),
 			"https://research.example/brief",
 		]);
 	});
@@ -172,8 +193,7 @@ printf '%s\\0' "$@" > "$ROUTER_CALL"
 
 		expect(result.exitCode).toBe(0);
 		expect(forwardedArguments()).toEqual([
-			"browser",
-			"flux",
+			...fluxLaunch(),
 			"https://default.example/",
 		]);
 	});
@@ -196,8 +216,7 @@ printf '%s\\0' "$@" > "$ROUTER_CALL"
 
 		expect(result.exitCode).toBe(0);
 		expect(forwardedArguments()).toEqual([
-			"browser",
-			"flux",
+			...fluxLaunch(),
 			"https://research.example/zero-default",
 		]);
 	});
@@ -221,8 +240,7 @@ printf '%s\\0' "$@" > "$ROUTER_CALL"
 
 		expect(result.exitCode).toBe(0);
 		expect(forwardedArguments()).toEqual([
-			"browser",
-			"flux",
+			...fluxLaunch(),
 			"https://fallback.example/zero-default",
 		]);
 	});
@@ -247,8 +265,7 @@ printf '%s\\0' "$@" > "$ROUTER_CALL"
 
 		expect(result.exitCode).toBe(0);
 		expect(forwardedArguments()).toEqual([
-			"browser",
-			"flux",
+			...fluxLaunch(),
 			"https://fallback.example/",
 		]);
 	});
@@ -266,8 +283,7 @@ printf '%s\\0' "$@" > "$ROUTER_CALL"
 
 		expect(result.exitCode).toBe(0);
 		expect(forwardedArguments()).toEqual([
-			"browser",
-			"flux",
+			...fluxLaunch(),
 			"https://flux.example/research?q=one%20two",
 		]);
 	});
@@ -282,8 +298,7 @@ printf '%s\\0' "$@" > "$ROUTER_CALL"
 
 		expect(result.exitCode).toBe(0);
 		expect(forwardedArguments()).toEqual([
-			"browser",
-			"flux",
+			...fluxLaunch(),
 			"https://fallback.example/",
 		]);
 	});
@@ -305,8 +320,7 @@ printf '%s\\0' "$@" > "$ROUTER_CALL"
 		expect(result.exitCode).toBe(0);
 		expect(fs.existsSync(marker)).toBe(false);
 		expect(forwardedArguments()).toEqual([
-			"browser",
-			"flux",
+			...fluxLaunch(),
 			"https://safe.example/unknown-profile",
 		]);
 	});
@@ -322,8 +336,7 @@ printf '%s\\0' "$@" > "$ROUTER_CALL"
 		expect(result.exitCode).toBe(0);
 		expect(fs.existsSync(marker)).toBe(false);
 		expect(forwardedArguments()).toEqual([
-			"browser",
-			"flux",
+			...fluxLaunch(),
 			"https://safe.example/malformed-json",
 		]);
 	});
@@ -339,7 +352,12 @@ printf '%s\\0' "$@" > "$ROUTER_CALL"
 			["https://recovered.example/"],
 			{
 				chromiumProfiles: [
-					{ id: "flux", class: "chromium-flux", monitor: "DP-1", default: true },
+					{
+						id: "flux",
+						class: "chromium-flux",
+						monitor: "DP-1",
+						default: true,
+					},
 					{ id: "research", class: "chromium-research", monitor: "DP-2" },
 				],
 				env: { HYPR_REQUIRE_SIGNATURE: "1", XDG_RUNTIME_DIR: directory },
@@ -349,8 +367,7 @@ printf '%s\\0' "$@" > "$ROUTER_CALL"
 
 		expect(result.exitCode).toBe(0);
 		expect(forwardedArguments()).toEqual([
-			"browser",
-			"flux",
+			...fluxLaunch(),
 			"https://recovered.example/",
 		]);
 	});
@@ -364,7 +381,7 @@ printf '%s\\0' "$@" > "$ROUTER_CALL"
 			env: { HYPRLAND_INSTANCE_SIGNATURE: "", XDG_RUNTIME_DIR: directory },
 		});
 		expect(result.exitCode).toBe(0);
-		expect(forwardedArguments()).toEqual(urls);
+		expect(forwardedArguments()).toEqual(["flux-wrapper", ...urls]);
 	});
 
 	// Mutation caught: accepting jq's partial stdout after a parse failure can send
@@ -379,8 +396,7 @@ printf '%s\\0' "$@" > "$ROUTER_CALL"
 
 		expect(result.exitCode).toBe(0);
 		expect(forwardedArguments()).toEqual([
-			"browser",
-			"flux",
+			...fluxLaunch(),
 			"https://safe.example/trailing-data",
 		]);
 	});

@@ -1,21 +1,17 @@
-import { afterEach, describe, expect, it } from "bun:test";
+import { describe, expect, it } from "bun:test";
 import fs from "node:fs";
-import os from "node:os";
 import path from "node:path";
 import {
 	canonicalChord,
 	parseBindOperations,
 	stockBindChords,
 } from "../src/common/omarchy_binds.js";
-import { workspaceTargetFixture } from "./workspace_target_fixtures.js";
 
 const repoRoot = path.resolve(import.meta.dir, "..");
 const overlayDirectory = path.join(repoRoot, "configs", "omarchy", "haoshoku");
 const overlayPaths = [
 	path.join(overlayDirectory, "bindings.lua"),
-	path.join(overlayDirectory, "workspaces-pc.lua"),
-	path.join(overlayDirectory, "workspaces-laptop.lua"),
-	path.join(overlayDirectory, "workspaces-io.lua"),
+	path.join(overlayDirectory, "workspaces.lua"),
 ];
 const allOverlayPaths = [
 	...overlayPaths,
@@ -27,17 +23,14 @@ const swapsPath = path.join(
 	"omarchy",
 	"keybinding-swaps.json",
 );
-const specialWorkspacePath = path.join(
-	repoRoot,
-	"configs",
-	"scripts",
-	"haoshoku-special-workspace",
-);
 // OMARCHY_DEFAULT_HYPR_DIR points the stock audit at a read-only mirror of a
 // live host's /usr/share/omarchy/default/hypr when this machine has none.
 const omarchyDefaultHyprDirectory =
 	process.env.OMARCHY_DEFAULT_HYPR_DIR ?? "/usr/share/omarchy/default/hypr";
 const bindingsPath = path.join(overlayDirectory, "bindings.lua");
+const workspacesPath = path.join(overlayDirectory, "workspaces.lua");
+const readSource = (file) =>
+	fs.existsSync(file) ? fs.readFileSync(file, "utf8") : "";
 // Omarchy's keyboard.key() returns a keycode for SLASH/PERIOD on layouts that
 // type them with Shift (e.g. German), so audits must hold for both outcomes.
 const keyboardLayouts = [
@@ -303,6 +296,59 @@ describe("Omarchy v4 Lua overlay", () => {
 		},
 	);
 
+	liveIt.each(keyboardLayouts)(
+		"leaves no bind in bindings.lua + workspaces.lua colliding with stock or an earlier overlay bind with $name keys",
+		({ keyMap }) => {
+			const active = stockBindChords(omarchyDefaultHyprDirectory, { keyMap });
+			const collisions = [];
+			// hyprland.lua loads bindings.lua before workspaces.lua.
+			for (const file of [bindingsPath, workspacesPath]) {
+				for (const operation of parseBindOperations(readSource(file), {
+					keyMap,
+				})) {
+					if (operation.type === "unbind") active.delete(operation.chord);
+					else if (active.has(operation.chord))
+						collisions.push(`${path.basename(file)}: ${operation.chord}`);
+					else active.add(operation.chord);
+				}
+			}
+
+			expect(readSource(workspacesPath)).not.toBe("");
+			expect(collisions).toEqual([]);
+		},
+	);
+
+	it("never binds one chord twice across the overlays without an unbind between", () => {
+		const bound = new Set();
+		const duplicates = [];
+		for (const file of [bindingsPath, workspacesPath]) {
+			for (const operation of parseBindOperations(readSource(file))) {
+				if (operation.type === "unbind") bound.delete(operation.chord);
+				else if (bound.has(operation.chord)) duplicates.push(operation.chord);
+				else bound.add(operation.chord);
+			}
+		}
+
+		expect(bound.size).toBeGreaterThan(20);
+		expect(duplicates).toEqual([]);
+	});
+
+	it("retires voa-desk so SUPER + V stays Omarchy's Universal Paste", () => {
+		const sources = [bindingsPath, workspacesPath].map(readSource);
+
+		expect(sources[0]).toContain('require("default.hypr.keyboard")');
+		expect(sources[0]).toContain('keyboard.key("SLASH")');
+		for (const source of sources) {
+			expect(source).not.toContain("voa_desk");
+			expect(
+				parseBindOperations(source).map(({ chord }) => chord),
+			).not.toContain("SUPER + V");
+		}
+		expect(fs.existsSync(path.join(overlayDirectory, "voa_desk.lua"))).toBe(
+			false,
+		);
+	});
+
 	liveIt("keeps stock Files on SUPER + ALT + SHIFT + F", () => {
 		const applications = fs.readFileSync(
 			path.join(omarchyDefaultHyprDirectory, "bindings", "applications.lua"),
@@ -399,7 +445,7 @@ describe("Omarchy v4 Lua overlay", () => {
 		const bindingsSource = fs.readFileSync(overlayPaths[0], "utf8");
 
 		for (const workspacePath of overlayPaths.slice(1)) {
-			const workspaceSource = fs.readFileSync(workspacePath, "utf8");
+			const workspaceSource = readSource(workspacePath);
 			const bindingsOperations = luaBindingOperations(
 				bindingsSource,
 				"bindings.lua",
@@ -453,46 +499,27 @@ describe("Omarchy v4 Lua overlay", () => {
 			),
 		).toContainEqual({
 			chord: "SUPER + SHIFT + A",
-			reboundIn: ["workspaces-pc.lua"],
+			reboundIn: ["workspaces.lua"],
 			unboundIn: ["bindings.lua"],
 		});
 	});
 
-	it("unbinds the stock Google Maps chord before every stash-window binding", () => {
-		const workspaceResults = overlayPaths.slice(1).map((file) => ({
-			file: path.basename(file),
-			unbindImmediatelyPrecedesBind:
-				/hl\.unbind\("SUPER \+ SHIFT \+ S"\)\s*o\.bind\(\s*"SUPER \+ SHIFT \+ S"/.test(
-					fs.readFileSync(file, "utf8"),
-				),
-		}));
+	it("reclaims the stock Google Maps chord for stashing with o.rebind", () => {
 		const swap = JSON.parse(fs.readFileSync(swapsPath, "utf8")).swaps.find(
 			(entry) => entry.hl_unbind === 'hl.unbind("SUPER + SHIFT + S")',
 		);
 
-		expect(workspaceResults).toEqual([
-			{
-				file: "workspaces-pc.lua",
-				unbindImmediatelyPrecedesBind: true,
-			},
-			{
-				file: "workspaces-laptop.lua",
-				unbindImmediatelyPrecedesBind: true,
-			},
-			{
-				file: "workspaces-io.lua",
-				unbindImmediatelyPrecedesBind: true,
-			},
-		]);
+		expect(readSource(workspacesPath)).toContain(
+			'o.rebind("SUPER + SHIFT + S", "Stash focused window", hl.dsp.window.move({ workspace = "special:stash", follow = false }))',
+		);
 		expect(swap).toEqual({
-			config_file: "configs/omarchy/haoshoku/workspaces-pc.lua",
+			config_file: "configs/omarchy/haoshoku/workspaces.lua",
 			key_combination_taken: "SUPER SHIFT, S",
 			hl_unbind: 'hl.unbind("SUPER + SHIFT + S")',
 			previous_binding:
-				'bindd = SUPER SHIFT, S, Google Maps, exec, omarchy-launch-or-focus-webapp "Google Maps" "https://maps.google.com/"',
-			moved_from_dispatcher: "exec",
-			moved_from_arg:
-				'omarchy-launch-or-focus-webapp "Google Maps" "https://maps.google.com/"',
+				'o.bind("SUPER + SHIFT + S", "Google Maps", { webapp = "https://maps.google.com/", focus = true })',
+			moved_from_dispatcher: "webapp",
+			moved_from_arg: "https://maps.google.com/",
 			reason: "superseded_by_workspace_toggle",
 		});
 	});
@@ -606,7 +633,7 @@ describe("Omarchy v4 Lua overlay", () => {
 		).toEqual([]);
 	});
 
-	it("accounts for native-target overlays and the io-only numeric unbinds", () => {
+	it("accounts for every top-level bind, rule and login command in the overlays", () => {
 		const inventory = Object.fromEntries(
 			readExistingOverlays().map(({ file, source }) => [
 				path.basename(file),
@@ -624,45 +651,27 @@ describe("Omarchy v4 Lua overlay", () => {
 
 		expect(inventory).toEqual({
 			"bindings.lua": {
-				unbind: 21,
-				bind: 10,
+				unbind: 18,
+				bind: 7,
 				rebind: 2,
 				window: 0,
 				workspace: 0,
 				execOnStart: 0,
 				env: 0,
 			},
-			"workspaces-pc.lua": {
-				unbind: 4,
-				bind: 26,
-				rebind: 0,
-				window: 19,
+			"workspaces.lua": {
+				unbind: 0,
+				bind: 8,
+				rebind: 7,
+				window: 6,
 				workspace: 0,
-				execOnStart: 6,
-				env: 0,
-			},
-			"workspaces-laptop.lua": {
-				unbind: 4,
-				bind: 26,
-				rebind: 0,
-				window: 19,
-				workspace: 0,
-				execOnStart: 6,
-				env: 0,
-			},
-			"workspaces-io.lua": {
-				unbind: 20,
-				bind: 30,
-				rebind: 0,
-				window: 19,
-				workspace: 0,
-				execOnStart: 6,
+				execOnStart: 3,
 				env: 0,
 			},
 		});
 	});
 
-	it("uses Vesktop consistently for installation, Discord links, and workspace 4", () => {
+	it("uses Vesktop consistently for installation, Discord links, and placement", () => {
 		const packages = fs
 			.readFileSync(path.join(repoRoot, "common/paru_applist.txt"), "utf8")
 			.split("\n");
@@ -673,66 +682,6 @@ describe("Omarchy v4 Lua overlay", () => {
 			"utf8",
 		);
 		expect(mimeapps).toContain("x-scheme-handler/discord=vesktop.desktop");
-		for (const file of overlayPaths.slice(1)) {
-			const source = fs.readFileSync(file, "utf8");
-			expect(source).toContain('targets.window("vesktop", 4)');
-			expect(source).toMatch(
-				/"SUPER \+ F4", "(?:Right slot|Slot) 4 and Vesktop"/,
-			);
-			expect(source).toContain(
-				'"haoshoku-special-workspace numbered 4 vesktop"',
-			);
-		}
+		expect(readSource(workspacesPath)).toContain('vesktop = { "vesktop" }');
 	});
-
-	it("treats exit-zero hyprctl dispatch diagnostics as failures", () => {
-		const directory = fs.mkdtempSync(
-			path.join(os.tmpdir(), "haoshoku-dispatch-failure-"),
-		);
-		temporaryDirectories.push(directory);
-		workspaceTargetFixture(directory);
-		const hyprctl = path.join(directory, "hyprctl");
-		fs.writeFileSync(
-			hyprctl,
-			`#!/usr/bin/env bash
-if [[ "$1" == "dispatch" ]]; then
-  printf 'invalid dispatcher\n' >&2
-  exit 0
-fi
-if [[ "$1 $2" == "monitors -j" ]]; then
-  echo '[{"name":"DP-1"}]'
-fi
-if [[ "$1 $2" == "clients -j" ]]; then
-  printf '[]\\n'
-fi
-`,
-		);
-		fs.chmodSync(hyprctl, 0o755);
-
-		const result = Bun.spawnSync(
-			["bash", specialWorkspacePath, "numbered", "4", "vesktop"],
-			{
-				env: {
-					...process.env,
-					HOME: directory,
-					XDG_CONFIG_HOME: `${directory}/.config`,
-					XDG_STATE_HOME: `${directory}/.local/state`,
-					PATH: `${directory}:${process.env.PATH}`,
-				},
-				stdout: "pipe",
-				stderr: "pipe",
-			},
-		);
-
-		expect(result.exitCode).toBe(1);
-		expect(result.stderr.toString()).toContain("invalid dispatcher");
-	});
-});
-
-const temporaryDirectories = [];
-
-afterEach(() => {
-	for (const directory of temporaryDirectories.splice(0)) {
-		fs.rmSync(directory, { recursive: true, force: true });
-	}
 });

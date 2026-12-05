@@ -28,14 +28,13 @@ const overlaySources = new Map(
 	[
 		"configs/omarchy/haoshoku/bindings.lua",
 		"configs/omarchy/haoshoku/dictation.lua",
-		"configs/omarchy/haoshoku/workspaces-pc.lua",
-		"configs/omarchy/haoshoku/workspaces-io.lua",
-		"configs/omarchy/haoshoku/workspaces-laptop.lua",
+		"configs/omarchy/haoshoku/workspaces.lua",
 	].map((configFile) => [configFile, sourceFor(configFile)]),
 );
 
 function sourceFor(configFile) {
-	return fs.readFileSync(path.join(repoRoot, configFile), "utf8");
+	const file = path.join(repoRoot, configFile);
+	return fs.existsSync(file) ? fs.readFileSync(file, "utf8") : "";
 }
 
 function luaChord(keyCombination) {
@@ -83,9 +82,7 @@ describe("Omarchy keybinding swaps", () => {
 		const allowed = new Set([
 			"configs/omarchy/haoshoku/bindings.lua",
 			"configs/omarchy/haoshoku/dictation.lua",
-			"configs/omarchy/haoshoku/workspaces-pc.lua",
-			"configs/omarchy/haoshoku/workspaces-io.lua",
-			"configs/omarchy/haoshoku/workspaces-laptop.lua",
+			"configs/omarchy/haoshoku/workspaces.lua",
 		]);
 
 		for (const swap of swaps) {
@@ -158,9 +155,7 @@ describe("Omarchy keybinding swaps", () => {
 			const localReplacement = sourceBindingIndex(ownerSource, chord);
 			const laterOwnerReplacement = localReplacement > ownerUnbind;
 			const workspaceReplacement = [
-				"configs/omarchy/haoshoku/workspaces-pc.lua",
-				"configs/omarchy/haoshoku/workspaces-io.lua",
-				"configs/omarchy/haoshoku/workspaces-laptop.lua",
+				"configs/omarchy/haoshoku/workspaces.lua",
 			].some(
 				(configFile) =>
 					sourceBindingIndex(overlaySources.get(configFile), chord) >= 0,
@@ -251,5 +246,58 @@ describe("Omarchy keybinding swaps", () => {
 			expect(registered.has(canonicalChord(chord)), chord).toBe(false);
 		}
 		expect(JSON.stringify(swaps)).not.toContain("nautilus");
+	});
+
+	it("retires the SUPER + F/J relocations, SUPER + N and the SUPER + SHIFT + X block", () => {
+		const registered = swaps.map((swap) =>
+			canonicalChord(swap.hl_unbind.match(/^hl\.unbind\("([^"]+)"\)$/)[1]),
+		);
+		const bindings = parseBindOperations(
+			sourceFor("configs/omarchy/haoshoku/bindings.lua"),
+		).map(({ chord }) => chord);
+
+		for (const chord of [
+			"SUPER + F",
+			"SUPER + J",
+			"SUPER + SHIFT + X",
+			"SUPER + N",
+			"SUPER + CTRL + SHIFT + F",
+			"SUPER + CTRL + SHIFT + J",
+		]) {
+			expect(registered, chord).not.toContain(canonicalChord(chord));
+			expect(bindings, chord).not.toContain(canonicalChord(chord));
+		}
+		expect(registered.filter((chord) => chord.includes("code:"))).toEqual([]);
+	});
+
+	it("records every overlay reclaim in workspaces.lua with its Omarchy 4.6 stock literal", () => {
+		const workspaces = sourceFor("configs/omarchy/haoshoku/workspaces.lua");
+		const expected = {
+			"SUPER + O":
+				'o.bind("SUPER + O", "Pop window out (float & pin)", "omarchy-hyprland-window-pop")',
+			"SUPER + M":
+				'o.bind("SUPER + M", "Minimize window to the dock", "omarchy-hyprland-window-minimize")',
+			"SUPER + G":
+				'o.bind("SUPER + G", "Toggle window grouping", hl.dsp.group.toggle())',
+			"SUPER + S":
+				'o.bind("SUPER + S", "Toggle scratchpad", hl.dsp.workspace.toggle_special("scratchpad"))',
+			"SUPER + ALT + S":
+				'o.bind("SUPER + ALT + S", "Move window to scratchpad", hl.dsp.window.move({ workspace = "special:scratchpad", follow = false }))',
+			"SUPER + SHIFT + S":
+				'o.bind("SUPER + SHIFT + S", "Google Maps", { webapp = "https://maps.google.com/", focus = true })',
+			"SUPER + L":
+				'o.bind("SUPER + L", "Cycle workspace layout", "omarchy-hyprland-workspace-layout-toggle")',
+		};
+
+		for (const [chord, previous] of Object.entries(expected)) {
+			const swap = swaps.find(
+				(entry) => entry.hl_unbind === `hl.unbind("${chord}")`,
+			);
+			expect(swap?.config_file, chord).toBe(
+				"configs/omarchy/haoshoku/workspaces.lua",
+			);
+			expect(swap?.previous_binding, chord).toBe(previous);
+			expect(workspaces, chord).toContain(`o.rebind("${chord}"`);
+		}
 	});
 });

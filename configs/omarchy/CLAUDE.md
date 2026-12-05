@@ -17,8 +17,7 @@ wallpaper, Waybar, Walker, terminal, lock-screen, animation, decoration, or othe
 visual settings to the Haoshoku Lua overlays. Defaults MAY be displaced when a
 two-key toggle needs the slot, but every distinct `hl.unbind()` literal must have
 exactly one corresponding `keybinding-swaps.json` entry whose `hl_unbind` value is
-the exact call emitted by the Lua. The PC and laptop modules may contain the same
-logical unbind while sharing that single registry entry.
+the exact call emitted by the Lua (an `o.rebind` counts as its unbind).
 
 ## Omarchy 4.6 binding rules
 
@@ -45,9 +44,9 @@ Workspace deploy and `--3-4-migrate` refuse before any write unless Omarchy is
 Documented exceptions to `o.rebind` and declarative actions:
 
 - `dictation.lua` keeps `o.bind_hold("F9", ...)`: it is Omarchy's native hold API.
-- Cross-key relocations keep `hl.unbind` plus `o.bind` on the new chord:
-  `T` permanently; `F` and `J` only until OM-4 retires `reanime`/`jiohotstar`.
-- Unbind-only blocks stay `hl.unbind`: they guard special-workspace hazards.
+- Cross-key relocations keep `hl.unbind` plus `o.bind` on the new chord: only
+  `T` (T3 Code). `F`, `J` and `Shift+X` are stock again since OM-4.
+- Unbind-only blocks stay `hl.unbind`: they guard overlay hazards.
 - `haoshoku-chromium-flux` web apps keep their shell commands, because
   `{ webapp = ... }` would break the Brave profile and window-class contract.
 - X Post keeps launch-only `omarchy-launch-webapp`: it opens a one-shot composer.
@@ -92,15 +91,14 @@ monitor settings. The overlays must not set scaling environment
 variables: a global `GDK_SCALE` forces every GTK and XWayland client to one fixed
 factor regardless of per-monitor scale.
 
-The io overlay has one narrow workspace-policy carve-out: Haoshoku owns the
-layout preference for io’s left-monitor slots 1, 2, and 3, including its guarded
-`SUPER+L` behavior. Omarchy's native monitor settings retain sole ownership of monitor discovery,
-geometry, transforms, and scaling. Omarchy owns dynamic ten-ID block allocation.
-`workspace-monitors-io` maps logical app favorites to physical connectors and
-local slots; `workspace_targets.lua` and `haoshoku-workspace-target` consume it
-in their native runtimes. Only the explicit hostname io on the PC route selects
-this profile and unbinds stock number 6–0 actions. Unknown PC and laptop routes
-use ten single-monitor slots, without portrait or three-monitor policies.
+`workspaces.lua` is the only workspace policy, shared by every desktop. It
+reads monitor geometry and transforms but never sets them: Omarchy's native
+monitor settings retain sole ownership of monitor discovery, geometry,
+transforms, and scaling. It only chooses which app slot belongs to which
+monitor (leftmost, middle, rightmost by `x`) and lays out portrait rows on
+monitors at an odd transform. Omarchy owns dynamic ten-ID block allocation
+through `o.workspaces.workspace_id`. Never reintroduce per-host variants,
+connector tables or bash resolvers.
 
 ## Shell ownership boundary
 
@@ -128,11 +126,16 @@ widgets. Haoshoku no longer bundles `xzat.tray`; an existing copy under
 
 ## Window-class and workspace contracts
 
-The window class matched by `workspaces-*.lua`—`chromium-flux`—is coupled to
-the registry default and to hardcoded launcher literals. Separately, the
-`special:browser-flux` workspace target is coupled to registry profile `.id`
-values, which `haoshoku-special-workspace` expands as `browser-$profile`. See the
-`configs/scripts/CLAUDE.md` convention; rename neither from this side alone.
+Placement and overlay membership compare window classes with exact string
+equality, never Lua patterns: Brave app classes contain `-`. Placed roles are
+Notion `brave-www.notion.so__-Default`, Ghostty `com.haoshoku.ws7` (never the
+generic `com.mitchellh.ghostty`), T3 Code `com.t3tools.T3Code`, Zed
+`dev.zed.Zed`, Omakade `io.github.tsouth89.Omakade`, `vesktop`,
+`teams-for-linux` and Telegram `TelegramDesktop` / `org.telegram.desktop`.
+Overlay members are 1Password `com.onepassword.OnePassword` / `1Password` /
+`1password`, Spotify, Signal, WhatsApp `brave-web.whatsapp.com__-Default` and
+Steam `steam` / `Steam`. Read windows with `hl.get_windows()`; `hl.get_clients`
+is not an Omarchy 4.6 API.
 
 The profile class `chromium-flux` is intentionally retained
 unchanged even though the browser is now Brave Origin. They are opaque Wayland
@@ -140,40 +143,28 @@ class strings, not brand labels: Brave Origin launched with
 `--class=chromium-flux` stamps that exact string as its
 window class, identically to Chromium. Keeping those literal strings avoids a
 registry migration that could risk a duplicate-class validation hazard. Future
-maintainers must not “fix” the apparent naming mismatch or break the matching
-window rules.
+maintainers must not “fix” the apparent naming mismatch.
 
-Native assistant rules use the exact classes `com.anthropic.Claude` for Claude
-Desktop and `chatgpt` for Codex Desktop.
+Steam stays in `special:steam` with `tile = true` to override Omarchy’s stock
+floating rule. Game windows use the process-tree watcher in
+`haoshoku-gaming-workspace place`, not class rules. Gaming is middle slot 4;
+the script keeps the legacy role map's slot 2 until the live compositor's binds
+show the `Toggle gaming slot 4` description (`CUTOVER_BIND_DESCRIPTION` in the
+script). Keep both strings identical. `workspaces.lua` writes no files while
+parsed. Numeric workspace rules may be shared with stock or user rules: never
+disable them, only merge `persistent = false`. Login policy lives in
+`~/.config/haoshoku/gaming.json`; the `-- Steam lives in special:steam` comment
+is the anchor `--gaming-*` reconciliation patches after. App routing resolves
+at window-open time, including after hotplug; `monitor.removed` work is always
+deferred by a timer. `SUPER+Return` keeps `xdg-terminal-exec`.
 
-Browser web-app rules use the classes derived from Brave Origin, including
-`brave-www.notion.so__-Default`, `brave-x.com__-Default`,
-`brave-youtube.com__-Default`, `brave-www.crunchyroll.com__-Default`,
-`brave-www.jiohotstar.com__-Default`, `brave-reanime.to__home-Default`, and
-`brave-web.whatsapp.com__-Default`; do not revert them to the old Chromium-derived
-prefix.
-
-Logical app favorites use `SUPER+F1/F2/F4/F5/F6/F7/F10`; number navigation
-belongs to stock Omarchy. On io, the primary app uses DP-1 slot 1, gaming uses
-DP-1 slot 2, Vesktop uses HDMI-A-1 slot 4, Teams/Telegram use HDMI-A-1 slot 5,
-and the left monitor uses slots 1 (primary via F6), 2 (Ghostty via F7), and 3
-(Notion via F10). `SUPER+CTRL+F1/F2/F3` focus left/center/right monitors.
-Other desktop routes retain logical slots 1,2,4,5,6,7,10 on a single monitor.
-Missing or ambiguous mappings defer app actions; never guess a numeric block.
-
-Steam matches exact classes `steam` / `Steam`, stays in `special:steam`, and
-keeps `tile = true` to override Omarchy’s stock floating rule. Game windows use
-the process-tree watcher in `haoshoku-gaming-workspace place`, not class rules.
-Toggling out of the gaming workspace returns to the previous workspace. Login
-policy still lives in `~/.config/haoshoku/gaming.json`. The owned Ghostty keeps
-class `com.haoshoku.ws7` independent of its resolved numeric ID. App routing
-resolves through native workspace blocks at window-open time, including after
-hotplug; saved global workspace rules must not return. `SUPER+Return` keeps
-`xdg-terminal-exec`, and `SUPER+T` still matches `^com\\.t3tools\\.T3Code$`.
-
-The assistants recipe runs
-at login and on `SUPER+I`, managing ChatGPT and Claude Desktop in `special:assistants`;
-Twitch retains its own special workspace.
+Retired with OM-4, and not to be restored: `haoshoku-special-workspace`,
+`haoshoku-workspace-target`, `haoshoku-primary-app`, `workspace_targets.lua`,
+`primary_app.lua`, `workspace-monitors-*`, `voa_desk.lua`, the assistants,
+Twitch, YouTube, JioHotstar, Crunchyroll, Re:ANIME, Netflix, X, browser-flux,
+Haki and agents workspaces, and the `SUPER+F1..F10` favorites. Deploy backs
+those files up to `~/.config/haoshoku/backups/` before pruning them, and only
+once no caller remains and a running Hyprland reloads cleanly.
 
 ## Narrow appearance carve-outs
 
@@ -182,7 +173,7 @@ run AFTER Omarchy sets a theme. They do not author Omarchy appearance; they adju
 downstream artifacts that Omarchy generates.
 
 A second, narrow appearance carve-out permits per-profile browser border colours
-in both `workspaces-*.lua` variants, but only when the rule matches the exact
+in `workspaces.lua`, but only when the rule matches the exact
 Haoshoku-owned profile class (currently only `chromium-flux`). Those opaque classes are
 registry/launcher contracts that no Omarchy theme or other component can know.
 This permits only profile-identifying `border_color` window rules; it does not
