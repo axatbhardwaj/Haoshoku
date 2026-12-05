@@ -193,20 +193,6 @@ logging or setup runs; use the Omarchy monitor settings UI or
 untouched; retire them on a live host with the
 [rollback-safe runbook](README/omarchy-workspaces.md#retire-hyprmoncfg-for-omarchy-46-native-monitors).
 
-## Haki launcher
-
-On Omarchy, `haoshoku-special-workspace haki` opens the tagged Ghostty `haki`
-split on its special workspace, with Claude above a fresh Codex pane below;
-it has no default keybinding. KDE uses its own Warp `agents` route.
-Set `claudeSessionName` in
-`~/.haoshoku.json` only to resume a named Haki Claude session. A missing or null
-value starts plain Claude; a
-syntactically invalid value is preserved, reported, and ignored. A valid name is
-passed as one literal argument to `claude -r`, but it resumes directly only when
-the name resolves uniquely; otherwise Claude may open its picker. This Haki
-launcher uses local Claude/Codex sessions without the retired Remote Control
-services.
-
 ## Gaming
 
 Accepting the gaming prompt installs a portable Arch gaming base:
@@ -265,44 +251,28 @@ haoshoku --discord-theme
 haoshoku --3-4-migrate
 ```
 
-On Omarchy, the primary desktop app starts in its resolved home slot. Meta+F1
-focuses it there; Meta+F6 moves it to the portrait app slot on io (slot 6 on
-other devices). Either key launches it when closed. Meta+numbers retain stock
-focused-monitor navigation. See [workspace policy and migration](README/omarchy-workspaces.md)
-for io’s five-slot layout and all preferred function-key actions. The default
-is T3 Code stable (`t3code`).
-`~/.config/haoshoku/primary-app` holds the executable on line 1 and an optional
-window class on line 2; the managed T3 default uses `com.t3tools.T3Code` for
-reliable window matching. Without line 2, the desktop entry's
-`StartupWMClass` identifies the window. Haoshoku creates this file on the first
-`--workspaces` setup and migrates the exact old two-line nightly default
-(`t3code-nightly` / `com.t3tools.T3Code`) or retired Orca default. Custom
-executables and custom class overrides stay unchanged; reruns keep stable.
-Run `hyprctl reload` after editing it.
+On Omarchy 4.6, `haoshoku --workspaces` deploys one `workspaces.lua` for every
+desktop. It places apps by where each monitor physically sits: leftmost Notion
+and the dedicated Ghostty, middle T3 Code, Zed and gaming slot 4, rightmost
+Vesktop, Teams and Telegram. `Super+O`, `M`, `G` and `S` open the 1Password,
+music, communication and Steam overlays. Meta+numbers keep stock
+focused-monitor navigation. See
+[workspace policy and migration](README/omarchy-workspaces.md) for the 1- and
+2-monitor layouts, overlays, legacy-file retirement and the io check.
 
-`haoshoku --workspaces` also manages Netflix on PC and laptop: Meta+N replaces
-Editor and toggles `special:netflix` on the focused monitor, like Meta+Y/J/F.
-An existing Netflix window is reused. All managed browser and web-app launches,
-including WhatsApp, Notion, Netflix and legacy KDE browser shortcuts, share
-`~/.config/brave-haoshoku/flux`. The default `haoshoku-browser.desktop`
-dispatcher always selects Flux. Valid custom registries in `~/.haoshoku.json`
-are preserved, but secondary profile IDs cannot launch; Flux keeps its valid
-monitor setting with a fixed `chromium-flux` class and default. Existing profile
-directories, cookies and credentials are left untouched; nothing is imported.
-Use Brave Containers inside Flux for multiple accounts.
-
-Netflix still requests `--disable-gpu`, `--no-first-run`,
-`--no-default-browser-check` and `--app=https://www.netflix.com/`. GPU mode is
-shared by the browser process: if Flux is already running, Netflix cannot
-reliably override its startup mode. If Netflix starts Flux first, software
-rendering also affects other apps sharing that process until it exits.
-Haoshoku adds no GPU flags to other launchers and never restarts the browser;
-Netflix-only software rendering cannot be guaranteed with one profile.
+All managed browser and web-app launches, including WhatsApp, Notion and
+legacy KDE browser shortcuts, share `~/.config/brave-haoshoku/flux`. The default
+`haoshoku-browser.desktop` dispatcher launches Brave Origin directly on Flux.
+Valid custom registries in `~/.haoshoku.json` are preserved, but secondary
+profile IDs cannot launch; Flux keeps its valid monitor setting with a fixed
+`chromium-flux` class and default. Existing profile directories, cookies and
+credentials are left untouched; nothing is imported. Use Brave Containers
+inside Flux for multiple accounts.
 
 On first launch, choose **Proceed with Origin for free on Linux** if prompted,
-enable **Widevine** in `brave://settings/extensions` in Flux,
-and sign in to Netflix. Login and DRM setup are manual; Haoshoku does not copy
-cookies or credentials, change browser acceleration preferences, or verify playback.
+enable **Widevine** in `brave://settings/extensions` in Flux for DRM sites.
+Login and DRM setup are manual; Haoshoku does not copy cookies or credentials,
+change browser acceleration preferences, or verify playback.
 
 Use `haoshoku --device-type pc`, `laptop`, `iobox` or `iosatellite` to override automatic detection.
 Explicit overrides and stored choices precede fleet hostname detection, which
