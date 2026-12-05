@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { PROJECT_ROOT } from "../common/paths.js";
+import { omarchyEnv } from "../common/omarchy_command.js";
 import { checkOmarchyV4 } from "../common/omarchy_version.js";
 import { log } from "../common/utils.js";
 
@@ -394,7 +395,9 @@ export async function configureOmarchyAppearance({
 		["omarchy", "font", "set", appearance.font],
 	];
 	for (const argv of commands) {
-		const result = await commandOk(runCommandImpl, argv, { env: commandEnv });
+		const result = await commandOk(runCommandImpl, argv, {
+			env: omarchyEnv(commandEnv),
+		});
 		if (result.exitCode !== 0) {
 			logImpl.warning(`Appearance command failed: ${argv.join(" ")}`);
 			return {
