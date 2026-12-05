@@ -69,7 +69,7 @@ const CUSTOM_FASTFETCH_CONFIG_PATH = path.join(
 
 import {
   getInstalledPackages, installArchPackageBatch, installGamingPackages,
-  installPackagesFromFile, resolveAurHelper,
+  installPackagesFromFile, omarchyScopedPackages, resolveAurHelper,
 } from "./cachyos/packages.js";
 export {
   normalizeArchPackageNames, resolveAurHelper, selectArchInstallCommand,
@@ -275,7 +275,10 @@ export async function installSystemPackages(
 		.split("\n")
 		.map((line) => line.trim())
 		.filter((line) => line && !line.startsWith("#"));
-	const result = await installArchPackageBatchImpl(requested, { aurHelper });
+	const result = await installArchPackageBatchImpl(
+		omarchyScopedPackages(requested, isOmarchy),
+		{ aurHelper },
+	);
 	for (const [label, packages] of [
 		["failed", result.failed],
 		["missing", result.missing],
