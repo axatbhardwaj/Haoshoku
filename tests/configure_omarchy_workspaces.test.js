@@ -522,6 +522,64 @@ describe("configureOmarchyWorkspaces", () => {
 			},
 			"HYPRLAND_INSTANCE_SIGNATURE",
 		],
+		[
+			"a symlinked Lua file requires a retired module",
+			() => {
+				seedLegacy();
+				const real = path.join(home, "dotfiles/custom.lua");
+				fs.mkdirSync(path.dirname(real), { recursive: true });
+				fs.writeFileSync(real, 'require("hypr.haoshoku.voa_desk")\n');
+				fs.symlinkSync(real, path.join(home, ".config/hypr/custom.lua"));
+			},
+			"custom.lua",
+		],
+		[
+			"a symlinked directory holds a caller",
+			() => {
+				seedLegacy();
+				const real = path.join(home, "dotfiles/modules");
+				fs.mkdirSync(real, { recursive: true });
+				fs.writeFileSync(
+					path.join(real, "extra.lua"),
+					"require 'hypr.haoshoku.workspace_targets'\n",
+				);
+				fs.symlinkSync(real, path.join(home, ".config/hypr/modules"));
+			},
+			"extra.lua",
+		],
+		[
+			"Lua requires a retired module through a long-bracket string",
+			() => {
+				seedLegacy();
+				fs.appendFileSync(
+					path.join(home, ".config/hypr/hyprland.lua"),
+					"require [[hypr.haoshoku.voa_desk]]\n",
+				);
+			},
+			"hyprland.lua",
+		],
+		[
+			"Lua requires a retired module through a leveled long bracket",
+			() => {
+				seedLegacy();
+				fs.writeFileSync(
+					path.join(home, ".config/hypr/leveled.lua"),
+					"require([==[hypr.haoshoku.primary_app]==])\n",
+				);
+			},
+			"leveled.lua",
+		],
+		[
+			"a Lua symlink cannot be read",
+			() => {
+				seedLegacy();
+				fs.symlinkSync(
+					path.join(home, "missing/target.lua"),
+					path.join(home, ".config/hypr/broken.lua"),
+				);
+			},
+			"broken.lua",
+		],
 	])("keeps every retired artifact when %s", async (_, arrange, reason) => {
 		arrange();
 		const warnings = [];
@@ -542,6 +600,41 @@ describe("configureOmarchyWorkspaces", () => {
 		expect(result.pruneDeferred).toContain(reason);
 		expect(warnings.join("\n")).toContain(reason);
 		expect(calls).toEqual([]);
+	});
+
+	it("follows a symlink cycle under ~/.config/hypr without looping or blocking", async () => {
+		seedLegacy();
+		fs.symlinkSync(
+			path.join(home, ".config/hypr"),
+			path.join(home, ".config/hypr/loop"),
+		);
+
+		const result = await configureV4();
+
+		expect(result.pruneDeferred).toBeNull();
+		expect(legacyPresent()).toEqual([]);
+	});
+
+	it("points a blocking hyprmoncfg override at the native-monitor runbook", async () => {
+		seedLegacy();
+		fs.writeFileSync(
+			path.join(home, ".config/hypr/hyprmoncfg-monitors.lua"),
+			"o.workspaces.enabled = false\n",
+		);
+		const warnings = [];
+
+		await configureV4({
+			...live().options,
+			logImpl: {
+				info() {},
+				success() {},
+				warning: (message) => warnings.push(message),
+			},
+		});
+
+		const text = warnings.join("\n");
+		expect(text).toContain("README/omarchy-workspaces.md");
+		expect(text).not.toContain("through hyprmoncfg");
 	});
 
 	it("ignores retired names outside desktop Exec lines", async () => {
