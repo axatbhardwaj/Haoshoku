@@ -4,14 +4,22 @@ import os from "node:os";
 import path from "node:path";
 import { configureOmarchyWorkspaces } from "../src/helpers/configure_omarchy_workspaces.js";
 
+const sourceDirectory = path.join(
+	import.meta.dir,
+	"..",
+	"configs",
+	"omarchy",
+	"haoshoku",
+);
+
 describe("configureOmarchyWorkspaces", () => {
 	let home;
 	const v4 = {
 		env: {},
-		captureCommandImpl: async () => ({
-			exitCode: 0,
-			stdout: "Omarchy 4.6.0-1\n",
-		}),
+		captureCommandImpl: async (command) =>
+			command === "hyprctl configerrors"
+				? { exitCode: 0, stdout: "\n", stderr: "" }
+				: { exitCode: 0, stdout: "Omarchy 4.6.0-1\n" },
 		whichImpl: (binary) => `/usr/bin/${binary}`,
 	};
 	function snapshotHome() {
@@ -32,8 +40,15 @@ describe("configureOmarchyWorkspaces", () => {
 		walk(home);
 		return entries;
 	}
+	// Every run sees an isolated runtime directory, so a live Hyprland on the
+	// test host can never be mistaken for the fixture's session.
 	const configureV4 = (options = {}) =>
-		configureOmarchyWorkspaces({ home, ...v4, ...options });
+		configureOmarchyWorkspaces({
+			home,
+			...v4,
+			...options,
+			env: { XDG_RUNTIME_DIR: path.join(home, "run"), ...options.env },
+		});
 	beforeEach(() => {
 		home = fs.mkdtempSync(path.join(os.tmpdir(), "haoshoku-workspaces-"));
 		fs.mkdirSync(path.join(home, ".config", "hypr"), { recursive: true });
@@ -82,98 +97,37 @@ describe("configureOmarchyWorkspaces", () => {
 	});
 
 	it.each([
-		"pc",
-		"laptop",
-	])("deploys Netflix for %s without touching browser data on rerun", async (deviceType) => {
+		["io", "pc"],
+		["unknown-desktop", "pc"],
+		["iobook", "laptop"],
+	])("deploys the one geometric workspaces.lua on %s (%s)", async (hostname, deviceType) => {
 		fs.writeFileSync(
 			path.join(home, ".haoshoku.json"),
 			JSON.stringify({ deviceType }),
 		);
-		const hypr = path.join(home, ".config/hypr");
 		fs.writeFileSync(
-			path.join(hypr, "hyprland.lua"),
+			path.join(home, ".config/hypr/hyprland.lua"),
 			'require("hypr.defaults")\n',
 		);
-		const profiles = ["flux", "defi", "netflix"].map((profile) =>
-			path.join(home, ".config/brave-haoshoku", profile, "Default/Preferences"),
-		);
-		for (const file of profiles) {
-			fs.mkdirSync(path.dirname(file), { recursive: true });
-			fs.writeFileSync(file, '{"test":"preserve browser data"}');
-		}
-		const writes = [];
-		const fsImpl = {
-			...fs,
-			writeFileSync(file, ...args) {
-				writes.push(file);
-				return fs.writeFileSync(file, ...args);
-			},
-		};
-		await configureV4({ fsImpl });
-		const deployed = ["bindings", "workspaces"]
-			.map((name) =>
-				fs.readFileSync(path.join(hypr, "haoshoku", `${name}.lua`), "utf8"),
-			)
-			.join("\n");
-		expect(deployed.match(/o\.bind\("SUPER \+ N",[^\n]+/g)).toEqual([
-			'o.bind("SUPER + N", "Show/focus/hide Netflix workspace", "haoshoku-special-workspace netflix")',
-		]);
-		expect(deployed).toContain(
-			'o.window("^brave-www\\\\.netflix\\\\.com__-Default$", { workspace = "special:netflix silent" })',
-		);
+		await configureV4({ hostname });
 		expect(
-			fs.readFileSync(
-				path.join(home, ".local/bin/haoshoku-special-workspace"),
-				"utf8",
-			),
-		).toContain("--app=https://www.netflix.com/");
-		writes.length = 0;
-		await configureV4({ fsImpl });
-		expect(writes).toEqual([]);
-		for (const file of profiles) {
-			expect(fs.readFileSync(file, "utf8")).toBe(
-				'{"test":"preserve browser data"}',
-			);
-		}
+			fs.readFileSync(path.join(home, ".config/hypr/haoshoku/workspaces.lua")),
+		).toEqual(fs.readFileSync(path.join(sourceDirectory, "workspaces.lua")));
 	});
 
-	it("deploys Lua overlays to the v4 module paths and requires both", async () => {
+	it("deploys bindings, workspaces and the gaming helper only", async () => {
 		fs.writeFileSync(
 			path.join(home, ".config", "hypr", "hyprland.lua"),
 			'require("hypr.defaults")\n',
 		);
 
-		await configureV4({ env: {} });
+		const result = await configureV4();
 
 		const hyprDirectory = path.join(home, ".config", "hypr");
-		expect(
-			fs.readFileSync(path.join(hyprDirectory, "haoshoku", "bindings.lua")),
-		).toEqual(
-			fs.readFileSync(
-				path.join(
-					import.meta.dir,
-					"..",
-					"configs",
-					"omarchy",
-					"haoshoku",
-					"bindings.lua",
-				),
-			),
-		);
-		expect(
-			fs.readFileSync(path.join(hyprDirectory, "haoshoku", "workspaces.lua")),
-		).toEqual(
-			fs.readFileSync(
-				path.join(
-					import.meta.dir,
-					"..",
-					"configs",
-					"omarchy",
-					"haoshoku",
-					"workspaces-pc.lua",
-				),
-			),
-		);
+		for (const name of ["bindings.lua", "workspaces.lua"])
+			expect(
+				fs.readFileSync(path.join(hyprDirectory, "haoshoku", name)),
+			).toEqual(fs.readFileSync(path.join(sourceDirectory, name)));
 		const main = fs.readFileSync(
 			path.join(hyprDirectory, "hyprland.lua"),
 			"utf8",
@@ -181,65 +135,19 @@ describe("configureOmarchyWorkspaces", () => {
 		expect(main).toContain('require("hypr.haoshoku.bindings")');
 		expect(main).toContain('require("hypr.haoshoku.workspaces")');
 		expect(
-			fs.statSync(
-				path.join(home, ".local", "bin", "haoshoku-special-workspace"),
-			).mode & 0o111,
-		).toBe(0o111);
-		expect(
-			fs.statSync(path.join(home, ".local", "bin", "haoshoku-primary-app"))
+			fs.statSync(path.join(home, ".local/bin/haoshoku-gaming-workspace"))
 				.mode & 0o111,
 		).toBe(0o111);
 		expect(
-			fs.readFileSync(
-				path.join(home, ".config", "haoshoku", "primary-app"),
-				"utf8",
+			Object.keys(snapshotHome()).filter((entry) =>
+				/workspace_targets|primary_app|primary-app|workspace-monitors|special-workspace|workspace-target|voa_desk/.test(
+					entry,
+				),
 			),
-		).toBe("t3code\ncom.t3tools.T3Code\n");
-		expect(
-			fs.existsSync(path.join(hyprDirectory, "haoshoku", "primary_app.lua")),
-		).toBe(true);
-		fs.writeFileSync(
-			path.join(home, ".config", "haoshoku", "primary-app"),
-			"t3code\n",
+		).toEqual([]);
+		expect(result).toEqual(
+			expect.objectContaining({ pruned: [], pruneDeferred: null }),
 		);
-		await configureV4({ env: {} });
-		expect(
-			fs.readFileSync(
-				path.join(home, ".config", "haoshoku", "primary-app"),
-				"utf8",
-			),
-		).toBe("t3code\n");
-		fs.writeFileSync(
-			path.join(home, ".config", "haoshoku", "primary-app"),
-			"stably-orca\n",
-		);
-		await configureV4({ env: {} });
-		expect(
-			fs.readFileSync(
-				path.join(home, ".config", "haoshoku", "primary-app"),
-				"utf8",
-			),
-		).toBe("t3code\ncom.t3tools.T3Code\n");
-	});
-
-	it.each([
-		["t3code-nightly\ncom.t3tools.T3Code\n", "t3code\ncom.t3tools.T3Code\n"],
-		["t3code-nightly\nmy-custom-class\n", "t3code-nightly\nmy-custom-class\n"],
-		["my-editor\ncustom.Editor\n", "my-editor\ncustom.Editor\n"],
-	])("migrates only the exact managed primary app: %s", async (before, after) => {
-		fs.writeFileSync(
-			path.join(home, ".config/hypr/hyprland.lua"),
-			'require("hypr.defaults")\n',
-		);
-		const setting = path.join(home, ".config/haoshoku/primary-app");
-		fs.mkdirSync(path.dirname(setting), { recursive: true });
-		fs.writeFileSync(setting, before);
-		await configureV4();
-		expect(fs.readFileSync(setting, "utf8")).toBe(after);
-		const mtime = fs.statSync(setting).mtimeMs;
-		await configureV4();
-		expect(fs.readFileSync(setting, "utf8")).toBe(after);
-		expect(fs.statSync(setting).mtimeMs).toBe(mtime);
 	});
 
 	it("refuses without writing when the v4 hyprland.lua entrypoint is absent", async () => {
@@ -343,7 +251,7 @@ describe("configureOmarchyWorkspaces", () => {
 			path.join(hyprDirectory, "haoshoku", "bindings.lua"),
 			workspaceDestination,
 			path.join(hyprDirectory, "hyprland.lua"),
-			path.join(home, ".local", "bin", "haoshoku-special-workspace"),
+			path.join(home, ".local", "bin", "haoshoku-gaming-workspace"),
 		]);
 		const writes = [];
 		const atomicFs = {
@@ -384,7 +292,7 @@ describe("configureOmarchyWorkspaces", () => {
 		const destinations = [
 			path.join(overlayDirectory, "bindings.lua"),
 			path.join(overlayDirectory, "workspaces.lua"),
-			path.join(home, ".local", "bin", "haoshoku-special-workspace"),
+			path.join(home, ".local", "bin", "haoshoku-gaming-workspace"),
 			path.join(hyprDirectory, "hyprland.lua"),
 		];
 		for (const destination of destinations.slice(0, -1)) {
@@ -470,145 +378,258 @@ describe("configureOmarchyWorkspaces", () => {
 		]);
 	});
 
-	it("reloads and replays the exec-once workspace launcher in an active session with shell escaping", async () => {
-		const quotedHome = `${home}'active`;
-		fs.renameSync(home, quotedHome);
-		home = quotedHome;
-		const main = path.join(home, ".config", "hypr", "hyprland.lua");
-		fs.writeFileSync(main, "return {}\n");
+	// Pre-4.6 Haoshoku artifacts, each with a local edit a backup must keep.
+	const legacy = {
+		".config/hypr/haoshoku/workspace_targets.lua": "-- targets\n",
+		".config/hypr/haoshoku/primary_app.lua": "-- primary\n",
+		".config/hypr/haoshoku/voa_desk.lua": "-- voa desk, unmerged\n",
+		".config/haoshoku/workspace-monitors": "1\tDP-1\t1\n",
+		".local/bin/haoshoku-special-workspace":
+			"#!/usr/bin/env bash\n# local voa-desk verb\n",
+		".local/bin/haoshoku-workspace-target": "#!/usr/bin/env bash\n",
+		".local/bin/haoshoku-primary-app": "#!/usr/bin/env bash\n",
+	};
+
+	function seedLegacy({
+		browser = '#!/usr/bin/env bash\nexec brave-origin "$@"\n',
+	} = {}) {
+		fs.writeFileSync(
+			path.join(home, ".config/hypr/hyprland.lua"),
+			'require("hypr.defaults")\n',
+		);
+		for (const [file, content] of Object.entries(legacy)) {
+			fs.mkdirSync(path.dirname(path.join(home, file)), { recursive: true });
+			fs.writeFileSync(path.join(home, file), content, { mode: 0o755 });
+		}
+		fs.writeFileSync(path.join(home, ".local/bin/haoshoku-browser"), browser);
+	}
+
+	function legacyPresent() {
+		return Object.keys(legacy).filter((file) =>
+			fs.existsSync(path.join(home, file)),
+		);
+	}
+
+	function backups() {
+		const directory = path.join(home, ".config/haoshoku/backups");
+		if (!fs.existsSync(directory)) return {};
+		return Object.fromEntries(
+			fs
+				.readdirSync(directory)
+				.toSorted()
+				.map((name) => [
+					name,
+					fs.readFileSync(path.join(directory, name), "utf8"),
+				]),
+		);
+	}
+
+	const live = (configErrors = "\n", exitCode = 0) => {
+		const calls = [];
+		return {
+			calls,
+			options: {
+				env: { HYPRLAND_INSTANCE_SIGNATURE: "active" },
+				runCommandImpl: async (command) => {
+					calls.push(command);
+					return true;
+				},
+				captureCommandImpl: async (command) => {
+					if (command !== "hyprctl configerrors")
+						return { exitCode: 0, stdout: "Omarchy 4.6.0-1\n" };
+					calls.push(command);
+					return { exitCode, stdout: configErrors, stderr: "" };
+				},
+			},
+		};
+	};
+
+	it("backs up then prunes every retired artifact once callers and Hyprland allow it", async () => {
+		seedLegacy();
+		fs.mkdirSync(path.join(home, ".config/haoshoku/backups"), {
+			recursive: true,
+		});
+		fs.writeFileSync(
+			path.join(home, ".config/haoshoku/backups/voa_desk.lua.42"),
+			"older backup\n",
+		);
+
+		const result = await configureV4({ now: () => 42 });
+
+		expect(legacyPresent()).toEqual([]);
+		expect(backups()).toEqual({
+			"haoshoku-primary-app.42": legacy[".local/bin/haoshoku-primary-app"],
+			"haoshoku-special-workspace.42":
+				legacy[".local/bin/haoshoku-special-workspace"],
+			"haoshoku-workspace-target.42":
+				legacy[".local/bin/haoshoku-workspace-target"],
+			"primary_app.lua.42": legacy[".config/hypr/haoshoku/primary_app.lua"],
+			"voa_desk.lua.42": "older backup\n",
+			"voa_desk.lua.42.1": legacy[".config/hypr/haoshoku/voa_desk.lua"],
+			"workspace-monitors.42": legacy[".config/haoshoku/workspace-monitors"],
+			"workspace_targets.lua.42":
+				legacy[".config/hypr/haoshoku/workspace_targets.lua"],
+		});
+		expect(
+			result.pruned.map((file) => path.relative(home, file)).toSorted(),
+		).toEqual(Object.keys(legacy).toSorted());
+		expect(result.pruneDeferred).toBeNull();
+
+		const rerun = await configureV4({ now: () => 43 });
+		expect(rerun.pruned).toEqual([]);
+		expect(Object.keys(backups())).toHaveLength(8);
+	});
+
+	it.each([
+		[
+			"a deployed haoshoku-browser still calls the retired helper (workspace-first)",
+			() =>
+				seedLegacy({
+					browser:
+						'#!/usr/bin/env bash\nexec haoshoku-special-workspace browser flux "$@"\n',
+				}),
+			"haoshoku-browser",
+		],
+		[
+			"a desktop entry still execs the retired helper",
+			() => {
+				seedLegacy();
+				const applications = path.join(home, ".local/share/applications");
+				fs.mkdirSync(applications, { recursive: true });
+				fs.writeFileSync(
+					path.join(applications, "twitch.desktop"),
+					"[Desktop Entry]\nExec=haoshoku-special-workspace twitch\n",
+				);
+			},
+			"twitch.desktop",
+		],
+		[
+			"local Lua still requires a retired module",
+			() => {
+				seedLegacy();
+				fs.appendFileSync(
+					path.join(home, ".config/hypr/hyprland.lua"),
+					'require("hypr.haoshoku.voa_desk")\n',
+				);
+			},
+			"hyprland.lua",
+		],
+		[
+			"Hyprland runs but this shell has no instance signature (SSH)",
+			() => {
+				seedLegacy();
+				fs.mkdirSync(path.join(home, "run/hypr/abc_123"), { recursive: true });
+			},
+			"HYPRLAND_INSTANCE_SIGNATURE",
+		],
+	])("keeps every retired artifact when %s", async (_, arrange, reason) => {
+		arrange();
+		const warnings = [];
 		const calls = [];
 
 		const result = await configureV4({
-			env: { HYPRLAND_INSTANCE_SIGNATURE: "active" },
-			runCommandImpl: async (command) => {
-				calls.push(command);
-				return true;
+			runCommandImpl: async (command) => calls.push(command),
+			logImpl: {
+				info() {},
+				success() {},
+				warning: (message) => warnings.push(message),
 			},
 		});
 
-		const script = path.join(
-			home,
-			".local",
-			"bin",
-			"haoshoku-special-workspace",
-		);
-		expect(calls).toEqual([
-			"hyprctl reload",
-			`'${script.replaceAll("'", "'\\''")}' numbered-login 7 ghostty`,
-			`'${path.join(home, ".local", "bin", "haoshoku-primary-app").replaceAll("'", "'\\''")}' login`,
-		]);
-		expect(result).toEqual(
-			expect.objectContaining({ reloaded: true, replayed: true }),
-		);
+		expect(legacyPresent()).toEqual(Object.keys(legacy));
+		expect(backups()).toEqual({});
+		expect(result.pruned).toEqual([]);
+		expect(result.pruneDeferred).toContain(reason);
+		expect(warnings.join("\n")).toContain(reason);
+		expect(calls).toEqual([]);
 	});
+
+	it("ignores retired names outside desktop Exec lines", async () => {
+		seedLegacy();
+		const applications = path.join(home, ".local/share/applications");
+		fs.mkdirSync(applications, { recursive: true });
+		fs.writeFileSync(
+			path.join(applications, "notes.desktop"),
+			"[Desktop Entry]\nComment=formerly haoshoku-special-workspace\nExec=notes\n",
+		);
+
+		const result = await configureV4();
+
+		expect(result.pruneDeferred).toBeNull();
+		expect(legacyPresent()).toEqual([]);
+	});
+
+	it("reloads, then prunes only after an empty configerrors report", async () => {
+		seedLegacy();
+		const session = live(" \n\t\n");
+
+		const result = await configureV4(session.options);
+
+		expect(session.calls).toEqual(["hyprctl reload", "hyprctl configerrors"]);
+		expect(result).toEqual(
+			expect.objectContaining({ reloaded: true, pruneDeferred: null }),
+		);
+		expect(legacyPresent()).toEqual([]);
+	});
+
+	it.each([
+		["reports errors", live("hyprland.lua:3: attempt to call a nil value\n")],
+		["exits non-zero", live("", 1)],
+	])("keeps retired artifacts when hyprctl configerrors %s", async (_, session) => {
+		seedLegacy();
+
+		const result = await configureV4(session.options);
+
+		expect(session.calls).toEqual(["hyprctl reload", "hyprctl configerrors"]);
+		expect(result.reloaded).toBe(true);
+		expect(result.pruneDeferred).toContain("configerrors");
+		expect(legacyPresent()).toEqual(Object.keys(legacy));
+	});
+
+	it("keeps retired artifacts and skips configerrors after a failed reload", async () => {
+		seedLegacy();
+		const session = live();
+		session.options.runCommandImpl = async (command) => {
+			session.calls.push(command);
+			return false;
+		};
+
+		const result = await configureV4(session.options);
+
+		expect(session.calls).toEqual(["hyprctl reload"]);
+		expect(result.reloaded).toBe(false);
+		expect(result.pruneDeferred).toContain("reload");
+		expect(legacyPresent()).toEqual(Object.keys(legacy));
+	});
+
 	it.each([
 		"monitors.lua",
 		"hyprmoncfg-monitors.lua",
-	])("defers runtime replay for the generated override in %s", async (generatedFile) => {
-		fs.writeFileSync(
-			path.join(home, ".config/hypr/hyprland.lua"),
-			'require("hypr.defaults")\n',
-		);
+	])("defers reload and pruning for the generated override in %s", async (generatedFile) => {
+		seedLegacy();
 		const generatedPath = path.join(home, ".config/hypr", generatedFile);
-		const stubFile =
-			generatedFile === "monitors.lua"
-				? "hyprmoncfg-monitors.lua"
-				: "monitors.lua";
-		fs.writeFileSync(
-			path.join(home, ".config/hypr", stubFile),
-			"-- Display config managed by hyprmoncfg\n",
-		);
-		fs.appendFileSync(
-			path.join(home, ".config/hypr/hyprland.lua"),
-			`dofile(os.getenv("HOME") .. "/.config/hypr/${generatedFile}")\n`,
-		);
 		const override =
 			"-- Generated by hyprmoncfg\no.workspaces.enabled = false\no.workspaces.reconcile = function() end\nfunction o.workspaces.focus(workspace) end\n";
 		fs.writeFileSync(generatedPath, override);
-		const calls = [];
-		const result = await configureV4({
-			env: { HYPRLAND_INSTANCE_SIGNATURE: "active" },
-			runCommandImpl: async (command) => {
-				calls.push(command);
-				return true;
-			},
-		});
-		expect(calls).toEqual([]);
+		const session = live();
+
+		const result = await configureV4(session.options);
+
+		expect(session.calls).toEqual([]);
 		expect(result).toEqual(
-			expect.objectContaining({ reloaded: false, replayed: false }),
+			expect.objectContaining({ reloaded: false, pruned: [] }),
 		);
+		expect(result.pruneDeferred).toContain("hyprmoncfg");
 		expect(fs.readFileSync(generatedPath, "utf8")).toBe(override);
-		// Native regeneration clears the boundary; the normal reload/replay resumes.
+		expect(legacyPresent()).toEqual(Object.keys(legacy));
+
+		// Native regeneration clears the boundary; reload and cleanup resume.
 		fs.writeFileSync(generatedPath, "-- Workspace planning Off\n");
-		const resumed = await configureV4({
-			env: { HYPRLAND_INSTANCE_SIGNATURE: "active" },
-			runCommandImpl: async (command) => {
-				calls.push(command);
-				return true;
-			},
-		});
+		const resumed = await configureV4(session.options);
 		expect(resumed).toEqual(
-			expect.objectContaining({ reloaded: true, replayed: true }),
+			expect.objectContaining({ reloaded: true, pruneDeferred: null }),
 		);
-		expect(calls).toHaveLength(3);
-	});
-
-	it("does not replay login helpers after a failed reload", async () => {
-		fs.writeFileSync(
-			path.join(home, ".config/hypr/hyprland.lua"),
-			'require("hypr.defaults")\n',
-		);
-		const calls = [];
-		const result = await configureV4({
-			env: { HYPRLAND_INSTANCE_SIGNATURE: "active" },
-			runCommandImpl: async (command) => {
-				calls.push(command);
-				return false;
-			},
-		});
-		expect(calls).toEqual(["hyprctl reload"]);
-		expect(result.replayed).toBe(false);
-	});
-
-	it.each([
-		["io", "pc", "io"],
-		["unknown-desktop", "pc", "pc"],
-		["iobook", "laptop", "laptop"],
-		["io", "laptop", "laptop"],
-	])("limits only explicit io/pc routing: %s %s", async (hostname, deviceType, profile) => {
-		fs.writeFileSync(
-			path.join(home, ".haoshoku.json"),
-			JSON.stringify({ deviceType }),
-		);
-		fs.writeFileSync(
-			path.join(home, ".config/hypr/hyprland.lua"),
-			'require("hypr.defaults")\n',
-		);
-		await configureV4({ hostname });
-		const source = fs.readFileSync(
-			path.join(home, ".config/hypr/haoshoku/workspaces.lua"),
-			"utf8",
-		);
-		const roles = fs.readFileSync(
-			path.join(home, ".config/haoshoku/workspace-monitors"),
-			"utf8",
-		);
-		expect(source).toBe(
-			fs.readFileSync(
-				path.resolve(
-					import.meta.dir,
-					`../configs/omarchy/haoshoku/workspaces-${profile}.lua`,
-				),
-				"utf8",
-			),
-		);
-		if (profile === "io") {
-			expect(source).toContain('hl.unbind("SUPER + code:15")');
-			expect(roles).toContain("7\tDP-2\t2");
-		} else {
-			expect(source).not.toContain("portrait");
-			expect(source).not.toContain("code:15");
-			expect(roles).toContain("10\t@single\t10");
-		}
+		expect(session.calls).toEqual(["hyprctl reload", "hyprctl configerrors"]);
+		expect(legacyPresent()).toEqual([]);
 	});
 });
