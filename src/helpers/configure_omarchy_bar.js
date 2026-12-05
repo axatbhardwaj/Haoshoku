@@ -271,3 +271,233 @@ function readLiveBar(fsImpl, liveShellPath) {
 		return { ok: false, reason: error?.message ?? String(error) };
 	}
 }
+
+const refused = (logImpl, message, extra = {}) => {
+	logImpl.warning(message);
+	return { status: "refused", changed: false, message, ...extra };
+};
+
+/** Poll read-only shell.json until every declared target converges or time runs out. */
+async function awaitConvergence({
+	manifest,
+	clones,
+	fsImpl,
+	liveShellPath,
+	sleepImpl,
+	readbackTimeoutMs,
+	readbackIntervalMs,
+}) {
+	const attempts = Math.max(1, Math.ceil(readbackTimeoutMs / readbackIntervalMs));
+	let drift = [];
+	for (let attempt = 0; attempt <= attempts; attempt += 1) {
+		const live = readLiveBar(fsImpl, liveShellPath);
+		drift = live.ok
+			? barDrift(manifest, live.bar, clones)
+			: [{ kind: "shell.json" }];
+		if (drift.length === 0 || attempt === attempts) break;
+		await sleepImpl(readbackIntervalMs);
+	}
+	return drift.map(describeDrift);
+}
+
+/**
+ * Converge the live bar on configs/omarchy/bar.json through the Omarchy 4.6
+ * `omarchy bar` / `omarchy plugin disable` CLIs only. shell.json is read, never
+ * written; success requires a bounded readback that every target landed.
+ */
+export async function configureOmarchyBar({
+	fsImpl = fs,
+	logImpl = log,
+	captureCommandImpl,
+	runOmarchyImpl = runOmarchy,
+	whichImpl = Bun.which,
+	sleepImpl = Bun.sleep,
+	env = process.env,
+	versionResult,
+	readbackTimeoutMs = 5000,
+	readbackIntervalMs = 250,
+	...pathOptions
+} = {}) {
+	const gate = await checkOmarchyAtLeast({
+		major: 4,
+		minor: 6,
+		captureCommandImpl,
+		env,
+		logImpl,
+		versionResult,
+	});
+	if (!gate.ok) return { status: "refused", message: gate.message, changed: false };
+
+	const capabilities = probeOmarchyCapabilities({ whichImpl, env });
+	if (!capabilities.bar) {
+		return refused(
+			logImpl,
+			`Refusing Omarchy bar deployment: missing ${capabilities.missing.bar.join(", ")}.`,
+		);
+	}
+
+	const { repoBarPath, manifestPath, liveShellPath } = resolvePaths(pathOptions);
+	let manifest;
+	let catalogIds;
+	try {
+		manifest = parseBarManifest(fsImpl.readFileSync(repoBarPath, "utf8"));
+		catalogIds = readCatalogIds(fsImpl, manifestPath);
+	} catch (error) {
+		return refused(
+			logImpl,
+			`Refusing Omarchy bar deployment: invalid bar or plugin manifest (${error?.message ?? error}).`,
+		);
+	}
+	const unknownIds = Object.values(manifest.widgets)
+		.flat()
+		.filter((id) => !id.startsWith("omarchy.") && !catalogIds.has(id));
+	if (unknownIds.length > 0) {
+		return refused(
+			logImpl,
+			`Refusing Omarchy bar deployment: widget ids missing from common/omarchy-plugins.json: ${unknownIds.join(", ")}.`,
+			{ unknownIds },
+		);
+	}
+
+	const snapshot = await readPluginSnapshot(runOmarchyImpl, env);
+	if (!snapshot.ok) {
+		return refused(
+			logImpl,
+			`Refusing Omarchy bar deployment: ${snapshot.reason}. No bar commands were run.`,
+		);
+	}
+	const live = readLiveBar(fsImpl, liveShellPath);
+	if (!live.ok) {
+		return refused(
+			logImpl,
+			`Refusing Omarchy bar deployment: ${liveShellPath} is unusable (${live.reason}); left untouched.`,
+		);
+	}
+
+	const commands = planBarCommands(manifest, live.bar, snapshot.clones).filter(
+		([, , verb, id]) => {
+			if (verb !== "put" || snapshot.ids.has(id)) return true;
+			logImpl.warning(
+				`Omarchy bar widget ${id} is not installed; run haoshoku --omarchy-plugins first.`,
+			);
+			return false;
+		},
+	);
+	if (commands.length === 0) {
+		return { status: "configured", changed: false, commands };
+	}
+
+	const failed = [];
+	for (const argv of commands) {
+		const result = await runOmarchyImpl(argv, { env });
+		if (result?.exitCode !== 0) failed.push(argv.join(" "));
+	}
+	const { kept } = partitionClones(snapshot.clones, live.bar);
+	const unconverged = await awaitConvergence({
+		manifest,
+		clones: kept,
+		fsImpl,
+		liveShellPath,
+		sleepImpl,
+		readbackTimeoutMs,
+		readbackIntervalMs,
+	});
+	if (unconverged.length > 0) {
+		const message = `Omarchy bar did not converge after ${commands.length} command(s): ${unconverged.join(", ")}. Is omarchy-shell running? Re-run haoshoku --omarchy-bar in a graphical session.`;
+		logImpl.warning(message);
+		return {
+			status: "refused",
+			changed: true,
+			partial: true,
+			message,
+			commands,
+			failed,
+			unconverged,
+		};
+	}
+	logImpl.success("Omarchy bar converged via the omarchy bar CLI.");
+	return { status: "configured", changed: true, commands, failed };
+}
+
+/**
+ * Capture the live bar into schema-v2 bar.json. Undeclared clones map back to
+ * their portable source; declared widgets and settings keys stay the managed
+ * set, so live-only widgets are reported, never promoted.
+ */
+export async function backupOmarchyBar({
+	fsImpl = fs,
+	logImpl = log,
+	runOmarchyImpl = runOmarchy,
+	env = process.env,
+	...pathOptions
+} = {}) {
+	const { repoBarPath, manifestPath, liveShellPath } = resolvePaths(pathOptions);
+	const skip = (message) => {
+		logImpl.warning(message);
+		return { status: "skipped" };
+	};
+	if (!fsImpl.existsSync(liveShellPath)) {
+		return skip(`No live Omarchy shell.json found at ${liveShellPath} — skipping`);
+	}
+	const live = readLiveBar(fsImpl, liveShellPath);
+	if (!live.ok || !isObject(live.shell?.bar)) {
+		return skip(`No usable bar object found in ${liveShellPath} — skipping`);
+	}
+	let declared;
+	let catalogIds;
+	try {
+		declared = parseBarManifest(fsImpl.readFileSync(repoBarPath, "utf8"));
+		catalogIds = readCatalogIds(fsImpl, manifestPath);
+	} catch (error) {
+		return skip(
+			`Could not read the declared bar or plugin catalog (${error?.message ?? error}) — skipping`,
+		);
+	}
+	const snapshot = await readPluginSnapshot(runOmarchyImpl, env);
+	if (!snapshot.ok) return skip(`Skipping Omarchy bar backup: ${snapshot.reason}.`);
+
+	const portable = (id) =>
+		snapshot.clones.has(id) && !catalogIds.has(id) ? snapshot.clones.get(id) : id;
+	const declaredIds = new Set(Object.values(declared.widgets).flat());
+	const layout = isObject(live.bar.layout) ? live.bar.layout : {};
+	const seen = new Set();
+	const liveOnly = [];
+	const widgets = {};
+	for (const section of BAR_SECTIONS) {
+		widgets[section] = [];
+		for (const entry of Array.isArray(layout[section]) ? layout[section] : []) {
+			const id = portable(entry?.id);
+			if (!declaredIds.has(id)) liveOnly.push(entry?.id);
+			else if (!seen.has(id)) {
+				seen.add(id);
+				widgets[section].push(id);
+			}
+		}
+	}
+	const entries = layoutEntries(live.bar);
+	const settings = {};
+	for (const [id, values] of Object.entries(declared.settings)) {
+		if (!seen.has(id)) continue;
+		const entry = entries.find((candidate) => portable(candidate.id) === id);
+		settings[id] = Object.fromEntries(
+			Object.entries(values).map(([key, value]) => [key, entry?.[key] ?? value]),
+		);
+	}
+	if (liveOnly.length > 0) {
+		logImpl.warning(
+			`Live-only Omarchy bar widgets not captured: ${[...new Set(liveOnly)].join(", ")}. Declare them in configs/omarchy/bar.json to manage them.`,
+		);
+	}
+
+	const captured = {
+		schemaVersion: 2,
+		position: positionOf(live.bar),
+		background: backgroundOf(live.bar),
+		widgets,
+		settings,
+	};
+	fsImpl.mkdirSync(path.dirname(repoBarPath), { recursive: true });
+	fsImpl.writeFileSync(repoBarPath, `${JSON.stringify(captured, null, "\t")}\n`);
+	logImpl.success("Omarchy bar backed up to configs/omarchy/bar.json.");
+	return { status: "backed-up", liveOnly };
+}
