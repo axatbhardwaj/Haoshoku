@@ -108,7 +108,6 @@ const DELIBERATE_OMISSIONS = {
 		["--mimeapps", "Default-app routing is a desktop-session concern."],
 		["--scripts", "The managed user scripts are desktop app launchers."],
 		["--workspaces", "Hyprland workspaces do not exist on a headless server."],
-		["--monitors", "Hyprland monitor routing requires a desktop display."],
 		[
 			"--kde-connect-commands",
 			"KDE Connect display commands require an Omarchy desktop session.",
@@ -225,7 +224,6 @@ function runArchDefaultPath({ isOmarchy = true, gitAnswer = true } = {}) {
 					configureAxstackImpl: record("axstack", { ok: true }),
 				}),
 				configureBraveManagedPoliciesImpl: record("braveManagedPolicies", true),
-				configureHyprmoncfgImpl: record("monitors"),
 				configureOmarchyWorkspacesImpl: record("workspaces"),
 				configureOmarchyPluginsImpl: record("omarchyPlugins"),
 				configureOmarchyDictationImpl: async () => {},
@@ -346,7 +344,6 @@ function defaultSetupOverrides({
 		promptDeviceTypeImpl,
 		configureUserAppsImpl,
 		configureBraveManagedPoliciesImpl: async () => true,
-		configureHyprmoncfgImpl: async () => {},
 		configureOmarchyWorkspacesImpl: async () => {},
 		configureOmarchyPluginsImpl: async () => {},
 		configureOmarchyDictationImpl: async () => {},
