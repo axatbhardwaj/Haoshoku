@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import { homedir } from "node:os";
 import path from "node:path";
 import { PROJECT_ROOT } from "../common/paths.js";
 import { omarchyEnv, runOmarchy } from "../common/omarchy_command.js";
@@ -37,6 +38,8 @@ export async function configureOmarchyPlugins({
 	manifest,
 	manifestPath = DEFAULT_MANIFEST_PATH,
 	runCommandImpl = runOmarchy,
+	fsImpl = fs,
+	home = homedir(),
 	logImpl = log,
 	env = process.env,
 	versionResult,
@@ -146,14 +149,52 @@ export async function configureOmarchyPlugins({
 			if (!state) {
 				let added;
 				try {
-					added = await runOmarchyCommand([
-						"omarchy",
-						"plugin",
-						"add",
-						plugin.url,
-						"--enable",
-						"--yes",
-					]);
+					if (plugin.localPath) {
+						if (!fsImpl.existsSync(plugin.localPath)) {
+							logImpl.warning(
+								`Omarchy plugin ${plugin.id} local path ${plugin.localPath} is missing (install its package first) — continuing.`,
+							);
+							failed.push(plugin.id);
+							continue;
+						}
+						const pluginsDir = path.join(home, ".config", "omarchy", "plugins");
+						const linkPath = path.join(pluginsDir, plugin.id);
+						fsImpl.mkdirSync(pluginsDir, { recursive: true });
+						let needsLink = true;
+						try {
+							const stat = fsImpl.lstatSync(linkPath);
+							if (stat.isSymbolicLink()) {
+								if (fsImpl.readlinkSync(linkPath) === plugin.localPath) {
+									needsLink = false;
+								} else {
+									fsImpl.unlinkSync(linkPath);
+								}
+							} else {
+								needsLink = false;
+							}
+						} catch {
+							// Target link does not exist yet.
+						}
+						if (needsLink) {
+							fsImpl.symlinkSync(plugin.localPath, linkPath);
+						}
+						await runOmarchyCommand(["omarchy-shell", "shell", "rescanPlugins"]);
+						added = await runOmarchyCommand([
+							"omarchy",
+							"plugin",
+							"enable",
+							plugin.id,
+						]);
+					} else {
+						added = await runOmarchyCommand([
+							"omarchy",
+							"plugin",
+							"add",
+							plugin.url,
+							"--enable",
+							"--yes",
+						]);
+					}
 				} catch (err) {
 					logImpl.warning(
 						`Omarchy plugin ${plugin.id} install failed (${err?.message ?? err}) — continuing.`,
