@@ -11,7 +11,10 @@ export const DEFAULT_GAMING_CONFIG = Object.freeze({
 
 export const STEAM_AUTOSTART_LINE =
 	'o.exec_on_start("[workspace special:steam silent] uwsm-app -- steam")';
-export const OMAKADE_AUTOSTART_LINE =
+// workspaces.lua places Omakade on gaming slot 4 when its window maps.
+export const OMAKADE_AUTOSTART_LINE = 'o.launch_on_start("omakade")';
+// Pre-4.6 overlays launched Omakade onto slot 2 through a retired helper.
+const LEGACY_OMAKADE_AUTOSTART_LINE =
 	'o.exec_on_start("haoshoku-special-workspace numbered-login 2 omakade")';
 
 const AUTOSTART_ANCHOR_COMMENT = "-- Steam lives in special:steam";
@@ -145,11 +148,12 @@ export function applyGamingAutostartToText(
 	const lines = text.split(/\r\n|\n|\r/);
 	if (lines.length > 0 && lines.at(-1) === "") lines.pop();
 
-	const kept = lines.filter(
-		(line) =>
-			line.trim() !== STEAM_AUTOSTART_LINE &&
-			line.trim() !== OMAKADE_AUTOSTART_LINE,
-	);
+	const managed = [
+		STEAM_AUTOSTART_LINE,
+		OMAKADE_AUTOSTART_LINE,
+		LEGACY_OMAKADE_AUTOSTART_LINE,
+	];
+	const kept = lines.filter((line) => !managed.includes(line.trim()));
 
 	const desired = [];
 	if (steam) desired.push(STEAM_AUTOSTART_LINE);
