@@ -106,26 +106,26 @@ use ten single-monitor slots, without portrait or three-monitor policies.
 ## Shell ownership boundary
 
 Unlike generated monitor Lua, which has an exclusive external owner and Haoshoku never
-writes, `shell.json` has NO exclusive owner. Omarchy's own shell process co-writes
-it whenever a plugin is enabled or disabled through Omarchy's UI. For bar
-widgets, that enablement state lives in `bar.layout`; only non-bar plugins use
-the top-level plugin lists. Haoshoku intentionally claims the `bar` key within
-`~/.config/omarchy/shell.json` wholesale (sourced from `bar.json` here), including bar-widget enablement, so
-disabling a bar widget through Omarchy's UI is reverted on the next deploy. It
-preserves every other top-level key, including `idle`, `plugins`,
-`disabledPlugins`, `version`, and unknown keys.
+writes, `shell.json` has NO exclusive owner: Omarchy's shell co-writes it. On
+Omarchy 4.6+, Haoshoku never writes `shell.json` at all. `--omarchy-bar` reads
+it, then converges the schema-v2 `bar.json` here through Omarchy's own CLIs:
+`omarchy bar position|background|put|set` and `omarchy plugin disable`. It never
+runs `omarchy bar move`, so personal ordering, upstream widgets such as
+`omarchy.mv7plus`, and undeclared widget keys such as `omarchy.elsewhen.cities`
+survive. A declared widget is satisfied by its id or by an enabled clone of it
+(`xzat.agents` for `omarchy.agents`); managed settings are set on that effective
+id. The retired `xzat.tray` clone is the exception: it is disabled so the native
+`omarchy.tray` returns. Success needs a bounded read-only readback; otherwise
+the result is `refused` with `partial: true`.
 
-The default layout uses stock `omarchy.workspaces` and `omarchy.tray`, with
-`omarchy.elsewhen` after the clock. Omarchy 4.5 reads drawer controls from
-`bar.layout.tray`; stock tray entries need no `embeddedWidgets`.
-
-For layouts that select `xzat.tray`, the bar deploy and backup commands also
-own the three runtime files for the bundled plugin under `plugins/xzat.tray/`:
-`Tray.qml`, `TrayModel.js`, and `manifest.json`. Deployment copies them to Omarchy's default
-user plugin path, `~/.config/omarchy/plugins/xzat.tray/`; do not add this bundled
-plugin to the remote plugin manifest.
-`TrayModel.js` deliberately stays in the ES5-style dialect accepted by QML and
-is excluded from Biome's application-JavaScript rules.
+`bar.json` keeps portable source ids: `schemaVersion: 2`, `position`,
+`background`, `widgets` by section (`left`, `centerBegin`, `center`,
+`centerEnd`, `right`, `tray`), and `settings` by widget id. Every
+non-`omarchy.*` widget must be in `common/omarchy-plugins.json`.
+`--omarchy-bar-backup` maps undeclared clones back to their source, keeps
+declared clones such as `ssupt.audio-control`, and only warns about live-only
+widgets. Haoshoku no longer bundles `xzat.tray`; an existing copy under
+`~/.config/omarchy/plugins/` is left on disk.
 
 ## Window-class and workspace contracts
 

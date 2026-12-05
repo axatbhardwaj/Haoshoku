@@ -540,6 +540,7 @@ export async function runCachyOSSetup({
 				`Dictation setup failed (${err?.message ?? err}) — continuing setup.`,
 			);
 		}
+		let barOutcome = null;
 		if (isOmarchy && !isWorker) {
 			try {
 				await configureBraveManagedPolicies({ nonInteractiveSudo: true });
@@ -577,7 +578,7 @@ export async function runCachyOSSetup({
 				);
 			}
 			try {
-				await configureOmarchyBar();
+				barOutcome = await configureOmarchyBar();
 			} catch (err) {
 				log.warning(
 					`Omarchy bar configuration failed (${err?.message ?? err}) — continuing with remaining Omarchy setup.`,
@@ -604,6 +605,20 @@ export async function runCachyOSSetup({
 		if (cliFailures.length > 0) {
 			log.warning(
 				`Arch setup finished with developer CLI warnings: ${cliFailures.join("; ")}.`,
+			);
+		}
+		if (barOutcome?.status === "refused") {
+			const state = barOutcome.partial ? "partially applied" : "not applied";
+			const detail =
+				[
+					...(barOutcome.unconverged ?? []),
+					...(barOutcome.missingPlugins ?? []).map((id) => `${id} not installed`),
+					...(barOutcome.blockedSettings ?? []).map(
+						(setting) => `${setting} needs an object bar entry`,
+					),
+				].join(", ") || barOutcome.message;
+			log.warning(
+				`Arch setup finished with Omarchy bar ${state}: ${detail ?? "see warnings above"}. Re-run haoshoku --omarchy-bar in a graphical session.`,
 			);
 		}
 		log.success(
