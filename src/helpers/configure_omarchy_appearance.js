@@ -166,7 +166,7 @@ async function resolveIconSet(
 		return { status: "refused" };
 	}
 	const listed = await commandOk(runCommandImpl, ["omarchy", "icons", "list"], {
-		env,
+		env: omarchyEnv(env),
 	});
 	const match =
 		listed.exitCode === 0 &&
@@ -188,7 +188,7 @@ async function applyIconSet(name, { runCommandImpl, env, logImpl }) {
 	const current = await commandOk(
 		runCommandImpl,
 		["omarchy", "icons", "current"],
-		{ env },
+		{ env: omarchyEnv(env) },
 	);
 	if (current.exitCode === 0 && iconSlug(current.stdout) === iconSlug(name)) {
 		logImpl.dim(`Omarchy icon set ${name} already active — skipping`);
@@ -197,7 +197,7 @@ async function applyIconSet(name, { runCommandImpl, env, logImpl }) {
 	const result = await commandOk(
 		runCommandImpl,
 		["omarchy", "icons", "set", name],
-		{ env },
+		{ env: omarchyEnv(env) },
 	);
 	if (result.exitCode !== 0) {
 		logImpl.warning(`Appearance command failed: omarchy icons set ${name}`);
@@ -265,12 +265,11 @@ export async function configureOmarchyAppearance({
 
 	const { name, repository, revision, legacyRevisions = [] } = appearance.theme;
 	const commandEnv = { ...env, HOME: home };
-	const omarchyCommandEnv = omarchyEnv(commandEnv);
 	let iconSet;
 	if (appearance.iconSet) {
 		const resolved = await resolveIconSet(appearance.iconSet, {
 			runCommandImpl,
-			env: omarchyCommandEnv,
+			env: commandEnv,
 			whichImpl,
 			logImpl,
 		});
@@ -481,7 +480,7 @@ export async function configureOmarchyAppearance({
 		iconSet &&
 		!(await applyIconSet(iconSet, {
 			runCommandImpl,
-			env: omarchyCommandEnv,
+			env: commandEnv,
 			logImpl,
 		}))
 	) {
