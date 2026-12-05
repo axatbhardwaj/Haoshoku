@@ -215,6 +215,11 @@ function restoreNativeMonitorsLua({ home, fsImpl, now, logImpl }) {
 	return { name, status: "applied", restoredFrom: backup };
 }
 
+function withoutHyprlandSession(env) {
+	const { HYPRLAND_INSTANCE_SIGNATURE: _session, ...rest } = env;
+	return rest;
+}
+
 function quattroShimIsActive(home, fsImpl) {
 	const state = path.join(home, ".local", "state", "omarchy");
 	const shareLink = path.join(home, ".local", "share", "omarchy");
@@ -318,6 +323,20 @@ export async function migrateOmarchy3To4({
 		rewriteLiveThemePaths({ home, fsImpl, now }),
 	];
 
+	// Restore monitors.lua before the workspace helper can reload Hyprland, and
+	// hide the session from it while the file is still missing.
+	const nativeMonitors = restoreNativeMonitorsLua({
+		home,
+		fsImpl,
+		now,
+		logImpl,
+	});
+	steps.push(nativeMonitors);
+	const workspaceEnv =
+		nativeMonitors.status === "manual attention"
+			? withoutHyprlandSession(env)
+			: env;
+
 	let workspaces;
 	let deployFailure = null;
 	try {
@@ -326,7 +345,7 @@ export async function migrateOmarchy3To4({
 				home,
 				fsImpl,
 				now,
-				env,
+				env: workspaceEnv,
 				captureCommandImpl,
 				runCommandImpl,
 				logImpl,
@@ -385,8 +404,6 @@ export async function migrateOmarchy3To4({
 		logImpl.warning(deployStep.message);
 	}
 	steps.push(deployStep);
-
-	steps.push(restoreNativeMonitorsLua({ home, fsImpl, now, logImpl }));
 	logImpl.info(recoveryInstruction);
 
 	const monitors = path.join(home, ".config", "hypr", "monitors.lua");
