@@ -51,10 +51,6 @@ import {
 } from "./src/helpers/configure_gaming.js";
 import { installGhStack } from "./src/helpers/configure_gh_stack.js";
 import { configureHermesRelay } from "./src/helpers/configure_hermes_relay.js";
-import {
-	backupHyprmoncfg,
-	configureHyprmoncfg,
-} from "./src/helpers/configure_hyprmoncfg.js";
 import { configureKdeConnectCommands } from "./src/helpers/configure_kde_connect.js";
 import {
 	backupMimeappsConfig,
@@ -97,10 +93,18 @@ const retiredOption = process.argv
 			"--claude-stay-awake-backup",
 			"--pr-watch",
 			"--pr-watch-backup",
+			"--monitors",
+			"--hyprmoncfg-backup",
 		].includes(arg.split("=")[0]),
 	);
 if (retiredOption) {
 	const flag = retiredOption.split("=")[0];
+	if (flag === "--monitors" || flag === "--hyprmoncfg-backup") {
+		console.error(
+			`${flag} has been retired from Haoshoku. Omarchy 4.6 manages monitors natively: use the Omarchy monitor settings UI or omarchy-hyprland-monitor-* (omarchy hyprland monitor ...). Existing hyprmoncfg installs are left untouched; see README/omarchy-workspaces.md to retire them.`,
+		);
+		process.exit(2);
+	}
 	const guidance =
 		flag.startsWith("--claude-") || flag.startsWith("--pr-watch")
 			? "Manage existing services and watchers separately; existing installations are left untouched."
@@ -233,14 +237,6 @@ program
 		"Set Omakade login autostart on workspace 2 (enabled or disabled)",
 	)
 	.option(
-		"--monitors",
-		"Deploy hyprmoncfg profile JSON to ~/.config/hyprmoncfg/profiles/, ensure and enable hyprmoncfg",
-	)
-	.option(
-		"--hyprmoncfg-backup",
-		"Backup live hyprmoncfg profile JSON to configs/hyprmoncfg/profiles/",
-	)
-	.option(
 		"--omarchy-plugins",
 		"Configure the Omarchy plugins declared in common/omarchy-plugins.json",
 	)
@@ -335,17 +331,11 @@ async function runAction(options) {
 	}
 
 	if (
-		[
-			"workspaces",
-			"monitors",
-			"hyprmoncfgBackup",
-			"audio",
-			"audioBackup",
-		].includes(activeFlags[0]) &&
+		["workspaces", "audio", "audioBackup"].includes(activeFlags[0]) &&
 		isEngineeringWorker(readConfiguredDeviceType(homedir()))
 	) {
 		log.error(
-			`Device-routed workspace, monitor and audio commands are not supported on ${readConfiguredDeviceType(homedir())}.`,
+			`Device-routed workspace and audio commands are not supported on ${readConfiguredDeviceType(homedir())}.`,
 		);
 		process.exitCode = 1;
 		return;
@@ -559,16 +549,6 @@ async function runAction(options) {
 		return;
 	}
 
-	if (options.monitors) {
-		await configureHyprmoncfg();
-		return;
-	}
-
-	if (options.hyprmoncfgBackup) {
-		await backupHyprmoncfg();
-		return;
-	}
-
 	if (options.omarchyPlugins) {
 		await configureOmarchyPlugins();
 		return;
@@ -642,7 +622,6 @@ async function runAction(options) {
 				log.info(`  - ${item.id}: ${item.requirement}`);
 			}
 		}
-		if (result?.laptopFollowUp) log.info(result.laptopFollowUp);
 		if (result?.recoveryInstruction) {
 			log.info(`Recovery: ${result.recoveryInstruction}`);
 		}
