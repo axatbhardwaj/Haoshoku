@@ -330,7 +330,6 @@ describe("Arch package-manager preflight", () => {
 				"flatpaks",
 				"user-apps",
 				"brave-policies",
-				"hyprmoncfg",
 				"workspaces",
 				"plugins",
 				"kde-connect-commands",
@@ -440,7 +439,6 @@ describe("Arch package-manager preflight", () => {
 
 			expect(events).toEqual([
 				"brave-policies",
-				"hyprmoncfg",
 				"workspaces",
 				"plugins",
 				"kde-connect-commands",
@@ -458,7 +456,7 @@ describe("Arch package-manager preflight", () => {
 		}
 	});
 
-	for (const failingStep of ["hyprmoncfg", "workspaces", "plugins", "bar"]) {
+	for (const failingStep of ["workspaces", "plugins", "bar"]) {
 		it(`warns and continues Omarchy setup when the ${failingStep} device variant is missing`, async () => {
 			const events = [];
 			const warnings = [];
@@ -499,7 +497,6 @@ describe("Arch package-manager preflight", () => {
 
 				expect(result).toBe(true);
 				expect(events).toEqual([
-					"hyprmoncfg",
 					"workspaces",
 					"plugins",
 					"kde-connect-commands",
