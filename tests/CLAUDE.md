@@ -18,7 +18,9 @@
 | `configure_axstack.test.js` | Axstack tarball verification, release layout, shim, no-downgrade, and harness install | Changing the Axstack pin or installer |
 | `cli_axstack_flags.test.js` | `--axstack` / `--axstack-check` routing and reporting | Changing the Axstack CLI surface |
 | `configure_split_lock_sudoers.test.js` | Split-lock sudoers rule contents, visudo gate, and staging cleanup | Changing `--gaming-split-lock` |
-| `configure_gaming.test.js`, `cli_gaming.test.js` | Workspace-2 autostart policy defaults, flags, and overlay reconciliation | Changing `--gaming*` |
+| `configure_gaming.test.js`, `cli_gaming.test.js` | Gaming autostart policy defaults, flags, and overlay reconciliation (including the legacy slot-2 line) | Changing `--gaming*` |
+| `omarchy_workspace_runtime.test.js`, `workspaces_lua_harness.js` | Executes `workspaces.lua` against a scripted Hyprland/Omarchy 4.6 API: 3/2/1-monitor placement, overlays, portrait rules and deferred unplug (needs `lua5.4`/`lua`, else skipped) | Changing `workspaces.lua` |
+| `haoshoku_gaming_workspace.test.js` | Gaming toggle slot resolution, slot-2→4 switch and Lua↔bash monitor-sort parity | Changing `haoshoku-gaming-workspace` |
 | `configure_discord_theme.test.js` | Discord theme deploy across Vesktop/Vencord clients, manifest validation, and shipped-manifest validity | Changing `--discord-theme` |
 | `configure_kde_connect.test.js` | KDE Connect device config parsing and `Screens Off` command writes | Changing `--kde-connect-commands` |
 | `run_log.test.js`, `run_log_commands.test.js`, `share_log.test.js` | Run log privacy, retention, redaction, command diagnostics, summaries and explicit sharing | Changing logging or `--share-log` |
