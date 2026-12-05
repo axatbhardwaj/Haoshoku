@@ -388,6 +388,43 @@ describe("--omarchy-doctor CLI", () => {
 		CLI_TIMEOUT,
 	);
 
+	for (const argv of [
+		["--omarchy-doctor=1"],
+		["--omarchy-doctor", "--bogus"],
+		["--omarchy-doctor", "extra"],
+	]) {
+		it(
+			`rejects ${argv.join(" ")} before running or logging anything`,
+			() => {
+				const sandbox = doctorSandbox();
+				try {
+					const result = sandbox.run(...argv);
+					expect(result.exitCode, result.output).not.toBe(0);
+					expect(result.output).not.toContain("Omarchy doctor:");
+					expect(result.changed).toEqual([]);
+				} finally {
+					sandbox.cleanup();
+				}
+			},
+			CLI_TIMEOUT,
+		);
+	}
+
+	it(
+		"treats --omarchy-doctor after -- as an operand, not the doctor",
+		() => {
+			const sandbox = doctorSandbox();
+			try {
+				const result = sandbox.run("--", "--omarchy-doctor");
+				expect(result.exitCode, result.output).not.toBe(0);
+				expect(result.output).not.toContain("Omarchy doctor:");
+			} finally {
+				sandbox.cleanup();
+			}
+		},
+		CLI_TIMEOUT,
+	);
+
 	it(
 		"documents the read-only doctor in --help",
 		() => {
