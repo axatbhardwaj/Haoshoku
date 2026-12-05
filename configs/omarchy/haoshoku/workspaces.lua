@@ -136,45 +136,56 @@ hl.layout.register(PORTRAIT_LAYOUT, {
   end,
 })
 
-local handles = {}
+-- Workspace ids each portrait rule covers, for the SUPER + L guard.
 local portrait = {}
+-- Hyprland merges a registration into the enabled rule with the same selector
+-- and returns that shared rule, so a numeric selector may also carry a stock
+-- or user rule (o.workspace_mode saves those). Haoshoku therefore never
+-- disables numeric rules: it releases its slots by merging persistent = false.
+-- Portrait rows use a range selector nothing else writes, whose rules this
+-- module alone owns and may disable.
+local pinned = {}
+local portrait_rules = {}
 
--- Rebuild every workspace rule for the monitors connected now. App slots stay
--- persistent on their owner; every slot of a monitor at an odd (quarter-turn)
--- transform gets the portrait rows, without making its empty slots persistent.
--- Superseded rules are disabled, which also clears portrait rows from a
--- monitor that turned back to landscape or went away.
+-- Rebuild the rules for the monitors connected now. App slots stay persistent
+-- on their owner; every slot of a monitor at an odd (quarter-turn) transform
+-- gets the portrait rows without making its empty slots persistent.
 function M.apply(gone)
-  for _, handle in ipairs(handles) do
-    if handle and handle.set_enabled then
-      handle:set_enabled(false)
+  for _, rule in ipairs(portrait_rules) do
+    if rule and rule.set_enabled then
+      rule:set_enabled(false)
     end
   end
-  handles, portrait = {}, {}
-  if not enabled() then
-    return
-  end
+  portrait_rules, portrait = {}, {}
 
-  local monitors = M.monitors(gone)
-  local rules = {}
+  local monitors = enabled() and M.monitors(gone) or {}
+  local wanted = {}
   for _, assignment in ipairs(M.assignments(monitors)) do
     for _, slot in pairs(assignment.slots) do
-      local id = tostring(o.workspaces.workspace_id(assignment.monitor, slot))
-      rules[id] = { workspace = id, monitor = assignment.monitor.name, persistent = true }
+      wanted[tostring(o.workspaces.workspace_id(assignment.monitor, slot))] = assignment.monitor.name
     end
   end
+  for id in pairs(pinned) do
+    if not wanted[id] then
+      hl.workspace_rule({ workspace = id, persistent = false })
+      pinned[id] = nil
+    end
+  end
+  for id, monitor in pairs(wanted) do
+    hl.workspace_rule({ workspace = id, monitor = monitor, persistent = true })
+    pinned[id] = true
+  end
+
   for _, monitor in ipairs(monitors) do
     if (monitor.transform or 0) % 2 == 1 then
-      for slot = 1, 10 do
-        local id = tostring(o.workspaces.workspace_id(monitor, slot))
-        rules[id] = rules[id] or { workspace = id }
-        rules[id].layout = "lua:" .. PORTRAIT_LAYOUT
-        portrait[id] = true
+      local first = o.workspaces.workspace_id(monitor, 1)
+      local last = o.workspaces.workspace_id(monitor, 10)
+      local range = "r[" .. first .. "-" .. last .. "]"
+      portrait_rules[#portrait_rules + 1] = hl.workspace_rule({ workspace = range, layout = "lua:" .. PORTRAIT_LAYOUT })
+      for id = first, last do
+        portrait[tostring(id)] = true
       end
     end
-  end
-  for _, rule in pairs(rules) do
-    handles[#handles + 1] = hl.workspace_rule(rule)
   end
 end
 
@@ -316,7 +327,9 @@ o.bind("SUPER + CTRL + F3", "Focus rightmost monitor", function() focus_monitor(
 o.bind("SUPER + T", "T3 Code", o.launch_sole("^com\\.t3tools\\.T3Code$", "t3code"))
 -- bindings.lua unbinds SUPER + SHIFT + G; hyprland.lua requires it first, so
 -- this later bind owns the chord.
-o.bind("SUPER + SHIFT + G", "Toggle gaming workspace", "haoshoku-gaming-workspace toggle")
+-- The description doubles as the cutover signal: haoshoku-gaming-workspace
+-- reads the live binds and uses slot 4 only once this module is loaded.
+o.bind("SUPER + SHIFT + G", "Toggle gaming slot 4", "haoshoku-gaming-workspace toggle")
 
 o.exec_on_start("haoshoku-default-browser")
 -- Hyprland does not process XDG autostart, so
@@ -326,19 +339,5 @@ o.exec_on_start("/usr/bin/kdeconnectd")
 -- Steam lives in special:steam (SUPER + S) and autostarts silently there at login; Omakade opens on gaming slot 4 (SUPER + SHIFT + G).
 o.exec_on_start("[workspace special:steam silent] uwsm-app -- steam")
 o.launch_on_start("ghostty --class=com.haoshoku.ws7")
-
--- haoshoku-gaming-workspace keeps games on the legacy slot 2 until this module
--- runs in the live Hyprland instance, so Omakade and wrapped games move to slot
--- 4 together. The marker lives in the instance's runtime directory and goes
--- away with it.
-local runtime = os.getenv("XDG_RUNTIME_DIR")
-local signature = os.getenv("HYPRLAND_INSTANCE_SIGNATURE")
-if runtime and runtime ~= "" and signature and signature ~= "" then
-  local marker = io.open(runtime .. "/hypr/" .. signature .. "/haoshoku-gaming-slot", "w")
-  if marker then
-    marker:write(GAMING_SLOT .. "\n")
-    marker:close()
-  end
-end
 
 return M
