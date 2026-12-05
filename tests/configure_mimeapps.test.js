@@ -815,6 +815,69 @@ describe("Omarchy-scoped directory handler", () => {
 		expect(fs.readFileSync(liveFile(), "utf8")).toBe(REPO);
 	});
 
+	it("keeps the shared folio default through fresh non-Omarchy deploy, backup and Omarchy deploy", async () => {
+		seed(REPO);
+		await mimeapps.syncMimeappsConfig(opts(false));
+		await mimeapps.backupMimeappsConfig(opts(false));
+		expect(fs.readFileSync(repoFile(), "utf8")).toBe(REPO);
+		await mimeapps.syncMimeappsConfig(opts(true));
+		expect(fs.readFileSync(liveFile(), "utf8")).toBe(REPO);
+	});
+
+	it("keeps the live directory handler when the shared file has no directory line", async () => {
+		seed(
+			"[Default Applications]\ntext/plain=zed.desktop\n",
+			"[Default Applications]\ninode/directory=org.kde.dolphin.desktop\n",
+		);
+		await mimeapps.syncMimeappsConfig(opts(false));
+		expect(fs.readFileSync(liveFile(), "utf8")).toBe(
+			"[Default Applications]\ninode/directory=org.kde.dolphin.desktop\ntext/plain=zed.desktop\n",
+		);
+	});
+
+	it("adds a [Default Applications] section to keep the live handler when the shared file has none", async () => {
+		seed(
+			"[Added Associations]\ntext/markdown=zed.desktop;\n",
+			"[Default Applications]\ninode/directory=org.kde.dolphin.desktop\n",
+		);
+		await mimeapps.syncMimeappsConfig(opts(false));
+		expect(fs.readFileSync(liveFile(), "utf8")).toBe(
+			"[Default Applications]\ninode/directory=org.kde.dolphin.desktop\n\n[Added Associations]\ntext/markdown=zed.desktop;\n",
+		);
+	});
+
+	it.each([
+		[
+			"CRLF",
+			"[Default Applications]\r\ninode/directory=org.kde.dolphin.desktop\r\n",
+		],
+		[
+			"padded",
+			"[Default Applications]  \n  inode/directory = org.kde.dolphin.desktop  \n",
+		],
+	])("keeps a %s live directory handler on non-Omarchy deploy", async (_label, live) => {
+		seed(REPO, live);
+		await mimeapps.syncMimeappsConfig(opts(false));
+		const deployed = fs.readFileSync(liveFile(), "utf8");
+		expect(deployed).toContain("inode/directory=org.kde.dolphin.desktop");
+		expect(deployed).not.toContain("inode/directory=folio.desktop\n");
+		expect(deployed).toContain(
+			"[Added Associations]\ninode/directory=folio.desktop;",
+		);
+	});
+
+	it("keeps the shared folio line when backing up a CRLF non-Omarchy file", async () => {
+		seed(
+			REPO,
+			"[Default Applications]\r\ninode/directory = org.kde.dolphin.desktop\r\ntext/plain=zed.desktop\r\n",
+		);
+		await mimeapps.backupMimeappsConfig(opts(false));
+		const backedUp = fs.readFileSync(repoFile(), "utf8");
+		expect(backedUp).toContain("inode/directory=folio.desktop");
+		expect(backedUp).not.toContain("dolphin");
+		expect(backedUp).toContain("text/plain=zed.desktop");
+	});
+
 	it.each([
 		true,
 		false,
