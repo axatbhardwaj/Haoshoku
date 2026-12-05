@@ -1,19 +1,36 @@
 ## Omarchy bar
 
-Use `haoshoku --omarchy-bar` to deploy `configs/omarchy/bar.json`, and use
-`haoshoku --omarchy-bar-backup` to capture the live bar back into the repo.
-The saved layout uses Omarchy's stock workspace and tray widgets, with the
-Elsewhen world clock immediately after the main clock. On Omarchy 4.5, the
-native `bar.layout.tray` drawer holds Galaxy Buds, hyprmoncfg, Display, and No
-Sleep controls alongside status notifier items. Feishin and Omarchy's generic
-MPRIS widget remain on the left; stock Agents and Advanced Audio Control stay
-visible on the right. Pullbar's pull request counter is omitted.
+Requires Omarchy 4.6 or newer. Use `haoshoku --omarchy-bar` to apply
+`configs/omarchy/bar.json`, and `haoshoku --omarchy-bar-backup` to capture the
+live bar back into the repo.
 
-The bundled `xzat.tray` files remain available for older/custom layouts. Deploy
-and backup commands copy them at `~/.config/omarchy/plugins/xzat.tray` only when
-the selected layout uses `xzat.tray`; the stock tray needs no embedded widgets.
+The shipped bar sits at the top with a `glassy` background, the clock format
+`ddd d MMM HH:mm`, and the native `omarchy.tray` whose drawer holds Galaxy
+Buds, Display and No Sleep. Stock workspaces, media and Feishin stay on the
+left; the Elsewhen world clock follows the main clock; stock Agents and
+Advanced Audio Control stay on the right. `hyprmoncfg` is no longer on the bar.
 
-Haoshoku claims the `bar` key of `~/.config/omarchy/shell.json` wholesale,
-including bar-widget enablement. Disabling a bar widget through Omarchy's UI is
-therefore reverted on the next deploy. Every other top-level key — including
-`idle`, `plugins`, `disabledPlugins`, `version`, and unknown keys — is preserved.
+Deploy never writes `~/.config/omarchy/shell.json`. It runs only Omarchy's own
+commands, and only for what differs:
+
+- `omarchy bar position` and `omarchy bar background`
+- `omarchy bar put <id> --section <section> [--after <id>]` for missing
+  widgets; it never runs `move`, so your own ordering and extra widgets stay
+- `omarchy bar set <id> <key> <value>` for managed settings only
+- `omarchy plugin disable xzat.tray` when that retired clone is active, which
+  brings back the native tray
+
+A widget counts as present when it, or an enabled clone of it, is on the bar.
+After the commands, Haoshoku re-reads `shell.json` for a few seconds. If the
+bar did not change (for example, no running `omarchy-shell` in a headless
+session), the run reports a partial result instead of success, and full Arch
+setup repeats it in its final summary. A second run with nothing to change runs
+no bar commands.
+
+Backup writes the schema-v2 file: position, background, the declared widgets in
+their live order, and values for the declared settings keys. Personal clones
+map back to their source (`xzat.agents` becomes `omarchy.agents`); clones that
+are themselves in `common/omarchy-plugins.json`, such as `ssupt.audio-control`,
+stay as they are. Live-only widgets such as `omarchy.mv7plus` are listed in a
+warning, not added. Haoshoku no longer ships the `xzat.tray` plugin; an
+existing copy in `~/.config/omarchy/plugins/` is left alone.
