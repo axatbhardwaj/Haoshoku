@@ -63,6 +63,17 @@ describe("runOmarchy", () => {
 		});
 	});
 
+	it("returns exit code 127 instead of throwing when the executable is missing", async () => {
+		const run = runOmarchy(["omarchy-haoshoku-missing", "version"], {
+			env: { PATH: "/usr/bin:/bin" },
+		});
+		await expect(run).resolves.toEqual({
+			exitCode: 127,
+			stdout: "",
+			stderr: expect.stringContaining("omarchy-haoshoku-missing"),
+		});
+	});
+
 	it("exposes OMARCHY_PATH to the child process", async () => {
 		const result = await runOmarchy(["/usr/bin/env"], {
 			env: { PATH: "/usr/bin:/bin" },
