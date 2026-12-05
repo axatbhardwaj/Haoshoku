@@ -97,7 +97,7 @@ function readCatalogIds(fsImpl, manifestPath) {
  * Same validity guard as configure_omarchy_plugins.js: a snapshot is trusted
  * only when it is a JSON array that lists at least one first-party plugin.
  */
-async function readPluginSnapshot(runOmarchyImpl, env) {
+export async function readPluginSnapshot(runOmarchyImpl, env) {
 	let listed;
 	try {
 		listed = await runOmarchyImpl(["omarchy", "plugin", "list", "--json"], {
@@ -302,7 +302,7 @@ function unavailableWidgets(manifest, liveBar, snapshot, clones) {
 		);
 }
 
-function readLiveBar(fsImpl, liveShellPath) {
+export function readLiveBar(fsImpl, liveShellPath) {
 	if (!fsImpl.existsSync(liveShellPath)) return { ok: true, bar: {} };
 	try {
 		const shell = JSON.parse(fsImpl.readFileSync(liveShellPath, "utf8"));
