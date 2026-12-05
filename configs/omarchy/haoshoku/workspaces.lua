@@ -219,6 +219,9 @@ local OVERLAYS = {
     },
   },
   steam = { { classes = { "Steam", "steam" }, command = "steam" } },
+  ["browser-flux"] = {
+    { classes = { "chromium-flux" }, command = "haoshoku-chromium-flux" },
+  },
   stash = {},
 }
 
@@ -279,6 +282,7 @@ end
 
 -- Members launched from elsewhere (Walker, a link) still land in their overlay.
 o.window("^[Ss]team$", { workspace = "special:steam silent", tile = true })
+o.window("^chromium-flux$", { workspace = "special:browser-flux" })
 o.window("^(com\\.onepassword\\.OnePassword|1[Pp]assword)$", { workspace = "special:1password" })
 o.window("^[Ss]potify$", { workspace = "special:music" })
 o.window("^([Ss]ignal|brave-web\\.whatsapp\\.com__-Default)$", { workspace = "special:communication" })
@@ -299,6 +303,7 @@ o.rebind("SUPER + M", "Music overlay", M.overlay("music"))
 o.rebind("SUPER + G", "Communication overlay", M.overlay("communication"))
 o.bind("SUPER + CTRL + SHIFT + G", "Toggle window grouping", hl.dsp.group.toggle())
 o.rebind("SUPER + S", "Steam overlay", M.overlay("steam"))
+o.bind("SUPER + B", "Browser overlay", M.overlay("browser-flux"))
 o.bind("SUPER + CTRL + SHIFT + S", "Toggle scratchpad", hl.dsp.workspace.toggle_special("scratchpad"))
 o.rebind("SUPER + ALT + S", "Stash overlay", M.overlay("stash"))
 o.rebind("SUPER + SHIFT + S", "Stash focused window", hl.dsp.window.move({ workspace = "special:stash", follow = false }))
