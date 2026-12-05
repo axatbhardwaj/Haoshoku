@@ -9,6 +9,7 @@
 | `skills_retirement.test.js` | All five retired families: CLI forms, default setup and repeated-run preservation with retained tools | Changing integration retirement boundaries |
 | `skills_packaging.test.js` | npm payload excludes all five retired families of helpers and assets while retaining agent tools | Changing package contents |
 | `cli_removed_flags.test.js` | Explicit pre-parse retirement refusal for all eleven CLI forms before logging, setup or host effects | Changing retired command refusals |
+| `cli_hyprmoncfg_retirement.test.js` | `--monitors`/`--hyprmoncfg-backup` exit 2 with native-monitor guidance before logging, plus a static guard against any `configure_hyprmoncfg` import or manifest entry | Changing monitor retirement |
 | `executor_clients.test.js` | Real CLI/filesystem fixtures for Claude/Codex env auth, preservation, conflicts, reruns and write faults | Changing client setup and credential safety |
 | `cli_server_executor_flag.test.js` | Explicit HTTPS origin, opt-in route, host/mode refusals and safe run logs | Changing Executor CLI behavior |
 | `configure_executor_server.test.js` | Disposable data/command/probe fixtures for fresh, rerun, conflict and incomplete Executor setup | Changing Executor provisioning, preservation or readiness |
