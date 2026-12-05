@@ -62,7 +62,10 @@ beforeEach(() => {
 	fs.symlinkSync(process.execPath, path.join(bin, "bun"));
 	fs.symlinkSync("/bin/bash", path.join(bin, "bash"));
 	for (const [command, output] of [
-		["omarchy", "Omarchy 4.0.0"],
+		["omarchy", "Omarchy 4.6.0-1"],
+		["omarchy-launch-files", ""],
+		["omarchy-launch-files-cwd", ""],
+		["folio", ""],
 		["hyprmoncfg", "1.12.0"],
 		["systemctl", "enabled"],
 	]) {

@@ -10,9 +10,28 @@ describe("configureOmarchyWorkspaces", () => {
 		env: {},
 		captureCommandImpl: async () => ({
 			exitCode: 0,
-			stdout: "Omarchy 4.0.0\n",
+			stdout: "Omarchy 4.6.0-1\n",
 		}),
+		whichImpl: (binary) => `/usr/bin/${binary}`,
 	};
+	function snapshotHome() {
+		const entries = {};
+		const walk = (directory) => {
+			for (const entry of fs.readdirSync(directory, { withFileTypes: true })) {
+				const entryPath = path.join(directory, entry.name);
+				if (entry.isDirectory()) {
+					entries[`${path.relative(home, entryPath)}/`] = "";
+					walk(entryPath);
+				} else
+					entries[path.relative(home, entryPath)] = fs.readFileSync(
+						entryPath,
+						"utf8",
+					);
+			}
+		};
+		walk(home);
+		return entries;
+	}
 	const configureV4 = (options = {}) =>
 		configureOmarchyWorkspaces({ home, ...v4, ...options });
 	beforeEach(() => {
@@ -259,6 +278,58 @@ describe("configureOmarchyWorkspaces", () => {
 		expect(fs.existsSync(path.join(home, ".config", "hypr", "haoshoku"))).toBe(
 			false,
 		);
+	});
+
+	it("refuses Omarchy 4.5 naming 4.6 before any workspace write", async () => {
+		fs.writeFileSync(
+			path.join(home, ".config", "hypr", "hyprland.lua"),
+			"return {}\n",
+		);
+		const before = snapshotHome();
+		const result = await configureV4({
+			captureCommandImpl: async () => ({
+				exitCode: 0,
+				stdout: "Omarchy 4.5.2\n",
+			}),
+		});
+
+		expect(result).toEqual(
+			expect.objectContaining({
+				status: "refused",
+				message: expect.stringContaining("Omarchy 4.6 or newer"),
+			}),
+		);
+		expect(snapshotHome()).toEqual(before);
+	});
+
+	it.each([
+		"folio",
+		"omarchy-launch-files-cwd",
+	])("refuses Omarchy 4.6 without %s and mutates nothing", async (missing) => {
+		fs.writeFileSync(
+			path.join(home, ".config", "hypr", "hyprland.lua"),
+			'require("hypr.defaults")\n',
+		);
+		const before = snapshotHome();
+		const commands = [];
+		const result = await configureV4({
+			env: { HYPRLAND_INSTANCE_SIGNATURE: "live" },
+			whichImpl: (binary) => (binary === missing ? null : `/usr/bin/${binary}`),
+			runCommandImpl: async (command) => commands.push(command),
+		});
+
+		expect(result).toEqual(
+			expect.objectContaining({
+				status: "refused",
+				message: expect.stringContaining(missing),
+				bindingsChanged: false,
+				overlayChanged: false,
+				sourceChanged: false,
+				reloaded: false,
+			}),
+		);
+		expect(commands).toEqual([]);
+		expect(snapshotHome()).toEqual(before);
 	});
 
 	it("uses atomic overlay writes and leaves hyprland.lua untouched when workspace deployment fails", async () => {

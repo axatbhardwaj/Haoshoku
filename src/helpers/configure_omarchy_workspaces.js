@@ -1,9 +1,12 @@
-import { isEngineeringWorker } from "../common/device_type.js";
 import fs from "node:fs";
 import { homedir, hostname as systemHostname } from "node:os";
 import path from "node:path";
+import { isEngineeringWorker } from "../common/device_type.js";
+import {
+	checkOmarchyAtLeast,
+	probeOmarchyCapabilities,
+} from "../common/omarchy_version.js";
 import { PROJECT_ROOT as ROOT } from "../common/paths.js";
-import { checkOmarchyV4 } from "../common/omarchy_version.js";
 import {
 	log,
 	readDeviceType,
@@ -86,6 +89,57 @@ function reconcileRequires(mainText) {
 	};
 }
 
+function refusal(message) {
+	return {
+		status: "refused",
+		message,
+		bindingsChanged: false,
+		overlayChanged: false,
+		gamingChanged: false,
+		scriptChanged: false,
+		sourceChanged: false,
+		reloaded: false,
+		replayed: false,
+	};
+}
+
+/**
+ * Omarchy 4.6 entry gate shared by workspace deploy and the 3→4 migration:
+ * the overlays bind `{ omarchy = "files" }` and rely on stock `files-cwd`, so
+ * refuse unless 4.6+ and every Files binary is present. Never mutates.
+ */
+export async function checkOmarchyFilesGate({
+	captureCommandImpl = runCommandCapture,
+	env = process.env,
+	logImpl = log,
+	versionResult,
+	whichImpl = Bun.which,
+} = {}) {
+	const gate = await checkOmarchyAtLeast({
+		major: 4,
+		minor: 6,
+		captureCommandImpl,
+		env,
+		logImpl,
+		versionResult,
+	});
+	if (!gate.ok) return { ...gate, failed: "version" };
+
+	const capabilities = probeOmarchyCapabilities({ whichImpl, env });
+	if (capabilities.launchFiles) return gate;
+	const missing = capabilities.missing.launchFiles;
+	const message = `Omarchy Files capability is incomplete; missing: ${missing.join(", ")}.`;
+	logImpl.warning(message);
+	return {
+		ok: false,
+		status: "refused",
+		message,
+		missing,
+		failed: "capability",
+		major: gate.major,
+	};
+}
+
 function shellEscape(value) {
 	return `'${String(value).replaceAll("'", `'\\''`)}'`;
 }
@@ -105,59 +159,29 @@ export async function configureOmarchyWorkspaces({
 	runCommandImpl = runCommand,
 	logImpl = log,
 	versionResult,
+	whichImpl = Bun.which,
 } = {}) {
 	const deviceType = readDeviceType(home);
 	if (isEngineeringWorker(deviceType)) {
 		const message = `Workspaces are not supported on ${deviceType}.`;
 		logImpl.warning(message);
-		return {
-			status: "refused",
-			message,
-			bindingsChanged: false,
-			overlayChanged: false,
-			gamingChanged: false,
-			scriptChanged: false,
-			sourceChanged: false,
-			reloaded: false,
-			replayed: false,
-		};
+		return refusal(message);
 	}
-	const gate = await checkOmarchyV4({
+	const gate = await checkOmarchyFilesGate({
 		captureCommandImpl,
 		env,
 		logImpl,
 		versionResult,
+		whichImpl,
 	});
-	if (!gate.ok) {
-		return {
-			status: "refused",
-			message: gate.message,
-			bindingsChanged: false,
-			overlayChanged: false,
-			gamingChanged: false,
-			scriptChanged: false,
-			sourceChanged: false,
-			reloaded: false,
-			replayed: false,
-		};
-	}
+	if (!gate.ok) return refusal(gate.message);
 
 	const hyprDirectory = path.join(home, ".config", "hypr");
 	const main = path.join(hyprDirectory, "hyprland.lua");
 	if (!fsImpl.existsSync(main)) {
 		const message = `Workspace deployment refused: Omarchy v4 Hyprland config not found at ${main}.`;
 		logImpl.warning(message);
-		return {
-			status: "refused",
-			message,
-			bindingsChanged: false,
-			overlayChanged: false,
-			gamingChanged: false,
-			scriptChanged: false,
-			sourceChanged: false,
-			reloaded: false,
-			replayed: false,
-		};
+		return refusal(message);
 	}
 
 	const workspaceProfile =

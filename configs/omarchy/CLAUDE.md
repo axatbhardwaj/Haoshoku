@@ -20,6 +20,38 @@ exactly one corresponding `keybinding-swaps.json` entry whose `hl_unbind` value 
 the exact call emitted by the Lua. The PC and laptop modules may contain the same
 logical unbind while sharing that single registry entry.
 
+## Omarchy 4.6 binding rules
+
+Workspace deploy and `--3-4-migrate` refuse before any write unless Omarchy is
+4.6+ and the Files capability (`omarchy-launch-files`,
+`omarchy-launch-files-cwd`, `folio`) is complete.
+
+- **`o.rebind` for same-key overrides.** When a Haoshoku binding replaces a
+  stock chord on the same key, use `o.rebind(chord, description, action)`; it
+  unbinds the stock binding first. Its registry entry still records
+  `hl_unbind` as `hl.unbind("<chord>")` with reason `reclaimed_by_overlay`.
+  Never leave an `o.bind` on a stock chord without a preceding unbind:
+  Hyprland fires both bindings.
+- **Declarative actions.** Prefer Omarchy's action tables over shell strings:
+  `{ omarchy = "files" }`, `{ tui = "lazydocker" }`,
+  `{ launch = "zeditor --new" }`.
+- **Do not restate stock.** Delete any override identical to Omarchy stock; it
+  then inherits stock gates such as `o.preinstalled_bindings_enabled()`.
+  `SUPER + ALT + SHIFT + F` stays stock `{ omarchy = "files-cwd" }`.
+- **Stock chord matching.** `src/common/omarchy_binds.js` reads stock binds,
+  including `o.rebind`, `o.bind_toggle`, `keyboard.key("SLASH")`, locals such as
+  `local slash`, and numeric loops. Use it, not ad-hoc regexes.
+
+Documented exceptions to `o.rebind` and declarative actions:
+
+- `dictation.lua` keeps `o.bind_hold("F9", ...)`: it is Omarchy's native hold API.
+- Cross-key relocations keep `hl.unbind` plus `o.bind` on the new chord:
+  `T` permanently; `F` and `J` only until OM-4 retires `reanime`/`jiohotstar`.
+- Unbind-only blocks stay `hl.unbind`: they guard special-workspace hazards.
+- `haoshoku-chromium-flux` web apps keep their shell commands, because
+  `{ webapp = ... }` would break the Brave profile and window-class contract.
+- X Post keeps launch-only `omarchy-launch-webapp`: it opens a one-shot composer.
+
 `keybinding-swaps.json` remains schema version 2. Preserve this reason taxonomy:
 
 - `displaced_by_workspace_toggle`: a workspace toggle takes the stock key and the

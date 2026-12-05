@@ -31,11 +31,12 @@ describe("migrateOmarchy3To4", () => {
 			home,
 			now: () => 42,
 			env: {},
+			whichImpl: (binary) => `/usr/bin/${binary}`,
 			captureCommandImpl: async (command) => {
 				if (command === "omarchy version") {
 					return {
 						exitCode: 0,
-						stdout: "Omarchy 4.0.0\n",
+						stdout: "Omarchy 4.6.0-1\n",
 						stderr: "",
 						failed: false,
 					};
@@ -121,17 +122,17 @@ describe("migrateOmarchy3To4", () => {
 			expect.objectContaining({
 				name: "version gate",
 				status: "refused",
-				message: expect.stringContaining("Omarchy 4 or newer"),
+				message: expect.stringContaining("Omarchy 4.6 or newer"),
 			}),
 		]);
 		expect(laterCalls).toEqual([]);
 	});
 
-	it("accepts a parseable Omarchy major version at or above 4", async () => {
+	it("accepts a parseable Omarchy version at or above 4.6", async () => {
 		const result = await runAccepted({
 			captureCommandImpl: async (command) => ({
 				exitCode: 0,
-				stdout: command === "omarchy version" ? "Omarchy 4.0.0\n" : "",
+				stdout: command === "omarchy version" ? "Omarchy 4.6.0-1\n" : "",
 				stderr: "",
 				failed: false,
 			}),
@@ -144,6 +145,101 @@ describe("migrateOmarchy3To4", () => {
 			major: 4,
 		});
 	});
+
+	function populateLegacyHome() {
+		const hypr = path.join(home, ".config", "hypr");
+		const fish = path.join(home, ".config", "fish", "config.fish");
+		fs.mkdirSync(hypr, { recursive: true });
+		fs.mkdirSync(path.dirname(fish), { recursive: true });
+		fs.writeFileSync(
+			path.join(hypr, "hyprland.conf"),
+			"source = ~/.config/hypr/haoshoku-bindings.conf\n",
+		);
+		fs.writeFileSync(path.join(hypr, "haoshoku-bindings.conf"), "legacy\n");
+		fs.writeFileSync(
+			path.join(hypr, "hyprland.lua"),
+			'require("hypr.defaults")\n',
+		);
+		fs.writeFileSync(path.join(hypr, "monitors.lua"), STOCK_MONITORS_LUA);
+		fs.writeFileSync(fish, "set theme ~/.config/omarchy/current/theme\n");
+	}
+
+	function snapshotHome() {
+		const entries = {};
+		const walk = (directory) => {
+			for (const entry of fs.readdirSync(directory, { withFileTypes: true })) {
+				const entryPath = path.join(directory, entry.name);
+				if (entry.isDirectory()) walk(entryPath);
+				else
+					entries[path.relative(home, entryPath)] = fs.readFileSync(
+						entryPath,
+						"utf8",
+					);
+			}
+		};
+		walk(home);
+		return entries;
+	}
+
+	it("refuses Omarchy 4.5 naming 4.6 before any cleanup or delegated deploy", async () => {
+		populateLegacyHome();
+		const before = snapshotHome();
+		const laterCalls = [];
+		const result = await runAccepted({
+			captureCommandImpl: async (command) => {
+				if (command !== "omarchy version")
+					throw new Error(`unexpected ${command}`);
+				return { exitCode: 0, stdout: "Omarchy 4.5.2\n", failed: false };
+			},
+			configureOmarchyWorkspacesImpl: async () => laterCalls.push("workspaces"),
+			configureHyprmoncfgImpl: async () => laterCalls.push("hyprmoncfg"),
+			configureOmarchyPluginsImpl: async () => laterCalls.push("plugins"),
+			configureOmarchyBarImpl: async () => laterCalls.push("bar"),
+			runCommandImpl: async (command) => laterCalls.push(command),
+		});
+
+		expect(result?.status).toBe("refused");
+		expect(result?.steps).toEqual([
+			expect.objectContaining({
+				name: "version gate",
+				status: "refused",
+				message: expect.stringContaining("Omarchy 4.6 or newer"),
+			}),
+		]);
+		expect(laterCalls).toEqual([]);
+		expect(snapshotHome()).toEqual(before);
+	});
+
+	for (const missing of ["folio", "omarchy-launch-files-cwd"]) {
+		it(`refuses Omarchy 4.6 without ${missing} and mutates nothing`, async () => {
+			populateLegacyHome();
+			const before = snapshotHome();
+			const laterCalls = [];
+			const result = await runAccepted({
+				whichImpl: (binary) =>
+					binary === missing ? null : `/usr/bin/${binary}`,
+				configureOmarchyWorkspacesImpl: async () =>
+					laterCalls.push("workspaces"),
+				configureHyprmoncfgImpl: async () => laterCalls.push("hyprmoncfg"),
+				configureOmarchyPluginsImpl: async () => laterCalls.push("plugins"),
+				configureOmarchyBarImpl: async () => laterCalls.push("bar"),
+				runCommandImpl: async (command) => laterCalls.push(command),
+			});
+
+			expect(result?.status).toBe("refused");
+			expect(result?.steps).toEqual([
+				expect.objectContaining({ name: "version gate", status: "clean" }),
+				expect.objectContaining({
+					name: "capability gate",
+					status: "refused",
+					missing: [missing],
+					message: expect.stringContaining(missing),
+				}),
+			]);
+			expect(laterCalls).toEqual([]);
+			expect(snapshotHome()).toEqual(before);
+		});
+	}
 
 	it("refuses missing or unparsable version output", async () => {
 		for (const versionResult of [
@@ -627,7 +723,7 @@ describe("migrateOmarchy3To4", () => {
 				if (command === "omarchy version") {
 					return {
 						exitCode: 0,
-						stdout: "Omarchy 4.0.0\n",
+						stdout: "Omarchy 4.6.0-1\n",
 						stderr: "",
 						failed: false,
 					};
@@ -766,7 +862,7 @@ describe("migrateOmarchy3To4", () => {
 				if (command === "omarchy version") {
 					return {
 						exitCode: 0,
-						stdout: "Omarchy 4.0.0\n",
+						stdout: "Omarchy 4.6.0-1\n",
 						stderr: "",
 						failed: false,
 					};
@@ -891,7 +987,7 @@ describe("migrateOmarchy3To4", () => {
 						exitCode: 0,
 						stdout:
 							options.env?.OMARCHY_PATH === "/usr/share/omarchy"
-								? "Omarchy 4.0.0\n"
+								? "Omarchy 4.6.0-1\n"
 								: "dev\n",
 						stderr: "",
 						failed: false,
@@ -1096,7 +1192,7 @@ describe("migrateOmarchy3To4", () => {
 			captureCommandImpl: async (command) => {
 				events.push(command);
 				return command === "omarchy version"
-					? { exitCode: 0, stdout: "Omarchy 4.0.0\n", failed: false }
+					? { exitCode: 0, stdout: "Omarchy 4.6.0-1\n", failed: false }
 					: { exitCode: 0, stdout: "\n", failed: false };
 			},
 			runCommandImpl: async (command) => {
@@ -1127,7 +1223,7 @@ describe("migrateOmarchy3To4", () => {
 			pollIntervalMs: 100,
 			captureCommandImpl: async (command) => {
 				calls.push(command);
-				return { exitCode: 0, stdout: "Omarchy 4.0.0\n", failed: false };
+				return { exitCode: 0, stdout: "Omarchy 4.6.0-1\n", failed: false };
 			},
 			runCommandImpl: async (command) => calls.push(command),
 		});
@@ -1178,7 +1274,7 @@ describe("migrateOmarchy3To4", () => {
 			runCommandImpl: async (command) => calls.push(command),
 			captureCommandImpl: async (command) =>
 				command === "omarchy version"
-					? { exitCode: 0, stdout: "Omarchy 4.0.0\n", failed: false }
+					? { exitCode: 0, stdout: "Omarchy 4.6.0-1\n", failed: false }
 					: { exitCode: 0, stdout: "", failed: false },
 		});
 
@@ -1261,7 +1357,7 @@ describe("migrateOmarchy3To4", () => {
 				if (command === "omarchy version") {
 					return {
 						exitCode: 0,
-						stdout: "Omarchy 4.1.0\n",
+						stdout: "Omarchy 4.6.0-1\n",
 						stderr: "",
 						failed: false,
 					};
@@ -1329,7 +1425,7 @@ describe("migrateOmarchy3To4", () => {
 					command === "omarchy version"
 						? {
 								exitCode: 0,
-								stdout: "Omarchy 4.0.0\n",
+								stdout: "Omarchy 4.6.0-1\n",
 								stderr: "",
 								failed: false,
 							}
@@ -1349,7 +1445,7 @@ describe("migrateOmarchy3To4", () => {
 				command === "omarchy version"
 					? {
 							exitCode: 0,
-							stdout: "Omarchy 4.0.0\n",
+							stdout: "Omarchy 4.6.0-1\n",
 							stderr: "",
 							failed: false,
 						}

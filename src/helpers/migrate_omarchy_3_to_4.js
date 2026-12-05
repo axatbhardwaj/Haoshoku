@@ -3,12 +3,14 @@ import { homedir } from "node:os";
 import path from "node:path";
 
 import { omarchyEnv } from "../common/omarchy_command.js";
-import { checkOmarchyV4 } from "../common/omarchy_version.js";
 import { log, runCommand, runCommandCapture } from "../common/utils.js";
 import { configureHyprmoncfg } from "./configure_hyprmoncfg.js";
 import { configureOmarchyBar } from "./configure_omarchy_bar.js";
 import { configureOmarchyPlugins } from "./configure_omarchy_plugins.js";
-import { configureOmarchyWorkspaces } from "./configure_omarchy_workspaces.js";
+import {
+	checkOmarchyFilesGate,
+	configureOmarchyWorkspaces,
+} from "./configure_omarchy_workspaces.js";
 
 function availablePath(fsImpl, base) {
 	let candidate = base;
@@ -365,6 +367,7 @@ export async function migrateOmarchy3To4({
 	sleepImpl = (milliseconds) => new Promise((resolve) => setTimeout(resolve, milliseconds)),
 	pollIntervalMs = 100,
 	pollTimeoutMs = 3000,
+	whichImpl = Bun.which,
 } = {}) {
 	let version;
 	try {
@@ -374,8 +377,14 @@ export async function migrateOmarchy3To4({
 	} catch {
 		version = null;
 	}
-	const gate = await checkOmarchyV4({ versionResult: version, logImpl });
-	if (!gate.ok) {
+	// Gate on 4.6 + Files before any cleanup, write or delegated deploy.
+	const gate = await checkOmarchyFilesGate({
+		versionResult: version,
+		env,
+		logImpl,
+		whichImpl,
+	});
+	if (gate.failed === "version") {
 		return {
 			status: "refused",
 			steps: [
@@ -383,7 +392,21 @@ export async function migrateOmarchy3To4({
 			],
 		};
 	}
-	const major = gate.major;
+	if (gate.failed === "capability") {
+		return {
+			status: "refused",
+			steps: [
+				{ name: "version gate", status: "clean", major: gate.major },
+				{
+					name: "capability gate",
+					status: "refused",
+					message: gate.message,
+					missing: gate.missing,
+				},
+			],
+		};
+	}
+	const { major } = gate;
 	const laptopFollowUp =
 		"On a laptop, save a laptop hyprmoncfg profile and run --hyprmoncfg-backup.";
 	const baseRecoveryInstruction =
@@ -428,6 +451,7 @@ export async function migrateOmarchy3To4({
 				runCommandImpl,
 				logImpl,
 				versionResult: version,
+				whichImpl,
 			})) ?? {};
 	} catch (error) {
 		const message = `Workspace deployment failed: ${error instanceof Error ? error.message : String(error)}`;
@@ -618,6 +642,7 @@ export async function migrateOmarchy3To4({
 				captureCommandImpl,
 				logImpl,
 				versionResult: version,
+				whichImpl,
 			})) ?? {};
 		steps.push({
 			name: "bar",

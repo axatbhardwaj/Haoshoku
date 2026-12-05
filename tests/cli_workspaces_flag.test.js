@@ -46,8 +46,16 @@ describe("--workspaces CLI mode", () => {
 		const fakeBin = path.join(tmpHome, "bin");
 		fs.mkdirSync(fakeBin, { recursive: true });
 		const fakeOmarchy = path.join(fakeBin, "omarchy");
-		fs.writeFileSync(fakeOmarchy, "#!/bin/sh\necho 'Omarchy 4.0.0'\n");
+		fs.writeFileSync(fakeOmarchy, "#!/bin/sh\necho 'Omarchy 4.6.0-1'\n");
 		fs.chmodSync(fakeOmarchy, 0o755);
+		for (const name of [
+			"omarchy-launch-files",
+			"omarchy-launch-files-cwd",
+			"folio",
+		]) {
+			fs.writeFileSync(path.join(fakeBin, name), "#!/bin/sh\n");
+			fs.chmodSync(path.join(fakeBin, name), 0o755);
+		}
 		fs.cpSync(
 			path.join(PROJECT_ROOT, "src"),
 			path.join(tmpProjectRoot, "src"),
@@ -116,6 +124,38 @@ describe("--workspaces CLI mode", () => {
 		expect(
 			fs.readFileSync(path.join(hyprDir(), "hyprland.lua"), "utf8"),
 		).toContain('require("hypr.haoshoku.workspaces")');
+	});
+
+	it.each([
+		["--workspaces", "4.5.2"],
+		["--omarchy-bar", "3.8.5"],
+	])("exits non-zero when %s refuses Omarchy %s", (flag, version) => {
+		fs.writeFileSync(path.join(hyprDir(), "hyprland.lua"), "return {}\n");
+		const fakeBin = path.join(tmpHome, "bin");
+		fs.mkdirSync(fakeBin, { recursive: true });
+		fs.writeFileSync(
+			path.join(fakeBin, "omarchy"),
+			`#!/bin/sh\necho 'Omarchy ${version}'\n`,
+		);
+		fs.chmodSync(path.join(fakeBin, "omarchy"), 0o755);
+		const { HYPRLAND_INSTANCE_SIGNATURE: _session, ...isolatedEnv } =
+			process.env;
+
+		const result = Bun.spawnSync([CLI, flag], {
+			env: {
+				...isolatedEnv,
+				HOME: tmpHome,
+				PATH: `${fakeBin}:${isolatedEnv.PATH}`,
+			},
+			stderr: "pipe",
+			stdout: "pipe",
+		});
+
+		expect(result.exitCode).toBe(1);
+		expect(fs.existsSync(path.join(hyprDir(), "haoshoku"))).toBe(false);
+		expect(fs.readFileSync(path.join(hyprDir(), "hyprland.lua"), "utf8")).toBe(
+			"return {}\n",
+		);
 	});
 
 	it.each([

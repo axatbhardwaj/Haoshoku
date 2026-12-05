@@ -33,8 +33,9 @@ const v4Dependencies = {
 	env: {},
 	captureCommandImpl: async () => ({
 		exitCode: 0,
-		stdout: "Omarchy 4.0.0\n",
+		stdout: "Omarchy 4.6.0-1\n",
 	}),
+	whichImpl: (binary) => `/usr/bin/${binary}`,
 };
 
 afterEach(() => {
