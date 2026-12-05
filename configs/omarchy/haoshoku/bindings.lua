@@ -9,6 +9,12 @@
 -- key otherwise and fires them together. Cross-key relocations and the
 -- unbind-only blocks below keep an explicit hl.unbind.
 
+-- Stock binds some chords on keyboard.key(), which returns a keycode instead
+-- of the keysym on layouts that type the key with Shift (code:61 for SLASH on
+-- German). Unbind through the same lookup so the chord matches on every layout.
+local keyboard = require("default.hypr.keyboard")
+local slash = keyboard.key("SLASH")
+
 -- Omarchy defaults displaced by the bindings below.
 hl.unbind("SUPER + F")
 o.bind(
@@ -59,7 +65,7 @@ hl.unbind("SUPER + SHIFT + M")
 hl.unbind("SUPER + SHIFT + N")
 hl.unbind("SUPER + SHIFT + G")
 hl.unbind("SUPER + SHIFT + O")
-hl.unbind("SUPER + SHIFT + SLASH")
+hl.unbind("SUPER + SHIFT + " .. slash)
 hl.unbind("SUPER + SHIFT + E")
 hl.unbind("SUPER + SHIFT + Y")
 hl.unbind("SUPER + SHIFT + P")
