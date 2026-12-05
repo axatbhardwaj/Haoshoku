@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { PROJECT_ROOT } from "../common/paths.js";
+import { omarchyEnv, runOmarchy } from "../common/omarchy_command.js";
 import { checkOmarchyV4 } from "../common/omarchy_version.js";
 import { log } from "../common/utils.js";
 
@@ -9,16 +10,6 @@ const DEFAULT_MANIFEST_PATH = path.join(
 	"common",
 	"omarchy-plugins.json",
 );
-
-async function runOmarchyCommand(argv, { env = process.env } = {}) {
-	const child = Bun.spawn(argv, { stdout: "pipe", stderr: "pipe", env });
-	const [stdout, stderr, exitCode] = await Promise.all([
-		new Response(child.stdout).text(),
-		new Response(child.stderr).text(),
-		child.exited,
-	]);
-	return { exitCode, stdout, stderr };
-}
 
 /**
  * Reconcile the plugin manifest in common/omarchy-plugins.json with the
@@ -45,7 +36,7 @@ async function runOmarchyCommand(argv, { env = process.env } = {}) {
 export async function configureOmarchyPlugins({
 	manifest,
 	manifestPath = DEFAULT_MANIFEST_PATH,
-	runCommandImpl = runOmarchyCommand,
+	runCommandImpl = runOmarchy,
 	logImpl = log,
 	env = process.env,
 	versionResult,
@@ -72,6 +63,8 @@ export async function configureOmarchyPlugins({
 		};
 	}
 
+	const runOmarchyCommand = (argv) =>
+		runCommandImpl(argv, { env: omarchyEnv(env) });
 	const plugins =
 		manifest ?? JSON.parse(fs.readFileSync(manifestPath, "utf-8"));
 	const manualAuthChecklist = plugins
@@ -90,7 +83,7 @@ export async function configureOmarchyPlugins({
 	let listOk = false;
 	let snapshotFailureReason = "plugin list did not produce a trustworthy snapshot";
 	try {
-		const listed = await runCommandImpl([
+		const listed = await runOmarchyCommand([
 			"omarchy",
 			"plugin",
 			"list",
@@ -153,7 +146,7 @@ export async function configureOmarchyPlugins({
 			if (!state) {
 				let added;
 				try {
-					added = await runCommandImpl([
+					added = await runOmarchyCommand([
 						"omarchy",
 						"plugin",
 						"add",
@@ -176,7 +169,7 @@ export async function configureOmarchyPlugins({
 						const targetState = stateById.get(targetId);
 						if (!targetState?.enabled) continue;
 						try {
-							const disabled = await runCommandImpl([
+							const disabled = await runOmarchyCommand([
 								"omarchy",
 								"plugin",
 								"disable",
@@ -215,7 +208,7 @@ export async function configureOmarchyPlugins({
 					failed.push(plugin.id);
 				}
 			} else if (!state.enabled) {
-				const enabled = await runCommandImpl([
+				const enabled = await runOmarchyCommand([
 					"omarchy",
 					"plugin",
 					"enable",

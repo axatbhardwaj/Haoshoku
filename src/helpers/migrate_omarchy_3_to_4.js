@@ -2,6 +2,7 @@ import fs from "node:fs";
 import { homedir } from "node:os";
 import path from "node:path";
 
+import { omarchyEnv } from "../common/omarchy_command.js";
 import { checkOmarchyV4 } from "../common/omarchy_version.js";
 import { log, runCommand, runCommandCapture } from "../common/utils.js";
 import { configureHyprmoncfg } from "./configure_hyprmoncfg.js";
@@ -368,7 +369,7 @@ export async function migrateOmarchy3To4({
 	let version;
 	try {
 		version = await captureCommandImpl("omarchy version", {
-			env: { ...env, OMARCHY_PATH: "/usr/share/omarchy" },
+			env: omarchyEnv(env),
 		});
 	} catch {
 		version = null;

@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import { homedir, hostname as systemHostname } from "node:os";
 import path from "node:path";
+import { omarchyEnv } from "../common/omarchy_command.js";
 import { checkOmarchyV4 } from "../common/omarchy_version.js";
 import { PROJECT_ROOT } from "../common/paths.js";
 import {
@@ -37,9 +38,15 @@ export async function configureOmarchyDictation({
 	captureCommandImpl = runCommandCapture,
 	runCommandImpl = runCommand,
 } = {}) {
-	const capture = (command) => captureCommandImpl(command, { env });
+	// Only omarchy* executables get the system OMARCHY_PATH.
+	const envFor = (command) =>
+		command.startsWith("omarchy") ? omarchyEnv(env) : env;
+	const capture = (command) =>
+		captureCommandImpl(command, { env: envFor(command) });
 	const run = async (command) => {
-		if (!(await runCommandImpl(command, { env, check: false })))
+		if (
+			!(await runCommandImpl(command, { env: envFor(command), check: false }))
+		)
 			throw new Error(`Dictation setup failed: ${command}`);
 	};
 	try {

@@ -2,6 +2,7 @@ import fs from "node:fs";
 import { homedir } from "node:os";
 import path from "node:path";
 import { PROJECT_ROOT } from "../common/paths.js";
+import { omarchyEnv } from "../common/omarchy_command.js";
 import { isEngineeringWorker, promptDeviceType } from "../common/device_type.js";
 import { withSpinner } from "../common/ui.js";
 import {
@@ -79,15 +80,19 @@ export {
 
 export async function prepareArchPackageManager({
 	isOmarchy = false,
+	env = process.env,
 	runCommandImpl = runCommand,
 } = {}) {
 	log.info(
 		"Refreshing package databases and performing a full system upgrade...",
 	);
-	const updateCommand = isOmarchy
-		? "omarchy update -y"
-		: "sudo -n pacman -Syu --noconfirm";
-	if (!(await runCommandImpl(updateCommand))) {
+	const updated = isOmarchy
+		? await runCommandImpl("omarchy update -y", {
+				check: true,
+				env: omarchyEnv(env),
+			})
+		: await runCommandImpl("sudo -n pacman -Syu --noconfirm");
+	if (!updated) {
 		log.error(
 			"System refresh and full upgrade failed. Aborting Arch setup before package installation.",
 		);
