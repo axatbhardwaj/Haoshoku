@@ -190,4 +190,155 @@ hl.on("monitor.removed", function(monitor)
   hl.timer(function() M.apply(name) end, { type = "oneshot", timeout = 1 })
 end)
 
+-- Utility overlays: special workspaces whose apps are gathered on demand.
+-- Classes compare exactly, as above; commands launch through uwsm-app.
+local OVERLAYS = {
+  ["1password"] = {
+    { classes = { "com.onepassword.OnePassword", "1Password", "1password" }, command = "1password" },
+  },
+  music = { { classes = { "Spotify", "spotify" }, command = "spotify" } },
+  communication = {
+    { classes = { "Signal", "signal" }, command = "signal-desktop" },
+    -- Brave Origin derives this class from the --app URL.
+    {
+      classes = { "brave-web.whatsapp.com__-Default" },
+      command = "haoshoku-chromium-flux --app=https://web.whatsapp.com/",
+    },
+  },
+  steam = { { classes = { "Steam", "steam" }, command = "steam" } },
+  stash = {},
+}
+
+-- When each member was last launched, so a second press while the first
+-- launch is still starting up does not start another copy.
+local launched = {}
+
+local function is_member(member, class)
+  for _, candidate in ipairs(member.classes) do
+    if candidate == class then
+      return true
+    end
+  end
+  return false
+end
+
+local function shown_on_focused_monitor(workspace_name)
+  local workspace = hl.get_workspace(workspace_name)
+  local focused = hl.get_active_monitor()
+  return workspace ~= nil and workspace.visible == true and workspace.monitor ~= nil
+    and focused ~= nil and workspace.monitor.name == focused.name
+end
+
+-- Press once to gather and show the overlay, again to hide it. Hiding never
+-- moves or launches anything. Showing pulls members mapped elsewhere in
+-- silently and launches only the ones genuinely missing.
+function M.overlay(name)
+  local target = "special:" .. name
+  return function()
+    if shown_on_focused_monitor(target) then
+      hl.dispatch(hl.dsp.workspace.toggle_special(name))
+      return
+    end
+
+    local windows = hl.get_windows()
+    for index, member in ipairs(OVERLAYS[name]) do
+      local mapped = false
+      for _, window in ipairs(windows) do
+        if is_member(member, window.class) then
+          mapped = true
+          if not (window.workspace and window.workspace.name == target) then
+            hl.dispatch(hl.dsp.window.move({ workspace = target, window = "address:" .. window.address, follow = false }))
+          end
+        end
+      end
+
+      local key = name .. ":" .. index
+      local in_flight = launched[key] and os.time() - launched[key] < LAUNCH_GUARD_SECONDS
+      if not mapped and not in_flight then
+        launched[key] = os.time()
+        hl.exec_cmd("[workspace " .. target .. " silent] " .. o.launch(member.command))
+      end
+    end
+
+    hl.dispatch(hl.dsp.workspace.toggle_special(name))
+  end
+end
+
+-- Members launched from elsewhere (Walker, a link) still land in their overlay.
+o.window("^[Ss]team$", { workspace = "special:steam silent", tile = true })
+o.window("^(com\\.onepassword\\.OnePassword|1[Pp]assword)$", { workspace = "special:1password" })
+o.window("^[Ss]potify$", { workspace = "special:music" })
+o.window("^([Ss]ignal|brave-web\\.whatsapp\\.com__-Default)$", { workspace = "special:communication" })
+
+-- A file dialog opened from a revealed overlay would open tiled on the normal
+-- workspace underneath and stay hidden behind it. Pinning a floating window
+-- draws it above whichever workspace is showing, special ones included. Only
+-- the GTK portal and the Files chooser are pinned; ordinary Files windows
+-- (class folio) stay tiled.
+o.window("^xdg-desktop-portal-gtk$", { float = true, pin = true, center = true })
+o.window("^folio-chooser$", { float = true, pin = true, center = true })
+
+-- Each overlay reclaims a stock chord with o.rebind; the stock action moves to
+-- SUPER + CTRL + SHIFT + the same key where it is worth keeping.
+o.rebind("SUPER + O", "1Password overlay", M.overlay("1password"))
+o.bind("SUPER + CTRL + SHIFT + O", "Pop window out (float & pin)", "omarchy-hyprland-window-pop")
+o.rebind("SUPER + M", "Music overlay", M.overlay("music"))
+o.rebind("SUPER + G", "Communication overlay", M.overlay("communication"))
+o.bind("SUPER + CTRL + SHIFT + G", "Toggle window grouping", hl.dsp.group.toggle())
+o.rebind("SUPER + S", "Steam overlay", M.overlay("steam"))
+o.bind("SUPER + CTRL + SHIFT + S", "Toggle scratchpad", hl.dsp.workspace.toggle_special("scratchpad"))
+o.rebind("SUPER + ALT + S", "Stash overlay", M.overlay("stash"))
+o.rebind("SUPER + SHIFT + S", "Stash focused window", hl.dsp.window.move({ workspace = "special:stash", follow = false }))
+
+-- Portrait rows are the layout of a monitor on its side; cycling layouts
+-- there would only undo them.
+o.rebind("SUPER + L", "Cycle workspace layout", function()
+  local workspace = hl.get_active_workspace()
+  if workspace and portrait[tostring(workspace.id)] then
+    return
+  end
+  hl.exec_cmd("omarchy-hyprland-workspace-layout-toggle")
+end)
+
+local function focus_monitor(position)
+  local monitors = M.monitors()
+  local count = #monitors
+  if count > 0 then
+    local index = ({ 1, math.ceil(count / 2), count })[position]
+    hl.dispatch(hl.dsp.focus({ monitor = monitors[index].name }))
+  end
+end
+
+o.bind("SUPER + CTRL + F1", "Focus leftmost monitor", function() focus_monitor(1) end)
+o.bind("SUPER + CTRL + F2", "Focus middle monitor", function() focus_monitor(2) end)
+o.bind("SUPER + CTRL + F3", "Focus rightmost monitor", function() focus_monitor(3) end)
+
+o.bind("SUPER + T", "T3 Code", o.launch_sole("^com\\.t3tools\\.T3Code$", "t3code"))
+-- bindings.lua unbinds SUPER + SHIFT + G; hyprland.lua requires it first, so
+-- this later bind owns the chord.
+o.bind("SUPER + SHIFT + G", "Toggle gaming workspace", "haoshoku-gaming-workspace toggle")
+
+o.exec_on_start("haoshoku-default-browser")
+-- Hyprland does not process XDG autostart, so
+-- /etc/xdg/autostart/org.kde.kdeconnect.daemon.desktop never fires. Start explicitly
+-- instead of relying on incidental D-Bus activation for phone sync after login.
+o.exec_on_start("/usr/bin/kdeconnectd")
+-- Steam lives in special:steam (SUPER + S) and autostarts silently there at login; Omakade opens on gaming slot 4 (SUPER + SHIFT + G).
+o.exec_on_start("[workspace special:steam silent] uwsm-app -- steam")
+o.launch_on_start("ghostty --class=com.haoshoku.ws7")
+
+-- haoshoku-gaming-workspace keeps games on the legacy slot 2 until this module
+-- runs in the live Hyprland instance, so Omakade and wrapped games move to slot
+-- 4 together. The marker lives in the instance's runtime directory and goes
+-- away with it.
+local runtime = os.getenv("XDG_RUNTIME_DIR")
+local signature = os.getenv("HYPRLAND_INSTANCE_SIGNATURE")
+if runtime and runtime ~= "" and signature and signature ~= "" then
+  local marker = io.open(runtime .. "/hypr/" .. signature .. "/haoshoku-gaming-slot", "w")
+  if marker then
+    marker:write(GAMING_SLOT .. "\n")
+    marker:close()
+  end
+end
+
 return M
