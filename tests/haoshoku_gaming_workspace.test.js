@@ -81,7 +81,7 @@ describe("gaming workspace configuration", () => {
 
 	it("binds SUPER SHIFT G to the gaming workspace script", () => {
 		expect(readWorkspaces()).toContain(
-			'o.bind("SUPER + SHIFT + G", "Toggle gaming workspace", "haoshoku-gaming-workspace toggle")',
+			'o.bind("SUPER + SHIFT + G", "Toggle gaming slot 4", "haoshoku-gaming-workspace toggle")',
 		);
 	});
 });
@@ -102,6 +102,7 @@ case "$1 $2" in
   "monitors -j") printf '%s\\n' "$HYPR_MONITORS" ;;
   "activeworkspace -j") printf '{"id":%s}\\n' "$ACTIVE_WORKSPACE" ;;
   "clients -j") printf '%s\\n' "$HYPR_CLIENTS" ;;
+  "binds -j") printf '%s\\n' "$HYPR_BINDS" ;;
 esac
 if [[ "$1" == "dispatch" ]]; then
   [[ -z "$DISPATCH_OUTPUT" ]] || printf '%s\\n' "$DISPATCH_OUTPUT"
@@ -114,25 +115,39 @@ fi
 
 	afterEach(() => fs.rmSync(directory, { recursive: true, force: true }));
 
-	// `deployed`: "current" (this checkout's workspaces.lua), "legacy" (a
-	// pre-4.6 overlay still requiring workspace_targets) or null (none).
-	function arrange({ topology, deployed = "current", live = true }) {
+	// The running compositor decides the slot: only a live 4.6 workspaces.lua
+	// registers the slot-4 toggle description. Before that, the legacy role
+	// map (`roles`) still drives the pre-4.6 overlay's placement.
+	const liveBinds = [
+		{ key: "G", modmask: 65, description: "Toggle gaming slot 4" },
+	];
+	const legacyBinds = [
+		{ key: "G", modmask: 65, description: "Toggle gaming workspace" },
+	];
+	const ioRoles = "1\tDP-1\t1\n2\tDP-1\t2\n4\tHDMI-A-1\t4\n";
+	const laptopRoles = Array.from(
+		{ length: 10 },
+		(_, index) => `${index + 1}\t@single\t${index + 1}\n`,
+	).join("");
+
+	function arrange({ topology, roles, stagedMarker }) {
 		const state = path.join(directory, ".local/state/omarchy/monitors");
 		fs.mkdirSync(state, { recursive: true });
 		fs.writeFileSync(path.join(state, "workspaces"), nativeState(topology));
-		const overlay = path.join(directory, ".config/hypr/haoshoku");
-		fs.mkdirSync(overlay, { recursive: true });
-		if (deployed === "current")
+		if (roles) {
+			const config = path.join(directory, ".config/haoshoku");
+			fs.mkdirSync(config, { recursive: true });
+			fs.writeFileSync(path.join(config, "workspace-monitors"), roles);
+		}
+		if (stagedMarker) {
+			// What a passive parse of the staged 4.6 overlay used to leave behind.
+			const overlay = path.join(directory, ".config/hypr/haoshoku");
+			fs.mkdirSync(overlay, { recursive: true });
 			fs.writeFileSync(path.join(overlay, "workspaces.lua"), readWorkspaces());
-		if (deployed === "legacy")
-			fs.writeFileSync(
-				path.join(overlay, "workspaces.lua"),
-				'local targets = require("hypr.haoshoku.workspace_targets")\n',
-			);
-		const instance = path.join(directory, "run/hypr/sig");
-		fs.mkdirSync(instance, { recursive: true });
-		if (live)
+			const instance = path.join(directory, "run/hypr/sig");
+			fs.mkdirSync(instance, { recursive: true });
 			fs.writeFileSync(path.join(instance, "haoshoku-gaming-slot"), "4\n");
+		}
 	}
 
 	async function runToggle({
@@ -141,11 +156,12 @@ fi
 		clients = [],
 		dispatchExitCode = "0",
 		dispatchOutput = "",
-		deployed,
-		live,
+		binds = liveBinds,
+		roles,
+		stagedMarker = false,
 		dropState = false,
 	}) {
-		arrange({ topology, deployed, live });
+		arrange({ topology, roles, stagedMarker });
 		if (dropState)
 			fs.rmSync(path.join(directory, ".local/state"), { recursive: true });
 		const proc = Bun.spawn([script, "toggle"], {
@@ -163,6 +179,7 @@ fi
 				HAOSHOKU_GW_HYPRCTL: path.join(directory, "hyprctl"),
 				HYPR_MONITORS: JSON.stringify(hyprMonitors(topology)),
 				HYPR_CLIENTS: JSON.stringify(clients),
+				HYPR_BINDS: JSON.stringify(binds),
 				PATH: `${directory}:${process.env.PATH}`,
 			},
 			stdout: "pipe",
@@ -180,7 +197,7 @@ fi
 			.readFileSync(log, "utf8")
 			.trim()
 			.split("\n")
-			.filter((call) => call !== "monitors -j");
+			.filter((call) => call !== "monitors -j" && call !== "binds -j");
 	}
 
 	it("toggles into middle slot 4 and launches a missing Omakade there", async () => {
@@ -198,7 +215,7 @@ fi
 	it("does not relaunch Omakade when it is already mapped", async () => {
 		const result = await runToggle({
 			activeWorkspace: 31,
-			clients: [{ class: "io.github.tsouth89.Omakade" }],
+			clients: [{ class: "io.github.tsouth89.Omakade", workspace: { id: 34 } }],
 		});
 
 		expect(result).toEqual({ exitCode: 0, stderr: "" });
@@ -220,16 +237,60 @@ fi
 	});
 
 	it.each([
-		["a legacy workspace_targets overlay", { deployed: "legacy" }],
-		["a staged overlay whose reload is deferred", { live: false }],
-		["no deployed overlay", { deployed: null }],
-	])("stays on legacy slot 2 with %s", async (_, options) => {
-		const result = await runToggle({ activeWorkspace: 31, ...options });
+		["io's pre-4.6 role map", { roles: ioRoles }, "32"],
+		[
+			"a staged overlay a passive parse marked live",
+			{ roles: ioRoles, stagedMarker: true },
+			"32",
+		],
+		[
+			"the laptop @single role map with the panel left of an external",
+			{
+				roles: laptopRoles,
+				topology: [
+					{ name: "eDP-1", x: 0, block: 0 },
+					{ name: "DP-9", x: 1920, block: 3 },
+				],
+			},
+			"2",
+		],
+		["no role map left", {}, "32"],
+	])("stays where the running pre-4.6 overlay puts games, with %s", async (_, options, id) => {
+		const result = await runToggle({
+			activeWorkspace: 99,
+			clients: [
+				{ class: "io.github.tsouth89.Omakade", workspace: { id: Number(id) } },
+			],
+			binds: legacyBinds,
+			...options,
+		});
 
 		expect(result).toEqual({ exitCode: 0, stderr: "" });
-		expect(calls().slice(0, 2)).toEqual([
+		expect(calls()).toEqual([
 			"activeworkspace -j",
-			'dispatch hl.dsp.focus({ workspace = "32" })',
+			`dispatch hl.dsp.focus({ workspace = "${id}" })`,
+			"clients -j",
+		]);
+	});
+
+	it("moves an Omakade stranded on the legacy slot into slot 4 after the cutover", async () => {
+		const result = await runToggle({
+			activeWorkspace: 31,
+			clients: [
+				{
+					class: "io.github.tsouth89.Omakade",
+					address: "0xom",
+					workspace: { id: 32 },
+				},
+			],
+		});
+
+		expect(result).toEqual({ exitCode: 0, stderr: "" });
+		expect(calls()).toEqual([
+			"activeworkspace -j",
+			'dispatch hl.dsp.focus({ workspace = "34" })',
+			"clients -j",
+			'dispatch hl.dsp.window.move({ workspace = "34", window = "address:0xom", follow = false })',
 		]);
 	});
 
