@@ -331,6 +331,7 @@ o.window("^([Ss]ignal|brave-web\\.whatsapp\\.com__-Default)$", { workspace = "sp
 -- (class folio) stay tiled.
 o.window("^xdg-desktop-portal-gtk$", { float = true, pin = true, center = true })
 o.window("^folio-chooser$", { float = true, pin = true, center = true })
+o.window("^com\\.jankeesvw\\.OmarchyMeetingRecorder$", { float = true, size = { 480, 700 }, center = true })
 
 -- Each overlay reclaims a stock chord with o.rebind; the stock action moves to
 -- SUPER + CTRL + SHIFT + the same key where it is worth keeping.
@@ -392,6 +393,11 @@ o.exec_on_start("haoshoku-default-browser")
 o.exec_on_start("/usr/bin/kdeconnectd")
 -- Steam lives in special:steam (SUPER + S) and autostarts silently there at login; Omakade opens on gaming slot 4 (SUPER + SHIFT + G).
 o.exec_on_start("[workspace special:steam silent] uwsm-app -- steam")
+o.launch_on_start("t3code")
+o.launch_on_start("Telegram")
+o.launch_on_start("vesktop")
+o.launch_on_start("teams-for-linux")
+o.launch_on_start("haoshoku-chromium-flux --app=https://www.notion.so/")
 o.launch_on_start("ghostty --class=com.haoshoku.ws7")
 
 return M

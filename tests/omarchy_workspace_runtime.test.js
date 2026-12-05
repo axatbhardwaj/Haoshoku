@@ -561,6 +561,11 @@ report({ start = obs.start, exec = obs.exec, retired = still_bound })`);
 					"haoshoku-default-browser",
 					"/usr/bin/kdeconnectd",
 					"[workspace special:steam silent] uwsm-app -- steam",
+					"uwsm-app -- t3code",
+					"uwsm-app -- Telegram",
+					"uwsm-app -- vesktop",
+					"uwsm-app -- teams-for-linux",
+					"uwsm-app -- haoshoku-chromium-flux --app=https://www.notion.so/",
 					"uwsm-app -- ghostty --class=com.haoshoku.ws7",
 				],
 			});

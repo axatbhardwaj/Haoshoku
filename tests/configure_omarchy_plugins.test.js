@@ -436,6 +436,11 @@ describe("Omarchy plugin installer", () => {
 				manualAuth: null,
 				disableOnInstall: ["omarchy.audio"],
 			},
+			{
+				id: "jankeesvw.meeting-recorder",
+				localPath: "/usr/share/omarchy-meeting-recorder/plugin",
+				manualAuth: null,
+			},
 		];
 
 		const onDisk = JSON.parse(fs.readFileSync(MANIFEST_PATH, "utf-8"));
@@ -443,11 +448,89 @@ describe("Omarchy plugin installer", () => {
 
 		const urlPattern = /^https:\/\/github\.com\/[\w.-]+\/[\w.-]+\.git$/;
 		for (const plugin of onDisk) {
-			expect(plugin.url).toMatch(urlPattern);
+			if (plugin.localPath) {
+				expect(path.isAbsolute(plugin.localPath)).toBe(true);
+			} else {
+				expect(plugin.url).toMatch(urlPattern);
+			}
 		}
 
 		const ids = onDisk.map((plugin) => plugin.id);
 		expect(new Set(ids).size).toBe(ids.length);
+	});
+
+	it("links, rescans, and enables a localPath plugin when installed on disk", async () => {
+		const root = fs.mkdtempSync(path.join(os.tmpdir(), "omarchy-local-plugin-"));
+		try {
+			const sourceDir = path.join(root, "share", "plugin");
+			const home = path.join(root, "home");
+			fs.mkdirSync(sourceDir, { recursive: true });
+			const calls = [];
+			const { logImpl } = makeLog();
+			const result = await configureOmarchyPlugins({
+				manifest: [
+					{
+						id: "jankeesvw.meeting-recorder",
+						localPath: sourceDir,
+						manualAuth: null,
+					},
+				],
+				home,
+				versionResult: { exitCode: 0, stdout: "Omarchy 4.6.0\n" },
+				runCommandImpl: async (argv) => {
+					calls.push(argv);
+					if (argv[1] === "plugin" && argv[2] === "list") {
+						return { exitCode: 0, stdout: installedJson([]) };
+					}
+					return { exitCode: 0, stdout: "", stderr: "" };
+				},
+				logImpl,
+			});
+
+			const linkPath = path.join(
+				home,
+				".config",
+				"omarchy",
+				"plugins",
+				"jankeesvw.meeting-recorder",
+			);
+			expect(fs.lstatSync(linkPath).isSymbolicLink()).toBe(true);
+			expect(fs.readlinkSync(linkPath)).toBe(sourceDir);
+			expect(calls).toEqual([
+				["omarchy", "plugin", "list", "--json"],
+				["omarchy-shell", "shell", "rescanPlugins"],
+				["omarchy", "plugin", "enable", "jankeesvw.meeting-recorder"],
+			]);
+			expect(result.installed).toEqual(["jankeesvw.meeting-recorder"]);
+			expect(result.failed).toEqual([]);
+		} finally {
+			fs.rmSync(root, { recursive: true, force: true });
+		}
+	});
+
+	it("warns and records failure when a localPath plugin package is missing", async () => {
+		const { lines, logImpl } = makeLog();
+		const calls = [];
+		const result = await configureOmarchyPlugins({
+			manifest: [
+				{
+					id: "jankeesvw.meeting-recorder",
+					localPath: "/nonexistent/omarchy-meeting-recorder/plugin",
+					manualAuth: null,
+				},
+			],
+			versionResult: { exitCode: 0, stdout: "Omarchy 4.6.0\n" },
+			runCommandImpl: async (argv) => {
+				calls.push(argv);
+				return { exitCode: 0, stdout: installedJson([]) };
+			},
+			logImpl,
+		});
+
+		expect(calls).toEqual([["omarchy", "plugin", "list", "--json"]]);
+		expect(result.installed).toEqual([]);
+		expect(result.failed).toEqual(["jankeesvw.meeting-recorder"]);
+		expect(lines.warning.join("\n")).toContain("local path");
 	});
 });
 

@@ -256,6 +256,7 @@ function ioShell() {
 					{ id: "xzat.tray" },
 					{ id: "omaconnect" },
 					{ id: "xzat.agents" },
+					{ id: "jankeesvw.meeting-recorder" },
 					{ id: "omarchy.bluetooth" },
 					{ id: "omarchy.network" },
 					{ id: "omarchy.mv7plus" },
@@ -313,7 +314,8 @@ describe("configureOmarchyBar", () => {
 			"omarchy bar put omarchy.tray --section right",
 			"omarchy bar put omaconnect --section right --after omarchy.tray",
 			"omarchy bar put omarchy.agents --section right --after omaconnect",
-			"omarchy bar put omarchy.bluetooth --section right --after omarchy.agents",
+			"omarchy bar put jankeesvw.meeting-recorder --section right --after omarchy.agents",
+			"omarchy bar put omarchy.bluetooth --section right --after jankeesvw.meeting-recorder",
 			"omarchy bar put omarchy.network --section right --after omarchy.bluetooth",
 			"omarchy bar put ssupt.audio-control --section right --after omarchy.network",
 			"omarchy bar put omarchy.power --section right --after ssupt.audio-control",
@@ -547,6 +549,7 @@ describe("backupOmarchyBar", () => {
 			"omarchy.tray",
 			"omaconnect",
 			"omarchy.agents",
+			"jankeesvw.meeting-recorder",
 			"omarchy.bluetooth",
 			"omarchy.network",
 			"ssupt.audio-control",
@@ -655,7 +658,10 @@ describe("shipped Omarchy bar", () => {
 			"ssupt.audio-control",
 			"omarchy.power",
 		]);
-		expect(widgets.right.indexOf("omarchy.agents")).toBe(
+		expect(widgets.right.indexOf("jankeesvw.meeting-recorder")).toBe(
+			widgets.right.indexOf("omarchy.agents") + 1,
+		);
+		expect(widgets.right.indexOf("jankeesvw.meeting-recorder")).toBe(
 			widgets.right.indexOf("omarchy.bluetooth") - 1,
 		);
 		expect(declaredIds(shippedBar())).not.toContain("omarchy.audio");
