@@ -613,6 +613,9 @@ export async function runCachyOSSetup({
 				[
 					...(barOutcome.unconverged ?? []),
 					...(barOutcome.missingPlugins ?? []).map((id) => `${id} not installed`),
+					...(barOutcome.blockedSettings ?? []).map(
+						(setting) => `${setting} needs an object bar entry`,
+					),
 				].join(", ") || barOutcome.message;
 			log.warning(
 				`Arch setup finished with Omarchy bar ${state}: ${detail ?? "see warnings above"}. Re-run haoshoku --omarchy-bar in a graphical session.`,
