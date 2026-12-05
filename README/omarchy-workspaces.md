@@ -164,36 +164,67 @@ Haoshoku no longer installs, enables or imports hyprmoncfg; `--monitors` and
 `--hyprmoncfg-backup` exit 2. Omarchy 4.6 owns monitor mode, position, scale,
 rotation, hotplug and `GDK_SCALE`. Retiring a live install is a separately
 authorized host change. Run it as the desktop user inside the Hyprland session,
-or with that session's `HYPRLAND_INSTANCE_SIGNATURE` exported. Keep a recovery
-terminal open. Any failed check below means: stop and run the rollback.
+or with that session's `HYPRLAND_INSTANCE_SIGNATURE` exported. Use `bash` (start
+it first if your login shell is fish) and keep a recovery terminal open. Any
+failed check below means: stop and run the rollback.
 
 ```bash
-STATE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/omarchy/monitors"
-HYPR="$HOME/.config/hypr"
-BACKUP="$HOME/.config/haoshoku/backups/hyprmoncfg-retire-$(date +%Y%m%d-%H%M%S)"
+export STATE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/omarchy/monitors"
+export HYPR="$HOME/.config/hypr"
+export BACKUP="$HOME/.config/haoshoku/backups/hyprmoncfg-retire-$(date +%Y%m%d-%H%M%S)"
 ```
 
-1. **Back up with checksums, recording content or prior absence.** Note the
-   late `dofile` loader block hyprmoncfg appended to `hyprland.lua`; it loads
-   `hyprmoncfg-monitors.lua` after Omarchy's own monitor config.
+1. **Back up, failing closed.** The block runs in a strict child shell, so a
+   failed capture stops it without closing your terminal. Change nothing unless
+   it prints `BACKUP OK`. Note the late `dofile` loader block hyprmoncfg
+   appended to `hyprland.lua`; it loads `hyprmoncfg-monitors.lua` after
+   Omarchy's own monitor config.
 
    ```bash
+   bash <<'SH' && echo "BACKUP OK: $BACKUP"
+   set -euo pipefail
+   [ -n "${HYPRLAND_INSTANCE_SIGNATURE:-}" ]
    mkdir -p "$BACKUP"
    for f in "$HYPR/monitors.lua" "$HYPR/hyprmoncfg-monitors.lua" \
             "$HYPR/hyprland.lua" "$STATE_DIR/settings"; do
      name="$(basename "$f")"
-     if [ -e "$f" ]; then cp -a "$f" "$BACKUP/$name"; else : > "$BACKUP/$name.absent"; fi
+     if [ -e "$f" ]; then
+       cp -a -- "$f" "$BACKUP/$name"
+       cmp -s -- "$f" "$BACKUP/$name"
+     else
+       : > "$BACKUP/$name.absent"
+     fi
    done
    hyprctl monitors -j > "$BACKUP/hyprctl-monitors.json"
-   systemctl --user is-enabled hyprmoncfgd.service > "$BACKUP/hyprmoncfgd.enabled" 2>&1 || true
-   systemctl --user is-active hyprmoncfgd.service > "$BACKUP/hyprmoncfgd.active" 2>&1 || true
+   jq -e 'type == "array" and length > 0' "$BACKUP/hyprctl-monitors.json" > /dev/null
    omarchy plugin list --json > "$BACKUP/plugins.json"
-   cp -a "$HOME/.config/omarchy/shell.json" "$BACKUP/shell.json"
-   (cd "$BACKUP" && sha256sum -- * > SHA256SUMS)
+   jq -e 'length > 0' "$BACKUP/plugins.json" > /dev/null
+   cp -a -- "$HOME/.config/omarchy/shell.json" "$BACKUP/shell.json"
+   jq -e '.bar.layout | type == "object"' "$BACKUP/shell.json" > /dev/null
+   # Section, index, neighbour and inline settings of every hyprmoncfg entry.
+   jq -c '[.bar.layout | to_entries[] | .key as $section | .value as $items
+     | range(0; $items | length) as $i
+     | select(($items[$i] | if type == "object" then .id else . end) == "crmne.hyprmoncfg")
+     | {section: $section, index: $i, entry: $items[$i]}]' \
+     "$BACKUP/shell.json" > "$BACKUP/hyprmoncfg-bar.json"
+   if systemctl --user cat hyprmoncfgd.service > /dev/null 2>&1; then
+     enabled="$(systemctl --user is-enabled hyprmoncfgd.service)" || [ -n "$enabled" ]
+     active="$(systemctl --user is-active hyprmoncfgd.service)" || [ -n "$active" ]
+   else
+     enabled=not-found active=not-found
+   fi
+   printf '%s\n' "$enabled" > "$BACKUP/hyprmoncfgd.enabled"
+   printf '%s\n' "$active" > "$BACKUP/hyprmoncfgd.active"
+   systemctl --user show-environment > "$BACKUP/activation-env"
+   cd "$BACKUP"
+   sha256sum -- * > SHA256SUMS
+   sha256sum -c SHA256SUMS > /dev/null
+   SH
    ```
 
-   The `crmne.hyprmoncfg` plugin and bar state are in `plugins.json` and
-   `shell.json`; never write `shell.json` directly.
+   `plugins.json` records whether `crmne.hyprmoncfg` was enabled;
+   `hyprmoncfg-bar.json` records where its bar widget sat and its inline
+   settings. Never write `shell.json` directly.
 2. **Stop hyprmoncfg.** Run `systemctl --user disable --now hyprmoncfgd.service`,
    then verify `is-active` prints `inactive` and `is-enabled` prints `disabled`.
    Run `omarchy plugin disable crmne.hyprmoncfg`, which also drops its bar
@@ -202,25 +233,66 @@ BACKUP="$HOME/.config/haoshoku/backups/hyprmoncfg-retire-$(date +%Y%m%d-%H%M%S)"
    it set, so Omarchy's monitor panel settings apply again.
 3. **Set native monitors.** In user-owned `$HYPR/monitors.lua`, set an explicit
    `GDK_SCALE` (`1` on io; Omarchy's default is `2`) and any needed `vrr` rule.
-   A scale persisted by the monitor panel in `$STATE_DIR/settings` overrides
-   `monitors.lua`, so check it too. If running apps need the new value, propagate
-   it with `dbus-update-activation-environment GDK_SCALE`. Then apply each
-   monitor's resolution, rotation (`rotate 90` on the portrait screen), scale and
-   layout with the Omarchy monitor UI or `omarchy hyprland monitor`
-   (`omarchy-hyprland-monitor-resolution`, `omarchy-hyprland-monitor-rotate`,
-   `omarchy-hyprland-monitor-scaling`, `omarchy-hyprland-monitor-layout`);
-   read each command's usage on the host first.
+   Once a scale is saved through the monitor panel, Omarchy derives `GDK_SCALE`
+   from the lowest saved monitor scale in `$STATE_DIR/settings` and overrides
+   `monitors.lua`, so check that file too. Then apply each monitor's
+   resolution, rotation (`rotate 90` on the portrait screen), scale and layout
+   with the Omarchy monitor UI or `omarchy hyprland monitor`:
+   `omarchy-hyprland-monitor-resolution --monitor NAME WIDTHxHEIGHT@RATE`,
+   `omarchy-hyprland-monitor-rotate --monitor NAME 90`,
+   `omarchy-hyprland-monitor-scaling --monitor NAME SCALE` and
+   `omarchy-hyprland-monitor-layout NAME=XxY ...`.
 4. **Validate.** Require `hyprctl reload` to succeed and
-   `hyprctl configerrors` to print nothing after trimming whitespace. Verify the
-   effective `GDK_SCALE` in a newly launched app. Re-read `hyprctl monitors -j`
-   and compare every monitor with the plan: physical identity (make, model,
-   serial), mode and refresh, position, transform, and scale.
+   `[ -z "$(hyprctl configerrors | tr -d '[:space:]')" ]` to pass. Re-read
+   `hyprctl monitors -j` and compare every monitor with the plan: physical
+   identity (make, model, serial), mode and refresh, position, transform, and
+   scale. Then launch a new app from the Omarchy launcher (so Hyprland spawns
+   it after the reload) and read the scale it actually received:
 
-**Rollback** on any failure or mismatch: verify `SHA256SUMS`, restore every
-backed-up file except `shell.json`, and delete each file that has an `.absent`
-marker. Never copy `shell.json` back; if `plugins.json` shows the plugin was
-enabled, run `omarchy plugin enable crmne.hyprmoncfg` and compare the bar with
-the backup. Re-enable and start `hyprmoncfgd.service` only if
-its recorded state was `enabled`/`active`. Run `hyprctl reload`, require empty
-`hyprctl configerrors`, and revalidate the original geometry against
-`hyprctl-monitors.json`.
+   ```bash
+   GDK_SCALE_VERIFIED="$(tr '\0' '\n' < "/proc/$(pgrep -n -x APP)/environ" | sed -n 's/^GDK_SCALE=//p')"
+   [ "$GDK_SCALE_VERIFIED" = 1 ]   # the intended value; 1 on io
+   ```
+
+   Only if apps started through systemd or D-Bus activation need the new
+   value, propagate the verified value explicitly and check it:
+   `dbus-update-activation-environment --systemd GDK_SCALE="$GDK_SCALE_VERIFIED"`,
+   then `systemctl --user show-environment | grep '^GDK_SCALE='`.
+
+**Rollback** on any failure or mismatch, in `bash` with the same exports:
+
+1. `cd "$BACKUP" && sha256sum -c SHA256SUMS`. Stop if it fails.
+2. Restore files and absences:
+
+   ```bash
+   for f in "$HYPR/monitors.lua" "$HYPR/hyprmoncfg-monitors.lua" \
+            "$HYPR/hyprland.lua" "$STATE_DIR/settings"; do
+     name="$(basename "$f")"
+     if [ -e "$BACKUP/$name.absent" ]; then rm -f -- "$f"; else cp -a -- "$BACKUP/$name" "$f"; fi
+   done
+   ```
+
+3. Restore the plugin and its bar entry with Omarchy's commands, never by
+   copying `shell.json`. If `plugins.json` shows `crmne.hyprmoncfg` enabled,
+   take `SECTION` and `INDEX` from the first entry in `hyprmoncfg-bar.json` and
+   run `omarchy plugin enable crmne.hyprmoncfg --section SECTION --index INDEX`.
+   For each other recorded entry, and whenever readback shows a different spot,
+   run `omarchy bar move crmne.hyprmoncfg --section SECTION --index INDEX`.
+   Restore each recorded inline setting with
+   `omarchy bar set crmne.hyprmoncfg KEY VALUE` (add `--json` for non-string
+   values). Re-read `~/.config/omarchy/shell.json` and require each recorded
+   section, index and entry to match `hyprmoncfg-bar.json`.
+4. Restore the service state field by field. If `hyprmoncfgd.enabled` says
+   `enabled`, run `systemctl --user enable hyprmoncfgd.service`; if
+   `hyprmoncfgd.active` says `active`, run
+   `systemctl --user start hyprmoncfgd.service`. Leave the other state as
+   recorded, then confirm `is-enabled` and `is-active` print the recorded values.
+5. Restore the activation environment from `activation-env`. If it had a
+   `GDK_SCALE=` line, set that value as `GDK_SCALE_PRIOR` and run
+   `dbus-update-activation-environment --systemd GDK_SCALE="$GDK_SCALE_PRIOR"`.
+   If it had none, run `systemctl --user unset-environment GDK_SCALE`; the D-Bus
+   activation environment cannot unset a variable, so D-Bus-activated apps may
+   keep the new value until the next login.
+6. Run `hyprctl reload`, require empty `hyprctl configerrors`, and compare
+   `hyprctl monitors -j` with `hyprctl-monitors.json` for the original
+   geometry.
