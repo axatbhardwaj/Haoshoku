@@ -350,8 +350,9 @@ describe("configureOmarchyBar", () => {
 			omarchy: { plugins: stockPlugins(IO_CLONES) },
 		});
 		const writes = [];
-		const spy = (name) =>
-			function (...args) {
+		const spy =
+			(name) =>
+			(...args) => {
 				writes.push(`${name} ${args[0]}`);
 				return fs[name](...args);
 			};
