@@ -190,7 +190,7 @@ report(active_rules())`);
 				34: owned("34", "DP-1"),
 				41: owned("41", "DP-2"),
 				42: owned("42", "DP-2"),
-				"r[41-50]": portrait("r[41-50]"),
+				"r[41-50] m[DP-2]": portrait("r[41-50] m[DP-2]"),
 			});
 		},
 	);
@@ -208,8 +208,8 @@ for _, transform in ipairs({ 3, 5, 7 }) do
 end`);
 			expect(result.reports).toHaveLength(3);
 			for (const rules of result.reports) {
-				expect(rules["r[41-50]"]).toBeUndefined();
-				expect(rules["r[31-40]"]).toEqual(portrait("r[31-40]"));
+				expect(rules["r[41-50] m[DP-2]"]).toBeUndefined();
+				expect(rules["r[31-40] m[DP-1]"]).toEqual(portrait("r[31-40] m[DP-1]"));
 				expect(rules["41"]).toEqual(owned("41", "DP-2"));
 				expect(rules["33"]).toBeUndefined();
 			}
@@ -242,6 +242,27 @@ report({ saved = saved:is_enabled(), spare = spare:is_enabled(), rules = active_
 				workspace: "31",
 			});
 			expect(rules["45"]).toEqual({ layout: "monocle", workspace: "45" });
+		},
+	);
+
+	luaIt(
+		"leaves a user rule on the same bare range enabled through rotation and unplug",
+		() => {
+			const result = run(`${threeMonitors}
+local user = hl.workspace_rule({ workspace = "r[41-50]", gaps_out = 8 })
+load_workspaces()
+monitors[2].transform = 0
+emit("monitor.layout_changed")
+monitors[2].transform = 1
+emit("monitor.layout_changed")
+emit("monitor.removed", { name = "DP-2" })
+table.remove(monitors, 2)
+fire_timers()
+report({ user = user:is_enabled(), rules = active_rules() })`);
+			const [{ user, rules }] = result.reports;
+			expect(user).toBe(true);
+			expect(rules["r[41-50]"]).toEqual({ gaps_out: 8, workspace: "r[41-50]" });
+			expect(rules["r[41-50] m[DP-2]"]).toBeUndefined();
 		},
 	);
 
