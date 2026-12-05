@@ -2,6 +2,11 @@ import { describe, expect, it } from "bun:test";
 import fs from "node:fs";
 import path from "node:path";
 
+import {
+	canonicalChord,
+	parseBindOperations,
+} from "../src/common/omarchy_binds.js";
+
 const repoRoot = path.join(import.meta.dir, "..");
 const swaps = JSON.parse(
 	fs.readFileSync(
@@ -38,37 +43,21 @@ function luaChord(keyCombination) {
 	return `${modifiers.split(" ").join(" + ")} + ${key}`;
 }
 
-const modifierOrder = new Map(
-	["SUPER", "CTRL", "SHIFT", "ALT"].map((modifier, index) => [modifier, index]),
-);
-
-function canonicalLuaChord(chord) {
-	const parts = chord.split(" + ");
-	const key = parts.pop();
-	return [
-		...parts.toSorted(
-			(left, right) => modifierOrder.get(left) - modifierOrder.get(right),
-		),
-		key,
-	].join(" + ");
+function sourceOperationIndex(source, chord, type) {
+	return (
+		parseBindOperations(source).find(
+			(operation) =>
+				operation.type === type && operation.chord === canonicalChord(chord),
+		)?.index ?? -1
+	);
 }
 
 function sourceBindingIndex(source, chord) {
-	return (
-		[...source.matchAll(/o\.bind(?:_hold)?\(\s*"([^"]+)"/g)].find(
-			([, boundChord]) =>
-				canonicalLuaChord(boundChord) === canonicalLuaChord(chord),
-		)?.index ?? -1
-	);
+	return sourceOperationIndex(source, chord, "bind");
 }
 
 function sourceUnbindIndex(source, chord) {
-	return (
-		[...source.matchAll(/hl\.unbind\("([^"]+)"\)/g)].find(
-			([, unboundChord]) =>
-				canonicalLuaChord(unboundChord) === canonicalLuaChord(chord),
-		)?.index ?? -1
-	);
+	return sourceOperationIndex(source, chord, "unbind");
 }
 
 function relocationBlock(source, chord) {
@@ -81,7 +70,6 @@ const dispatcherSemantics = {
 	fullscreen: (block) => block.includes("hl.dsp.window.fullscreen"),
 	layoutmsg: (block, swap) =>
 		block.includes(`hl.dsp.layout("${swap.moved_to_arg}")`),
-	pseudo: (block) => block.includes("hl.dsp.window.pseudo()"),
 	togglegroup: (block) => block.includes("hl.dsp.group.toggle()"),
 	togglefloating: (block) =>
 		block.includes('hl.dsp.window.float({ action = "toggle" })'),
@@ -184,5 +172,84 @@ describe("Omarchy keybinding swaps", () => {
 				swap.key_combination_taken,
 			).toBe(true);
 		}
+	});
+
+	it("records same-key o.rebind overrides as reclaimed unbinds", () => {
+		const bindings = sourceFor("configs/omarchy/haoshoku/bindings.lua");
+		for (const chord of ["SUPER + SHIFT + D", "SUPER + SHIFT + W"]) {
+			const swap = swaps.find(
+				(entry) => entry.hl_unbind === `hl.unbind("${chord}")`,
+			);
+			expect(swap?.reason, chord).toBe("reclaimed_by_overlay");
+			expect(bindings).toContain(`o.rebind("${chord}"`);
+			expect(bindings).not.toContain(`hl.unbind("${chord}")`);
+		}
+	});
+
+	it("records Omarchy 4.6 stock literals for the refreshed swaps", () => {
+		const byChord = Object.fromEntries(
+			swaps
+				.filter(
+					(swap) =>
+						swap.config_file === "configs/omarchy/haoshoku/bindings.lua",
+				)
+				.map((swap) => [swap.hl_unbind, swap]),
+		);
+		const swap = (chord) => byChord[`hl.unbind("${chord}")`];
+
+		expect(swap("SUPER + W")).toEqual({
+			config_file: "configs/omarchy/haoshoku/bindings.lua",
+			key_combination_taken: "SUPER, W",
+			hl_unbind: 'hl.unbind("SUPER + W")',
+			previous_binding: "bindd = SUPER, W, Close window, killactive",
+			moved_from_dispatcher: "killactive",
+			moved_from_arg: "",
+			reason: "deleted_by_user",
+		});
+		expect(swap("SUPER + SHIFT + F")).toEqual(
+			expect.objectContaining({
+				previous_binding:
+					'o.bind("SUPER + SHIFT + F", "File manager", { omarchy = "files" })',
+				moved_from_dispatcher: "omarchy",
+				moved_from_arg: "files",
+				reason: "deleted_by_user",
+			}),
+		);
+		expect(swap("SUPER + SHIFT + D")).toEqual(
+			expect.objectContaining({
+				previous_binding:
+					'o.bind("SUPER + SHIFT + D", "Docker", { tui = "omarchy-launch-docker-tui" })',
+				moved_from_dispatcher: "tui",
+				moved_from_arg: "omarchy-launch-docker-tui",
+			}),
+		);
+		expect(swap("SUPER + SHIFT + W")).toEqual(
+			expect.objectContaining({
+				previous_binding:
+					'o.bind("SUPER + SHIFT + W", "Omawrite", { launch = "omawrite" })',
+				moved_from_dispatcher: "launch",
+				moved_from_arg: "omawrite",
+			}),
+		);
+	});
+
+	it("drops registry entries for stock-identical overrides and the retired SUPER + P slot", () => {
+		const registered = new Set(
+			swaps.map((swap) =>
+				canonicalChord(swap.hl_unbind.match(/^hl\.unbind\("([^"]+)"\)$/)[1]),
+			),
+		);
+		for (const chord of [
+			"SUPER + RETURN",
+			"SUPER + SHIFT + RETURN",
+			"SUPER + SHIFT + B",
+			"SUPER + SHIFT + ALT + B",
+			"SUPER + ALT + SHIFT + F",
+			"SUPER + SHIFT + ALT + M",
+			"SUPER + P",
+		]) {
+			expect(registered.has(canonicalChord(chord)), chord).toBe(false);
+		}
+		expect(JSON.stringify(swaps)).not.toContain("nautilus");
 	});
 });
