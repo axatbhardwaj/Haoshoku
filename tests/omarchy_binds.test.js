@@ -58,6 +58,33 @@ o.bind("SUPER + CTRL + " .. keyboard.key("PERIOD"), "Transcode", "omarchy-transc
 		]);
 	});
 
+	it("resolves keyboard.key through a supplied layout key map", () => {
+		const source = `local keyboard = require("default.hypr.keyboard")
+local slash = keyboard.key("SLASH")
+o.bind("SUPER + SHIFT + " .. keyboard.key("SLASH"), "Passwords", { omarchy = "1password" })
+hl.unbind("SUPER + SHIFT + " .. slash)
+o.bind("SUPER + CTRL + " .. keyboard.key("PERIOD"), "Transcode", "omarchy-transcode")
+`;
+		const german = { SLASH: "code:61", PERIOD: "code:60" };
+
+		expect(
+			parseBindOperations(source, { keyMap: german }).map(({ chord }) => chord),
+		).toEqual([
+			"SUPER + SHIFT + code:61",
+			"SUPER + SHIFT + code:61",
+			"SUPER + CTRL + code:60",
+		]);
+		expect(
+			parseBindOperations(source, { keyMap: { SLASH: "code:61" } }).map(
+				({ chord }) => chord,
+			),
+		).toEqual([
+			"SUPER + SHIFT + code:61",
+			"SUPER + SHIFT + code:61",
+			"SUPER + CTRL + PERIOD",
+		]);
+	});
+
 	it("treats o.bind_toggle and o.bind_hold as binds and hl.unbind as an unbind", () => {
 		const source = `o.bind_toggle("SUPER + CTRL + I", "Toggle locking on idle", "idle")
 o.bind_hold("F9", "Start", "omarchy-dictation start", "Stop", "omarchy-dictation stop")
@@ -117,8 +144,17 @@ o.bind("SUPER + Z", "Zed", "uwsm-app -- zeditor --new") -- trailing note
 			'o.bind("SUPER + Y", "ignored", "true")\n',
 		);
 
+		fs.writeFileSync(
+			path.join(directory, "bindings", "passwords.lua"),
+			'o.bind("SUPER + SHIFT + " .. keyboard.key("SLASH"), "Passwords", { omarchy = "1password" })\n',
+		);
+
 		expect([...stockBindChords(directory)]).toEqual([
 			"SUPER + SHIFT + ALT + F",
+			"SUPER + SHIFT + SLASH",
 		]);
+		expect([
+			...stockBindChords(directory, { keyMap: { SLASH: "code:61" } }),
+		]).toEqual(["SUPER + SHIFT + ALT + F", "SUPER + SHIFT + code:61"]);
 	});
 });
