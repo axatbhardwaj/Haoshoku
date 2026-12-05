@@ -1,5 +1,5 @@
 import fs from "node:fs";
-import { homedir, hostname as systemHostname } from "node:os";
+import { homedir } from "node:os";
 import path from "node:path";
 import { isEngineeringWorker } from "../common/device_type.js";
 import {
@@ -20,7 +20,14 @@ import {
 
 const BINDINGS_REQUIRE = 'require("hypr.haoshoku.bindings")';
 const WORKSPACES_REQUIRE = 'require("hypr.haoshoku.workspaces")';
-const PRIMARY_APP_DEFAULT = "t3code\ncom.t3tools.T3Code\n";
+// Pre-4.6 helpers. They are retired by backup-then-prune here, never by the
+// user-script installer, so a live desktop still calling them keeps them.
+const RETIRED_SCRIPTS = [
+	"haoshoku-special-workspace",
+	"haoshoku-workspace-target",
+	"haoshoku-primary-app",
+];
+const RETIRED_MODULES = ["workspace_targets", "primary_app", "voa_desk"];
 
 function writeAtomically(fsImpl, destination, contents) {
 	const temporary = path.join(
@@ -31,8 +38,7 @@ function writeAtomically(fsImpl, destination, contents) {
 	fsImpl.renameSync(temporary, destination);
 }
 
-function backupDestination(fsImpl, destination, now) {
-	const base = `${destination}.bak.${now()}`;
+function uniquePath(fsImpl, base) {
 	let candidate = base;
 	let collision = 1;
 	while (fsImpl.existsSync(candidate)) {
@@ -40,6 +46,10 @@ function backupDestination(fsImpl, destination, now) {
 		collision += 1;
 	}
 	return candidate;
+}
+
+function backupDestination(fsImpl, destination, now) {
+	return uniquePath(fsImpl, `${destination}.bak.${now()}`);
 }
 
 function deployFile(fsImpl, source, destination, now) {
@@ -96,10 +106,10 @@ function refusal(message) {
 		bindingsChanged: false,
 		overlayChanged: false,
 		gamingChanged: false,
-		scriptChanged: false,
 		sourceChanged: false,
 		reloaded: false,
-		replayed: false,
+		pruned: [],
+		pruneDeferred: message,
 	};
 }
 
@@ -140,17 +150,101 @@ export async function checkOmarchyFilesGate({
 	};
 }
 
-function shellEscape(value) {
-	return `'${String(value).replaceAll("'", `'\\''`)}'`;
+function retiredArtifacts(home) {
+	const overlay = path.join(home, ".config", "hypr", "haoshoku");
+	return [
+		...RETIRED_MODULES.map((name) => path.join(overlay, `${name}.lua`)),
+		path.join(home, ".config", "haoshoku", "workspace-monitors"),
+		...RETIRED_SCRIPTS.map((name) => path.join(home, ".local", "bin", name)),
+	];
+}
+
+function luaFilesBelow(fsImpl, directory) {
+	if (!fsImpl.existsSync(directory)) return [];
+	return fsImpl
+		.readdirSync(directory, { withFileTypes: true })
+		.flatMap((entry) => {
+			const entryPath = path.join(directory, entry.name);
+			if (entry.isDirectory()) return luaFilesBelow(fsImpl, entryPath);
+			return entry.isFile() && entry.name.endsWith(".lua") ? [entryPath] : [];
+		});
 }
 
 /**
- * Deploy the device-specific Omarchy v4 workspace overlay to its stable Lua
- * module name. Unknown device types fall back to `pc` through readDeviceType.
+ * Deployed callers that would break if the retired files went away: the
+ * browser and gaming helpers, any desktop entry whose Exec runs a retired
+ * script, and any Hyprland Lua still requiring a retired module.
+ */
+function retiredCallers(fsImpl, home) {
+	const read = (file) => fsImpl.readFileSync(file, "utf8");
+	const callsRetired = (text) =>
+		RETIRED_SCRIPTS.some((script) => text.includes(script));
+	const callers = ["haoshoku-browser", "haoshoku-gaming-workspace"]
+		.map((name) => path.join(home, ".local", "bin", name))
+		.filter((file) => fsImpl.existsSync(file) && callsRetired(read(file)));
+
+	const applications = path.join(home, ".local", "share", "applications");
+	if (fsImpl.existsSync(applications)) {
+		for (const name of fsImpl.readdirSync(applications)) {
+			const file = path.join(applications, name);
+			if (
+				!name.endsWith(".desktop") ||
+				!fsImpl.existsSync(file) ||
+				!fsImpl.statSync(file).isFile()
+			)
+				continue;
+			const execs = read(file)
+				.split(/\r?\n/)
+				.filter((line) => line.startsWith("Exec="));
+			if (execs.some(callsRetired)) callers.push(file);
+		}
+	}
+
+	const retired = new Set(retiredArtifacts(home));
+	const requiresRetired = new RegExp(
+		`require\\s*\\(?\\s*["']hypr\\.haoshoku\\.(?:${RETIRED_MODULES.join("|")})["']`,
+	);
+	for (const file of luaFilesBelow(fsImpl, path.join(home, ".config", "hypr")))
+		if (!retired.has(file) && requiresRetired.test(read(file)))
+			callers.push(file);
+	return callers;
+}
+
+function hyprlandRunsElsewhere(fsImpl, env) {
+	const runtime = env.XDG_RUNTIME_DIR || `/run/user/${process.getuid?.() ?? 0}`;
+	const instances = path.join(runtime, "hypr");
+	return (
+		fsImpl.existsSync(instances) && fsImpl.readdirSync(instances).length > 0
+	);
+}
+
+/** Copy every retired file to a collision-safe backup, then delete it. */
+function pruneRetired(fsImpl, home, now) {
+	const backups = path.join(home, ".config", "haoshoku", "backups");
+	const pruned = [];
+	for (const file of retiredArtifacts(home)) {
+		if (!fsImpl.existsSync(file)) continue;
+		fsImpl.mkdirSync(backups, { recursive: true });
+		fsImpl.copyFileSync(
+			file,
+			uniquePath(fsImpl, path.join(backups, `${path.basename(file)}.${now()}`)),
+			fs.constants.COPYFILE_EXCL,
+		);
+		fsImpl.rmSync(file);
+		pruned.push(file);
+	}
+	return pruned;
+}
+
+/**
+ * Deploy the Omarchy 4.6 binding and workspace overlays (one geometric
+ * workspaces.lua for every desktop) plus the gaming helper, then retire the
+ * pre-4.6 workspace files. Retirement backs each file up first and waits until
+ * no deployed caller needs it and the running Hyprland, if any, has reloaded
+ * onto the new overlays without config errors.
  */
 export async function configureOmarchyWorkspaces({
 	home = homedir(),
-	hostname = systemHostname(),
 	projectRoot = ROOT,
 	fsImpl = fs,
 	now = Date.now,
@@ -184,8 +278,6 @@ export async function configureOmarchyWorkspaces({
 		return refusal(message);
 	}
 
-	const workspaceProfile =
-		deviceType === "pc" && hostname.split(".")[0] === "io" ? "io" : deviceType;
 	const sourceDirectory = path.join(
 		projectRoot,
 		"configs",
@@ -193,64 +285,32 @@ export async function configureOmarchyWorkspaces({
 		"haoshoku",
 	);
 	const overlayDirectory = path.join(hyprDirectory, "haoshoku");
-	const bindingsDestination = path.join(overlayDirectory, "bindings.lua");
-	const workspacesDestination = path.join(overlayDirectory, "workspaces.lua");
-	const scriptDestination = path.join(
-		home,
-		".local",
-		"bin",
-		"haoshoku-special-workspace",
-	);
-
 	const bindingsChanged = deployFile(
 		fsImpl,
 		path.join(sourceDirectory, "bindings.lua"),
-		bindingsDestination,
+		path.join(overlayDirectory, "bindings.lua"),
 		now,
 	);
 	const overlayChanged = deployFile(
 		fsImpl,
-		path.join(sourceDirectory, `workspaces-${workspaceProfile}.lua`),
-		workspacesDestination,
+		path.join(sourceDirectory, "workspaces.lua"),
+		path.join(overlayDirectory, "workspaces.lua"),
 		now,
 	);
-	deployFile(
-		fsImpl,
-		path.join(sourceDirectory, "workspace_targets.lua"),
-		path.join(overlayDirectory, "workspace_targets.lua"),
-		now,
-	);
-	deployFile(
-		fsImpl,
-		path.join(
-			projectRoot,
-			"configs",
-			"omarchy",
-			`workspace-monitors-${workspaceProfile}`,
-		),
-		path.join(home, ".config", "haoshoku", "workspace-monitors"),
-		now,
-	);
-	for (const name of [
-		"haoshoku-workspace-target",
+	const gamingScript = path.join(
+		home,
+		".local",
+		"bin",
 		"haoshoku-gaming-workspace",
-	]) {
-		const destination = path.join(home, ".local", "bin", name);
-		deployFile(
-			fsImpl,
-			path.join(projectRoot, "configs", "scripts", name),
-			destination,
-			now,
-		);
-		if ((fsImpl.statSync(destination).mode & 0o111) !== 0o111)
-			fsImpl.chmodSync(destination, 0o755);
-	}
+	);
 	deployFile(
 		fsImpl,
-		path.join(sourceDirectory, "primary_app.lua"),
-		path.join(overlayDirectory, "primary_app.lua"),
+		path.join(projectRoot, "configs", "scripts", "haoshoku-gaming-workspace"),
+		gamingScript,
 		now,
 	);
+	if ((fsImpl.statSync(gamingScript).mode & 0o111) !== 0o111)
+		fsImpl.chmodSync(gamingScript, 0o755);
 
 	// The shipped overlay carries the default gaming autostart (Steam only).
 	// Reconcile the deployed copy with the persisted gaming policy so a redeploy
@@ -265,43 +325,6 @@ export async function configureOmarchyWorkspaces({
 		}).changed;
 	}
 
-	const scriptChanged = deployFile(
-		fsImpl,
-		path.join(projectRoot, "configs", "scripts", "haoshoku-special-workspace"),
-		scriptDestination,
-		now,
-	);
-	if (
-		scriptChanged ||
-		(fsImpl.statSync(scriptDestination).mode & 0o111) !== 0o111
-	)
-		fsImpl.chmodSync(scriptDestination, 0o755);
-	const primaryScript = path.join(
-		home,
-		".local",
-		"bin",
-		"haoshoku-primary-app",
-	);
-	deployFile(
-		fsImpl,
-		path.join(projectRoot, "configs", "scripts", "haoshoku-primary-app"),
-		primaryScript,
-		now,
-	);
-	if ((fsImpl.statSync(primaryScript).mode & 0o111) !== 0o111)
-		fsImpl.chmodSync(primaryScript, 0o755);
-	const primaryConfig = path.join(home, ".config", "haoshoku", "primary-app");
-	// Migrate exact Haoshoku defaults; preserve custom executables and classes.
-	if (
-		!fsImpl.existsSync(primaryConfig) ||
-		["stably-orca\n", "t3code-nightly\ncom.t3tools.T3Code\n"].includes(
-			fsImpl.readFileSync(primaryConfig, "utf8"),
-		)
-	) {
-		fsImpl.mkdirSync(path.dirname(primaryConfig), { recursive: true });
-		writeAtomically(fsImpl, primaryConfig, PRIMARY_APP_DEFAULT);
-	}
-
 	const mainText = fsImpl.readFileSync(main, "utf8");
 	const requires = reconcileRequires(mainText);
 	if (requires.changed) {
@@ -313,8 +336,52 @@ export async function configureOmarchyWorkspaces({
 		writeAtomically(fsImpl, main, requires.text);
 	}
 
-	let reloaded = false;
-	let replayed = false;
+	const reload = await reloadHyprland({
+		fsImpl,
+		hyprDirectory,
+		env,
+		runCommandImpl,
+		captureCommandImpl,
+		logImpl,
+	});
+	const callers = reload.deferred ? [] : retiredCallers(fsImpl, home);
+	const pruneDeferred =
+		reload.deferred ??
+		(callers.length > 0 ? `still referenced by ${callers.join(", ")}` : null);
+	const pruned = pruneDeferred ? [] : pruneRetired(fsImpl, home, now);
+	if (pruneDeferred && retiredArtifacts(home).some((f) => fsImpl.existsSync(f)))
+		logImpl.warning(
+			`Legacy workspace files kept (${pruneDeferred}); rerun --workspaces once that is resolved to back them up under ~/.config/haoshoku/backups and remove them.`,
+		);
+	else if (pruned.length > 0)
+		logImpl.info(
+			`Retired ${pruned.length} legacy workspace files; backups are in ~/.config/haoshoku/backups.`,
+		);
+
+	return {
+		bindingsChanged,
+		overlayChanged,
+		gamingChanged,
+		sourceChanged: requires.changed,
+		reloaded: reload.reloaded,
+		pruned,
+		pruneDeferred,
+	};
+}
+
+/**
+ * Reload a reachable Hyprland onto the deployed overlays. `deferred` names
+ * why retired files must stay: an override that would fight the overlays, a
+ * failed reload, config errors, or a session this shell cannot reach.
+ */
+async function reloadHyprland({
+	fsImpl,
+	hyprDirectory,
+	env,
+	runCommandImpl,
+	captureCommandImpl,
+	logImpl,
+}) {
 	const globalOverride = ["hyprmoncfg-monitors.lua", "monitors.lua"].some(
 		(name) => {
 			const generatedPath = path.join(hyprDirectory, name);
@@ -328,31 +395,32 @@ export async function configureOmarchyWorkspaces({
 	);
 	if (env.HYPRLAND_INSTANCE_SIGNATURE && globalOverride) {
 		logImpl.warning(
-			"Workspace files staged; reload and login replay deferred: regenerate hyprmoncfg-monitors.lua (or legacy monitors.lua) with hyprmoncfg workspace strategy Off first. Remove the entire generated o.workspaces override and global rules through hyprmoncfg, then rerun --workspaces. Haoshoku left both generated outputs untouched.",
+			"Workspace files staged; reload deferred: regenerate hyprmoncfg-monitors.lua (or legacy monitors.lua) with hyprmoncfg workspace strategy Off first. Remove the entire generated o.workspaces override and global rules through hyprmoncfg, then rerun --workspaces. Haoshoku left both generated outputs untouched.",
 		);
-	} else if (env.HYPRLAND_INSTANCE_SIGNATURE) {
-		reloaded = Boolean(await runCommandImpl("hyprctl reload"));
-		if (reloaded) {
-			replayed = Boolean(
-				await runCommandImpl(
-					`${shellEscape(scriptDestination)} numbered-login 7 ghostty`,
-				),
-			);
-			await runCommandImpl(`${shellEscape(primaryScript)} login`);
-		}
-	} else {
-		logImpl.info(
-			"Hyprland is not active; workspace reload and exec-once replay are deferred to login.",
-		);
+		return {
+			reloaded: false,
+			deferred: "a hyprmoncfg workspace override defers the reload",
+		};
 	}
-
-	return {
-		bindingsChanged,
-		overlayChanged,
-		gamingChanged,
-		scriptChanged,
-		sourceChanged: requires.changed,
-		reloaded,
-		replayed,
-	};
+	if (env.HYPRLAND_INSTANCE_SIGNATURE) {
+		if (!(await runCommandImpl("hyprctl reload")))
+			return { reloaded: false, deferred: "hyprctl reload failed" };
+		const errors = await captureCommandImpl("hyprctl configerrors");
+		if (errors?.exitCode !== 0 || String(errors?.stdout ?? "").trim() !== "")
+			return {
+				reloaded: true,
+				deferred: "hyprctl configerrors reported errors after the reload",
+			};
+		return { reloaded: true, deferred: null };
+	}
+	if (hyprlandRunsElsewhere(fsImpl, env))
+		return {
+			reloaded: false,
+			deferred:
+				"Hyprland is running but this shell has no HYPRLAND_INSTANCE_SIGNATURE (for example over SSH); reload from the desktop session",
+		};
+	logImpl.info(
+		"Hyprland is not active; workspace overlays load at the next login.",
+	);
+	return { reloaded: false, deferred: null };
 }
