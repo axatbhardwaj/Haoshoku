@@ -6,7 +6,8 @@ import { PROJECT_ROOT as PROJECT_ROOT_DEFAULT } from "../common/paths.js";
 import { commandExists, log, safeCopyFile } from "../common/utils.js";
 
 const HOME_DEFAULT = homedir();
-const DIRECTORY_KEY = "inode/directory=";
+const DEFAULTS_SECTION = "Default Applications";
+const DIRECTORY_ENTRY = /^\s*inode\/directory\s*=\s*(.*?)\s*$/;
 const RETIRED_DESKTOP_HANDLERS = [
 	"zee5-hd.desktop",
 	"crunchyroll-hd.desktop",
@@ -85,32 +86,63 @@ function syncDesktopHandlers(repoApplicationsDir, liveApplicationsDir) {
 	}
 }
 
-/** The [Default Applications] inode/directory line, or null. */
-function directoryHandler(content) {
+/** Section name for a `[Section]` header line (CRLF/whitespace tolerant), else null. */
+function sectionName(line) {
+	return (
+		line
+			.trim()
+			.match(/^\[(.*)\]$/)?.[1]
+			.trim() ?? null
+	);
+}
+
+/** Index of each [Default Applications] inode/directory entry. */
+function directoryEntries(lines) {
+	const indexes = [];
 	let inDefaults = false;
-	for (const line of content.split("\n")) {
-		if (line.startsWith("[")) inDefaults = line === "[Default Applications]";
-		else if (inDefaults && line.startsWith(DIRECTORY_KEY)) return line;
-	}
-	return null;
+	lines.forEach((line, index) => {
+		const section = sectionName(line);
+		if (section !== null) inDefaults = section === DEFAULTS_SECTION;
+		else if (inDefaults && DIRECTORY_ENTRY.test(line)) indexes.push(index);
+	});
+	return indexes;
+}
+
+/** The [Default Applications] inode/directory handler, or null. */
+function directoryHandler(content) {
+	const lines = content.split("\n");
+	const [first] = directoryEntries(lines);
+	return first === undefined
+		? null
+		: lines[first].match(DIRECTORY_ENTRY)[1] || null;
 }
 
 /**
- * Swap the [Default Applications] inode/directory line for `handler`, dropping
- * it when `handler` is null. Only the repo's existing line position is used,
- * so a file without one stays byte-identical.
+ * Set the [Default Applications] inode/directory handler, or remove it when
+ * `handler` is null. Replaces the first entry in place, inserts one after the
+ * section header (creating the section) when absent, and leaves every other
+ * line byte-identical.
  */
 function withDirectoryHandler(content, handler) {
-	let inDefaults = false;
-	return content
-		.split("\n")
-		.flatMap((line) => {
-			if (line.startsWith("[")) inDefaults = line === "[Default Applications]";
-			else if (inDefaults && line.startsWith(DIRECTORY_KEY))
-				return handler === null ? [] : [handler];
-			return [line];
-		})
-		.join("\n");
+	const lines = content.split("\n");
+	const [first, ...duplicates] = directoryEntries(lines);
+	const entry = handler === null ? null : `inode/directory=${handler}`;
+	const ending = (line) => (line.endsWith("\r") ? "\r" : "");
+	if (first !== undefined) {
+		if (entry === null) duplicates.unshift(first);
+		else lines[first] = entry + ending(lines[first]);
+		for (const index of duplicates.reverse()) lines.splice(index, 1);
+		return lines.join("\n");
+	}
+	if (entry === null) return content;
+	const header = lines.findIndex(
+		(line) => sectionName(line) === DEFAULTS_SECTION,
+	);
+	if (header !== -1) {
+		lines.splice(header + 1, 0, entry + ending(lines[header]));
+		return lines.join("\n");
+	}
+	return `[${DEFAULTS_SECTION}]\n${entry}\n${content ? `\n${content}` : ""}`;
 }
 
 /**
