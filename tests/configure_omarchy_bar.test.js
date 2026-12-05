@@ -430,6 +430,7 @@ describe("configureOmarchyBar", () => {
 			{ exitCode: 1, stdout: "", stderr: "boom" },
 			{ exitCode: 0, stdout: "{ not json", stderr: "" },
 			{ exitCode: 0, stdout: "{}", stderr: "" },
+			{ exitCode: 0, stdout: "[null]", stderr: "" },
 			{
 				exitCode: 0,
 				stdout: JSON.stringify([{ id: "white.nights", enabled: true }]),
