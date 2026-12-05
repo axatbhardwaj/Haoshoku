@@ -14,6 +14,8 @@ const RETIRED_DESKTOP_HANDLERS = [
 	"jiohotstar-hd.desktop",
 	"primevideo-hd.desktop",
 	"brave-dcokohelbbehjlcjjfmhfbpdgfjcoopf-Default.desktop",
+	// Called the retired haoshoku-special-workspace helper.
+	"twitch.desktop",
 ];
 
 /**
