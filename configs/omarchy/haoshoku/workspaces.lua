@@ -222,6 +222,34 @@ local OVERLAYS = {
   ["browser-flux"] = {
     { classes = { "chromium-flux" }, command = "haoshoku-chromium-flux" },
   },
+  youtube = {
+    { classes = { "brave-youtube.com__-Default" }, command = "haoshoku-chromium-flux --app=https://youtube.com/" },
+  },
+  netflix = {
+    {
+      classes = { "brave-www.netflix.com__-Default" },
+      command = "haoshoku-chromium-flux --disable-gpu --no-first-run --no-default-browser-check --app=https://www.netflix.com/",
+    },
+  },
+  jiohotstar = {
+    { classes = { "brave-www.jiohotstar.com__-Default" }, command = "haoshoku-chromium-flux --app=https://www.jiohotstar.com/" },
+  },
+  crunchyroll = {
+    { classes = { "brave-www.crunchyroll.com__-Default" }, command = "haoshoku-chromium-flux --app=https://www.crunchyroll.com/" },
+  },
+  reanime = {
+    { classes = { "brave-reanime.to__home-Default" }, command = "haoshoku-chromium-flux --app=https://reanime.to/home" },
+  },
+  twitch = {
+    { classes = { "brave-www.twitch.tv__-Default" }, command = "haoshoku-chromium-flux --app=https://www.twitch.tv/" },
+  },
+  x = {
+    { classes = { "brave-x.com__-Default" }, command = "haoshoku-chromium-flux --app=https://x.com/" },
+  },
+  assistants = {
+    { classes = { "chatgpt" }, command = "codex-desktop" },
+    { classes = { "com.anthropic.Claude" }, command = "claude-desktop" },
+  },
   stash = {},
 }
 
@@ -283,6 +311,15 @@ end
 -- Members launched from elsewhere (Walker, a link) still land in their overlay.
 o.window("^[Ss]team$", { workspace = "special:steam silent", tile = true })
 o.window("^chromium-flux$", { workspace = "special:browser-flux" })
+o.window("^brave-youtube\\.com__-Default$", { workspace = "special:youtube" })
+o.window("^brave-www\\.netflix\\.com__-Default$", { workspace = "special:netflix" })
+o.window("^brave-www\\.jiohotstar\\.com__-Default$", { workspace = "special:jiohotstar" })
+o.window("^brave-www\\.crunchyroll\\.com__-Default$", { workspace = "special:crunchyroll" })
+o.window("^brave-reanime\\.to__home-Default$", { workspace = "special:reanime" })
+o.window("^brave-www\\.twitch\\.tv__-Default$", { workspace = "special:twitch" })
+o.window("^brave-x\\.com__-Default$", { workspace = "special:x" })
+o.window("^chatgpt$", { workspace = "special:assistants silent" })
+o.window("^com\\.anthropic\\.Claude$", { workspace = "special:assistants silent" })
 o.window("^(com\\.onepassword\\.OnePassword|1[Pp]assword)$", { workspace = "special:1password" })
 o.window("^[Ss]potify$", { workspace = "special:music" })
 o.window("^([Ss]ignal|brave-web\\.whatsapp\\.com__-Default)$", { workspace = "special:communication" })
@@ -304,6 +341,16 @@ o.rebind("SUPER + G", "Communication overlay", M.overlay("communication"))
 o.bind("SUPER + CTRL + SHIFT + G", "Toggle window grouping", hl.dsp.group.toggle())
 o.rebind("SUPER + S", "Steam overlay", M.overlay("steam"))
 o.bind("SUPER + B", "Browser overlay", M.overlay("browser-flux"))
+o.bind("SUPER + Y", "YouTube overlay", M.overlay("youtube"))
+o.bind("SUPER + N", "Netflix overlay", M.overlay("netflix"))
+o.rebind("SUPER + J", "JioHotstar overlay", M.overlay("jiohotstar"))
+o.bind("SUPER + CTRL + SHIFT + J", "Toggle window split", hl.dsp.layout("togglesplit"))
+o.bind("SUPER + R", "Crunchyroll overlay", M.overlay("crunchyroll"))
+o.rebind("SUPER + F", "Re:ANIME overlay", M.overlay("reanime"))
+o.bind("SUPER + CTRL + SHIFT + F", "Full screen", hl.dsp.window.fullscreen({ mode = "fullscreen" }))
+o.rebind("SUPER + SHIFT + T", "Twitch overlay", M.overlay("twitch"))
+o.rebind("SUPER + SHIFT + X", "X overlay", M.overlay("x"))
+o.rebind("SUPER + I", "AI assistants overlay", M.overlay("assistants"))
 o.bind("SUPER + CTRL + SHIFT + S", "Toggle scratchpad", hl.dsp.workspace.toggle_special("scratchpad"))
 o.rebind("SUPER + ALT + S", "Stash overlay", M.overlay("stash"))
 o.rebind("SUPER + SHIFT + S", "Stash focused window", hl.dsp.window.move({ workspace = "special:stash", follow = false }))

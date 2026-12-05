@@ -60,18 +60,7 @@ describe("Omarchy 4.6 single workspaces.lua", () => {
 	});
 
 	it("drops every retired special workspace and Fn favorite", () => {
-		for (const workspace of [
-			"assistants",
-			"twitch",
-			"youtube",
-			"jiohotstar",
-			"crunchyroll",
-			"reanime",
-			"netflix",
-			"special:x",
-			"haki",
-			"agents",
-		])
+		for (const workspace of ["haki", "agents"])
 			expect(code(), workspace).not.toContain(workspace);
 		expect(code()).not.toMatch(/"SUPER \+ F\d+"/);
 		expect(code()).not.toMatch(
