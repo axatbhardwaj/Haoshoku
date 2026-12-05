@@ -44,9 +44,8 @@ describe("syncKdePlasma", () => {
 			.join("\n");
 		expect(content).toContain("X-KDE-Shortcuts=Meta+T");
 		expect(content).toContain("Exec=ghostty");
-		expect(content).toContain(
-			"Exec=haoshoku-special-workspace agents-terminal",
-		);
+		expect(content).not.toContain("special-workspace");
+		expect(files).not.toContain("haoshoku-agents.desktop");
 		expect(content).not.toContain("warp-terminal");
 		expect(content).toContain("Exec=dolphin");
 		expect(content).toContain("Exec=zeditor");
@@ -58,6 +57,21 @@ describe("syncKdePlasma", () => {
 		expect(content).not.toMatch(
 			/hyprctl|caelestia|game-performance --reset|lockfix/,
 		);
+	});
+
+	it("prunes the retired Agents launcher that called the special-workspace helper", async () => {
+		const applications = path.join(home, ".local", "share", "applications");
+		fs.mkdirSync(applications, { recursive: true });
+		fs.writeFileSync(
+			path.join(applications, "haoshoku-agents.desktop"),
+			"[Desktop Entry]\nExec=haoshoku-special-workspace agents-terminal\n",
+		);
+
+		await syncKdePlasma({ home, reload: false });
+
+		expect(
+			fs.existsSync(path.join(applications, "haoshoku-agents.desktop")),
+		).toBe(false);
 	});
 
 	it("opting in retires the obsolete Brave Work launcher", async () => {
