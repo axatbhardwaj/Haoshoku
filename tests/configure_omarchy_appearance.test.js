@@ -698,4 +698,72 @@ describe("Omarchy native icon sets", () => {
 			false,
 		);
 	});
+
+	it.each([
+		["paper-craft", "Paper Craft"],
+		["paper craft", "Paper Craft"],
+		["paper.craft", "Paper.craft"],
+	])("resolves %j to the distinct listed icon set %j", async (iconSet, expected) => {
+		const home = makeHome();
+		seedTheme(home);
+		const calls = [];
+		const result = await configureOmarchyAppearance({
+			manifest: { ...MANIFEST, iconSet },
+			home,
+			versionResult: V46,
+			whichImpl: allIcons,
+			logImpl: makeLog(),
+			runCommandImpl: iconRun({
+				calls,
+				list: "Paper Craft\nPaper.craft\n",
+				current: "Adwaita\n",
+			}),
+		});
+		expect(result.status).toBe("configured");
+		expect(calls.at(-1).argv).toEqual(["omarchy", "icons", "set", expected]);
+	});
+
+	it("does not skip when the current icon set differs only by punctuation", async () => {
+		const home = makeHome();
+		seedTheme(home);
+		const calls = [];
+		const result = await configureOmarchyAppearance({
+			manifest: { ...MANIFEST, iconSet: "Paper Craft" },
+			home,
+			versionResult: V46,
+			whichImpl: allIcons,
+			logImpl: makeLog(),
+			runCommandImpl: iconRun({
+				calls,
+				list: "Paper Craft\nPaper.craft\n",
+				current: "paper.craft\n",
+			}),
+		});
+		expect(result.status).toBe("configured");
+		expect(calls.at(-1).argv).toEqual([
+			"omarchy",
+			"icons",
+			"set",
+			"Paper Craft",
+		]);
+	});
+
+	it("skips when the current icon set matches with spaces as hyphens", async () => {
+		const home = makeHome();
+		seedTheme(home);
+		const calls = [];
+		await configureOmarchyAppearance({
+			manifest: { ...MANIFEST, iconSet: "Paper Craft" },
+			home,
+			versionResult: V46,
+			whichImpl: allIcons,
+			logImpl: makeLog(),
+			runCommandImpl: iconRun({
+				calls,
+				list: "Paper Craft\nPaper.craft\n",
+				current: "paper-craft\n",
+			}),
+		});
+		expect(calls.at(-1).argv).toEqual(["omarchy", "icons", "current"]);
+	});
 });
