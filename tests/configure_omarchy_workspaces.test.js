@@ -580,6 +580,28 @@ describe("configureOmarchyWorkspaces", () => {
 			},
 			"broken.lua",
 		],
+		[
+			"a long bracket opens with a newline Lua strips",
+			() => {
+				seedLegacy();
+				fs.writeFileSync(
+					path.join(home, ".config/hypr/newline.lua"),
+					"require [[\nhypr.haoshoku.voa_desk]]\n",
+				);
+			},
+			"newline.lua",
+		],
+		[
+			"a leveled long bracket opens with CRLF",
+			() => {
+				seedLegacy();
+				fs.writeFileSync(
+					path.join(home, ".config/hypr/crlf.lua"),
+					"require([==[\r\nhypr.haoshoku.primary_app]==])\n",
+				);
+			},
+			"crlf.lua",
+		],
 	])("keeps every retired artifact when %s", async (_, arrange, reason) => {
 		arrange();
 		const warnings = [];
@@ -600,6 +622,30 @@ describe("configureOmarchyWorkspaces", () => {
 		expect(result.pruneDeferred).toContain(reason);
 		expect(warnings.join("\n")).toContain(reason);
 		expect(calls).toEqual([]);
+	});
+
+	it("scans a .lua alias even when its extensionless target is listed first", async () => {
+		seedLegacy();
+		const hypr = path.join(home, ".config/hypr");
+		fs.writeFileSync(
+			path.join(hypr, "zz-caller"),
+			'require("hypr.haoshoku.voa_desk")\n',
+		);
+		fs.symlinkSync(path.join(hypr, "zz-caller"), path.join(hypr, "custom.lua"));
+		// Directory order is unspecified; list the extensionless target first.
+		const fsImpl = {
+			...fs,
+			readdirSync: (directory, ...rest) =>
+				fs
+					.readdirSync(directory, ...rest)
+					.toSorted()
+					.toReversed(),
+		};
+
+		const result = await configureV4({ fsImpl });
+
+		expect(result.pruneDeferred).toContain("custom.lua");
+		expect(legacyPresent()).toEqual(Object.keys(legacy));
 	});
 
 	it("follows a symlink cycle under ~/.config/hypr without looping or blocking", async () => {
