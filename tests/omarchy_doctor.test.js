@@ -485,3 +485,114 @@ describe("runOmarchyDoctor on a desktop", () => {
 		expect(JSON.stringify(findings)).not.toContain("F9");
 	});
 });
+
+describe("runOmarchyDoctor without a trustworthy session", () => {
+	it("reports a headless desktop as unverified, never broken", async () => {
+		const f = fixture();
+		f.outputs["omarchy plugin list --json"] = { exitCode: 1, stdout: "" };
+		const { findings } = await f.run({ env: { PATH: "/usr/bin" } });
+
+		expect(only(findings, "broken")).toEqual([]);
+		expect(findings.map((x) => [x.class, x.area])).toEqual(
+			expect.arrayContaining([
+				["unverified", "plugins"],
+				["unverified", "hyprland"],
+			]),
+		);
+		expect(f.calls.map((call) => call.command)).not.toContain(
+			"hyprctl configerrors",
+		);
+		expect(doctorExitCode(findings)).toBe(0);
+	});
+
+	for (const [name, stdout] of [
+		["an empty startup snapshot", "[]"],
+		["malformed JSON", "{ nope"],
+	]) {
+		it(`treats ${name} as unverified and suppresses inventory-dependent breaks`, async () => {
+			const f = fixture();
+			f.outputs["omarchy plugin list --json"] = { exitCode: 0, stdout };
+			editShell(f, (shell) => {
+				shell.bar.layout.left.push("ghost.widget");
+				shell.bar.transparent = false;
+			});
+			const { findings } = await f.run();
+
+			expect(only(findings, "broken")).toEqual([]);
+			expect(findings).toContainEqual(
+				expect.objectContaining({ class: "unverified", area: "plugins" }),
+			);
+			// Independent on-disk findings are still reported.
+			expect(only(findings, "schema-drift").length).toBe(1);
+		});
+	}
+});
+
+describe("runOmarchyDoctor on engineering workers", () => {
+	for (const deviceType of ["iobox", "iosatellite"]) {
+		it(`skips desktop-only checks on ${deviceType}`, async () => {
+			const f = fixture({ deviceType });
+			// Desktop drift that must not be evaluated on a worker.
+			write(path.join(f.hypr, "haoshoku", "bindings.lua"), "-- stale\n");
+			const { findings } = await f.run({ env: { PATH: "/usr/bin" } });
+
+			expect(findings).toEqual([]);
+			expect(doctorExitCode(findings)).toBe(0);
+			const commands = f.calls.map((call) => call.command);
+			expect(commands).toEqual(
+				expect.arrayContaining(["omarchy version", "omarchy icons list"]),
+			);
+			expect(commands).not.toContain("omarchy plugin list --json");
+			expect(commands).not.toContain(
+				"systemctl --user is-active hyprmoncfgd.service",
+			);
+		});
+	}
+
+	it("still breaks a worker on a missing appearance capability", async () => {
+		const f = fixture({ deviceType: "iobox" });
+		f.binaries.delete("omarchy-icons-set");
+		f.binaries.delete("folio");
+		const { findings } = await f.run({ env: { PATH: "/usr/bin" } });
+
+		const capability = findings.find((x) => x.area === "capability");
+		expect(capability?.class).toBe("broken");
+		expect(capability.evidence).toContain("omarchy-icons-set");
+		expect(capability.evidence).not.toContain("folio");
+	});
+});
+
+describe("doctorExitCode and formatDoctorReport", () => {
+	it("exits 1 only when a broken finding exists", () => {
+		const finding = (cls) => ({
+			class: cls,
+			area: "a",
+			message: "m",
+			evidence: "e",
+		});
+		expect(doctorExitCode([])).toBe(0);
+		expect(
+			doctorExitCode([
+				finding("schema-drift"),
+				finding("personal"),
+				finding("unverified"),
+			]),
+		).toBe(0);
+		expect(doctorExitCode([finding("personal"), finding("broken")])).toBe(1);
+	});
+
+	it("groups findings by class and states a clean result", () => {
+		expect(formatDoctorReport([])).toContain("no drift");
+		const report = formatDoctorReport([
+			{
+				class: "personal",
+				area: "bar",
+				message: "extra widget",
+				evidence: "xzat.agents",
+			},
+			{ class: "broken", area: "version", message: "too old", evidence: "4.5" },
+		]);
+		expect(report.indexOf("broken")).toBeLessThan(report.indexOf("personal"));
+		expect(report).toContain("xzat.agents");
+	});
+});
