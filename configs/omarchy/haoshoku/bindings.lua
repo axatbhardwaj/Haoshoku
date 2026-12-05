@@ -4,8 +4,10 @@
 -- default, the default is unbound and re-bound at SUPER CTRL SHIFT + the same
 -- key -- the slot its replacement vacated, so nothing is lost.
 --
--- An hl.unbind before each override is load-bearing: Hyprland keeps BOTH
--- bindings on a key otherwise and fires them together.
+-- Same-key overrides of a stock chord use o.rebind, which unbinds the stock
+-- binding before binding the replacement. Hyprland keeps BOTH bindings on a
+-- key otherwise and fires them together. Cross-key relocations and the
+-- unbind-only blocks below keep an explicit hl.unbind.
 
 -- Omarchy defaults displaced by the bindings below.
 hl.unbind("SUPER + F")
@@ -16,59 +18,26 @@ o.bind(
 )
 hl.unbind("SUPER + J")
 o.bind("SUPER + CTRL + SHIFT + J", "Toggle window split", hl.dsp.layout("togglesplit"))
-hl.unbind("SUPER + P")
-o.bind("SUPER + CTRL + SHIFT + P", "Pseudo window", hl.dsp.window.pseudo())
 hl.unbind("SUPER + T")
 o.bind(
   "SUPER + CTRL + SHIFT + T",
   "Toggle window floating/tiling",
   hl.dsp.window.float({ action = "toggle" })
 )
--- The owner intentionally leaves the former SUPER+W slot unbound.
+-- The owner intentionally leaves the former SUPER+W slot unbound; stock
+-- SUPER+Q already closes the window.
 hl.unbind("SUPER + W")
-o.bind("SUPER + Q", "Close window", hl.dsp.window.close())
 
 -- The X launcher is superseded, not relocated: the workspace toggle owns it.
 hl.unbind("SUPER + SHIFT + X")
 
 -- Applications
-hl.unbind("SUPER + RETURN")
-o.bind(
-  "SUPER + RETURN",
-  "Terminal",
-  "uwsm-app -- xdg-terminal-exec --dir=\"$(omarchy-cmd-terminal-cwd)\""
-)
-o.bind("SUPER + E", "File manager", "uwsm-app -- nautilus --new-window")
+o.bind("SUPER + E", "File manager", { omarchy = "files" })
 o.bind("SUPER + N", "Show/focus/hide Netflix workspace", "haoshoku-special-workspace netflix")
-o.bind("SUPER + Z", "Zed", "uwsm-app -- zeditor --new")
 -- Always open a new Zed window on SUPER+Z, rather than focusing an existing one.
-
-hl.unbind("SUPER + SHIFT + RETURN")
-o.bind("SUPER + SHIFT + RETURN", "Browser", "omarchy-launch-browser")
-hl.unbind("SUPER + ALT + SHIFT + F")
-o.bind(
-  "SUPER + ALT + SHIFT + F",
-  "File manager (cwd)",
-  "uwsm-app -- nautilus --new-window \"$(omarchy-cmd-terminal-cwd)\""
-)
-hl.unbind("SUPER + SHIFT + B")
-o.bind("SUPER + SHIFT + B", "Browser", "omarchy-launch-browser")
-hl.unbind("SUPER + SHIFT + ALT + B")
-o.bind("SUPER + SHIFT + ALT + B", "Browser (private)", "omarchy-launch-browser --private")
-hl.unbind("SUPER + SHIFT + ALT + M")
-o.bind(
-  "SUPER + SHIFT + ALT + M",
-  "Music TUI",
-  "omarchy-launch-or-focus-tui cliamp"
-)
-hl.unbind("SUPER + SHIFT + D")
-o.bind("SUPER + SHIFT + D", "Docker", "omarchy-launch-tui lazydocker")
-hl.unbind("SUPER + SHIFT + W")
-o.bind(
-  "SUPER + SHIFT + W",
-  "Typora",
-  "uwsm-app -- typora --enable-wayland-ime"
-)
+o.bind("SUPER + Z", "Zed", { launch = "zeditor --new" })
+o.rebind("SUPER + SHIFT + D", "Docker", { tui = "lazydocker" })
+o.rebind("SUPER + SHIFT + W", "Typora", { launch = "typora --enable-wayland-ime" })
 
 -- Deploy restores the stock bindings template, so personal deletion alone is
 -- not durable: these stock launchers are deliberately deleted AND unbound.
