@@ -638,7 +638,8 @@ describe("seeded configs/mimeapps/ (in-tree static config)", () => {
 			"utf8",
 		);
 
-		expect(content).toContain("inode/directory=org.gnome.Nautilus.desktop");
+		expect(content).toContain("inode/directory=folio.desktop");
+		expect(content).not.toContain("Nautilus");
 	});
 
 	it("routes notion:// links to the Notion app in Flux", () => {
@@ -697,13 +698,15 @@ describe("seeded configs/mimeapps/ (in-tree static config)", () => {
 			"com.anthropic.Claude.desktop": "claude-desktop",
 			"com.t3tools.T3Code.desktop": "t3code-bin",
 			"dev.zed.Zed.desktop": "zed",
-			"org.gnome.Nautilus.desktop": "nautilus",
 		};
+		// Shipped by Omarchy itself; deployed only on Omarchy hosts.
+		const omarchyProvided = new Set(["folio.desktop"]);
 		const installed = new Set(
 			packageLists.split("\n").map((line) => line.trim()),
 		);
 		const uncovered = referenced.filter((desktopFile) => {
 			if (deployedHandlers.has(desktopFile)) return false;
+			if (omarchyProvided.has(desktopFile)) return false;
 			const packageName = desktopFile.replace(/\.desktop$/, "");
 			if (installed.has(packageName)) return false;
 			const alias = providerAliases[desktopFile];
@@ -712,4 +715,140 @@ describe("seeded configs/mimeapps/ (in-tree static config)", () => {
 
 		expect(uncovered).toEqual([]);
 	});
+});
+
+// ---------------------------------------------------------------------------
+// Omarchy-scoped inode/directory handler
+// ---------------------------------------------------------------------------
+
+describe("Omarchy-scoped directory handler", () => {
+	const REPO =
+		"[Default Applications]\ninode/directory=folio.desktop\ntext/plain=zed.desktop\n\n[Added Associations]\ninode/directory=folio.desktop;\n";
+	const liveFile = () => path.join(tmpHome, ".config", "mimeapps.list");
+	const repoFile = () =>
+		path.join(tmpProjectRoot, "configs", "mimeapps", "mimeapps.list");
+	const seed = (repo, live) => {
+		fs.writeFileSync(repoFile(), repo);
+		if (live !== undefined) {
+			fs.mkdirSync(path.dirname(liveFile()), { recursive: true });
+			fs.writeFileSync(liveFile(), live);
+		}
+	};
+	const opts = (isOmarchy) => ({
+		home: tmpHome,
+		projectRoot: tmpProjectRoot,
+		isOmarchy,
+	});
+
+	it("deploys folio.desktop for directories on Omarchy", async () => {
+		seed(
+			REPO,
+			"[Default Applications]\ninode/directory=org.kde.dolphin.desktop\n",
+		);
+		await mimeapps.syncMimeappsConfig(opts(true));
+		expect(fs.readFileSync(liveFile(), "utf8")).toBe(REPO);
+	});
+
+	it("preserves the existing directory handler on non-Omarchy desktops", async () => {
+		seed(
+			REPO,
+			"[Default Applications]\ninode/directory=org.kde.dolphin.desktop\n",
+		);
+		await mimeapps.syncMimeappsConfig(opts(false));
+		expect(fs.readFileSync(liveFile(), "utf8")).toBe(
+			REPO.replace(
+				"Applications]\ninode/directory=folio.desktop",
+				"Applications]\ninode/directory=org.kde.dolphin.desktop",
+			),
+		);
+	});
+
+	it("leaves directories unassigned on a fresh non-Omarchy desktop", async () => {
+		seed(REPO);
+		await mimeapps.syncMimeappsConfig(opts(false));
+		const deployed = fs.readFileSync(liveFile(), "utf8");
+		expect(deployed).toBe(
+			REPO.replace(
+				"Applications]\ninode/directory=folio.desktop\n",
+				"Applications]\n",
+			),
+		);
+	});
+
+	it("detects Omarchy through the injected detector when isOmarchy is omitted", async () => {
+		const live =
+			"[Default Applications]\ninode/directory=org.kde.dolphin.desktop\n";
+		for (const omarchy of [true, false]) {
+			seed(REPO, live);
+			await mimeapps.syncMimeappsConfig({
+				home: tmpHome,
+				projectRoot: tmpProjectRoot,
+				detectOmarchyImpl: async () => omarchy,
+			});
+			expect(fs.readFileSync(liveFile(), "utf8")).toContain(
+				omarchy
+					? "inode/directory=folio.desktop"
+					: "inode/directory=org.kde.dolphin.desktop",
+			);
+		}
+	});
+
+	it("round-trips backup and deploy on non-Omarchy without leaking the local handler", async () => {
+		seed(
+			REPO,
+			"[Default Applications]\ninode/directory=org.kde.dolphin.desktop\n",
+		);
+		await mimeapps.syncMimeappsConfig(opts(false));
+		const deployed = fs.readFileSync(liveFile(), "utf8");
+		await mimeapps.backupMimeappsConfig(opts(false));
+		expect(fs.readFileSync(repoFile(), "utf8")).toBe(REPO);
+		await mimeapps.syncMimeappsConfig(opts(false));
+		expect(fs.readFileSync(liveFile(), "utf8")).toBe(deployed);
+	});
+
+	it("round-trips backup and deploy on Omarchy", async () => {
+		seed(REPO, "[Default Applications]\ntext/plain=old.desktop\n");
+		await mimeapps.syncMimeappsConfig(opts(true));
+		await mimeapps.backupMimeappsConfig(opts(true));
+		expect(fs.readFileSync(repoFile(), "utf8")).toBe(REPO);
+		await mimeapps.syncMimeappsConfig(opts(true));
+		expect(fs.readFileSync(liveFile(), "utf8")).toBe(REPO);
+	});
+
+	it.each([
+		true,
+		false,
+	])("standalone --mimeapps scopes folio.desktop to Omarchy (omarchy=%p)", (omarchy) => {
+		const bin = path.join(tmpHome, "bin");
+		fs.mkdirSync(bin, { recursive: true });
+		if (omarchy)
+			fs.writeFileSync(path.join(bin, "omarchy"), "#!/bin/sh\nexit 0\n", {
+				mode: 0o755,
+			});
+		fs.mkdirSync(path.dirname(liveFile()), { recursive: true });
+		fs.writeFileSync(
+			liveFile(),
+			"[Default Applications]\ninode/directory=org.kde.dolphin.desktop\n",
+		);
+		const result = Bun.spawnSync(
+			[process.execPath, "haoshoku.js", "--mimeapps"],
+			{
+				cwd: PROJECT_ROOT,
+				env: {
+					...process.env,
+					HOME: tmpHome,
+					PATH: bin,
+					XDG_CONFIG_HOME: path.join(tmpHome, ".config"),
+				},
+			},
+		);
+		expect(result.exitCode).toBe(0);
+		const deployed = fs.readFileSync(liveFile(), "utf8");
+		expect(deployed).toContain(
+			omarchy
+				? "inode/directory=folio.desktop"
+				: "inode/directory=org.kde.dolphin.desktop",
+		);
+		expect(deployed).not.toContain("Nautilus");
+	}, 30_000);
 });
