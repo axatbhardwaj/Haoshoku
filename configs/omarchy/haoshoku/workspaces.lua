@@ -142,8 +142,10 @@ local portrait = {}
 -- and returns that shared rule, so a numeric selector may also carry a stock
 -- or user rule (o.workspace_mode saves those). Haoshoku therefore never
 -- disables numeric rules: it releases its slots by merging persistent = false.
--- Portrait rows use a range selector nothing else writes, whose rules this
--- module alone owns and may disable.
+-- Range selectors merge the same way, so portrait rows use a selector only
+-- this module composes, the monitor's range on that monitor ("r[41-50]
+-- m[DP-2]"), and may disable those rules. A user rule on the bare range, or on
+-- any other selector, never shares their handle.
 local pinned = {}
 local portrait_rules = {}
 
@@ -180,8 +182,8 @@ function M.apply(gone)
     if (monitor.transform or 0) % 2 == 1 then
       local first = o.workspaces.workspace_id(monitor, 1)
       local last = o.workspaces.workspace_id(monitor, 10)
-      local range = "r[" .. first .. "-" .. last .. "]"
-      portrait_rules[#portrait_rules + 1] = hl.workspace_rule({ workspace = range, layout = "lua:" .. PORTRAIT_LAYOUT })
+      local selector = "r[" .. first .. "-" .. last .. "] m[" .. monitor.name .. "]"
+      portrait_rules[#portrait_rules + 1] = hl.workspace_rule({ workspace = selector, layout = "lua:" .. PORTRAIT_LAYOUT })
       for id = first, last do
         portrait[tostring(id)] = true
       end
