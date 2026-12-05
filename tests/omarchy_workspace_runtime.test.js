@@ -466,6 +466,45 @@ report(obs)`);
 			expect(hide.toggles).toEqual(["browser-flux"]);
 		},
 	);
+
+	luaIt(
+		"toggles restored media and assistant overlays and relocates F/J stock binds",
+		() => {
+			const result = run(`${threeMonitors}
+load_workspaces()
+press("SUPER + Y")
+press("SUPER + N")
+press("SUPER + J")
+press("SUPER + R")
+press("SUPER + F")
+press("SUPER + SHIFT + T")
+press("SUPER + SHIFT + X")
+press("SUPER + I")
+report(obs)`);
+			const [observed] = result.reports;
+			expect(observed.toggles).toEqual([
+				"youtube",
+				"netflix",
+				"jiohotstar",
+				"crunchyroll",
+				"reanime",
+				"twitch",
+				"x",
+				"assistants",
+			]);
+			expect(observed.exec).toEqual([
+				"[workspace special:youtube silent] uwsm-app -- haoshoku-chromium-flux --app=https://youtube.com/",
+				"[workspace special:netflix silent] uwsm-app -- haoshoku-chromium-flux --disable-gpu --no-first-run --no-default-browser-check --app=https://www.netflix.com/",
+				"[workspace special:jiohotstar silent] uwsm-app -- haoshoku-chromium-flux --app=https://www.jiohotstar.com/",
+				"[workspace special:crunchyroll silent] uwsm-app -- haoshoku-chromium-flux --app=https://www.crunchyroll.com/",
+				"[workspace special:reanime silent] uwsm-app -- haoshoku-chromium-flux --app=https://reanime.to/home",
+				"[workspace special:twitch silent] uwsm-app -- haoshoku-chromium-flux --app=https://www.twitch.tv/",
+				"[workspace special:x silent] uwsm-app -- haoshoku-chromium-flux --app=https://x.com/",
+				"[workspace special:assistants silent] uwsm-app -- codex-desktop",
+				"[workspace special:assistants silent] uwsm-app -- claude-desktop",
+			]);
+		},
+	);
 });
 
 describe("workspaces.lua runtime essentials", () => {
@@ -500,15 +539,7 @@ report(obs.exec)`);
 		"keeps login services and T3/gaming keys while retiring legacy shortcuts",
 		() => {
 			const retired = [
-				"SUPER + I",
-				"SUPER + Y",
-				"SUPER + J",
-				"SUPER + R",
-				"SUPER + F",
-				"SUPER + N",
 				"SUPER + V",
-				"SUPER + SHIFT + T",
-				"SUPER + SHIFT + X",
 				...Array.from({ length: 10 }, (_, index) => `SUPER + F${index + 1}`),
 			];
 			const result = run(`${threeMonitors}
