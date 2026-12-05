@@ -5,10 +5,6 @@ import { Command } from "commander";
 
 const projectRoot = path.resolve(import.meta.dir, "..");
 const cli = path.join(projectRoot, "haoshoku.js");
-const hyprmoncfgHelper = path.join(
-	projectRoot,
-	"src/helpers/configure_hyprmoncfg.js",
-);
 const pluginsHelper = path.join(
 	projectRoot,
 	"src/helpers/configure_omarchy_plugins.js",
@@ -39,17 +35,15 @@ function runCliMode({
 	migrationResult,
 }) {
 	const helperExports =
-		helperPath === hyprmoncfgHelper
-			? ["configureHyprmoncfg", "backupHyprmoncfg"]
-			: helperPath === pluginsHelper
-				? ["configureOmarchyPlugins"]
-				: helperPath === kdeConnectHelper
-					? ["configureKdeConnectCommands"]
-					: helperPath === appearanceHelper
-						? ["configureOmarchyAppearance", "configureGtkIconTheme"]
-						: helperPath === discordHelper
-							? ["configureDiscordTheme"]
-							: ["migrateOmarchy3To4"];
+		helperPath === pluginsHelper
+			? ["configureOmarchyPlugins"]
+			: helperPath === kdeConnectHelper
+				? ["configureKdeConnectCommands"]
+				: helperPath === appearanceHelper
+					? ["configureOmarchyAppearance", "configureGtkIconTheme"]
+					: helperPath === discordHelper
+						? ["configureDiscordTheme"]
+						: ["migrateOmarchy3To4"];
 	const childScript = `
 		import { mock } from "bun:test";
 		mock.module(${JSON.stringify(helperPath)}, () => ({
@@ -83,18 +77,6 @@ describe("Omarchy one-shot CLI modes", () => {
 
 	it("routes each mode through its isolated helper seam", () => {
 		for (const mode of [
-			{
-				flag: "--monitors",
-				helperPath: hyprmoncfgHelper,
-				helperExport: "configureHyprmoncfg",
-				marker: "HYPRMONCFG_DEPLOYED",
-			},
-			{
-				flag: "--hyprmoncfg-backup",
-				helperPath: hyprmoncfgHelper,
-				helperExport: "backupHyprmoncfg",
-				marker: "HYPRMONCFG_BACKED_UP",
-			},
 			{
 				flag: "--omarchy-plugins",
 				helperPath: pluginsHelper,
@@ -177,13 +159,12 @@ describe("Omarchy one-shot CLI modes", () => {
 						],
 					},
 					{
-						name: "monitors.lua regeneration",
+						name: "native monitors.lua",
 						status: "manual attention",
 						restoredFrom: "/tmp/monitors.lua.bak.42",
 					},
 				],
 				manualAuthChecklist: [{ id: "weather", requirement: "sign in" }],
-				laptopFollowUp: "save the laptop profile",
 				recoveryInstruction: "restore monitors.lua from backup",
 			},
 		});
@@ -193,7 +174,7 @@ describe("Omarchy one-shot CLI modes", () => {
 		expect(result.output).toContain("/tmp/monitors.conf.bak.42");
 		expect(result.output).toContain("/tmp/monitors.lua.bak.42");
 		expect(result.output).toContain("weather: sign in");
-		expect(result.output).toContain("save the laptop profile");
+		expect(result.output).not.toContain("hyprmoncfg");
 		expect(result.output).toContain("restore monitors.lua from backup");
 	});
 
@@ -202,12 +183,7 @@ describe("Omarchy one-shot CLI modes", () => {
 		const help = result.stdout.toString().replace(/\s+/g, " ");
 
 		expect(result.exitCode).toBe(0);
-		expect(help).toContain(
-			"--monitors Deploy hyprmoncfg profile JSON to ~/.config/hyprmoncfg/profiles/, ensure and enable hyprmoncfg",
-		);
-		expect(help).toContain(
-			"--hyprmoncfg-backup Backup live hyprmoncfg profile JSON to configs/hyprmoncfg/profiles/",
-		);
+		expect(help).not.toContain("hyprmoncfg");
 		expect(help).toContain(
 			"--omarchy-plugins Configure the Omarchy plugins declared in common/omarchy-plugins.json",
 		);
