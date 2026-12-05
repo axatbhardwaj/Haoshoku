@@ -723,6 +723,33 @@ describe("Omarchy native icon sets", () => {
 		expect(calls.at(-1).argv).toEqual(["omarchy", "icons", "set", expected]);
 	});
 
+	it.each([
+		["paper-craft", "Paper-craft"],
+		["paper--craft", "Paper--craft"],
+		["paper-", "Paper-"],
+	])("keeps repeated and trailing hyphens distinct: %j resolves to %j", async (iconSet, expected) => {
+		const home = makeHome();
+		seedTheme(home);
+		const calls = [];
+		const result = await configureOmarchyAppearance({
+			manifest: { ...MANIFEST, iconSet },
+			home,
+			versionResult: V46,
+			whichImpl: allIcons,
+			logImpl: makeLog(),
+			runCommandImpl: iconRun({
+				calls,
+				list: "Paper-craft\nPaper--craft\nPaper-\nPaper\n",
+				current: "paper-craft\n",
+			}),
+		});
+		expect(result.status).toBe("configured");
+		const last = calls.at(-1).argv;
+		if (expected === "Paper-craft")
+			expect(last).toEqual(["omarchy", "icons", "current"]);
+		else expect(last).toEqual(["omarchy", "icons", "set", expected]);
+	});
+
 	it("does not skip when the current icon set differs only by punctuation", async () => {
 		const home = makeHome();
 		seedTheme(home);
