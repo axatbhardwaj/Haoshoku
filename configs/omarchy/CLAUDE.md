@@ -148,8 +148,11 @@ maintainers must not “fix” the apparent naming mismatch.
 Steam stays in `special:steam` with `tile = true` to override Omarchy’s stock
 floating rule. Game windows use the process-tree watcher in
 `haoshoku-gaming-workspace place`, not class rules. Gaming is middle slot 4;
-the script keeps legacy slot 2 until `workspaces.lua` writes its marker in the
-Hyprland instance runtime directory. Login policy lives in
+the script keeps the legacy role map's slot 2 until the live compositor's binds
+show the `Toggle gaming slot 4` description (`CUTOVER_BIND_DESCRIPTION` in the
+script). Keep both strings identical. `workspaces.lua` writes no files while
+parsed. Numeric workspace rules may be shared with stock or user rules: never
+disable them, only merge `persistent = false`. Login policy lives in
 `~/.config/haoshoku/gaming.json`; the `-- Steam lives in special:steam` comment
 is the anchor `--gaming-*` reconciliation patches after. App routing resolves
 at window-open time, including after hotplug; `monitor.removed` work is always
