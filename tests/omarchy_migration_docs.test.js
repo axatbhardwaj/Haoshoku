@@ -88,8 +88,8 @@ describe("Omarchy migration documentation", () => {
 		// Rollback restores bar placement, inline settings and each service state.
 		for (const term of [
 			"hyprmoncfg-bar.json",
-			"omarchy plugin enable crmne.hyprmoncfg",
-			"omarchy bar put crmne.hyprmoncfg --section",
+			"omarchy plugin enable crmne.hyprmoncfg --section",
+			"omarchy bar move crmne.hyprmoncfg --section",
 			"omarchy bar set crmne.hyprmoncfg",
 			"systemctl --user enable hyprmoncfgd.service",
 			"systemctl --user start hyprmoncfgd.service",
