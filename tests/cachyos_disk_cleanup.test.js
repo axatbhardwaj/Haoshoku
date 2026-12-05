@@ -50,7 +50,6 @@ describe("Arch daily disk cleanup", () => {
 				configureTailscaleT3Impl: async () => true,
 				configureFleetSshImpl: async () => true,
 				configureBraveManagedPoliciesImpl: noop,
-				configureHyprmoncfgImpl: noop,
 				configureOmarchyWorkspacesImpl: noop,
 				configureOmarchyPluginsImpl: noop,
 				configureOmarchyDictationImpl: noop,
