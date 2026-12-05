@@ -1,5 +1,6 @@
 import { describe, expect, it } from "bun:test";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 
 import { configureOmarchyPlugins } from "../src/helpers/configure_omarchy_plugins.js";
@@ -469,4 +470,82 @@ it("never installs or re-enables Speech Orb from the managed manifest", async ()
 	expect(calls.some((argv) => argv.some((arg) => /speech-orb/.test(arg)))).toBe(
 		false,
 	);
+});
+
+describe("Omarchy plugin installer OMARCHY_PATH", () => {
+	const CALLER_ENV = { SENTINEL: "kept", OMARCHY_PATH: "/live/shim" };
+	const OMARCHY_ENV = { SENTINEL: "kept", OMARCHY_PATH: "/usr/share/omarchy" };
+
+	it("forwards the system OMARCHY_PATH and caller env on every omarchy call", async () => {
+		const calls = [];
+		const { logImpl } = makeLog();
+		await configureOmarchyPlugins({
+			manifest: [
+				{ id: "new.plugin", url: "https://example.invalid/new.git" },
+				{ id: "off.plugin", url: "https://example.invalid/off.git" },
+			],
+			env: CALLER_ENV,
+			versionResult: { exitCode: 0, stdout: "Omarchy 4.6.0\n" },
+			runCommandImpl: async (argv, options) => {
+				calls.push([argv.slice(0, 3).join(" "), options]);
+				return {
+					exitCode: 0,
+					stdout: JSON.stringify([
+						{ id: "omarchy.menu", enabled: true },
+						{ id: "off.plugin", enabled: false },
+					]),
+				};
+			},
+			logImpl,
+		});
+
+		expect(calls).toEqual([
+			["omarchy plugin list", { env: OMARCHY_ENV }],
+			["omarchy plugin add", { env: OMARCHY_ENV }],
+			["omarchy plugin enable", { env: OMARCHY_ENV }],
+		]);
+		expect(CALLER_ENV.OMARCHY_PATH).toBe("/live/shim");
+	});
+
+	it("defaults to the shared runner, which resolves omarchy through the caller PATH", async () => {
+		const dir = fs.mkdtempSync(path.join(os.tmpdir(), "omarchy-plugins-"));
+		try {
+			const logFile = path.join(dir, "calls.log");
+			const omarchy = path.join(dir, "omarchy");
+			fs.writeFileSync(
+				omarchy,
+				[
+					"#!/bin/sh",
+					'printf "%s|%s\\n" "$OMARCHY_PATH" "$*" >> "$CALL_LOG"',
+					'case "$1 $2" in',
+					'"version "*) echo "Omarchy 4.6.0" ;;',
+					'"plugin list") echo \'[{"id":"omarchy.menu","enabled":true}]\' ;;',
+					"esac",
+					"",
+				].join("\n"),
+				{ mode: 0o755 },
+			);
+			const { logImpl } = makeLog();
+			const result = await configureOmarchyPlugins({
+				manifest: [
+					{ id: "new.plugin", url: "https://example.invalid/new.git" },
+				],
+				env: {
+					PATH: `${dir}:/usr/bin:/bin`,
+					CALL_LOG: logFile,
+					OMARCHY_PATH: "/live/shim",
+				},
+				logImpl,
+			});
+
+			expect(result.installed).toEqual(["new.plugin"]);
+			expect(fs.readFileSync(logFile, "utf8").trim().split("\n")).toEqual([
+				"/usr/share/omarchy|version",
+				"/usr/share/omarchy|plugin list --json",
+				"/usr/share/omarchy|plugin add https://example.invalid/new.git --enable --yes",
+			]);
+		} finally {
+			fs.rmSync(dir, { recursive: true, force: true });
+		}
+	});
 });
