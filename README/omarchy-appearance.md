@@ -2,19 +2,33 @@
 
 [`configs/omarchy/appearance.json`](../configs/omarchy/appearance.json) declares a
 public theme repository at an immutable Git commit, one background filename
-inside that theme, the font family, and an optional GTK icon theme. Full Arch setup and
+inside that theme, the font family, and an optional Omarchy icon set
+(`iconSet`, shipped as `Papercraft`). Full Arch setup and
 `haoshoku --omarchy-appearance` reconcile the theme under
 `~/.config/omarchy/themes/`, then call Omarchy's own theme, background, and font
-commands. If the manifest declares `iconTheme`, setup applies it last.
+commands.
 
-To change folder icons and other GTK icons for your current user, run
+A declared `iconSet` needs Omarchy 4.6 or newer plus the `omarchy-icons-list`,
+`omarchy-icons-current` and `omarchy-icons-set` commands. Before changing
+anything, setup checks the name against `omarchy icons list`, ignoring case and
+punctuation; an older Omarchy, a missing command or an unlisted name stops the
+run with no changes. After the theme, background and font, setup runs
+`omarchy icons set <name>`, skipping it when `omarchy icons current` already
+matches. Omit `iconSet` to leave icon selection to Omarchy. The retired
+`iconTheme` manifest key is rejected; remove it.
+
+To set a GTK icon theme by hand for your current user, run
 `haoshoku --icon-theme Papirus-Dark` from your desktop session. Use the
 installed theme’s directory name. Haoshoku looks for its `index.theme` in
 user and system icon directories, then sets `org.gnome.desktop.interface
 icon-theme` with `gsettings`. The standalone command also works without Omarchy.
-The next full appearance setup selects the manifest value (shipped as
-`Yaru-olive`); omit `iconTheme` to leave icon selection to Omarchy. Current Omarchy releases reset GTK icons
-to Adwaita on theme switches. Run the icon command again to restore your choice.
+The next full appearance setup on Omarchy applies the manifest icon set again.
+
+On Omarchy hosts, full Arch setup skips `nautilus` and `yaru-icon-theme` from the
+shared package lists, and `haoshoku --mimeapps` opens folders with Omarchy's
+Files app (`folio.desktop`). Other Arch desktops still install both packages and
+keep their existing folder handler; `--mimeapps-backup` from them leaves the
+shared `folio.desktop` default unchanged.
 
 `haoshoku --discord-theme` then deploys that theme's Vencord CSS from
 `configs/discord/theme.json` into Vesktop and Vencord as a symlink, setting
