@@ -308,3 +308,34 @@ it("reports a retirement failure once while completing worker setup", async () =
 		log.warning = originalWarning;
 	}
 });
+
+it("gives omarchy commands the system OMARCHY_PATH and keeps plain env elsewhere", async () => {
+	const { options } = fixture();
+	const env = { SENTINEL: "kept", OMARCHY_PATH: "/live/shim" };
+	const omarchyEnv = { SENTINEL: "kept", OMARCHY_PATH: "/usr/share/omarchy" };
+	const calls = [];
+	const record = (impl) => async (command, commandOptions) => {
+		calls.push([command, commandOptions.env]);
+		return impl(command, commandOptions);
+	};
+	const result = await configureOmarchyDictation({
+		...options,
+		env,
+		runCommandImpl: record(options.runCommandImpl),
+		captureCommandImpl: record(options.captureCommandImpl),
+	});
+
+	expect(result).toEqual({ ok: true, desktop: true });
+	expect(calls).toEqual([
+		["systemctl --user show voxtype.service --property=LoadState --value", env],
+		["systemctl --user disable --now voxtype.service", env],
+		["omarchy plugin list --json", omarchyEnv],
+		["omarchy plugin disable io.github.nodrej.speech-orb", omarchyEnv],
+		["omarchy version", omarchyEnv],
+		["omarchy-install-dictation-superwhisper --background", omarchyEnv],
+		["systemctl --user enable --now superwhisper.service", env],
+		["superwhisper shortcuts set hold none", env],
+		["omarchy-dictation-use superwhisper", omarchyEnv],
+	]);
+	expect(env.OMARCHY_PATH).toBe("/live/shim");
+});
