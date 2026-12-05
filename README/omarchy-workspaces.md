@@ -30,10 +30,15 @@ With four or more monitors, the middle role goes to monitor `ceil(n / 2)`.
   With native workspaces disabled, or no monitor, windows are left alone.
 - **Rules:** app slots get persistent rules pinned to their monitor. A monitor
   on its side (odd `transform`: 1, 3, 5 or 7) gets the `haoshoku-portrait-rows`
-  layout on slots 1–10. Its empty slots are not made persistent.
+  layout on slots 1–10 through one range rule (`r[first-last]`). Its empty
+  slots are not made persistent.
 - **Rebuilds:** rules are rebuilt on reload, monitor added and layout changed.
-  Superseded rules are disabled with `:set_enabled(false)`, which also clears
-  portrait rows when a monitor turns back or goes away.
+  Hyprland merges rules that share a selector into one rule, so the numeric
+  app-slot rules may also carry a saved workspace mode or a user rule. Those
+  are never disabled: a slot that loses its app is released with
+  `persistent = false`. Only the portrait range rules are Haoshoku's alone;
+  they are disabled with `:set_enabled(false)`, which clears portrait rows
+  when a monitor turns back or goes away.
 - **Unplug:** on `monitor.removed`, the rebuild waits on a one-shot timer, as
   Omarchy's own monitor-workspaces module does, so Hyprland's teardown never
   sees workspace changes.
@@ -84,13 +89,17 @@ from `${XDG_STATE_HOME:-~/.local/state}/omarchy/monitors/workspaces` and
 does, and refuses rather than guess when the monitor has no unique block.
 
 - `toggle` launches Omakade only when going into the slot and Omakade is not
-  open. Going out returns to the previous workspace and launches nothing.
+  open. An Omakade open on another workspace (such as the old slot 2) is moved
+  in instead. Going out returns to the previous workspace and launches nothing.
 - Steam games keep `haoshoku-gaming-workspace place -- %command%` as their
   launch option.
-- When `workspaces.lua` loads, it writes a marker in the Hyprland instance's
-  runtime directory. Until that marker exists, the script keeps the old slot 2.
-  This covers a pre-4.6 overlay that is still deployed, or a reload that was
-  deferred. Omakade and wrapped games then move to slot 4 together.
+- The script switches to slot 4 only when the running compositor's binds
+  (`hyprctl binds -j`) include the 4.6 overlay's `Toggle gaming slot 4`
+  description. Until then, with a pre-4.6 overlay still live or a reload
+  deferred, it resolves slot 2 from the old role map
+  (`~/.config/haoshoku/workspace-monitors`) exactly as the old overlay does.
+  Omakade and wrapped games then move to slot 4 together. Parsing the staged
+  file, for example with `Hyprland --verify-config`, changes nothing.
 - `--gaming-omakade-autostart` writes `o.launch_on_start("omakade")`. It
   replaces the old slot-2 login line.
 
@@ -110,7 +119,9 @@ Deploy removes those files only when all of the following hold:
 1. **No caller is left.** The deployed `haoshoku-browser` and
    `haoshoku-gaming-workspace` do not mention a retired script. No
    `~/.local/share/applications/*.desktop` `Exec=` line runs one. No Lua under
-   `~/.config/hypr` requires a retired module.
+   `~/.config/hypr` requires a retired module, in any quoted or long-bracket
+   form, including through symlinked files and directories. An entry that
+   cannot be read there also keeps every file.
 2. **Hyprland is not running**, or `hyprctl reload` succeeded **and**
    `hyprctl configerrors` exited 0 with empty output.
 
