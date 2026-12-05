@@ -663,7 +663,7 @@ describe("Omarchy v4 Lua overlay", () => {
 				unbind: 0,
 				bind: 14,
 				rebind: 12,
-				window: 16,
+				window: 17,
 				workspace: 0,
 				execOnStart: 3,
 				env: 0,
