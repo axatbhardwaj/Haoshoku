@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import { omarchyEnv } from "../../common/omarchy_command.js";
 import { commandExists, log, runCommand, runCommandCapture } from "../../common/utils.js";
 import { meetsT3Floor } from "../../helpers/t3_tailscale.js";
 
@@ -53,6 +54,7 @@ async function packageInAur(pkg, aurHelper) {
 export async function installGamingPackages({
 	aurHelper,
 	isOmarchy,
+	env = process.env,
 	commandExistsImpl = commandExists,
 	runCommandImpl = runCommand,
 } = {}) {
@@ -70,7 +72,10 @@ export async function installGamingPackages({
 		isOmarchy &&
 		(await commandExistsImpl("omarchy-install-gaming-gpu-lib32"))
 	) {
-		gpuOk = await runCommandImpl("omarchy-install-gaming-gpu-lib32");
+		gpuOk = await runCommandImpl("omarchy-install-gaming-gpu-lib32", {
+			check: true,
+			env: omarchyEnv(env),
+		});
 	} else if (!isOmarchy) {
 		log.info("Skipping GPU-specific 32-bit packages outside Omarchy.");
 	}
