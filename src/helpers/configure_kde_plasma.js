@@ -9,12 +9,6 @@ const APP_SHORTCUTS = [
 	["terminal", "Terminal", "ghostty", "Meta+T"],
 	["files", "Files", "dolphin", "Meta+E"],
 	["editor", "Editor", "zeditor", "Meta+C"],
-	[
-		"agents",
-		"Agents",
-		"haoshoku-special-workspace agents-terminal",
-		"Meta+A",
-	],
 	["claude", "Claude", "claude-desktop", "Meta+I"],
 	["1password", "1Password", "1password", "Meta+O"],
 	["music", "Spotify", "spotify", "Meta+M"],
@@ -127,6 +121,8 @@ function installLaunchers(home) {
 	const retiredLaunchers = [
 		"haoshoku-brave-work.desktop",
 		"haoshoku-brave-defi.desktop",
+		// Called the retired haoshoku-special-workspace helper.
+		"haoshoku-agents.desktop",
 	];
 	for (const retired of retiredLaunchers) {
 		const target = path.join(applications, retired);
