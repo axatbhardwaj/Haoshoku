@@ -142,12 +142,12 @@ function isLocalRepository(value) {
 	);
 }
 
+/** Omarchy's icon set ID equivalence: case-insensitive, spaces ≡ hyphens. */
 function iconSlug(name) {
 	return name
 		.trim()
 		.toLowerCase()
-		.replace(/[^a-z0-9]+/g, "-")
-		.replace(/^-+|-+$/g, "");
+		.replace(/[\s-]+/g, "-");
 }
 
 /**
