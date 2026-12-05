@@ -160,14 +160,16 @@ function retiredArtifacts(home) {
 }
 
 /**
- * Every `.lua` file Hyprland could load from below `directory`, following
- * symlinked files and directories once each by real path. Entries that cannot
- * be resolved or listed come back as `unreadable`, so callers can fail closed.
+ * Every `.lua` path Hyprland could load from below `directory`, following
+ * symlinked files and directories. Directories are entered once each by real
+ * path, which stops cycles; every `.lua` name is kept, even an alias of a file
+ * already seen under another name. Entries that cannot be resolved or listed
+ * come back as `unreadable`, so callers can fail closed.
  */
 function luaFilesBelow(fsImpl, directory) {
 	const files = [];
 	const unreadable = [];
-	const visited = new Set();
+	const enteredDirectories = new Set();
 	const visit = (entryPath) => {
 		let real;
 		let stats;
@@ -178,9 +180,9 @@ function luaFilesBelow(fsImpl, directory) {
 			unreadable.push(entryPath);
 			return;
 		}
-		if (visited.has(real)) return;
-		visited.add(real);
 		if (stats.isDirectory()) {
+			if (enteredDirectories.has(real)) return;
+			enteredDirectories.add(real);
 			let names;
 			try {
 				names = fsImpl.readdirSync(entryPath);
@@ -197,8 +199,9 @@ function luaFilesBelow(fsImpl, directory) {
 }
 
 // `require "m"`, `require('m')`, `require [[m]]` and `require([==[m]==])`.
+// Lua drops a line break right after a long-bracket opener.
 const REQUIRES_RETIRED = new RegExp(
-	String.raw`require\s*\(?\s*(?:["']|\[(=*)\[)hypr\.haoshoku\.(?:${RETIRED_MODULES.join("|")})(?:["']|\]\1\])`,
+	String.raw`require\s*\(?\s*(?:["']|\[(=*)\[(?:\r\n|\n\r|\n|\r)?)hypr\.haoshoku\.(?:${RETIRED_MODULES.join("|")})(?:["']|\]\1\])`,
 );
 
 /**
