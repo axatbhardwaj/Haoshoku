@@ -163,34 +163,34 @@ report(active_rules())`);
 });
 
 describe("workspaces.lua workspace rules", () => {
+	const owned = (workspace, monitor) => ({
+		monitor,
+		persistent: true,
+		workspace,
+	});
+	const portrait = (range) => ({
+		layout: "lua:haoshoku-portrait-rows",
+		workspace: range,
+	});
+
 	luaIt(
-		"pins app slots persistently and portrait-lays out every slot of an odd-transform monitor",
+		"pins app slots persistently and lays out a whole odd-transform monitor in portrait rows",
 		() => {
 			const result = run(`${threeMonitors}
 load_workspaces()
 report(active_rules())`);
-			const rules = result.reports[0];
-			const owned = (workspace, monitor) => ({
-				monitor,
-				persistent: true,
-				workspace,
-			});
-			const portrait = "lua:haoshoku-portrait-rows";
-			expect(rules).toEqual({
+			// The portrait layout uses a range selector of its own, so it never
+			// shares a rule with stock or user selectors and never pins spare slots.
+			expect(result.reports[0]).toEqual({
 				21: owned("21", "HDMI-A-1"),
 				22: owned("22", "HDMI-A-1"),
 				23: owned("23", "HDMI-A-1"),
 				31: owned("31", "DP-1"),
 				32: owned("32", "DP-1"),
 				34: owned("34", "DP-1"),
-				41: { ...owned("41", "DP-2"), layout: portrait },
-				42: { ...owned("42", "DP-2"), layout: portrait },
-				...Object.fromEntries(
-					[43, 44, 45, 46, 47, 48, 49, 50].map((id) => [
-						id,
-						{ layout: portrait, workspace: String(id) },
-					]),
-				),
+				41: owned("41", "DP-2"),
+				42: owned("42", "DP-2"),
+				"r[41-50]": portrait("r[41-50]"),
 			});
 		},
 	);
@@ -208,38 +208,55 @@ for _, transform in ipairs({ 3, 5, 7 }) do
 end`);
 			expect(result.reports).toHaveLength(3);
 			for (const rules of result.reports) {
-				expect(rules["41"]).toEqual({
-					monitor: "DP-2",
-					persistent: true,
-					workspace: "41",
-				});
-				expect(rules["43"]).toBeUndefined();
-				expect(rules["31"].layout).toBe("lua:haoshoku-portrait-rows");
-				expect(rules["33"]).toEqual({
-					layout: "lua:haoshoku-portrait-rows",
-					workspace: "33",
-				});
-				expect(rules["40"].persistent).toBeUndefined();
+				expect(rules["r[41-50]"]).toBeUndefined();
+				expect(rules["r[31-40]"]).toEqual(portrait("r[31-40]"));
+				expect(rules["41"]).toEqual(owned("41", "DP-2"));
+				expect(rules["33"]).toBeUndefined();
 			}
+		},
+	);
+
+	luaIt(
+		"keeps stock and user rules sharing a selector enabled across rebuilds",
+		() => {
+			const result = run(`${threeMonitors}
+-- o.workspace_mode saves numeric selectors like these before the module loads.
+local saved = hl.workspace_rule({ workspace = "31", layout = "scrolling", gaps_in = 12 })
+local spare = hl.workspace_rule({ workspace = "45", layout = "monocle" })
+load_workspaces()
+monitors[2].transform = 0
+emit("monitor.layout_changed")
+emit("monitor.removed", { name = "DP-1" })
+table.remove(monitors, 3)
+fire_timers()
+emit("config.reloaded")
+report({ saved = saved:is_enabled(), spare = spare:is_enabled(), rules = active_rules() })`);
+			const [{ saved, spare, rules }] = result.reports;
+			expect({ saved, spare }).toEqual({ saved: true, spare: true });
+			// DP-1 left: its slots stop being persistent, but the saved mode stays.
+			expect(rules["31"]).toEqual({
+				gaps_in: 12,
+				layout: "scrolling",
+				monitor: "DP-1",
+				persistent: false,
+				workspace: "31",
+			});
+			expect(rules["45"]).toEqual({ layout: "monocle", workspace: "45" });
 		},
 	);
 
 	luaIt("defers monitor.removed work until Hyprland's teardown returns", () => {
 		const result = run(`${threeMonitors}
 load_workspaces()
-local before = active_rules()
 emit("monitor.removed", { name = "HDMI-A-1" })
-report({ pending = pending_timers(), unchanged = active_rules()["21"] ~= nil and before["21"] ~= nil })
+report({ pending = pending_timers(), still_pinned = active_rules()["21"].persistent })
 fire_timers()
 report(active_rules())`);
-		expect(result.reports[0]).toEqual({ pending: 1, unchanged: true });
+		expect(result.reports[0]).toEqual({ pending: 1, still_pinned: true });
 		const after = result.reports[1];
-		expect(Object.keys(after).filter((id) => id.startsWith("2"))).toEqual([]);
-		expect(after["35"]).toEqual({
-			monitor: "DP-1",
-			persistent: true,
-			workspace: "35",
-		});
+		for (const id of ["21", "22", "23"])
+			expect(after[id].persistent).toBe(false);
+		expect(after["35"]).toEqual(owned("35", "DP-1"));
 		expect(after["37"].monitor).toBe("DP-1");
 	});
 });
@@ -456,7 +473,7 @@ report({ start = obs.start, exec = obs.exec, retired = still_bound })`);
 	);
 
 	luaIt(
-		"marks itself live for haoshoku-gaming-workspace in this Hyprland instance",
+		"writes nothing while being parsed, so a passive --verify-config cannot cut over",
 		() => {
 			const runtime = fs.mkdtempSync(path.join(os.tmpdir(), "haoshoku-hypr-"));
 			try {
@@ -465,15 +482,38 @@ report({ start = obs.start, exec = obs.exec, retired = still_bound })`);
 					env: { XDG_RUNTIME_DIR: runtime, HYPRLAND_INSTANCE_SIGNATURE: "sig" },
 				});
 				expect(result.exitCode).toBe(0);
-				expect(
-					fs.readFileSync(
-						path.join(runtime, "hypr", "sig", "haoshoku-gaming-slot"),
-						"utf8",
-					),
-				).toBe("4\n");
+				expect(fs.readdirSync(path.join(runtime, "hypr", "sig"))).toEqual([]);
 			} finally {
 				fs.rmSync(runtime, { recursive: true, force: true });
 			}
+		},
+	);
+
+	luaIt(
+		"names the gaming toggle with the cutover description the gaming helper reads",
+		() => {
+			const helper = fs.readFileSync(
+				path.join(
+					import.meta.dir,
+					"../configs/scripts/haoshoku-gaming-workspace",
+				),
+				"utf8",
+			);
+			const description = helper.match(
+				/^CUTOVER_BIND_DESCRIPTION="([^"]+)"$/m,
+			)?.[1];
+			const source = fs.readFileSync(
+				path.join(
+					import.meta.dir,
+					"../configs/omarchy/haoshoku/workspaces.lua",
+				),
+				"utf8",
+			);
+
+			expect(description).toBe("Toggle gaming slot 4");
+			expect(source).toContain(
+				`o.bind("SUPER + SHIFT + G", "${description}", "haoshoku-gaming-workspace toggle")`,
+			);
 		},
 	);
 
