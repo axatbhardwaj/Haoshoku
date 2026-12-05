@@ -103,6 +103,24 @@ EOS
 chmod +x "$TD/target-bin/hyprctl"
 export PATH="$TD/target-bin:$PATH"
 
+echo "cutover_live"
+
+# Only the running compositor's binds may switch games to slot 4. jq 1.6 exits 0
+# for `jq -e` on empty input, so an empty or failed reply must still mean legacy.
+printf '#!/bin/sh\nexit 0\n' > "$TD/binds-empty"
+printf '#!/bin/sh\nexit 1\n' > "$TD/binds-failing"
+cat > "$TD/binds-live" <<'EOS'
+#!/bin/sh
+echo '[{"description":"Toggle gaming slot 4"}]'
+EOS
+chmod +x "$TD/binds-empty" "$TD/binds-failing" "$TD/binds-live"
+is "an empty binds reply is not a live cutover" \
+   "1" "$(HYPRCTL="$TD/binds-empty"; cutover_live && echo 0 || echo 1)"
+is "a failing binds query is not a live cutover" \
+   "1" "$(HYPRCTL="$TD/binds-failing"; cutover_live && echo 0 || echo 1)"
+is "the slot-4 bind description is a live cutover" \
+   "0" "$(HYPRCTL="$TD/binds-live"; cutover_live && echo 0 || echo 1)"
+
 echo "toggle (mktemp failure)"
 
 toggle_dispatch="$(
