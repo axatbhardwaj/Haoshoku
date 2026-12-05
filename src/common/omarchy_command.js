@@ -10,12 +10,22 @@ export async function runOmarchy(
 	argv,
 	{ env = process.env, cwd, spawnImpl = Bun.spawn } = {},
 ) {
-	const child = spawnImpl(argv, {
-		env: omarchyEnv(env),
-		cwd,
-		stdout: "pipe",
-		stderr: "pipe",
-	});
+	let child;
+	try {
+		child = spawnImpl(argv, {
+			env: omarchyEnv(env),
+			cwd,
+			stdout: "pipe",
+			stderr: "pipe",
+		});
+	} catch (error) {
+		// Missing executable: report it like a shell would (127), never throw.
+		return {
+			exitCode: 127,
+			stdout: "",
+			stderr: error?.message ?? String(error),
+		};
+	}
 	const [stdout, stderr, exitCode] = await Promise.all([
 		new Response(child.stdout).text(),
 		new Response(child.stderr).text(),
