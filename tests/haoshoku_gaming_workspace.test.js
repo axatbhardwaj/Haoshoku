@@ -179,7 +179,7 @@ fi
 				HAOSHOKU_GW_HYPRCTL: path.join(directory, "hyprctl"),
 				HYPR_MONITORS: JSON.stringify(hyprMonitors(topology)),
 				HYPR_CLIENTS: JSON.stringify(clients),
-				HYPR_BINDS: JSON.stringify(binds),
+				HYPR_BINDS: typeof binds === "string" ? binds : JSON.stringify(binds),
 				PATH: `${directory}:${process.env.PATH}`,
 			},
 			stdout: "pipe",
@@ -255,6 +255,8 @@ fi
 			"2",
 		],
 		["no role map left", {}, "32"],
+		// jq 1.6 (Debian bookworm, the CI image) exits 0 for `jq -e` on empty input.
+		["an empty binds reply", { roles: ioRoles, binds: "" }, "32"],
 	])("stays where the running pre-4.6 overlay puts games, with %s", async (_, options, id) => {
 		const result = await runToggle({
 			activeWorkspace: 99,
