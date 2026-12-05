@@ -1,7 +1,10 @@
+import fs from "node:fs";
+import path from "node:path";
+
 /**
  * Static reader for Omarchy 4.6 Lua bind calls, shared by the overlay tests and
  * future drift checks. It resolves the chord expressions Omarchy itself uses
- * (string concatenation, `keyboard.key("SLASH")` and locals)
+ * (string concatenation, `keyboard.key("SLASH")`, locals and numeric for-loops)
  * and skips anything it cannot resolve rather than guessing.
  */
 
@@ -18,7 +21,9 @@ const CALL_OPERATIONS = {
 
 const CALL_PATTERN =
 	/(?<![\w.])(hl\.unbind|o\.rebind|o\.bind_toggle|o\.bind_hold|o\.bind)\s*\(/g;
+const LOOP_PATTERN = /(?<![\w.])for\s+(\w+)\s*=\s*(\d+)\s*,\s*(\d+)\s+do\b/g;
 const LOCAL_PATTERN = /(?<![\w.])local\s+(\w+)\s*=\s*([^\n]+)/g;
+const BLOCK_WORD_PATTERN = /(?<![\w.])(if|do|function|repeat|end|until)\b/g;
 
 export function canonicalChord(chord) {
 	const parts = chord.split("+").map((part) => part.trim());
@@ -71,6 +76,32 @@ function maskSource(source) {
 		structure += character;
 	}
 	return { code, structure };
+}
+
+/** Numeric for-loops with their body span, found on the structure view. */
+function findLoops(structure) {
+	return [...structure.matchAll(LOOP_PATTERN)].map((match) => {
+		const bodyStart = match.index + match[0].length;
+		let depth = 1;
+		let end = structure.length;
+		for (const word of structure
+			.slice(bodyStart)
+			.matchAll(BLOCK_WORD_PATTERN)) {
+			if (word[1] === "end" || word[1] === "until") depth -= 1;
+			else depth += 1;
+			if (depth === 0) {
+				end = bodyStart + word.index;
+				break;
+			}
+		}
+		return {
+			name: match[1],
+			from: Number(match[2]),
+			to: Number(match[3]),
+			start: bodyStart,
+			end,
+		};
+	});
 }
 
 /** The first call argument's source text, up to a top-level `,` or `)`. */
@@ -166,12 +197,29 @@ function evaluateNumber(expression, scope) {
 	return base === undefined ? null : String(base + Number(sum[2] ?? 0));
 }
 
+function loopValueCombinations(loops) {
+	return loops.reduce(
+		(combinations, loop) =>
+			combinations.flatMap((values) =>
+				Array.from(
+					{ length: Math.max(0, loop.to - loop.from + 1) },
+					(_, step) => ({
+						...values,
+						[loop.name]: loop.from + step,
+					}),
+				),
+			),
+		[{}],
+	);
+}
+
 /**
  * Ordered bind/unbind operations with canonical chords. `o.rebind` yields an
  * unbind then a bind of the same chord; unresolvable chords are skipped.
  */
 export function parseBindOperations(source) {
-	const { code } = maskSource(source);
+	const { code, structure } = maskSource(source);
+	const loops = findLoops(structure);
 	const locals = [...code.matchAll(LOCAL_PATTERN)].map((match) => ({
 		name: match[1],
 		expression: match[2].trim(),
@@ -181,20 +229,47 @@ export function parseBindOperations(source) {
 	for (const call of code.matchAll(CALL_PATTERN)) {
 		const api = call[1];
 		const argument = firstArgument(code, call.index + call[0].length);
-		const chord = evaluate(argument, {
-			index: call.index,
-			locals,
-			loopValues: {},
-		});
-		if (chord === null) continue;
-		CALL_OPERATIONS[api].forEach((type, offset) => {
-			operations.push({
-				type,
-				chord: canonicalChord(chord),
-				api,
-				index: call.index + offset,
+		const enclosing = loops.filter(
+			(loop) => loop.start <= call.index && call.index < loop.end,
+		);
+		for (const loopValues of loopValueCombinations(enclosing)) {
+			const chord = evaluate(argument, {
+				index: call.index,
+				locals,
+				loopValues,
 			});
-		});
+			if (chord === null) continue;
+			CALL_OPERATIONS[api].forEach((type, offset) => {
+				operations.push({
+					type,
+					chord: canonicalChord(chord),
+					api,
+					index: call.index + offset,
+				});
+			});
+		}
 	}
 	return operations;
+}
+
+function luaFilesBelow(fsImpl, directory) {
+	return fsImpl
+		.readdirSync(directory, { withFileTypes: true })
+		.toSorted((left, right) => left.name.localeCompare(right.name))
+		.flatMap((entry) => {
+			const entryPath = path.join(directory, entry.name);
+			if (entry.isDirectory()) return luaFilesBelow(fsImpl, entryPath);
+			return entry.isFile() && entry.name.endsWith(".lua") ? [entryPath] : [];
+		});
+}
+
+/** Canonical chords bound by every stock Lua file below `hyprDirectory`. */
+export function stockBindChords(hyprDirectory, { fsImpl = fs } = {}) {
+	return new Set(
+		luaFilesBelow(fsImpl, hyprDirectory).flatMap((file) =>
+			parseBindOperations(fsImpl.readFileSync(file, "utf8"))
+				.filter(({ type }) => type === "bind")
+				.map(({ chord }) => chord),
+		),
+	);
 }
