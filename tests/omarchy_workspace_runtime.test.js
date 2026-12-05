@@ -1,113 +1,502 @@
-import { afterEach, expect, it } from "bun:test";
+import { describe, expect, it } from "bun:test";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { lua, runWorkspacesLua } from "./workspaces_lua_harness.js";
 
-const root = path.resolve(import.meta.dir, "..");
-const lua = Bun.which("lua5.4") ?? Bun.which("lua");
-const homes = [];
-afterEach(() => {
-	for (const home of homes.splice(0)) fs.rmSync(home, { recursive: true });
+const luaIt = lua ? it : it.skip;
+
+// Three monitors listed out of geometric order with connector names that no
+// longer match any table: placement must follow monitor.x alone.
+const threeMonitors = `
+monitors = {
+  { name = "HDMI-A-1", x = 5000, block = 2, transform = 0 },
+  { name = "DP-2", x = 0, block = 4, transform = 1 },
+  { name = "DP-1", x = 1440, block = 3, transform = 0 },
+}
+active_monitor = "DP-1"
+`;
+const appClasses = [
+	"brave-www.notion.so__-Default",
+	"com.haoshoku.ws7",
+	"com.t3tools.T3Code",
+	"dev.zed.Zed",
+	"io.github.tsouth89.Omakade",
+	"vesktop",
+	"teams-for-linux",
+	"TelegramDesktop",
+	"org.telegram.desktop",
+];
+
+function run(scenario, options) {
+	const result = runWorkspacesLua(scenario, options);
+	if (result.exitCode !== 0) console.error(result.stderr);
+	return result;
+}
+
+function placements(setup) {
+	const opens = appClasses
+		.map((cls) => `open(${JSON.stringify(cls)}, ${JSON.stringify(cls)})`)
+		.join("\n");
+	return run(`${setup}\nload_workspaces()\n${opens}\nreport(obs.moves)`)
+		.reports[0];
+}
+
+function moves(entries) {
+	return entries.map(([cls, workspace]) => ({
+		follow: false,
+		window: `address:${cls}`,
+		workspace: String(workspace),
+	}));
+}
+
+describe("workspaces.lua geometric placement", () => {
+	luaIt(
+		"places 3-monitor apps by monitor.x with Gaming on middle slot 4",
+		() => {
+			expect(placements(threeMonitors)).toEqual(
+				moves([
+					["brave-www.notion.so__-Default", 41],
+					["com.haoshoku.ws7", 42],
+					["com.t3tools.T3Code", 31],
+					["dev.zed.Zed", 32],
+					["io.github.tsouth89.Omakade", 34],
+					["vesktop", 21],
+					["teams-for-linux", 22],
+					["TelegramDesktop", 23],
+					["org.telegram.desktop", 23],
+				]),
+			);
+		},
+	);
+
+	luaIt(
+		"uses the 2-monitor default: left apps, then middle and right apps",
+		() => {
+			expect(
+				placements(`monitors = {
+  { name = "DP-9", x = 2560, block = 5 },
+  { name = "eDP-1", x = 0, block = 1 },
+}`),
+			).toEqual(
+				moves([
+					["brave-www.notion.so__-Default", 11],
+					["com.haoshoku.ws7", 12],
+					["com.t3tools.T3Code", 51],
+					["dev.zed.Zed", 52],
+					["io.github.tsouth89.Omakade", 54],
+					["vesktop", 55],
+					["teams-for-linux", 56],
+					["TelegramDesktop", 57],
+					["org.telegram.desktop", 57],
+				]),
+			);
+		},
+	);
+
+	luaIt(
+		"keeps Teams and Telegram on separate slots of a single monitor",
+		() => {
+			expect(
+				placements('monitors = { { name = "eDP-1", x = 0, block = 0 } }'),
+			).toEqual(
+				moves([
+					["brave-www.notion.so__-Default", 8],
+					["com.haoshoku.ws7", 3],
+					["com.t3tools.T3Code", 1],
+					["dev.zed.Zed", 2],
+					["io.github.tsouth89.Omakade", 4],
+					["vesktop", 5],
+					["teams-for-linux", 6],
+					["TelegramDesktop", 7],
+					["org.telegram.desktop", 7],
+				]),
+			);
+		},
+	);
+
+	luaIt("skips mirrors and breaks equal-x ties by monitor name", () => {
+		const result = run(`
+monitors = {
+  { name = "DP-3", x = 0, block = 7 },
+  { name = "DP-2", x = 0, block = 6 },
+  { name = "HDMI-A-2", x = -1920, block = 9, is_mirror = true },
+}
+load_workspaces()
+open("brave-www.notion.so__-Default", "notion")
+open("com.t3tools.T3Code", "t3")
+report(obs.moves)`);
+		expect(result.reports[0]).toEqual([
+			{ follow: false, window: "address:notion", workspace: "61" },
+			{ follow: false, window: "address:t3", workspace: "71" },
+		]);
+	});
+
+	luaIt("never hijacks generic Ghostty or near-miss classes", () => {
+		const result = run(`${threeMonitors}
+load_workspaces()
+for _, class in ipairs({
+  "com.mitchellh.ghostty", "brave-wwwXnotion.so__-Default",
+  "brave-www.notion.so__-Defaults", "teams-for-linux2", "Vesktop", "dev.zed.Zed-preview",
+}) do open(class) end
+report(obs.moves)`);
+		expect(result.reports).toEqual([{}]);
+	});
+
+	luaIt(
+		"leaves windows alone without monitors or with native workspaces off",
+		() => {
+			const result = run(`
+load_workspaces()
+open("vesktop")
+report(obs.moves)
+report(active_rules())
+o.workspaces.enabled = false
+${threeMonitors}
+emit("config.reloaded")
+open("vesktop")
+report(obs.moves)
+report(active_rules())`);
+			expect(result.reports).toEqual([{}, {}, {}, {}]);
+		},
+	);
 });
 
-(lua ? it : it.skip)(
-	"keeps stock number actions while Fn apps follow native monitor blocks and hotplug",
-	() => {
-		for (const device of ["io", "pc", "laptop"]) {
-			const home = fs.mkdtempSync(
-				path.join(os.tmpdir(), "haoshoku-lua-workspaces-"),
-			);
-			homes.push(home);
-			fs.mkdirSync(`${home}/haoshoku`);
-			fs.copyFileSync(
-				`${root}/configs/omarchy/workspace-monitors-${device}`,
-				`${home}/haoshoku/workspace-monitors`,
-			);
-			const moduleDir = `${root}/configs/omarchy/haoshoku`;
-			const program = `
-local bindings, events, moves, rules, unbound, placements = {}, {}, {}, {}, {}, {}
-local rule_count = 0
-local monitors = ${device === "io" ? '{{name="DP-1",block=3},{name="DP-2",block=4},{name="HDMI-A-1",block=2}}' : '{{name="eDP-1",block=0}}'}
-local function action(options) return options end
-hl = {
-  get_monitors = function() return monitors end,
-  on = function(name, fn) events[name] = events[name] or {}; table.insert(events[name], fn) end,
-  dispatch = function(options) table.insert(moves, options) end,
-  workspace_rule = function(rule)
-    rules[rule.workspace] = rule
-    -- Model persistent creation with another monitor focused. Without a monitor
-    -- selector, Hyprland may create the empty workspace on that focused screen.
-    placements[rule.workspace] = rule.monitor or "focused-other-screen"
-    rule_count = rule_count + 1
-  end,
-  layout = {register = function() end},
-  unbind = function(key)
-    if key:find("code:") then
-      local code=tonumber(key:match("code:(%d+)"))
-      assert(${device === "io" ? "true" : "false"} and code >= 15 and code <= 19, "stock number action removed")
-      table.insert(unbound,key)
-    end
-  end,
-  dsp = {group={toggle=action}, workspace={toggle_special=action}, window={move=action}, focus=action},
-}
-o = {
-  workspaces = {workspace_id=function(monitor, slot) return monitor.block * 10 + slot end},
-  bind = function(key, _, command) assert(not bindings[key], "duplicate bind " .. key); bindings[key]=command end,
-  window = function() end, exec_on_start=function() end, launch_sole=function() end,
-}
-package.preload["hypr.haoshoku.workspace_targets"] = function() return dofile(${JSON.stringify(`${moduleDir}/workspace_targets.lua`)}) end
-package.preload["hypr.haoshoku.primary_app"] = function() return dofile(${JSON.stringify(`${moduleDir}/primary_app.lua`)}) end
-dofile(${JSON.stringify(process.env.HAOSHOKU_RUNTIME_OVERLAY ?? `${moduleDir}/workspaces-${device}.lua`)})
-local expected = {
-  F1="haoshoku-primary-app focus 1", F2="haoshoku-special-workspace numbered 2 omakade",
-  F4="haoshoku-special-workspace numbered 4 vesktop", F5="haoshoku-special-workspace numbered 5 communication-numbered",
-  F6="haoshoku-primary-app focus 6", F7="haoshoku-special-workspace numbered 7 ghostty", F10="haoshoku-special-workspace numbered 10 notion",
-}
-for key, command in pairs(expected) do assert(bindings["SUPER + "..key] == command, "missing app shortcut "..key) end
-assert(#unbound == ${device === "io" ? 15 : 0}, "wrong number cap")
-for key in pairs(bindings) do assert(not key:find("code:"), "duplicate number action " .. key) end
-for _, key in ipairs({"F3","F8","F9"}) do assert(not bindings["SUPER + "..key]) end
-${device === "io" ? 'for n=1,3 do assert(bindings["SUPER + CTRL + F"..n]) end' : ""}
-for id, monitor in pairs(placements) do
-  local owner
-  for _, connected in ipairs(monitors) do
-    if math.floor((tonumber(id)-1)/10) == connected.block then owner=connected.name end
-  end
-  assert(monitor == owner, "persistent workspace initialized on wrong monitor")
-end
-local function emit(name) for _, fn in ipairs(events[name] or {}) do fn() end end
-local function opened(class)
-  for _, fn in ipairs(events["window.open"] or {}) do fn({class=class,address="0x1"}) end
-end
-for _, app in ipairs({{"com.t3tools.T3Code",${device === "io" ? 31 : 1}}, {"vesktop",${device === "io" ? 24 : 4}}, {"TelegramDesktop",${device === "io" ? 25 : 5}}, {"com.haoshoku.ws7",${device === "io" ? 42 : 7}}, {"brave-www.notion.so__-Default",${device === "io" ? 43 : 10}}}) do
-  opened(app[1]); assert(moves[#moves].workspace == tostring(app[2]), "wrong physical app target")
-end
-${device === "io" ? 'assert(rules["41"].layout == "lua:haoshoku-portrait-rows"); assert(rules["42"].layout == "lua:haoshoku-portrait-rows"); assert(rules["43"].layout == "lua:haoshoku-portrait-rows")' : ""}
-local count=#moves
-local previous_rule_count=rule_count
-monitors={}
-emit("config.reloaded"); emit("monitor.added")
-assert(rule_count==previous_rule_count, "disconnected role created a persistent workspace")
-opened("vesktop"); assert(#moves==count, "disconnected monitor was guessed")
-monitors=${device === "io" ? '{{name="HDMI-A-1",block=7}}' : '{{name="eDP-1",block=7}}'}
-emit("monitor.added")
-assert(placements["74"] == monitors[1].name, "hotplug persistent rule lost its owner")
-opened("vesktop"); assert(moves[#moves].workspace == "74", "hotplug block was cached")
-${
-	device !== "io"
-		? `monitors={{name="DP-8",block=7}}
-emit("monitor.added")
-assert(placements["74"] == "DP-8", "same-block connector change kept a stale monitor pin")`
-		: ""
-}
-print("PASS ${device}")
-`;
-			const result = Bun.spawnSync([lua, "-e", program], {
-				env: { ...process.env, HOME: home, XDG_CONFIG_HOME: home },
+describe("workspaces.lua workspace rules", () => {
+	luaIt(
+		"pins app slots persistently and portrait-lays out every slot of an odd-transform monitor",
+		() => {
+			const result = run(`${threeMonitors}
+load_workspaces()
+report(active_rules())`);
+			const rules = result.reports[0];
+			const owned = (workspace, monitor) => ({
+				monitor,
+				persistent: true,
+				workspace,
 			});
-			expect(result.stderr.toString()).toBe("");
-			expect(result.exitCode).toBe(0);
-			expect(result.stdout.toString()).toContain(`PASS ${device}`);
-		}
-	},
-);
+			const portrait = "lua:haoshoku-portrait-rows";
+			expect(rules).toEqual({
+				21: owned("21", "HDMI-A-1"),
+				22: owned("22", "HDMI-A-1"),
+				23: owned("23", "HDMI-A-1"),
+				31: owned("31", "DP-1"),
+				32: owned("32", "DP-1"),
+				34: owned("34", "DP-1"),
+				41: { ...owned("41", "DP-2"), layout: portrait },
+				42: { ...owned("42", "DP-2"), layout: portrait },
+				...Object.fromEntries(
+					[43, 44, 45, 46, 47, 48, 49, 50].map((id) => [
+						id,
+						{ layout: portrait, workspace: String(id) },
+					]),
+				),
+			});
+		},
+	);
+
+	luaIt(
+		"moves the portrait layout when monitors rotate (transforms 3, 5 and 7)",
+		() => {
+			const result = run(`${threeMonitors}
+load_workspaces()
+for _, transform in ipairs({ 3, 5, 7 }) do
+  monitors[2].transform = 0
+  monitors[3].transform = transform
+  emit("monitor.layout_changed")
+  report(active_rules())
+end`);
+			expect(result.reports).toHaveLength(3);
+			for (const rules of result.reports) {
+				expect(rules["41"]).toEqual({
+					monitor: "DP-2",
+					persistent: true,
+					workspace: "41",
+				});
+				expect(rules["43"]).toBeUndefined();
+				expect(rules["31"].layout).toBe("lua:haoshoku-portrait-rows");
+				expect(rules["33"]).toEqual({
+					layout: "lua:haoshoku-portrait-rows",
+					workspace: "33",
+				});
+				expect(rules["40"].persistent).toBeUndefined();
+			}
+		},
+	);
+
+	luaIt("defers monitor.removed work until Hyprland's teardown returns", () => {
+		const result = run(`${threeMonitors}
+load_workspaces()
+local before = active_rules()
+emit("monitor.removed", { name = "HDMI-A-1" })
+report({ pending = pending_timers(), unchanged = active_rules()["21"] ~= nil and before["21"] ~= nil })
+fire_timers()
+report(active_rules())`);
+		expect(result.reports[0]).toEqual({ pending: 1, unchanged: true });
+		const after = result.reports[1];
+		expect(Object.keys(after).filter((id) => id.startsWith("2"))).toEqual([]);
+		expect(after["35"]).toEqual({
+			monitor: "DP-1",
+			persistent: true,
+			workspace: "35",
+		});
+		expect(after["37"].monitor).toBe("DP-1");
+	});
+});
+
+describe("workspaces.lua overlays", () => {
+	luaIt(
+		"moves already-mapped members silently, launches missing ones, then reveals",
+		() => {
+			const result = run(`${threeMonitors}
+load_workspaces()
+windows = {
+  { class = "com.onepassword.OnePassword", address = "0xop", workspace = { id = 31, name = "31" } },
+  { class = "brave-web.whatsapp.com__-Default", address = "0xwa", workspace = { id = 22, name = "22" } },
+  { class = "Spotify", address = "0xsp", workspace = { id = -98, name = "special:music" } },
+}
+press("SUPER + O")
+report(obs)
+reset()
+press("SUPER + G")
+report(obs)
+reset()
+press("SUPER + M")
+report(obs)`);
+			const [onePassword, communication, music] = result.reports;
+			expect(onePassword.moves).toEqual([
+				{
+					follow: false,
+					window: "address:0xop",
+					workspace: "special:1password",
+				},
+			]);
+			expect(onePassword.exec).toEqual({});
+			expect(onePassword.toggles).toEqual(["1password"]);
+			expect(communication.moves).toEqual([
+				{
+					follow: false,
+					window: "address:0xwa",
+					workspace: "special:communication",
+				},
+			]);
+			expect(communication.exec).toEqual([
+				"[workspace special:communication silent] uwsm-app -- signal-desktop",
+			]);
+			expect(communication.toggles).toEqual(["communication"]);
+			expect(music.moves).toEqual({});
+			expect(music.exec).toEqual({});
+			expect(music.toggles).toEqual(["music"]);
+		},
+	);
+
+	luaIt(
+		"hides an overlay shown on the focused monitor without moving or launching",
+		() => {
+			const result = run(`${threeMonitors}
+load_workspaces()
+windows = { { class = "steam", address = "0xst", workspace = { id = 31, name = "31" } } }
+visible_special["special:steam"] = "DP-1"
+press("SUPER + S")
+report(obs)`);
+			expect(result.reports[0].toggles).toEqual(["steam"]);
+			expect(result.reports[0].moves).toEqual({});
+			expect(result.reports[0].exec).toEqual({});
+		},
+	);
+
+	luaIt("guards a launch in flight against repeated presses", () => {
+		const result = run(`${threeMonitors}
+load_workspaces()
+press("SUPER + M")
+visible_special["special:music"] = "DP-1"
+press("SUPER + M")
+visible_special["special:music"] = nil
+clock = clock + 3
+press("SUPER + M")
+report(obs)
+reset()
+clock = clock + 30
+press("SUPER + M")
+report(obs.exec)`);
+		const [burst, later] = result.reports;
+		expect(burst.exec).toEqual([
+			"[workspace special:music silent] uwsm-app -- spotify",
+		]);
+		expect(burst.toggles).toEqual(["music", "music", "music"]);
+		expect(later).toEqual([
+			"[workspace special:music silent] uwsm-app -- spotify",
+		]);
+	});
+
+	luaIt("matches 1Password and WhatsApp by exact class only", () => {
+		const result = run(`${threeMonitors}
+load_workspaces()
+windows = {
+  { class = "com.onepassword.OnePasswordX", address = "0xa", workspace = { id = 31, name = "31" } },
+  { class = "brave-web.whatsapp.com__-Defaultz", address = "0xb", workspace = { id = 31, name = "31" } },
+  { class = "brave-webXwhatsapp.com__-Default", address = "0xc", workspace = { id = 31, name = "31" } },
+}
+press("SUPER + O")
+press("SUPER + G")
+report(obs.moves)
+report(obs.exec)`);
+		expect(result.reports[0]).toEqual({});
+		expect(result.reports[1]).toEqual([
+			"[workspace special:1password silent] uwsm-app -- 1password",
+			"[workspace special:communication silent] uwsm-app -- signal-desktop",
+			"[workspace special:communication silent] uwsm-app -- haoshoku-chromium-flux --app=https://web.whatsapp.com/",
+		]);
+	});
+
+	luaIt("relocates the reclaimed stock chords and keeps the stash pair", () => {
+		const result = run(`${threeMonitors}
+load_workspaces()
+press("SUPER + ALT + S")
+press("SUPER + SHIFT + S")
+press("SUPER + CTRL + SHIFT + S")
+press("SUPER + CTRL + SHIFT + G")
+press("SUPER + CTRL + SHIFT + O")
+report(obs)`);
+		const observed = result.reports[0];
+		expect(observed.toggles).toEqual(["stash", "scratchpad"]);
+		expect(observed.moves).toEqual([
+			{ follow: false, workspace: "special:stash" },
+		]);
+		expect(observed.other).toEqual([{ kind: "group_toggle" }]);
+		expect(observed.exec).toEqual(["omarchy-hyprland-window-pop"]);
+	});
+
+	luaIt("floats, pins and centers both portal chooser classes only", () => {
+		const result = run(`${threeMonitors}
+load_workspaces()
+report(obs.window_rules)`);
+		const pinned = result.reports[0]
+			.filter((rule) => rule.pin)
+			.map(({ match, float, pin, center }) => ({ match, float, pin, center }));
+		expect(pinned).toEqual([
+			{
+				match: "^xdg-desktop-portal-gtk$",
+				float: true,
+				pin: true,
+				center: true,
+			},
+			{ match: "^folio-chooser$", float: true, pin: true, center: true },
+		]);
+	});
+});
+
+describe("workspaces.lua runtime essentials", () => {
+	luaIt("focuses leftmost, middle and rightmost monitors by geometry", () => {
+		const result = run(`${threeMonitors}
+load_workspaces()
+press("SUPER + CTRL + F1")
+press("SUPER + CTRL + F2")
+press("SUPER + CTRL + F3")
+report(obs.focus)`);
+		expect(result.reports[0]).toEqual([
+			{ monitor: "DP-2" },
+			{ monitor: "DP-1" },
+			{ monitor: "HDMI-A-1" },
+		]);
+	});
+
+	luaIt("guards SUPER + L on portrait workspaces only", () => {
+		const result = run(`${threeMonitors}
+load_workspaces()
+active_workspace = { id = 47 }
+press("SUPER + L")
+active_workspace = { id = 33 }
+press("SUPER + L")
+report(obs.exec)`);
+		expect(result.reports[0]).toEqual([
+			"omarchy-hyprland-workspace-layout-toggle",
+		]);
+	});
+
+	luaIt(
+		"keeps login services and T3/gaming keys while retiring legacy shortcuts",
+		() => {
+			const retired = [
+				"SUPER + I",
+				"SUPER + B",
+				"SUPER + Y",
+				"SUPER + J",
+				"SUPER + R",
+				"SUPER + F",
+				"SUPER + N",
+				"SUPER + V",
+				"SUPER + SHIFT + T",
+				"SUPER + SHIFT + X",
+				...Array.from({ length: 10 }, (_, index) => `SUPER + F${index + 1}`),
+			];
+			const result = run(`${threeMonitors}
+load_workspaces()
+press("SUPER + T")
+press("SUPER + SHIFT + G")
+local still_bound = {}
+for _, keys in ipairs(${JSON.stringify(retired).replace("[", "{").replace(/]$/, "}")}) do
+  if bound(keys) then table.insert(still_bound, keys) end
+end
+report({ start = obs.start, exec = obs.exec, retired = still_bound })`);
+			expect(result.reports[0]).toEqual({
+				exec: [
+					"omarchy-launch-or-focus ^com\\.t3tools\\.T3Code$ t3code",
+					"haoshoku-gaming-workspace toggle",
+				],
+				retired: {},
+				start: [
+					"haoshoku-default-browser",
+					"/usr/bin/kdeconnectd",
+					"[workspace special:steam silent] uwsm-app -- steam",
+					"uwsm-app -- ghostty --class=com.haoshoku.ws7",
+				],
+			});
+		},
+	);
+
+	luaIt(
+		"marks itself live for haoshoku-gaming-workspace in this Hyprland instance",
+		() => {
+			const runtime = fs.mkdtempSync(path.join(os.tmpdir(), "haoshoku-hypr-"));
+			try {
+				fs.mkdirSync(path.join(runtime, "hypr", "sig"), { recursive: true });
+				const result = run(`${threeMonitors}\nload_workspaces()`, {
+					env: { XDG_RUNTIME_DIR: runtime, HYPRLAND_INSTANCE_SIGNATURE: "sig" },
+				});
+				expect(result.exitCode).toBe(0);
+				expect(
+					fs.readFileSync(
+						path.join(runtime, "hypr", "sig", "haoshoku-gaming-slot"),
+						"utf8",
+					),
+				).toBe("4\n");
+			} finally {
+				fs.rmSync(runtime, { recursive: true, force: true });
+			}
+		},
+	);
+
+	luaIt("stacks portrait rows at full width with equal visible heights", () => {
+		const result = run(`${threeMonitors}
+load_workspaces()
+local layout = obs.layouts["haoshoku-portrait-rows"]
+local rows = {}
+for count = 1, 3 do
+  local boxes, targets = {}, {}
+  for index = 1, count do
+    targets[index] = { place = function(_, box) boxes[index] = box end }
+  end
+  layout.recalculate({ area = { x = 20, y = 30, w = 1200, h = 900 }, targets = targets })
+  rows[count] = boxes
+end
+report(rows)`);
+		const rows = result.reports[0];
+		expect(rows[0]).toEqual([{ x: 20, y: 30, w: 1200, h: 900 }]);
+		expect(rows[2].map(({ y, h }) => [y, h])).toEqual([
+			[30, 300],
+			[330, 300],
+			[630, 300],
+		]);
+	});
+});
