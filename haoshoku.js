@@ -63,6 +63,11 @@ import {
 } from "./src/helpers/configure_omarchy_bar.js";
 import { configureOmarchyPlugins } from "./src/helpers/configure_omarchy_plugins.js";
 import { configureOmarchyWorkspaces } from "./src/helpers/configure_omarchy_workspaces.js";
+import {
+	doctorExitCode,
+	formatDoctorReport,
+	runOmarchyDoctor,
+} from "./src/helpers/omarchy_doctor.js";
 import { configureTailscaleT3 } from "./src/helpers/configure_tailscale_t3.js";
 import { readFleetStatus } from "./src/common/fleet.js";
 import { configureFleetSsh, getArchFleetHost } from "./src/helpers/configure_fleet_ssh.js";
@@ -256,6 +261,10 @@ program
 		"--omarchy-appearance",
 		"Apply the Omarchy theme, background, font, and optional GTK icon theme from configs/omarchy/appearance.json",
 	)
+	.option(
+		"--omarchy-doctor",
+		"Read-only check that classifies Omarchy 4.6 drift (broken, schema-drift, personal, unverified); exits 1 only when something is broken",
+	)
 	.option("--icon-theme <name>", "Set the current user's GTK icon theme")
 	.option(
 		"--discord-theme",
@@ -276,6 +285,18 @@ program
 			process.exit(1);
 		}
 	});
+
+// The doctor is read-only: no run log, prompt or file write of any kind.
+if (!informational && process.argv.slice(2).includes("--omarchy-doctor")) {
+	program.parseOptions(process.argv.slice(2));
+	if (findActiveModeFlags(program.opts()).length >= 2) {
+		console.error("Mode flags are mutually exclusive — pass exactly one mode flag.");
+		process.exit(2);
+	}
+	const { findings, skipped } = await runOmarchyDoctor();
+	console.log(formatDoctorReport(findings, { skipped }));
+	process.exit(doctorExitCode(findings));
+}
 
 // Refused fleet mode must leave the host untouched, including run-log files.
 if (!informational && process.argv.slice(2).includes("--fleet-ssh")) {
