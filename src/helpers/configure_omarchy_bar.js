@@ -130,12 +130,17 @@ async function readPluginSnapshot(runOmarchyImpl, env) {
 	return { ok: true, ids: new Set(plugins.map(({ id }) => id)), clones };
 }
 
+/** Omarchy stores a layout entry as either `"id"` or `{ id, ...settings }`. */
+const entryIdOf = (entry) => (typeof entry === "string" ? entry : entry?.id);
+
+/** Layout entries normalized to objects; string entries become `{ id }`. */
 function layoutEntries(bar) {
 	const layout = isObject(bar?.layout) ? bar.layout : {};
 	return Object.values(layout)
 		.filter(Array.isArray)
 		.flat()
-		.filter((entry) => typeof entry?.id === "string");
+		.filter((entry) => typeof entryIdOf(entry) === "string")
+		.map((entry) => (typeof entry === "string" ? { id: entry } : entry));
 }
 
 const positionOf = (bar) => bar?.position ?? "top";
@@ -240,10 +245,13 @@ function partitionClones(clones, liveBar) {
  */
 export function planBarCommands(manifest, liveBar, activeClones = new Map()) {
 	const { retired, kept } = partitionClones(activeClones, liveBar);
-	const restore = (entry) =>
-		retired.includes(entry?.id)
-			? { ...entry, id: RETIRED_CLONES[entry.id] }
-			: entry;
+	const restore = (entry) => {
+		const id = entryIdOf(entry);
+		if (!retired.includes(id)) return entry;
+		return typeof entry === "string"
+			? RETIRED_CLONES[id]
+			: { ...entry, id: RETIRED_CLONES[id] };
+	};
 	const layout = Object.fromEntries(
 		Object.entries(isObject(liveBar?.layout) ? liveBar.layout : {}).map(
 			([section, entries]) => [
@@ -271,6 +279,23 @@ function readLiveBar(fsImpl, liveShellPath) {
 	} catch (error) {
 		return { ok: false, reason: error?.message ?? String(error) };
 	}
+}
+
+/** The manifest minus widgets (and their settings) that cannot be placed. */
+function withoutWidgets(manifest, ids) {
+	if (ids.length === 0) return manifest;
+	return {
+		...manifest,
+		widgets: Object.fromEntries(
+			Object.entries(manifest.widgets).map(([section, widgets]) => [
+				section,
+				widgets.filter((id) => !ids.includes(id)),
+			]),
+		),
+		settings: Object.fromEntries(
+			Object.entries(manifest.settings).filter(([id]) => !ids.includes(id)),
+		),
+	};
 }
 
 const refused = (logImpl, message, extra = {}) => {
@@ -375,17 +400,27 @@ export async function configureOmarchyBar({
 		);
 	}
 
-	const commands = planBarCommands(manifest, live.bar, snapshot.clones).filter(
-		([, , verb, id]) => {
-			if (verb !== "put" || snapshot.ids.has(id)) return true;
-			logImpl.warning(
-				`Omarchy bar widget ${id} is not installed; run haoshoku --omarchy-plugins first.`,
-			);
-			return false;
-		},
-	);
+	const planned = planBarCommands(manifest, live.bar, snapshot.clones);
+	const isMissingPut = ([, , verb, id]) => verb === "put" && !snapshot.ids.has(id);
+	const missingPlugins = planned.filter(isMissingPut).map(([, , , id]) => id);
+	const commands = planned.filter((argv) => !isMissingPut(argv));
+	const missingNote =
+		missingPlugins.length > 0
+			? `Omarchy bar widget(s) not installed: ${missingPlugins.join(", ")}; run haoshoku --omarchy-plugins first, then re-run haoshoku --omarchy-bar.`
+			: null;
 	if (commands.length === 0) {
-		return { status: "configured", changed: false, commands };
+		if (!missingNote) return { status: "configured", changed: false, commands };
+		logImpl.warning(missingNote);
+		return {
+			status: "refused",
+			changed: false,
+			partial: true,
+			message: missingNote,
+			commands,
+			failed: [],
+			unconverged: [],
+			missingPlugins,
+		};
 	}
 
 	const failed = [];
@@ -395,7 +430,7 @@ export async function configureOmarchyBar({
 	}
 	const { kept } = partitionClones(snapshot.clones, live.bar);
 	const unconverged = await awaitConvergence({
-		manifest,
+		manifest: withoutWidgets(manifest, missingPlugins),
 		clones: kept,
 		fsImpl,
 		liveShellPath,
@@ -403,8 +438,15 @@ export async function configureOmarchyBar({
 		readbackTimeoutMs,
 		readbackIntervalMs,
 	});
-	if (unconverged.length > 0) {
-		const message = `Omarchy bar did not converge after ${commands.length} command(s): ${unconverged.join(", ")}. Is omarchy-shell running? Re-run haoshoku --omarchy-bar in a graphical session.`;
+	if (unconverged.length > 0 || missingNote) {
+		const message = [
+			unconverged.length > 0
+				? `Omarchy bar did not converge after ${commands.length} command(s): ${unconverged.join(", ")}. Is omarchy-shell running? Re-run haoshoku --omarchy-bar in a graphical session.`
+				: null,
+			missingNote,
+		]
+			.filter(Boolean)
+			.join(" ");
 		logImpl.warning(message);
 		return {
 			status: "refused",
@@ -414,6 +456,7 @@ export async function configureOmarchyBar({
 			commands,
 			failed,
 			unconverged,
+			missingPlugins,
 		};
 	}
 	logImpl.success("Omarchy bar converged via the omarchy bar CLI.");
@@ -467,8 +510,8 @@ export async function backupOmarchyBar({
 	for (const section of BAR_SECTIONS) {
 		widgets[section] = [];
 		for (const entry of Array.isArray(layout[section]) ? layout[section] : []) {
-			const id = portable(entry?.id);
-			if (!declaredIds.has(id)) liveOnly.push(entry?.id);
+			const id = portable(entryIdOf(entry));
+			if (!declaredIds.has(id)) liveOnly.push(entryIdOf(entry));
 			else if (!seen.has(id)) {
 				seen.add(id);
 				widgets[section].push(id);
