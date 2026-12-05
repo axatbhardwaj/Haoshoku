@@ -26,9 +26,12 @@ bar did not change (for example, no running `omarchy-shell` in a headless
 session), the run reports a partial result instead of success, and full Arch
 setup repeats it in its final summary. A declared widget whose plugin is not
 installed is never put on the bar; the run reports it as partial and names the
-plugin, so run `haoshoku --omarchy-plugins` first. Layout entries may be plain
-ids or objects; both count. A second run with nothing to change runs no bar
-commands.
+plugin, so run `haoshoku --omarchy-plugins` first; a stale entry for that
+plugin does not count as installed. Layout entries may be plain ids or objects;
+both count as placed. Omarchy 4.6 can only set options on object entries, so a
+managed setting on a plain-id entry (for example `"omarchy.clock"`) is reported
+as partial until that entry is `{ "id": "omarchy.clock" }`. A second run with
+nothing to change runs no bar commands.
 
 Backup writes the schema-v2 file: position, background, the declared widgets in
 their live order, and values for the declared settings keys. Personal clones
