@@ -10,9 +10,11 @@ commands.
 
 A declared `iconSet` needs Omarchy 4.6 or newer plus the `omarchy-icons-list`,
 `omarchy-icons-current` and `omarchy-icons-set` commands. Before changing
-anything, setup checks the name against `omarchy icons list`, ignoring case and
-punctuation; an older Omarchy, a missing command or an unlisted name stops the
-run with no changes. After the theme, background and font, setup runs
+anything, setup checks the name against `omarchy icons list` the way Omarchy
+does: case is ignored and spaces match hyphens, so `paper craft` selects
+`Paper Craft`, but other punctuation still counts, so `Paper.craft` is a different
+set. An older Omarchy, a missing command or an unlisted name stops the run with
+no changes. After the theme, background and font, setup runs
 `omarchy icons set <name>`, skipping it when `omarchy icons current` already
 matches. Omit `iconSet` to leave icon selection to Omarchy. The retired
 `iconTheme` manifest key is rejected; remove it.
