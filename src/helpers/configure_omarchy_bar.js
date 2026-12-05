@@ -3,7 +3,7 @@ import { homedir } from "node:os";
 import path from "node:path";
 import { isDeepStrictEqual } from "node:util";
 
-import { runOmarchy } from "../common/omarchy_command.js";
+import { omarchyEnv, runOmarchy } from "../common/omarchy_command.js";
 import {
 	checkOmarchyAtLeast,
 	probeOmarchyCapabilities,
@@ -101,7 +101,7 @@ async function readPluginSnapshot(runOmarchyImpl, env) {
 	let listed;
 	try {
 		listed = await runOmarchyImpl(["omarchy", "plugin", "list", "--json"], {
-			env,
+			env: omarchyEnv(env),
 		});
 	} catch (error) {
 		return { ok: false, reason: `plugin list failed (${error?.message})` };
@@ -425,7 +425,7 @@ export async function configureOmarchyBar({
 
 	const failed = [];
 	for (const argv of commands) {
-		const result = await runOmarchyImpl(argv, { env });
+		const result = await runOmarchyImpl(argv, { env: omarchyEnv(env) });
 		if (result?.exitCode !== 0) failed.push(argv.join(" "));
 	}
 	const { kept } = partitionClones(snapshot.clones, live.bar);
