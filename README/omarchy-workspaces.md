@@ -30,15 +30,16 @@ With four or more monitors, the middle role goes to monitor `ceil(n / 2)`.
   With native workspaces disabled, or no monitor, windows are left alone.
 - **Rules:** app slots get persistent rules pinned to their monitor. A monitor
   on its side (odd `transform`: 1, 3, 5 or 7) gets the `haoshoku-portrait-rows`
-  layout on slots 1–10 through one range rule (`r[first-last]`). Its empty
-  slots are not made persistent.
+  layout on slots 1–10 through one rule for its range on that monitor
+  (`r[first-last] m[monitor]`). Its empty slots are not made persistent.
 - **Rebuilds:** rules are rebuilt on reload, monitor added and layout changed.
   Hyprland merges rules that share a selector into one rule, so the numeric
   app-slot rules may also carry a saved workspace mode or a user rule. Those
   are never disabled: a slot that loses its app is released with
-  `persistent = false`. Only the portrait range rules are Haoshoku's alone;
-  they are disabled with `:set_enabled(false)`, which clears portrait rows
-  when a monitor turns back or goes away.
+  `persistent = false`. Range selectors merge too, so the portrait rules use
+  the composed `r[…] m[…]` selector rather than a bare range a user might
+  also write. Only those are disabled with `:set_enabled(false)`, which clears
+  portrait rows when a monitor turns back or goes away.
 - **Unplug:** on `monitor.removed`, the rebuild waits on a one-shot timer, as
   Omarchy's own monitor-workspaces module does, so Hyprland's teardown never
   sees workspace changes.
