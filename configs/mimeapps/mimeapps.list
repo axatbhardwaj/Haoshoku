@@ -1,7 +1,7 @@
 [Default Applications]
 x-scheme-handler/claude-cli=claude-code-url-handler.desktop
 x-scheme-handler/discord=vesktop.desktop
-inode/directory=org.gnome.Nautilus.desktop
+inode/directory=folio.desktop
 image/avif=swayimg.desktop
 image/bmp=swayimg.desktop
 image/gif=swayimg.desktop

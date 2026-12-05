@@ -103,7 +103,8 @@ describe("Omarchy appearance configurator", () => {
 				"utf8",
 			),
 		);
-		expect(shippedManifest.iconTheme).toBe("Yaru-olive");
+		expect(shippedManifest.iconSet).toBe("Papercraft");
+		expect(Object.hasOwn(shippedManifest, "iconTheme")).toBe(false);
 		expect(shippedManifest.theme.name).toBe("aurora");
 		expect(shippedManifest.theme.repository).toBe(
 			"https://github.com/axatbhardwaj/omarchy-aurora-theme.git",
@@ -113,7 +114,10 @@ describe("Omarchy appearance configurator", () => {
 		expect(shippedManifest.background).toBe("0-aurora-lake.jpg");
 	});
 
-	it.each(["../outside", null, ""])("rejects invalid iconTheme %j before setup", async (iconTheme) => {
+	it.each([
+		"Papirus-Dark",
+		"../outside",
+	])("rejects the retired manifest iconTheme %j before any commands", async (iconTheme) => {
 		const calls = [];
 		const result = await configureOmarchyAppearance({
 			manifest: { ...MANIFEST, iconTheme },
@@ -122,39 +126,31 @@ describe("Omarchy appearance configurator", () => {
 			logImpl: makeLog(),
 			runCommandImpl: async (argv) => {
 				calls.push(argv);
-				return { exitCode: 1, stdout: "", stderr: "" };
+				return { exitCode: 0, stdout: "", stderr: "" };
 			},
 		});
 		expect(result.status).toBe("invalid-manifest");
 		expect(calls).toEqual([]);
 	});
 
-	it("applies the requested installed icon theme after Omarchy finishes", async () => {
-		const home = makeHome();
-		seedTheme(home);
-		const iconPath = path.join(home, ".icons", "Papirus-Dark");
-		fs.mkdirSync(iconPath, { recursive: true });
-		fs.writeFileSync(path.join(iconPath, "index.theme"), "[Icon Theme]\n");
-		const calls = [];
-		const result = await configureOmarchyAppearance({
-			manifest: { ...MANIFEST, iconTheme: "Papirus-Dark" },
-			home,
-			versionResult: VERSION_RESULT,
-			logImpl: makeLog(),
-			runCommandImpl: async (argv) => {
-				calls.push(argv);
-				const stdout = argv[1] === "remote" ? REPOSITORY : "";
-				return { exitCode: 0, stdout, stderr: "" };
-			},
-		});
-		expect(result.status).toBe("configured");
-		expect(calls.at(-1)).toEqual([
-			"gsettings",
-			"set",
-			"org.gnome.desktop.interface",
-			"icon-theme",
-			"Papirus-Dark",
-		]);
+	it("keeps Yaru-olive out of every shipped config and source file", () => {
+		const root = path.resolve(import.meta.dir, "..");
+		const offenders = [];
+		const walk = (dir) => {
+			for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+				const entryPath = path.join(dir, entry.name);
+				if (entry.isDirectory()) {
+					// Dated historical snapshots are immutable by policy.
+					if (entryPath !== path.join(root, "configs", "omarchy", "backups"))
+						walk(entryPath);
+				} else if (fs.readFileSync(entryPath, "utf8").includes("Yaru-olive")) {
+					offenders.push(path.relative(root, entryPath));
+				}
+			}
+		};
+		walk(path.join(root, "src"));
+		walk(path.join(root, "configs"));
+		expect(offenders).toEqual([]);
 	});
 
 	it("changes only icons from the CLI and rejects missing themes and conflicting modes", () => {
@@ -552,5 +548,249 @@ describe("Omarchy appearance configurator", () => {
 
 		expect(result.status).toBe("invalid-manifest");
 		expect(calls).toEqual([]);
+	});
+});
+
+describe("Omarchy native icon sets", () => {
+	const V46 = { exitCode: 0, stdout: "4.6.0-1\n", stderr: "" };
+	const ICON_BINARIES = new Set([
+		"omarchy-icons-list",
+		"omarchy-icons-current",
+		"omarchy-icons-set",
+	]);
+	const allIcons = (binary) =>
+		ICON_BINARIES.has(binary) ? `/bin/${binary}` : null;
+
+	function iconRun({
+		calls,
+		list = "Adwaita\nPapercraft\n",
+		current = "Adwaita\n",
+	}) {
+		return async (argv, options = {}) => {
+			calls.push({ argv, env: options.env });
+			if (argv[1] === "remote")
+				return { exitCode: 0, stdout: REPOSITORY, stderr: "" };
+			if (argv.join(" ") === "omarchy icons list")
+				return { exitCode: 0, stdout: list, stderr: "" };
+			if (argv.join(" ") === "omarchy icons current")
+				return { exitCode: 0, stdout: current, stderr: "" };
+			return { exitCode: 0, stdout: "", stderr: "" };
+		};
+	}
+
+	it.each([
+		"../outside",
+		"",
+		null,
+	])("rejects invalid iconSet %j before any commands", async (iconSet) => {
+		const calls = [];
+		const result = await configureOmarchyAppearance({
+			manifest: { ...MANIFEST, iconSet },
+			home: makeHome(),
+			versionResult: V46,
+			whichImpl: allIcons,
+			logImpl: makeLog(),
+			runCommandImpl: iconRun({ calls }),
+		});
+		expect(result.status).toBe("invalid-manifest");
+		expect(calls).toEqual([]);
+	});
+
+	it("refuses an iconSet below Omarchy 4.6 before mutating", async () => {
+		const home = makeHome();
+		const calls = [];
+		const result = await configureOmarchyAppearance({
+			manifest: { ...MANIFEST, iconSet: "Papercraft" },
+			home,
+			versionResult: { exitCode: 0, stdout: "4.5.2-1\n", stderr: "" },
+			whichImpl: allIcons,
+			logImpl: makeLog(),
+			runCommandImpl: iconRun({ calls }),
+		});
+		expect(result).toEqual({ status: "refused", installed: false });
+		expect(calls).toEqual([]);
+		expect(fs.readdirSync(home)).toEqual([]);
+	});
+
+	it("refuses an iconSet when the icons capability is missing", async () => {
+		const home = makeHome();
+		const calls = [];
+		const result = await configureOmarchyAppearance({
+			manifest: { ...MANIFEST, iconSet: "Papercraft" },
+			home,
+			versionResult: V46,
+			whichImpl: (binary) =>
+				binary === "omarchy-icons-set" ? null : allIcons(binary),
+			logImpl: makeLog(),
+			runCommandImpl: iconRun({ calls }),
+		});
+		expect(result).toEqual({ status: "refused", installed: false });
+		expect(calls).toEqual([]);
+		expect(fs.readdirSync(home)).toEqual([]);
+	});
+
+	it("rejects an iconSet missing from omarchy icons list before mutating", async () => {
+		const home = makeHome();
+		seedTheme(home);
+		const calls = [];
+		const result = await configureOmarchyAppearance({
+			manifest: { ...MANIFEST, iconSet: "Papercraft" },
+			home,
+			versionResult: V46,
+			whichImpl: allIcons,
+			logImpl: makeLog(),
+			runCommandImpl: iconRun({ calls, list: "Adwaita\nTela\n" }),
+		});
+		expect(result).toEqual({ status: "invalid-icon-set", installed: false });
+		expect(calls.map(({ argv }) => argv)).toEqual([
+			["omarchy", "icons", "list"],
+		]);
+	});
+
+	it("applies the normalized listed icon set after theme, background and font", async () => {
+		const home = makeHome();
+		const themePath = seedTheme(home);
+		const calls = [];
+		const result = await configureOmarchyAppearance({
+			manifest: { ...MANIFEST, iconSet: "papercraft" },
+			home,
+			versionResult: V46,
+			whichImpl: allIcons,
+			logImpl: makeLog(),
+			runCommandImpl: iconRun({ calls }),
+		});
+		expect(result.status).toBe("configured");
+		const omarchyCalls = calls.filter(({ argv }) => argv[0] === "omarchy");
+		expect(omarchyCalls.map(({ argv }) => argv)).toEqual([
+			["omarchy", "icons", "list"],
+			["omarchy", "theme", "set", "elysian"],
+			[
+				"omarchy",
+				"theme",
+				"bg",
+				"set",
+				path.join(themePath, "backgrounds", MANIFEST.background),
+			],
+			["omarchy", "font", "set", MANIFEST.font],
+			["omarchy", "icons", "current"],
+			["omarchy", "icons", "set", "Papercraft"],
+		]);
+		for (const { env } of omarchyCalls)
+			expect(env.OMARCHY_PATH).toBe("/usr/share/omarchy");
+	});
+
+	it("skips omarchy icons set when the current icon set already matches", async () => {
+		const home = makeHome();
+		seedTheme(home);
+		const calls = [];
+		const result = await configureOmarchyAppearance({
+			manifest: { ...MANIFEST, iconSet: "Papercraft" },
+			home,
+			versionResult: V46,
+			whichImpl: allIcons,
+			logImpl: makeLog(),
+			runCommandImpl: iconRun({ calls, current: "papercraft\n" }),
+		});
+		expect(result.status).toBe("configured");
+		const argvs = calls.map(({ argv }) => argv.join(" "));
+		expect(argvs).toContain("omarchy icons current");
+		expect(argvs.some((argv) => argv.startsWith("omarchy icons set"))).toBe(
+			false,
+		);
+	});
+
+	it.each([
+		["paper-craft", "Paper Craft"],
+		["paper craft", "Paper Craft"],
+		["paper.craft", "Paper.craft"],
+	])("resolves %j to the distinct listed icon set %j", async (iconSet, expected) => {
+		const home = makeHome();
+		seedTheme(home);
+		const calls = [];
+		const result = await configureOmarchyAppearance({
+			manifest: { ...MANIFEST, iconSet },
+			home,
+			versionResult: V46,
+			whichImpl: allIcons,
+			logImpl: makeLog(),
+			runCommandImpl: iconRun({
+				calls,
+				list: "Paper Craft\nPaper.craft\n",
+				current: "Adwaita\n",
+			}),
+		});
+		expect(result.status).toBe("configured");
+		expect(calls.at(-1).argv).toEqual(["omarchy", "icons", "set", expected]);
+	});
+
+	it.each([
+		["paper-craft", "Paper-craft"],
+		["paper--craft", "Paper--craft"],
+		["paper-", "Paper-"],
+	])("keeps repeated and trailing hyphens distinct: %j resolves to %j", async (iconSet, expected) => {
+		const home = makeHome();
+		seedTheme(home);
+		const calls = [];
+		const result = await configureOmarchyAppearance({
+			manifest: { ...MANIFEST, iconSet },
+			home,
+			versionResult: V46,
+			whichImpl: allIcons,
+			logImpl: makeLog(),
+			runCommandImpl: iconRun({
+				calls,
+				list: "Paper-craft\nPaper--craft\nPaper-\nPaper\n",
+				current: "paper-craft\n",
+			}),
+		});
+		expect(result.status).toBe("configured");
+		const last = calls.at(-1).argv;
+		if (expected === "Paper-craft")
+			expect(last).toEqual(["omarchy", "icons", "current"]);
+		else expect(last).toEqual(["omarchy", "icons", "set", expected]);
+	});
+
+	it("does not skip when the current icon set differs only by punctuation", async () => {
+		const home = makeHome();
+		seedTheme(home);
+		const calls = [];
+		const result = await configureOmarchyAppearance({
+			manifest: { ...MANIFEST, iconSet: "Paper Craft" },
+			home,
+			versionResult: V46,
+			whichImpl: allIcons,
+			logImpl: makeLog(),
+			runCommandImpl: iconRun({
+				calls,
+				list: "Paper Craft\nPaper.craft\n",
+				current: "paper.craft\n",
+			}),
+		});
+		expect(result.status).toBe("configured");
+		expect(calls.at(-1).argv).toEqual([
+			"omarchy",
+			"icons",
+			"set",
+			"Paper Craft",
+		]);
+	});
+
+	it("skips when the current icon set matches with spaces as hyphens", async () => {
+		const home = makeHome();
+		seedTheme(home);
+		const calls = [];
+		await configureOmarchyAppearance({
+			manifest: { ...MANIFEST, iconSet: "Paper Craft" },
+			home,
+			versionResult: V46,
+			whichImpl: allIcons,
+			logImpl: makeLog(),
+			runCommandImpl: iconRun({
+				calls,
+				list: "Paper Craft\nPaper.craft\n",
+				current: "paper-craft\n",
+			}),
+		});
+		expect(calls.at(-1).argv).toEqual(["omarchy", "icons", "current"]);
 	});
 });
