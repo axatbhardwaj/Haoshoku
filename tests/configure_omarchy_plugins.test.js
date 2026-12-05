@@ -398,14 +398,8 @@ describe("Omarchy plugin installer", () => {
 		]);
 	});
 
-	it("ships a manifest on disk with exactly the 8 expected plugins", () => {
+	it("ships a manifest on disk with exactly the 7 expected plugins", () => {
 		const EXPECTED_PLUGINS = [
-			{
-				id: "crmne.hyprmoncfg",
-				url: "https://github.com/crmne/omarchy-hyprmoncfg.git",
-				manualAuth:
-					"Needs the hyprmoncfg AUR package and daemon (installed separately; not handled by this installer)",
-			},
 			{
 				id: "white.nights",
 				url: "https://github.com/nightdevil00/white.nights.git",
