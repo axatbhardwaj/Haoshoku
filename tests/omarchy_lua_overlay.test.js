@@ -38,6 +38,14 @@ const specialWorkspacePath = path.join(
 const omarchyDefaultHyprDirectory =
 	process.env.OMARCHY_DEFAULT_HYPR_DIR ?? "/usr/share/omarchy/default/hypr";
 const bindingsPath = path.join(overlayDirectory, "bindings.lua");
+// Omarchy's keyboard.key() returns a keycode for SLASH/PERIOD on layouts that
+// type them with Shift (e.g. German), so audits must hold for both outcomes.
+const keyboardLayouts = [
+	{ name: "keysym (US)", keyMap: {} },
+	{ name: "keycode (German)", keyMap: { SLASH: "code:61", PERIOD: "code:60" } },
+];
+const stockPasswordsBind =
+	'o.bind("SUPER + SHIFT + " .. keyboard.key("SLASH"), "Passwords", { omarchy = "1password" })';
 const stockIdenticalChords = [
 	"SUPER + Q",
 	"SUPER + RETURN",
@@ -248,36 +256,43 @@ describe("Omarchy v4 Lua overlay", () => {
 
 	const liveIt = fs.existsSync(omarchyDefaultHyprDirectory) ? it : it.skip;
 
-	liveIt("matches every Lua unbind to a live Omarchy stock bind", () => {
-		const stock = stockBindChords(omarchyDefaultHyprDirectory);
-		const overlayUnbinds = fs
-			.readdirSync(overlayDirectory, { withFileTypes: true })
-			// Dictation reclaims personal F9, not an Omarchy stock shortcut.
-			.filter(
-				(entry) =>
-					entry.isFile() &&
-					entry.name.endsWith(".lua") &&
-					entry.name !== "dictation.lua",
-			)
-			.flatMap((entry) =>
-				parseBindOperations(
-					fs.readFileSync(path.join(overlayDirectory, entry.name), "utf8"),
+	liveIt.each(keyboardLayouts)(
+		"matches every Lua unbind to a live Omarchy stock bind with $name keys",
+		({ keyMap }) => {
+			const stock = stockBindChords(omarchyDefaultHyprDirectory, { keyMap });
+			const overlayUnbinds = fs
+				.readdirSync(overlayDirectory, { withFileTypes: true })
+				// Dictation reclaims personal F9, not an Omarchy stock shortcut.
+				.filter(
+					(entry) =>
+						entry.isFile() &&
+						entry.name.endsWith(".lua") &&
+						entry.name !== "dictation.lua",
 				)
-					.filter(({ type }) => type === "unbind")
-					.map(({ chord }) => ({ chord, file: entry.name })),
+				.flatMap((entry) =>
+					parseBindOperations(
+						fs.readFileSync(path.join(overlayDirectory, entry.name), "utf8"),
+						{ keyMap },
+					)
+						.filter(({ type }) => type === "unbind")
+						.map(({ chord }) => ({ chord, file: entry.name })),
+				);
+
+			expect(overlayUnbinds.filter(({ chord }) => !stock.has(chord))).toEqual(
+				[],
 			);
+		},
+	);
 
-		expect(overlayUnbinds.filter(({ chord }) => !stock.has(chord))).toEqual([]);
-	});
-
-	liveIt(
-		"leaves no bindings.lua o.bind colliding with a live stock chord",
-		() => {
-			const stock = stockBindChords(omarchyDefaultHyprDirectory);
+	liveIt.each(keyboardLayouts)(
+		"leaves no bindings.lua o.bind colliding with a live stock chord with $name keys",
+		({ keyMap }) => {
+			const stock = stockBindChords(omarchyDefaultHyprDirectory, { keyMap });
 			const unbound = new Set();
 			const collisions = [];
 			for (const operation of parseBindOperations(
 				fs.readFileSync(bindingsPath, "utf8"),
+				{ keyMap },
 			)) {
 				if (operation.type === "unbind") unbound.add(operation.chord);
 				else if (stock.has(operation.chord) && !unbound.has(operation.chord))
@@ -297,6 +312,38 @@ describe("Omarchy v4 Lua overlay", () => {
 		expect(applications).toContain(
 			'o.bind("SUPER + ALT + SHIFT + F", "File manager (cwd)", { omarchy = "files-cwd" })',
 		);
+	});
+
+	it.each(
+		keyboardLayouts,
+	)("unbinds stock 1Password on the chord Omarchy resolves for $name keys", ({
+		keyMap,
+	}) => {
+		const [stockChord] = parseBindOperations(stockPasswordsBind, {
+			keyMap,
+		}).map(({ chord }) => chord);
+		const unbound = parseBindOperations(fs.readFileSync(bindingsPath, "utf8"), {
+			keyMap,
+		})
+			.filter(({ type }) => type === "unbind")
+			.map(({ chord }) => chord);
+
+		expect(stockChord).toBe(`SUPER + SHIFT + ${keyMap.SLASH ?? "SLASH"}`);
+		expect(unbound).toContain(stockChord);
+	});
+
+	it("catches a literal SLASH unbind that misses the keycode layout", () => {
+		const keyMap = { SLASH: "code:61" };
+		const [stockChord] = parseBindOperations(stockPasswordsBind, {
+			keyMap,
+		}).map(({ chord }) => chord);
+		const literal = parseBindOperations(
+			'hl.unbind("SUPER + SHIFT + SLASH")\n',
+			{ keyMap },
+		).map(({ chord }) => chord);
+
+		expect(stockChord).toBe("SUPER + SHIFT + code:61");
+		expect(literal).not.toContain(stockChord);
 	});
 
 	it("binds SUPER + E to Omarchy Files and leaves the cwd chord to stock", () => {
