@@ -6,15 +6,14 @@ import { readChangelogHistory } from "./changelog_history.js";
 
 const root = path.join(import.meta.dir, "..");
 const activeTextRouteFiles = [
-	"configs/omarchy/haoshoku/workspaces-pc.lua",
-	"configs/omarchy/haoshoku/workspaces-laptop.lua",
+	"configs/omarchy/haoshoku/workspaces.lua",
 	"configs/omarchy/haoshoku/bindings.lua",
 	"src/common/device_type.js",
 	"src/helpers/configure_omarchy_workspaces.js",
 	"src/helpers/configure_kde_plasma.js",
 	"src/helpers/configure_kde_activities.js",
 	"configs/kwin/scripts/haoshoku-activities-placement/contents/code/main.js",
-	"configs/scripts/haoshoku-special-workspace",
+	"configs/scripts/haoshoku-gaming-workspace",
 ];
 const retiredTerminalLauncher =
 	/\b(?:warp-terminal|foot|kitty|alacritty|konsole|agents-toggle)\b/i;
