@@ -44,4 +44,10 @@ if [[ -z "$profile_id" ]]; then
 	profile_id="$("$profiles_helper" default)"
 fi
 
-exec haoshoku-special-workspace browser "$profile_id" "$@"
+# Launch Brave Origin directly on the chosen profile: with a running profile it
+# opens the URLs in that browser's window, otherwise it starts the profile. The
+# fixed class keeps every window of the profile under one Wayland class.
+profile_json="$("$profiles_helper" get "$profile_id")"
+profile="$(jq -r '.id' <<<"$profile_json")"
+class="$(jq -r '.class' <<<"$profile_json")"
+exec brave-origin "--user-data-dir=$HOME/.config/brave-haoshoku/$profile" "--class=$class" "$@"
