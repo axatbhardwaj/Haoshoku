@@ -609,7 +609,11 @@ export async function runCachyOSSetup({
 		}
 		if (barOutcome?.status === "refused") {
 			const state = barOutcome.partial ? "partially applied" : "not applied";
-			const detail = barOutcome.unconverged?.join(", ") ?? barOutcome.message;
+			const detail =
+				[
+					...(barOutcome.unconverged ?? []),
+					...(barOutcome.missingPlugins ?? []).map((id) => `${id} not installed`),
+				].join(", ") || barOutcome.message;
 			log.warning(
 				`Arch setup finished with Omarchy bar ${state}: ${detail ?? "see warnings above"}. Re-run haoshoku --omarchy-bar in a graphical session.`,
 			);
