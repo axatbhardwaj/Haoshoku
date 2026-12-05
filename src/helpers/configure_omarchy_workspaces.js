@@ -159,21 +159,53 @@ function retiredArtifacts(home) {
 	];
 }
 
+/**
+ * Every `.lua` file Hyprland could load from below `directory`, following
+ * symlinked files and directories once each by real path. Entries that cannot
+ * be resolved or listed come back as `unreadable`, so callers can fail closed.
+ */
 function luaFilesBelow(fsImpl, directory) {
-	if (!fsImpl.existsSync(directory)) return [];
-	return fsImpl
-		.readdirSync(directory, { withFileTypes: true })
-		.flatMap((entry) => {
-			const entryPath = path.join(directory, entry.name);
-			if (entry.isDirectory()) return luaFilesBelow(fsImpl, entryPath);
-			return entry.isFile() && entry.name.endsWith(".lua") ? [entryPath] : [];
-		});
+	const files = [];
+	const unreadable = [];
+	const visited = new Set();
+	const visit = (entryPath) => {
+		let real;
+		let stats;
+		try {
+			real = fsImpl.realpathSync(entryPath);
+			stats = fsImpl.statSync(entryPath);
+		} catch {
+			unreadable.push(entryPath);
+			return;
+		}
+		if (visited.has(real)) return;
+		visited.add(real);
+		if (stats.isDirectory()) {
+			let names;
+			try {
+				names = fsImpl.readdirSync(entryPath);
+			} catch {
+				unreadable.push(entryPath);
+				return;
+			}
+			for (const name of names) visit(path.join(entryPath, name));
+		} else if (stats.isFile() && entryPath.endsWith(".lua"))
+			files.push({ path: entryPath, real });
+	};
+	if (fsImpl.existsSync(directory)) visit(directory);
+	return { files, unreadable };
 }
+
+// `require "m"`, `require('m')`, `require [[m]]` and `require([==[m]==])`.
+const REQUIRES_RETIRED = new RegExp(
+	String.raw`require\s*\(?\s*(?:["']|\[(=*)\[)hypr\.haoshoku\.(?:${RETIRED_MODULES.join("|")})(?:["']|\]\1\])`,
+);
 
 /**
  * Deployed callers that would break if the retired files went away: the
  * browser and gaming helpers, any desktop entry whose Exec runs a retired
- * script, and any Hyprland Lua still requiring a retired module.
+ * script, and any Hyprland Lua still requiring a retired module. `unreadable`
+ * lists Hyprland config entries that could not be checked.
  */
 function retiredCallers(fsImpl, home) {
 	const read = (file) => fsImpl.readFileSync(file, "utf8");
@@ -200,14 +232,27 @@ function retiredCallers(fsImpl, home) {
 		}
 	}
 
-	const retired = new Set(retiredArtifacts(home));
-	const requiresRetired = new RegExp(
-		`require\\s*\\(?\\s*["']hypr\\.haoshoku\\.(?:${RETIRED_MODULES.join("|")})["']`,
+	const retired = new Set(
+		retiredArtifacts(home)
+			.filter((file) => fsImpl.existsSync(file))
+			.map((file) => fsImpl.realpathSync(file)),
 	);
-	for (const file of luaFilesBelow(fsImpl, path.join(home, ".config", "hypr")))
-		if (!retired.has(file) && requiresRetired.test(read(file)))
-			callers.push(file);
-	return callers;
+	const { files, unreadable } = luaFilesBelow(
+		fsImpl,
+		path.join(home, ".config", "hypr"),
+	);
+	for (const file of files) {
+		if (retired.has(file.real)) continue;
+		let source;
+		try {
+			source = read(file.path);
+		} catch {
+			unreadable.push(file.path);
+			continue;
+		}
+		if (REQUIRES_RETIRED.test(source)) callers.push(file.path);
+	}
+	return { callers, unreadable };
 }
 
 function hyprlandRunsElsewhere(fsImpl, env) {
@@ -344,10 +389,16 @@ export async function configureOmarchyWorkspaces({
 		captureCommandImpl,
 		logImpl,
 	});
-	const callers = reload.deferred ? [] : retiredCallers(fsImpl, home);
+	const { callers, unreadable } = reload.deferred
+		? { callers: [], unreadable: [] }
+		: retiredCallers(fsImpl, home);
 	const pruneDeferred =
 		reload.deferred ??
-		(callers.length > 0 ? `still referenced by ${callers.join(", ")}` : null);
+		(unreadable.length > 0
+			? `cannot read ${unreadable.join(", ")} to rule out callers`
+			: callers.length > 0
+				? `still referenced by ${callers.join(", ")}`
+				: null);
 	const pruned = pruneDeferred ? [] : pruneRetired(fsImpl, home, now);
 	if (pruneDeferred && retiredArtifacts(home).some((f) => fsImpl.existsSync(f)))
 		logImpl.warning(
@@ -395,7 +446,7 @@ async function reloadHyprland({
 	);
 	if (env.HYPRLAND_INSTANCE_SIGNATURE && globalOverride) {
 		logImpl.warning(
-			"Workspace files staged; reload deferred: regenerate hyprmoncfg-monitors.lua (or legacy monitors.lua) with hyprmoncfg workspace strategy Off first. Remove the entire generated o.workspaces override and global rules through hyprmoncfg, then rerun --workspaces. Haoshoku left both generated outputs untouched.",
+			"Workspace files staged; reload deferred: a leftover hyprmoncfg-monitors.lua (or monitors.lua) still overrides o.workspaces or sets global workspace rules. Retire hyprmoncfg with the native-monitor runbook in README/omarchy-workspaces.md, then rerun --workspaces. Haoshoku left both files untouched.",
 		);
 		return {
 			reloaded: false,
