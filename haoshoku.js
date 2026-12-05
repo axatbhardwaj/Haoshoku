@@ -286,9 +286,24 @@ program
 		}
 	});
 
-// The doctor is read-only: no run log, prompt or file write of any kind.
-if (!informational && process.argv.slice(2).includes("--omarchy-doctor")) {
-	program.parseOptions(process.argv.slice(2));
+// The doctor is read-only: no run log, prompt or file write of any kind. Any
+// spelling of the flag before `--` is validated here, so a malformed doctor
+// invocation fails before the run log starts; after `--` it is an operand.
+const cliArgs = process.argv.slice(2);
+const optionArgs = cliArgs.includes("--")
+	? cliArgs.slice(0, cliArgs.indexOf("--"))
+	: cliArgs;
+if (
+	!informational &&
+	optionArgs.some((arg) => arg.split("=")[0] === "--omarchy-doctor")
+) {
+	const { operands, unknown } = program.parseOptions(cliArgs);
+	if (unknown.length > 0) program.error(`error: unknown option '${unknown[0]}'`);
+	if (operands.length > 0) {
+		program.error(
+			`error: --omarchy-doctor takes no arguments: ${operands.join(" ")}`,
+		);
+	}
 	if (findActiveModeFlags(program.opts()).length >= 2) {
 		console.error("Mode flags are mutually exclusive — pass exactly one mode flag.");
 		process.exit(2);
