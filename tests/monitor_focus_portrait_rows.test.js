@@ -200,6 +200,8 @@ describe("PC monitor focus and portrait rows", () => {
 		expect(guidance).toMatch(
 			/Haoshoku owns the\s+layout preference for io’s left-monitor slots 1, 2, and 3/,
 		);
-		expect(guidance).toContain("hyprmoncfg retains sole ownership");
+		expect(guidance).toContain(
+			"Omarchy's native monitor settings retain sole ownership",
+		);
 	});
 });

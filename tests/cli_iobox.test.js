@@ -66,7 +66,6 @@ beforeEach(() => {
 		["omarchy-launch-files", ""],
 		["omarchy-launch-files-cwd", ""],
 		["folio", ""],
-		["hyprmoncfg", "1.12.0"],
 		["systemctl", "enabled"],
 	]) {
 		write(path.join(bin, command), `#!/bin/sh\nprintf '%s\\n' '${output}'\n`);
@@ -79,14 +78,6 @@ beforeEach(() => {
 	write(
 		path.join(home, ".config", "hypr", "hyprland.lua"),
 		'require("hypr.defaults")\n',
-	);
-	write(
-		path.join(home, ".config", "hyprmoncfg", "profiles", "pc.json"),
-		'{"live":true}\n',
-	);
-	write(
-		path.join(project, "configs", "hyprmoncfg", "profiles", "pc.json"),
-		'{"repo":true}\n',
 	);
 	write(
 		path.join(home, ".config", "pipewire", "pipewire.conf.d", "live.conf"),
@@ -126,13 +117,7 @@ function run(flag) {
 }
 
 describe("iobox standalone device commands", () => {
-	for (const flag of [
-		"--workspaces",
-		"--monitors",
-		"--hyprmoncfg-backup",
-		"--audio",
-		"--audio-backup",
-	]) {
+	for (const flag of ["--workspaces", "--audio", "--audio-backup"]) {
 		it.each([
 			"iobox",
 			"iosatellite",

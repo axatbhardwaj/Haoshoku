@@ -68,7 +68,6 @@ describe("Omarchy deviceType routing", () => {
 					promptFn: async () => ({ device: "laptop" }),
 				}),
 			configureBraveManagedPoliciesImpl: async () => true,
-			configureHyprmoncfgImpl: async () => {},
 			configureOmarchyWorkspacesImpl: () =>
 				configureOmarchyWorkspaces({ home, ...v4Dependencies }),
 			configureOmarchyBarImpl: async () => {},

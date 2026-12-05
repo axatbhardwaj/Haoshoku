@@ -4,7 +4,6 @@ import path from "node:path";
 
 import { omarchyEnv } from "../common/omarchy_command.js";
 import { log, runCommand, runCommandCapture } from "../common/utils.js";
-import { configureHyprmoncfg } from "./configure_hyprmoncfg.js";
 import { configureOmarchyBar } from "./configure_omarchy_bar.js";
 import { configureOmarchyPlugins } from "./configure_omarchy_plugins.js";
 import {
@@ -194,136 +193,31 @@ function identicalBackup(fsImpl, file, contents) {
 	return null;
 }
 
-function handoffMonitorsLua({ home, fsImpl, now, logImpl, hyprmoncfg }) {
+// Omarchy 4.6 owns monitors.lua natively. Only repair the case where an
+// earlier hyprmoncfg handoff removed it and left the stock file as a backup.
+function restoreNativeMonitorsLua({ home, fsImpl, now, logImpl }) {
+	const name = "native monitors.lua";
 	const monitors = path.join(home, ".config", "hypr", "monitors.lua");
-	const exists = fsImpl.existsSync(monitors);
-	if (exists && isHyprmoncfgOwned(fsImpl, monitors)) {
-		return {
-			name: "monitors.lua ownership handoff",
-			status: "already done",
-		};
-	}
-
-	const ready =
-		hyprmoncfg?.packageReady === true &&
-		hyprmoncfg?.serviceEnabled === true;
-	if (!ready) {
-		if (!exists) {
-			const backup = identicalBackup(
-				fsImpl,
-				monitors,
-				Buffer.from(STOCK_MONITORS_LUA),
-			);
-			if (backup) {
-				const timestamp = now();
-				const mode = fsImpl.statSync(backup).mode & 0o777;
-				writeAtomically(
-					fsImpl,
-					monitors,
-					fsImpl.readFileSync(backup),
-					timestamp,
-					mode,
-				);
-				const message = `manual attention: hyprmoncfg is not ready; restored missing ${monitors} from ${backup}.`;
-				logImpl.warning(message);
-				return {
-					name: "monitors.lua ownership handoff",
-					status: "manual attention",
-					restoredFrom: backup,
-					message,
-				};
-			}
-		}
-		const message = exists
-			? `manual attention: hyprmoncfg is not ready; left ${monitors} untouched.`
-			: `manual attention: hyprmoncfg is not ready and ${monitors} is missing; no migration stock backup was found to restore.`;
+	if (fsImpl.existsSync(monitors)) return { name, status: "already done" };
+	const backup = identicalBackup(
+		fsImpl,
+		monitors,
+		Buffer.from(STOCK_MONITORS_LUA),
+	);
+	if (!backup) {
+		const message = `manual attention: ${monitors} is missing and no migration stock backup was found; restore Omarchy's monitors.lua, then set monitors with omarchy-hyprland-monitor-* before reloading Hyprland.`;
 		logImpl.warning(message);
-		return {
-			name: "monitors.lua ownership handoff",
-			status: "manual attention",
-			message,
-		};
+		return { name, status: "manual attention", message };
 	}
-
-	if (!exists) {
-		const backup = identicalBackup(
-			fsImpl,
-			monitors,
-			Buffer.from(STOCK_MONITORS_LUA),
-		);
-		if (backup) {
-			const timestamp = now();
-			const mode = fsImpl.statSync(backup).mode & 0o777;
-			writeAtomically(
-				fsImpl,
-				monitors,
-				fsImpl.readFileSync(backup),
-				timestamp,
-				mode,
-			);
-			const message = `manual attention: restored missing ${monitors} from ${backup}; verify hyprmoncfg ownership before removing it again.`;
-			logImpl.warning(message);
-			return {
-				name: "monitors.lua ownership handoff",
-				status: "manual attention",
-				restoredFrom: backup,
-				message,
-			};
-		}
-		const message = `manual attention: ${monitors} is missing and no migration stock backup was found; restore a valid file before reloading Hyprland.`;
-		logImpl.warning(message);
-		return {
-			name: "monitors.lua ownership handoff",
-			status: "manual attention",
-			message,
-		};
-	}
-
-	const contents = fsImpl.readFileSync(monitors);
-	if (contents.equals(Buffer.from(STOCK_MONITORS_LUA))) {
-		const { backup } = backupFile(fsImpl, monitors, now);
-		fsImpl.unlinkSync(monitors);
-		logImpl.success(
-			`Handed ${monitors} to hyprmoncfg; stock configuration backed up at ${backup}.`,
-		);
-		return {
-			name: "monitors.lua ownership handoff",
-			status: "applied",
-			backup,
-		};
-	}
-
-	let backup = identicalBackup(fsImpl, monitors, contents);
-	if (!backup) backup = backupFile(fsImpl, monitors, now).backup;
-	const message = `manual attention: customized ${monitors} remains in place; hyprmoncfg will refuse to manage monitors until it is reconciled or removed.`;
-	logImpl.warning(message);
-	return {
-		name: "monitors.lua ownership handoff",
-		status: "manual attention",
-		backup,
-		message,
-	};
+	const mode = fsImpl.statSync(backup).mode & 0o777;
+	writeAtomically(fsImpl, monitors, fsImpl.readFileSync(backup), now(), mode);
+	logImpl.success(`Restored native ${monitors} from ${backup}.`);
+	return { name, status: "applied", restoredFrom: backup };
 }
 
-async function waitForMonitorsLua({
-	monitors,
-	fsImpl,
-	sleepImpl,
-	pollIntervalMs,
-	pollTimeoutMs,
-}) {
-	if (fsImpl.existsSync(monitors) && isHyprmoncfgOwned(fsImpl, monitors))
-		return true;
-	for (
-		let elapsed = 0;
-		elapsed < pollTimeoutMs;
-		elapsed += pollIntervalMs
-	) {
-		await sleepImpl(pollIntervalMs);
-		if (fsImpl.existsSync(monitors) && isHyprmoncfgOwned(fsImpl, monitors))
-			return true;
-	}
-	return false;
+function withoutHyprlandSession(env) {
+	const { HYPRLAND_INSTANCE_SIGNATURE: _session, ...rest } = env;
+	return rest;
 }
 
 function quattroShimIsActive(home, fsImpl) {
@@ -361,12 +255,8 @@ export async function migrateOmarchy3To4({
 	runCommandImpl = runCommand,
 	logImpl = log,
 	configureOmarchyWorkspacesImpl = configureOmarchyWorkspaces,
-	configureHyprmoncfgImpl = configureHyprmoncfg,
 	configureOmarchyPluginsImpl = configureOmarchyPlugins,
 	configureOmarchyBarImpl = configureOmarchyBar,
-	sleepImpl = (milliseconds) => new Promise((resolve) => setTimeout(resolve, milliseconds)),
-	pollIntervalMs = 100,
-	pollTimeoutMs = 3000,
 	whichImpl = Bun.which,
 } = {}) {
 	let version;
@@ -407,9 +297,7 @@ export async function migrateOmarchy3To4({
 		};
 	}
 	const { major } = gate;
-	const laptopFollowUp =
-		"On a laptop, save a laptop hyprmoncfg profile and run --hyprmoncfg-backup.";
-	const baseRecoveryInstruction =
+	const recoveryInstruction =
 		"remove the appended require lines from hyprland.lua, then reboot";
 	const versionStep = { name: "version gate", status: "clean", major };
 	if (quattroShimIsActive(home, fsImpl)) {
@@ -424,8 +312,7 @@ export async function migrateOmarchy3To4({
 			status: "deferred",
 			steps: [versionStep, deferred],
 			manualAuthChecklist: [],
-			laptopFollowUp,
-			recoveryInstruction: baseRecoveryInstruction,
+			recoveryInstruction,
 		};
 	}
 
@@ -435,10 +322,22 @@ export async function migrateOmarchy3To4({
 		removeOrphans({ home, fsImpl, now }),
 		rewriteLiveThemePaths({ home, fsImpl, now }),
 	];
-	let recoveryInstruction = baseRecoveryInstruction;
+
+	// Restore monitors.lua before the workspace helper can reload Hyprland, and
+	// hide the session from it while the file is still missing.
+	const nativeMonitors = restoreNativeMonitorsLua({
+		home,
+		fsImpl,
+		now,
+		logImpl,
+	});
+	steps.push(nativeMonitors);
+	const workspaceEnv =
+		nativeMonitors.status === "manual attention"
+			? withoutHyprlandSession(env)
+			: env;
 
 	let workspaces;
-	let hyprmoncfg;
 	let deployFailure = null;
 	try {
 		workspaces =
@@ -446,7 +345,7 @@ export async function migrateOmarchy3To4({
 				home,
 				fsImpl,
 				now,
-				env,
+				env: workspaceEnv,
 				captureCommandImpl,
 				runCommandImpl,
 				logImpl,
@@ -456,29 +355,7 @@ export async function migrateOmarchy3To4({
 	} catch (error) {
 		const message = `Workspace deployment failed: ${error instanceof Error ? error.message : String(error)}`;
 		workspaces = { status: "failed", message };
-		hyprmoncfg = {
-			status: "skipped",
-			message: "Skipped because workspace deployment failed.",
-		};
 		deployFailure = message;
-	}
-	if (!deployFailure) {
-		try {
-			hyprmoncfg =
-				(await configureHyprmoncfgImpl({
-					home,
-					fsImpl,
-					now,
-					env,
-					captureCommandImpl,
-					logImpl,
-					versionResult: version,
-				})) ?? {};
-		} catch (error) {
-			const message = `hyprmoncfg deployment failed: ${error instanceof Error ? error.message : String(error)}`;
-			hyprmoncfg = { status: "failed", message };
-			deployFailure = message;
-		}
 	}
 	if (deployFailure) {
 		logImpl.error(deployFailure);
@@ -487,7 +364,6 @@ export async function migrateOmarchy3To4({
 			name: "deploy reusable config",
 			status: "failed",
 			workspaces,
-			hyprmoncfg,
 			message: deployFailure,
 		});
 		steps.push({
@@ -510,84 +386,27 @@ export async function migrateOmarchy3To4({
 			status: "failed",
 			steps,
 			manualAuthChecklist: [],
-			laptopFollowUp,
 			recoveryInstruction,
 		};
 	}
-	const unreadyHyprmoncfgParts = [];
-	if (hyprmoncfg.packageReady !== true) unreadyHyprmoncfgParts.push("package");
-	if (hyprmoncfg.serviceEnabled !== true)
-		unreadyHyprmoncfgParts.push("service");
 	const deployStep = {
 		name: "deploy reusable config",
 		status:
-			unreadyHyprmoncfgParts.length > 0 || workspaces.status === "refused"
+			workspaces.status === "refused"
 				? "manual attention"
-				: Object.values(workspaces).some((value) => value === true) ||
-						Number(hyprmoncfg.deployed) > 0
+				: Object.values(workspaces).some((value) => value === true)
 					? "applied"
 					: "already done",
 		workspaces,
-		hyprmoncfg,
 	};
-	if (unreadyHyprmoncfgParts.length > 0) {
-		deployStep.message = `hyprmoncfg ${unreadyHyprmoncfgParts.join(" and ")} ${unreadyHyprmoncfgParts.length === 1 ? "is" : "are"} not ready; complete installation/service setup and re-run.`;
-		logImpl.warning(deployStep.message);
-	} else if (workspaces.status === "refused") {
+	if (workspaces.status === "refused") {
 		deployStep.message = workspaces.message;
 		logImpl.warning(deployStep.message);
 	}
 	steps.push(deployStep);
-
-	const handoff = handoffMonitorsLua({
-		home,
-		fsImpl,
-		now,
-		logImpl,
-		hyprmoncfg,
-	});
-	steps.push(handoff);
-	if (handoff.status === "applied") {
-		recoveryInstruction = `${baseRecoveryInstruction}; if monitors.lua is missing or Hyprland cannot load, restore ${path.join(home, ".config", "hypr", "monitors.lua")} from ${handoff.backup}`;
-	}
 	logImpl.info(recoveryInstruction);
 
 	const monitors = path.join(home, ".config", "hypr", "monitors.lua");
-	let regeneration;
-	if (handoff.status === "applied") {
-		const regenerated = await waitForMonitorsLua({
-			monitors,
-			fsImpl,
-			sleepImpl,
-			pollIntervalMs,
-			pollTimeoutMs,
-		});
-		if (regenerated) {
-			regeneration = {
-				name: "monitors.lua regeneration",
-				status: "clean",
-			};
-		} else {
-			const timestamp = now();
-			const mode = fsImpl.statSync(handoff.backup).mode & 0o777;
-			writeAtomically(
-				fsImpl,
-				monitors,
-				fsImpl.readFileSync(handoff.backup),
-				timestamp,
-				mode,
-			);
-			regeneration = {
-				name: "monitors.lua regeneration",
-				status: "manual attention",
-				restoredFrom: handoff.backup,
-				message: `hyprmoncfg did not regenerate ${monitors} within ${pollTimeoutMs}ms; restored the stock file from ${handoff.backup}.`,
-			};
-			logImpl.warning(regeneration.message);
-		}
-		steps.push(regeneration);
-	}
-
 	let plugins;
 	try {
 		plugins =
@@ -615,7 +434,6 @@ export async function migrateOmarchy3To4({
 			status: "failed",
 			steps,
 			manualAuthChecklist: [],
-			laptopFollowUp,
 			recoveryInstruction,
 		};
 	}
@@ -668,9 +486,6 @@ export async function migrateOmarchy3To4({
 	if (!fsImpl.existsSync(monitors)) {
 		validationBlockers.push(`${monitors} is missing`);
 	}
-	if (regeneration?.status === "manual attention") {
-		validationBlockers.push(regeneration.message);
-	}
 	if (validationBlockers.length > 0) {
 		validation = {
 			name: "validate and hand off",
@@ -706,7 +521,6 @@ export async function migrateOmarchy3To4({
 			logImpl.info(`  - ${item.id}: ${item.requirement}`);
 		}
 	}
-	logImpl.info(laptopFollowUp);
 
 	const status =
 		validation.status === "failed" ||
@@ -719,7 +533,6 @@ export async function migrateOmarchy3To4({
 		status,
 		steps,
 		manualAuthChecklist,
-		laptopFollowUp,
 		recoveryInstruction,
 	};
 }

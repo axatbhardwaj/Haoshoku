@@ -183,6 +183,16 @@ with guidance before logging or setup runs. Manage existing services and
 watchers separately; normal and repeated setup leaves their scripts, units,
 enablement links, state, and Claude acceptance settings untouched.
 
+### Retired monitor commands
+
+Omarchy 4.6 manages monitor mode, position, scale, rotation, hotplug and
+`GDK_SCALE` natively, so Haoshoku no longer installs, enables or imports
+hyprmoncfg. `--monitors` and `--hyprmoncfg-backup` exit 2 with guidance before
+logging or setup runs; use the Omarchy monitor settings UI or
+`omarchy-hyprland-monitor-*` instead. Setup leaves existing hyprmoncfg installs
+untouched; retire them on a live host with the
+[rollback-safe runbook](README/omarchy-workspaces.md#retire-hyprmoncfg-for-omarchy-46-native-monitors).
+
 ## Haki launcher
 
 On Omarchy, `haoshoku-special-workspace haki` opens the tagged Ghostty `haki`
@@ -247,8 +257,6 @@ haoshoku --gaming
 haoshoku --gaming-split-lock
 haoshoku --gaming-steam-autostart disabled
 haoshoku --gaming-omakade-autostart enabled
-haoshoku --monitors
-haoshoku --hyprmoncfg-backup
 haoshoku --omarchy-plugins
 haoshoku --omarchy-bar
 haoshoku --omarchy-bar-backup
@@ -303,9 +311,10 @@ Later full Arch-family setups honor that stored explicit value.
 
 `haoshoku --3-4-migrate` is a re-runnable, idempotent migration from an
 Omarchy 3 layout to Omarchy 4: it strips dead `source =` lines, removes
-orphaned overlay `.conf` files, repoints theme paths, backs up and clears
-Omarchy's stock `monitors.lua`, deploys the Lua overlay and hyprmoncfg
-profiles, installs plugins, and validates — and if Omarchy's legacy config
+orphaned overlay `.conf` files, repoints theme paths, leaves Omarchy's native
+`monitors.lua` in place (restoring it only when an earlier hyprmoncfg handoff
+left just the stock backup), deploys the Lua overlay, installs plugins, and
+validates — and if Omarchy's legacy config
 shim is still present it reports validation deferred and asks for a reboot
 and re-run instead of claiming success.
 

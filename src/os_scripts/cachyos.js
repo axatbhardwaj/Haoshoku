@@ -25,7 +25,6 @@ import { configureChromiumProfiles } from "../helpers/configure_chromium_profile
 import { configureClaude } from "../helpers/configure_claude.js";
 import { configureCodex } from "../helpers/configure_codex.js";
 import { installGhStack } from "../helpers/configure_gh_stack.js";
-import { configureHyprmoncfg } from "../helpers/configure_hyprmoncfg.js";
 import { configureKdeConnectCommands } from "../helpers/configure_kde_connect.js";
 import { configureGhostty } from "../helpers/configure_ghostty.js";
 import { configureMimeapps } from "../helpers/configure_mimeapps.js";
@@ -453,7 +452,6 @@ export async function runCachyOSSetup({
 	promptDeviceTypeImpl = promptDeviceType,
 	readDeviceTypeImpl = readDeviceType,
 	configureBraveManagedPoliciesImpl = configureBraveManagedPolicies,
-	configureHyprmoncfgImpl = configureHyprmoncfg,
 	configureOmarchyWorkspacesImpl = configureOmarchyWorkspaces,
 	configureOmarchyPluginsImpl = configureOmarchyPlugins,
 	configureOmarchyDictationImpl = configureOmarchyDictation,
@@ -464,7 +462,6 @@ export async function runCachyOSSetup({
 	startSudoSessionImpl = startSudoSession,
 } = {}) {
 	const configureBraveManagedPolicies = configureBraveManagedPoliciesImpl;
-	const configureHyprmoncfg = configureHyprmoncfgImpl;
 	const configureOmarchyWorkspaces = configureOmarchyWorkspacesImpl;
 	const configureOmarchyPlugins = configureOmarchyPluginsImpl;
 	const configureOmarchyDictation = configureOmarchyDictationImpl;
@@ -547,13 +544,6 @@ export async function runCachyOSSetup({
 			} catch (err) {
 				log.warning(
 					`Brave managed-policy configuration failed (${err?.message ?? err}) — continuing with remaining Omarchy setup.`,
-				);
-			}
-			try {
-				await configureHyprmoncfg();
-			} catch (err) {
-				log.warning(
-					`Hyprmoncfg configuration failed (${err?.message ?? err}) — continuing with remaining Omarchy setup.`,
 				);
 			}
 			try {

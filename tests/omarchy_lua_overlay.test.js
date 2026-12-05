@@ -602,7 +602,7 @@ describe("Omarchy v4 Lua overlay", () => {
 
 		expect(
 			offenders,
-			"GDK_SCALE is owned by the monitor profile / hyprmoncfg and must not be reintroduced by a future overlay port",
+			"GDK_SCALE is owned by Omarchy's native monitor settings and must not be reintroduced by a future overlay port",
 		).toEqual([]);
 	});
 

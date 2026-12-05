@@ -289,7 +289,6 @@ it("reports a retirement failure once while completing worker setup", async () =
 			configureTailscaleT3Impl: async () => true,
 			configureFleetSshImpl: async () => true,
 			configureBraveManagedPoliciesImpl: noop,
-			configureHyprmoncfgImpl: noop,
 			configureOmarchyWorkspacesImpl: noop,
 			configureOmarchyPluginsImpl: noop,
 			configureOmarchyDictationImpl: ({ deviceType }) =>

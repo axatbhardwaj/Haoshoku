@@ -83,19 +83,18 @@ such as `SUPER + F`, uses `displaced_by_workspace_toggle` instead.
 
 ## Monitor ownership boundary
 
-Haoshoku NEVER writes `hyprmoncfg-monitors.lua` or legacy `monitors.lua`.
-Monitor discovery and layout generation
-belong to hyprmoncfg. Its PC profile
-sets workspace planning Off; Omarchy owns workspace numbering and number-key
-navigation. Haoshoku only feeds hyprmoncfg through profile JSON. The overlays
-never set `GDK_SCALE`; display scaling belongs to
-hyprmoncfg and the monitor profile. The overlays must not set scaling environment
+Haoshoku NEVER writes `monitors.lua` or a leftover `hyprmoncfg-monitors.lua`.
+Since Omarchy 4.6, monitor discovery, layout and `GDK_SCALE` belong to
+Omarchy's native monitor settings; Haoshoku no longer installs or feeds
+hyprmoncfg. Omarchy owns workspace numbering and number-key navigation. The
+overlays never set `GDK_SCALE`; display scaling belongs to Omarchy's native
+monitor settings. The overlays must not set scaling environment
 variables: a global `GDK_SCALE` forces every GTK and XWayland client to one fixed
 factor regardless of per-monitor scale.
 
 The io overlay has one narrow workspace-policy carve-out: Haoshoku owns the
 layout preference for io’s left-monitor slots 1, 2, and 3, including its guarded
-`SUPER+L` behavior. hyprmoncfg retains sole ownership of monitor discovery,
+`SUPER+L` behavior. Omarchy's native monitor settings retain sole ownership of monitor discovery,
 geometry, transforms, and scaling. Omarchy owns dynamic ten-ID block allocation.
 `workspace-monitors-io` maps logical app favorites to physical connectors and
 local slots; `workspace_targets.lua` and `haoshoku-workspace-target` consume it

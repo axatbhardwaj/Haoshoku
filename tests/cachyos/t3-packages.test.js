@@ -66,7 +66,6 @@ describe("bounded T3 package hold in full Arch setup", () => {
 				configureTailscaleT3Impl: async () => { events.push("tailscale-t3"); return false; },
 				configureFleetSshImpl: async () => { events.push("fleet-ssh"); return true; },
 				configureBraveManagedPoliciesImpl: noop,
-				configureHyprmoncfgImpl: noop,
 				configureOmarchyWorkspacesImpl: async () => events.push("workspaces"),
 				configureOmarchyPluginsImpl: noop,
 				configureOmarchyDictationImpl: noop,

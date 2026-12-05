@@ -391,7 +391,6 @@ describe("Arch full setup T3 failure summary", () => {
 					return configureTailscaleT3({ ...f.options, ...options });
 				},
 				configureBraveManagedPoliciesImpl: async () => {},
-				configureHyprmoncfgImpl: async () => {},
 				configureOmarchyWorkspacesImpl: async () => {},
 				configureOmarchyPluginsImpl: async () => {},
 				configureOmarchyDictationImpl: async () => {},
