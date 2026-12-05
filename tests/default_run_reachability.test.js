@@ -59,6 +59,8 @@ function deployModeFeaturesFromCli() {
 		// Discord theming follows the Omarchy appearance checkout only when
 		// explicitly requested; normal setup leaves Vesktop/Vencord untouched.
 		"--discord-theme",
+		// The doctor is a read-only diagnostic; setup never runs it.
+		"--omarchy-doctor",
 	]);
 
 	return optionUsages

@@ -97,6 +97,10 @@ Claude and Codex setup skip config synchronization when their CLI installation f
 
 [Read this section](README/omarchy-bar.md#omarchy-bar).
 
+## Omarchy doctor
+
+[Read this section](README/omarchy-doctor.md#omarchy-doctor).
+
 ## Agent and orchestration policy
 
 Haoshoku deploys the compact Claude/Codex instructions. Routing and review
@@ -246,6 +250,7 @@ haoshoku --gaming-omakade-autostart enabled
 haoshoku --omarchy-plugins
 haoshoku --omarchy-bar
 haoshoku --omarchy-bar-backup
+haoshoku --omarchy-doctor
 haoshoku --omarchy-appearance
 haoshoku --discord-theme
 haoshoku --3-4-migrate
