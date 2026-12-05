@@ -20,6 +20,43 @@ describe("Omarchy migration documentation", () => {
 		);
 	});
 
+	it("documents an XDG-aware, rollback-safe live hyprmoncfg retirement runbook", () => {
+		const doc = fs.readFileSync(
+			path.join(root, "README", "omarchy-workspaces.md"),
+			"utf8",
+		);
+		const runbook = doc.slice(
+			doc.indexOf("## Retire hyprmoncfg for Omarchy 4.6 native monitors"),
+		);
+		expect(runbook).toStartWith("## Retire hyprmoncfg");
+		for (const term of [
+			// biome-ignore lint/suspicious/noTemplateCurlyInString: literal shell expansion in the runbook
+			'STATE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/omarchy/monitors"',
+			"HYPRLAND_INSTANCE_SIGNATURE",
+			"sha256sum",
+			".absent",
+			"$HYPR/monitors.lua",
+			"$HYPR/hyprmoncfg-monitors.lua",
+			"$HYPR/hyprland.lua",
+			"$STATE_DIR/settings",
+			"hyprctl monitors -j",
+			"systemctl --user disable --now hyprmoncfgd.service",
+			"omarchy plugin disable crmne.hyprmoncfg",
+			"omarchy_monitor_panel_settings = false",
+			"GDK_SCALE",
+			"dbus-update-activation-environment",
+			"vrr",
+			"rotate 90",
+			"omarchy-hyprland-monitor-layout",
+			"hyprctl reload",
+			"hyprctl configerrors",
+			"**Rollback**",
+		])
+			expect(runbook, term).toContain(term);
+		expect(doc).not.toContain("hyprmoncfg apply");
+		expect(doc).not.toContain("configs/hyprmoncfg");
+	});
+
 	it("documents the Omarchy plugin manifest in common/CLAUDE.md", () => {
 		const commonDocs = fs.readFileSync(
 			path.join(root, "common", "CLAUDE.md"),
