@@ -86,9 +86,7 @@ describe("retired hyprmoncfg CLI flags", () => {
 		[flag, ["--os", "arch", flag]],
 		[flag, ["--help", flag]],
 	]);
-	it.each(
-		forms,
-	)("exits 2 before the run log for %s (%j)", (flag, args) => {
+	it.each(forms)("exits 2 before the run log for %s (%j)", (flag, args) => {
 		const result = run(args);
 		expect(result.code, result.output).toBe(2);
 		expect(result.output).toContain(`${flag} has been retired from Haoshoku`);
