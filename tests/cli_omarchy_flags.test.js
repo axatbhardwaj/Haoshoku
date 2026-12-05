@@ -410,12 +410,14 @@ describe("--omarchy-doctor CLI", () => {
 		);
 	}
 
+	// Bun drops a `--` placed directly after the script path, so only a later
+	// `--` reaches the CLI.
 	it(
 		"treats --omarchy-doctor after -- as an operand, not the doctor",
 		() => {
 			const sandbox = doctorSandbox();
 			try {
-				const result = sandbox.run("--", "--omarchy-doctor");
+				const result = sandbox.run("--os", "arch", "--", "--omarchy-doctor");
 				expect(result.exitCode, result.output).not.toBe(0);
 				expect(result.output).not.toContain("Omarchy doctor:");
 			} finally {
