@@ -512,7 +512,8 @@ async function runAction(options) {
 	}
 
 	if (options.workspaces) {
-		await configureOmarchyWorkspaces();
+		const result = await configureOmarchyWorkspaces();
+		if (result?.status === "refused") process.exitCode = 1;
 		return;
 	}
 
@@ -580,7 +581,8 @@ async function runAction(options) {
 	}
 
 	if (options.omarchyBar) {
-		await configureOmarchyBar();
+		const result = await configureOmarchyBar();
+		if (result?.status === "refused") process.exitCode = 1;
 		return;
 	}
 
