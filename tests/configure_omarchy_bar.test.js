@@ -476,3 +476,189 @@ describe("configureOmarchyBar", () => {
 		expect(fs.readFileSync(fixture.liveShellPath, "utf8")).toBe("{ broken\n");
 	});
 });
+
+describe("backupOmarchyBar", () => {
+	it("maps undeclared clones and legacy transparent, keeps declared clones, and never promotes live-only widgets", async () => {
+		const fixture = makeFixture({
+			shell: ioShell(),
+			omarchy: { plugins: stockPlugins(IO_CLONES) },
+		});
+
+		const result = await backupOmarchyBar(fixture.opts);
+
+		expect(result.status).toBe("backed-up");
+		const captured = JSON.parse(fs.readFileSync(fixture.repoBarPath, "utf8"));
+		expect(captured.schemaVersion).toBe(2);
+		expect(captured.position).toBe("top");
+		expect(captured.background).toBe("opaque");
+		expect(captured.widgets.right).toEqual([
+			"omarchy.tray",
+			"omaconnect",
+			"omarchy.agents",
+			"omarchy.bluetooth",
+			"omarchy.network",
+			"ssupt.audio-control",
+			"omarchy.power",
+		]);
+		expect(captured.widgets.tray).toEqual([
+			"aislandener.galaxy-buds",
+			"omarchy.monitor",
+			"white.nights",
+		]);
+		expect(captured.widgets.center).toContain("omarchy.clock");
+		expect(captured.settings).toEqual({ "omarchy.clock": { format: "HH:mm" } });
+		const warnings = fixture.warnings.join("\n");
+		expect(warnings).toContain("omarchy.mv7plus");
+		expect(warnings).toContain("superwhisper.panel");
+		expect(JSON.stringify(captured)).not.toContain("cities");
+		expect(fixture.cli.mutations()).toEqual([]);
+	});
+
+	it("skips without touching the repo bar when the plugin snapshot fails", async () => {
+		const fixture = makeFixture({
+			shell: ioShell(),
+			omarchy: { list: { exitCode: 1, stdout: "", stderr: "" } },
+		});
+		const before = fs.readFileSync(fixture.repoBarPath);
+
+		const result = await backupOmarchyBar(fixture.opts);
+
+		expect(result.status).toBe("skipped");
+		expect(fs.readFileSync(fixture.repoBarPath)).toEqual(before);
+	});
+
+	it("skips when the live shell file is missing, unparseable or has no bar", async () => {
+		for (const shell of [undefined, "{ broken\n", { version: 1 }, { version: 1, bar: [] }]) {
+			const fixture = makeFixture({ shell });
+			const before = fs.readFileSync(fixture.repoBarPath);
+
+			const result = await backupOmarchyBar(fixture.opts);
+
+			expect(result.status).toBe("skipped");
+			expect(fs.readFileSync(fixture.repoBarPath)).toEqual(before);
+		}
+	});
+
+	it("round-trips the shipped bar through deploy and backup on a clean second home", async () => {
+		const fixture = makeFixture();
+		await configureOmarchyBar(fixture.opts);
+
+		await backupOmarchyBar(fixture.opts);
+
+		expect(fs.readFileSync(fixture.repoBarPath)).toEqual(fs.readFileSync(SHIPPED_BAR));
+	});
+});
+
+describe("shipped Omarchy bar", () => {
+	it("declares the schema-v2 4.6 bar with native tray and clock format", () => {
+		const bar = shippedBar();
+
+		expect(bar.schemaVersion).toBe(2);
+		expect(bar.position).toBe("top");
+		expect(bar.background).toBe("glassy");
+		expect(Object.keys(bar.widgets)).toEqual(SECTIONS);
+		expect(bar.widgets.right[0]).toBe("omarchy.tray");
+		expect(bar.widgets.tray).toEqual([
+			"aislandener.galaxy-buds",
+			"omarchy.monitor",
+			"white.nights",
+		]);
+		expect(declaredIds(bar)).not.toContain("crmne.hyprmoncfg");
+		expect(declaredIds(bar)).not.toContain("xzat.tray");
+		expect(bar.settings).toEqual({ "omarchy.clock": { format: CLOCK_FORMAT } });
+	});
+
+	it("keeps every shipped third-party widget installable from the plugin catalog", () => {
+		const catalog = new Set(
+			JSON.parse(fs.readFileSync(SHIPPED_MANIFEST, "utf8")).map(({ id }) => id),
+		);
+		const thirdParty = declaredIds(shippedBar()).filter(
+			(id) => !id.startsWith("omarchy."),
+		);
+
+		expect(thirdParty.filter((id) => !catalog.has(id))).toEqual([]);
+	});
+
+	it("keeps stock workspaces, media, agents, world clock and Advanced Audio Control placement", () => {
+		const { widgets } = shippedBar();
+
+		expect(widgets.left).toEqual([
+			"omarchy.menu",
+			"omarchy.workspaces",
+			"omarchy.media",
+			"io.github.nag3sy.feishin",
+		]);
+		expect(widgets.center.indexOf("omarchy.elsewhen")).toBe(
+			widgets.center.indexOf("omarchy.clock") + 1,
+		);
+		expect(widgets.right.slice(-3)).toEqual([
+			"omarchy.network",
+			"ssupt.audio-control",
+			"omarchy.power",
+		]);
+		expect(widgets.right.indexOf("omarchy.agents")).toBe(
+			widgets.right.indexOf("omarchy.bluetooth") - 1,
+		);
+		expect(declaredIds(shippedBar())).not.toContain("omarchy.audio");
+	});
+
+	it("no longer bundles the xzat.tray plugin", () => {
+		expect(
+			fs.existsSync(path.join(PROJECT_ROOT, "configs", "omarchy", "plugins", "xzat.tray")),
+		).toBe(false);
+		expect(fs.existsSync(path.join(PROJECT_ROOT, "tests", "omarchy_tray_model.test.js"))).toBe(
+			false,
+		);
+		expect(fs.readFileSync(path.join(PROJECT_ROOT, "biome.json"), "utf8")).not.toContain(
+			"xzat.tray",
+		);
+	});
+});
+
+describe("Arch setup bar outcome", () => {
+	it("surfaces a partial bar outcome in the setup summary", async () => {
+		const { runCachyOSSetup } = await import("../src/os_scripts/cachyos.js");
+		const { log } = await import("../src/common/utils.js");
+		const warnings = [];
+		const originalWarning = log.warning;
+		log.warning = (message) => warnings.push(message);
+		const noop = async () => {};
+		try {
+			await runCachyOSSetup({
+				configureFleetSshImpl: async () => true,
+				configureTailscaleT3Impl: async () => true,
+				readDeviceTypeImpl: () => "pc",
+				promptDeviceTypeImpl: noop,
+				startSudoSessionImpl: async () => () => {},
+				prepareArchPackageManagerImpl: async () => true,
+				ensureRustToolchainImpl: noop,
+				ensureAurHelperImpl: async () => "paru",
+				installDevToolsImpl: noop,
+				commandExistsImpl: async () => true,
+				installSystemPackagesImpl: noop,
+				installFlatpakAppsImpl: noop,
+				configureUserAppsImpl: noop,
+				configureBraveManagedPoliciesImpl: noop,
+				configureHyprmoncfgImpl: noop,
+				configureOmarchyWorkspacesImpl: noop,
+				configureOmarchyPluginsImpl: noop,
+				configureOmarchyDictationImpl: noop,
+				configureKdeConnectCommandsImpl: noop,
+				configureOmarchyBarImpl: async () => ({
+					status: "refused",
+					changed: true,
+					partial: true,
+					unconverged: ["widget omarchy.tray"],
+				}),
+				configureOmazedImpl: noop,
+				configureOmarchyAppearanceImpl: noop,
+			});
+		} finally {
+			log.warning = originalWarning;
+		}
+
+		const summary = warnings.find((message) => message.startsWith("Arch setup finished"));
+		expect(summary).toContain("Omarchy bar partially applied");
+		expect(summary).toContain("widget omarchy.tray");
+	});
+});
