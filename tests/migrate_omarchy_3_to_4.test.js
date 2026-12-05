@@ -490,12 +490,68 @@ describe("migrateOmarchy3To4", () => {
 		});
 
 		expect(fs.existsSync(monitors)).toBe(false);
-		const step = result.steps.find((step) => step.name === "native monitors.lua");
+		const step = result.steps.find(
+			(step) => step.name === "native monitors.lua",
+		);
 		expect(step?.status).toBe("manual attention");
 		expect(step?.message).toContain("omarchy-hyprland-monitor");
 		expect(step?.message).not.toContain("hyprmoncfg");
 		expect(calls).toEqual([]);
 		expect(result.status).toBe("manual attention");
+	});
+
+	// Drive the real workspace helper inside an active Hyprland session and
+	// record whether monitors.lua exists at every reload it or the migration runs.
+	async function runInSession() {
+		const hypr = path.join(home, ".config", "hypr");
+		fs.writeFileSync(
+			path.join(hypr, "hyprland.lua"),
+			'require("hypr.defaults")\n',
+		);
+		const monitors = path.join(hypr, "monitors.lua");
+		const reloads = [];
+		const result = await runAccepted({
+			env: { HYPRLAND_INSTANCE_SIGNATURE: "fixture-session" },
+			configureOmarchyWorkspacesImpl: configureOmarchyWorkspaces,
+			runCommandImpl: async (command) => {
+				if (command === "hyprctl reload")
+					reloads.push(fs.existsSync(monitors) ? "present" : "absent");
+				return true;
+			},
+		});
+		return { result, reloads, monitors };
+	}
+
+	it("restores monitors.lua before any reload in an active Hyprland session", async () => {
+		const monitors = path.join(home, ".config", "hypr", "monitors.lua");
+		fs.rmSync(monitors);
+		fs.writeFileSync(`${monitors}.bak.41`, STOCK_MONITORS_LUA);
+
+		const { result, reloads } = await runInSession();
+
+		expect(reloads.length).toBeGreaterThan(0);
+		expect(reloads).not.toContain("absent");
+		expect(result.steps.map(({ name }) => name).slice(4, 6)).toEqual([
+			"native monitors.lua",
+			"deploy reusable config",
+		]);
+	});
+
+	it("never reloads Hyprland while monitors.lua stays missing", async () => {
+		fs.rmSync(path.join(home, ".config", "hypr", "monitors.lua"));
+
+		const { result, reloads, monitors } = await runInSession();
+
+		expect(reloads).toEqual([]);
+		expect(fs.existsSync(monitors)).toBe(false);
+		expect(
+			result.steps.find((step) => step.name === "deploy reusable config")
+				?.workspaces,
+		).toEqual(expect.objectContaining({ reloaded: false }));
+		expect(
+			result.steps.find((step) => step.name === "validate and hand off")
+				?.status,
+		).toBe("skipped");
 	});
 
 	it("delegates reusable configuration in order and preserves structured plugin failures", async () => {
@@ -575,7 +631,8 @@ describe("migrateOmarchy3To4", () => {
 			}),
 		);
 		expect(
-			result?.steps?.find((step) => step.name === "validate and hand off")?.status,
+			result?.steps?.find((step) => step.name === "validate and hand off")
+				?.status,
 		).toBe("clean");
 		expect(result?.status).toBe("failed");
 	});
@@ -675,7 +732,17 @@ describe("migrateOmarchy3To4", () => {
 		});
 
 		expect(result?.status).toBe("failed");
-		expect(result?.steps).toHaveLength(8);
+		expect(result?.steps.map(({ name }) => name)).toEqual([
+			"version gate",
+			"legacy source cleanup",
+			"orphan cleanup",
+			"live theme paths",
+			"native monitors.lua",
+			"deploy reusable config",
+			"plugins",
+			"bar",
+			"validate and hand off",
+		]);
 		expect(
 			result?.steps?.find((step) => step.name === "deploy reusable config"),
 		).toEqual(
@@ -809,7 +876,9 @@ describe("migrateOmarchy3To4", () => {
 			},
 		});
 
-		expect(result?.steps?.find((step) => step.name === "Quattro live shim")).toEqual(
+		expect(
+			result?.steps?.find((step) => step.name === "Quattro live shim"),
+		).toEqual(
 			expect.objectContaining({
 				name: "Quattro live shim",
 				status: "deferred",
@@ -920,9 +989,7 @@ describe("migrateOmarchy3To4", () => {
 				expect.objectContaining({
 					status: "skipped",
 					message: expect.stringContaining(
-						scenario === "workspace refused"
-							? "workspace"
-							: "monitors.lua",
+						scenario === "workspace refused" ? "workspace" : "monitors.lua",
 					),
 				}),
 			);
