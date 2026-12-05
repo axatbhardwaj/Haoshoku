@@ -47,10 +47,8 @@ const REQUIRED_CAPABILITIES = {
 	desktop: ["bar", "icons", "launchFiles", "hyprlandMonitor"],
 	worker: ["icons"],
 };
-const OVERLAYS = ["bindings.lua", "workspaces.lua"];
-const OVERLAY_REQUIRES = OVERLAYS.map(
-	(name) => `require("hypr.haoshoku.${name.replace(/\.lua$/, "")}")`,
-);
+/** Overlay modules hyprland.lua must load, deployed as `<module>.lua`. */
+const OVERLAY_MODULES = ["bindings", "workspaces"];
 const GAMING_LINES = new Set([STEAM_AUTOSTART_LINE, OMAKADE_AUTOSTART_LINE]);
 /** Overlay modules hyprland.lua may load; dictation is wired by its own helper. */
 const MAIN_MODULES = new Set(["bindings", "workspaces", "dictation"]);
@@ -60,8 +58,10 @@ const RETIRED_MODULES = new Set([
 	"workspace_targets",
 	"primary_app",
 ]);
-const HAOSHOKU_REQUIRE =
-	/^\s*require\s*\(?\s*["']hypr\.haoshoku\.([\w.-]+)["']\s*\)?\s*$/;
+// `require("m")`, `require 'm'`, `require [[m]]` and `require([==[m]==])`.
+const REQUIRE_CALL =
+	/(?<![\w.:])require\s*(?:\(\s*)?(?:"([^"\n]*)"|'([^'\n]*)'|\[(=*)\[(?:\r\n|\n)?([\s\S]*?)\]\3\])(?:\s*\))?/g;
+const HAOSHOKU_PREFIX = "hypr.haoshoku.";
 const LEGACY_FILES = [
 	".config/hypr/haoshoku/voa_desk.lua",
 	".config/hypr/haoshoku/workspace_targets.lua",
@@ -195,6 +195,67 @@ async function checkAppearance(ctx, projectRoot, capabilities) {
 	}
 }
 
+/**
+ * Lua source with every comment removed, keeping strings (so `"a -- b"`
+ * survives) and line breaks. Handles `--[[ ]]` block comments and long
+ * bracket strings.
+ */
+function luaCode(source) {
+	const longOpen = /\[(=*)\[/y;
+	let code = "";
+	let index = 0;
+	const skipLong = (start, level) => {
+		const close = source.indexOf(`]${level}]`, start);
+		return close === -1 ? source.length : close + level.length + 2;
+	};
+	while (index < source.length) {
+		const character = source[index];
+		if (character === '"' || character === "'") {
+			let end = index + 1;
+			while (end < source.length && !["\n", character].includes(source[end]))
+				end += source[end] === "\\" ? 2 : 1;
+			code += source.slice(index, end + 1);
+			index = end + 1;
+			continue;
+		}
+		longOpen.lastIndex = index;
+		const long = character === "[" && longOpen.exec(source);
+		if (long) {
+			const end = skipLong(index + long[0].length, long[1]);
+			code += source.slice(index, end);
+			index = end;
+			continue;
+		}
+		if (source.startsWith("--", index)) {
+			longOpen.lastIndex = index + 2;
+			const block = longOpen.exec(source);
+			const end = block
+				? skipLong(index + 2 + block[0].length, block[1])
+				: (source.indexOf("\n", index) + 1 || source.length + 1) - 1;
+			code += source.slice(index, end).replace(/[^\n]/g, "");
+			index = end;
+			continue;
+		}
+		code += character;
+		index += 1;
+	}
+	return code;
+}
+
+/** Active `require("hypr.haoshoku.<module>")` calls in comment-free Lua code. */
+function haoshokuRequires(code) {
+	return [...code.matchAll(REQUIRE_CALL)]
+		.map((match) => ({
+			text: match[0],
+			name: (match[1] ?? match[2] ?? match[4]).trim(),
+		}))
+		.filter(({ name }) => name.startsWith(HAOSHOKU_PREFIX))
+		.map(({ text, name }) => ({
+			text,
+			module: name.slice(HAOSHOKU_PREFIX.length),
+		}));
+}
+
 /** A local `require("hypr.haoshoku.<module>")` the repo does not ship. */
 function classifyExtraRequire(ctx, area, module) {
 	const evidence = `require("hypr.haoshoku.${module}")`;
@@ -212,21 +273,22 @@ function classifyExtraRequire(ctx, area, module) {
 
 /** hyprland.lua must load both overlays; other Haoshoku modules are classified. */
 function checkRequires(ctx, hypr) {
-	const main = ctx.read(path.join(hypr, "hyprland.lua"));
-	const lines = (main ?? "").split(/\r?\n/).map((line) => line.trim());
-	for (const line of lines) {
-		const module = line.match(HAOSHOKU_REQUIRE)?.[1];
-		if (module && !MAIN_MODULES.has(module)) {
+	const main = ctx.read(path.join(hypr, "hyprland.lua")) ?? "";
+	const modules = haoshokuRequires(luaCode(main)).map(({ module }) => module);
+	for (const module of modules) {
+		if (!MAIN_MODULES.has(module)) {
 			classifyExtraRequire(ctx, "hyprland.lua", module);
 		}
 	}
-	const missing = OVERLAY_REQUIRES.filter((line) => !lines.includes(line));
+	const missing = OVERLAY_MODULES.filter((module) => !modules.includes(module));
 	if (missing.length > 0) {
 		ctx.add(
 			"broken",
 			"hyprland.lua",
 			"hyprland.lua does not load the Haoshoku overlays.",
-			missing.join(", "),
+			missing
+				.map((module) => `require("${HAOSHOKU_PREFIX}${module}")`)
+				.join(", "),
 		);
 	}
 }
@@ -241,25 +303,25 @@ function checkOverlay(ctx, name, repoText, deployedText, whichImpl) {
 			`~/.config/hypr/haoshoku/${name}`,
 		);
 	}
-	// configure_gaming.js toggles its autostart lines on either side.
-	const repoLines = repoText
-		.split(/\r?\n/)
-		.filter((line) => !GAMING_LINES.has(line.trim()));
+	// Comments and blank lines are not drift; configure_gaming.js toggles its
+	// autostart lines on either side.
+	const lines = (code) =>
+		code
+			.split(/\r?\n/)
+			.map((line) => line.trim())
+			.filter((line) => line && !GAMING_LINES.has(line));
+	const repoCode = luaCode(repoText);
 	const repoModules = new Set(
-		repoLines.map((line) => line.match(HAOSHOKU_REQUIRE)?.[1]).filter(Boolean),
+		haoshokuRequires(repoCode).map(({ module }) => module),
 	);
-	const kept = [];
-	for (const line of deployedText.split(/\r?\n/)) {
-		const module = line.match(HAOSHOKU_REQUIRE)?.[1];
-		if (GAMING_LINES.has(line.trim())) continue;
-		if (module && !repoModules.has(module)) {
-			classifyExtraRequire(ctx, name, module);
-			continue;
-		}
-		kept.push(line);
+	const deployedCode = luaCode(deployedText);
+	let kept = deployedCode;
+	for (const { text, module } of haoshokuRequires(deployedCode)) {
+		if (repoModules.has(module)) continue;
+		classifyExtraRequire(ctx, name, module);
+		kept = kept.replace(text, "");
 	}
-	const strip = (lines) => lines.join("\n").trimEnd();
-	if (strip(kept) !== strip(repoLines)) {
+	if (!isDeepStrictEqual(lines(kept), lines(repoCode))) {
 		ctx.add(
 			"broken",
 			name,
@@ -268,7 +330,7 @@ function checkOverlay(ctx, name, repoText, deployedText, whichImpl) {
 		);
 	}
 	if (
-		/\bnautilus\b/.test(deployedText) &&
+		/\bnautilus\b/.test(deployedCode) &&
 		!whichImpl("nautilus", { PATH: ctx.env.PATH })
 	) {
 		ctx.add("broken", name, `${name} launches a missing binary.`, "nautilus");
@@ -532,9 +594,19 @@ async function checkMonitors(ctx, hypr) {
 	const overrides = ctx.read(path.join(hypr, "hyprmoncfg-monitors.lua"));
 	if (
 		!overrides ||
-		!/omarchy_monitor_panel_settings\s*=\s*false/.test(overrides)
+		!/\bomarchy_monitor_panel_settings\s*=\s*false\b/.test(luaCode(overrides))
 	)
 		return;
+	// hyprmoncfg appends a late `dofile` loader for its override to hyprland.lua.
+	const main = ctx.read(path.join(hypr, "hyprland.lua")) ?? "";
+	if (!luaCode(main).includes("hyprmoncfg-monitors")) {
+		return ctx.add(
+			"schema-drift",
+			"monitors",
+			"Leftover hyprmoncfg-monitors.lua is no longer loaded; see README/omarchy-workspaces.md.",
+			"~/.config/hypr/hyprmoncfg-monitors.lua",
+		);
+	}
 	const result = await runDoctorCommand(ctx, [
 		"systemctl",
 		"--user",
@@ -566,17 +638,14 @@ async function checkMonitors(ctx, hypr) {
 	}
 }
 
-async function checkConfigErrors(ctx, role) {
+async function checkConfigErrors(ctx) {
 	if (!ctx.env.HYPRLAND_INSTANCE_SIGNATURE) {
-		if (role === "desktop") {
-			ctx.add(
-				"unverified",
-				"hyprland",
-				"No Hyprland session; config errors were not checked.",
-				"HYPRLAND_INSTANCE_SIGNATURE unset",
-			);
-		}
-		return;
+		return ctx.add(
+			"unverified",
+			"hyprland",
+			"No Hyprland session; config errors were not checked.",
+			"HYPRLAND_INSTANCE_SIGNATURE unset",
+		);
 	}
 	const result = await runDoctorCommand(ctx, ["hyprctl", "configerrors"]);
 	if (result.exitCode !== 0) {
@@ -624,7 +693,7 @@ export async function runOmarchyDoctor({
 	if (role === "desktop") {
 		const hypr = path.join(home, ".config", "hypr");
 		checkRequires(ctx, hypr);
-		for (const name of OVERLAYS) {
+		for (const name of OVERLAY_MODULES.map((module) => `${module}.lua`)) {
 			const repoText =
 				ctx.read(
 					path.join(projectRoot, "configs", "omarchy", "haoshoku", name),
@@ -641,8 +710,8 @@ export async function runOmarchyDoctor({
 		checkSwapRegistry(ctx, projectRoot, omarchyPath);
 		await checkBar(ctx, projectRoot, capabilities);
 		await checkMonitors(ctx, hypr);
+		await checkConfigErrors(ctx);
 	}
-	await checkConfigErrors(ctx, role);
 	return { findings: ctx.findings };
 }
 
