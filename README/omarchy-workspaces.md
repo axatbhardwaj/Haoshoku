@@ -1,10 +1,11 @@
 ## Omarchy workspace policy
 
-Omarchy 4.5 owns workspace IDs, focused-monitor number navigation, and its stock
-workspace widget. Hyprmoncfg owns display geometry; the saved PC profile turns
-its global workspace planner Off (`enabled: false`, no rules). Haoshoku never
-edits generated `hyprmoncfg-monitors.lua`, legacy `monitors.lua`, or Omarchy's
-packaged Lua/QML.
+Omarchy owns workspace IDs, focused-monitor number navigation, and its stock
+workspace widget. Since 4.6 it also owns display geometry natively through its
+monitor settings UI and `omarchy-hyprland-monitor-*`. Haoshoku never edits
+`monitors.lua`, a leftover `hyprmoncfg-monitors.lua`, or Omarchy's packaged
+Lua/QML. Retire any live hyprmoncfg install first with the
+[runbook below](#retire-hyprmoncfg-for-omarchy-46-native-monitors).
 
 Only hostname **io** with device type **pc** selects `workspaces-io.lua` and
 `workspace-monitors-io`. It uses five local slots per screen. Omarchy's internal
@@ -52,22 +53,20 @@ home. Keep clients running throughout.
 1. Record `hyprctl monitors -j`, `hyprctl workspaces -j`, `hyprctl clients -j`,
    `hyprctl binds -j`, and both native `monitor-workspaces*` state files. Back up
    and checksum every destination below, including absent-file markers. Pause
-   other display/profile writers. If the daemon is active, stop it temporarily:
-   `systemctl --user stop hyprmoncfgd.service`. Record its previous state.
+   other display writers. If `hyprmoncfgd.service` is still active, stop here and
+   complete the hyprmoncfg retirement runbook below first.
 2. Record `hyprctl getoption misc:disable_autoreload -j`, then set
    `hyprctl eval 'hl.config({ misc = { disable_autoreload = true } })'` and
    verify `hyprctl getoption misc:disable_autoreload -j` reports `true` before
    staging files. This prevents the file watcher from loading a partially staged
    combination. Keep a recovery terminal available. Verify hostname is `io`
    and the saved device type is `pc`; never fake hostname on another device.
-3. Before installing anything, verify the checksummed backup includes the
-   existing `~/.config/hyprmoncfg/profiles/pc.json`, generated monitor outputs,
-   and their existing sidecars. From the repository root, stage the complete
-   overlay, role map, and all four helpers without asking the CLI to reload:
+3. Before installing anything, verify the checksummed backup includes
+   `monitors.lua`. From the repository root, stage the complete overlay, role
+   map, and all four helpers without asking the CLI to reload:
 
    ```bash
    env -u HYPRLAND_INSTANCE_SIGNATURE bun haoshoku.js --workspaces
-   install -Dm644 configs/hyprmoncfg/profiles/pc.json "$HOME/.config/hyprmoncfg/profiles/pc.json"
    ```
 
    The affected destinations are `~/.config/hypr/hyprland.lua` (require wiring),
@@ -75,11 +74,8 @@ home. Keep clients running throughout.
    primary_app,workspace_targets}.lua`, `~/.config/haoshoku/{workspace-monitors,
    primary-app,gaming.json}`, and `~/.local/bin/haoshoku-{special-workspace,
    primary-app,gaming-workspace,workspace-target}`. Existing custom primary-app
-   and gaming settings are preserved. The generated outputs covered by the
-   backup are `~/.config/hypr/hyprmoncfg-monitors.lua` and legacy
-   `~/.config/hypr/monitors.lua`, plus their existing sidecars. Inspect
-   the root config’s `dofile` wiring; a comment-only `monitors.lua` does not prove
-   the active modern output is safe. Do not hand-edit either generated output.
+   and gaming settings are preserved. Inspect the root config’s `dofile`
+   wiring: no hyprmoncfg loader block or `hyprmoncfg-monitors.lua` may remain.
 4. **Before any reload, temporarily remove only the exact
    `require("hypr.haoshoku.workspaces")` line from `~/.config/hypr/hyprland.lua`.**
    Save and checksum the staged root config first; verify exactly one matching
@@ -94,21 +90,16 @@ home. Keep clients running throughout.
    or using custom shortcuts until step 7. Include any new client addresses in
    the migration plan before restoring the overlay.
 
-   Apply the updated profile with **`hyprmoncfg apply pc`**, using its normal
-   confirmation/revert flow. Its engine must regenerate the active output
-   (`hyprmoncfg-monitors.lua` on current io, `monitors.lua` on legacy setups)
-   **before its reload**, removing the entire `o.workspaces` override, number/Tab/wheel
-   rebinds, and global workspace rules. Merely deleting the final rules is
-   insufficient. Inspect both filenames and any generated profile sidecars:
-   no `o.workspaces.enabled = false`, no replacements of native workspace
+   Inspect `monitors.lua` and confirm `hyprmoncfg-monitors.lua` is absent: no
+   `o.workspaces.enabled = false`, no replacements of native workspace
    functions, and no global numbered monitor rules may remain. If they remain,
-   stop here and restore through the backup/native profile flow. Haoshoku's
-   runtime replay guard checks both filenames and defers while either contains
-   those overrides. A reload resets runtime options: set `disable_autoreload`
-   to `true` again with the Lua command and verify it before further file edits.
+   stop here and restore from the backup. Haoshoku's runtime replay guard checks
+   both filenames and defers while either contains those overrides. A reload
+   resets runtime options: set `disable_autoreload` to `true` again with the Lua
+   command and verify it before further file edits.
 5. Re-read all monitors, workspaces, clients and native mappings immediately.
    Verify every captured client address is still on its original physical
-   monitor before proceeding. A monitor re-add during profile application can
+   monitor before proceeding. A monitor re-add during a monitor change can
    move foreign-block workspaces to another screen; if any client moved, stop
    and reconcile its original screen from the inventory before step 6.
    **Native reconciliation can renumber occupied workspaces**, preserving their
@@ -157,15 +148,79 @@ home. Keep clients running throughout.
    labels, Fn actions target the table above, number/move/silent-move actions
    1–5 stay local, and 6–0 actions are absent. Check bare F9 and special toggles.
    Recheck `hyprctl configerrors` and native block state.
-8. Restore the daemon only if it was previously active and verify it reapplies
-   the disabled-workspace profile without restoring global overrides. Restore
-   autoreload to its recorded previous value with
+8. Restore autoreload to its recorded previous value with
    `hyprctl eval 'hl.config({ misc = { disable_autoreload = PREVIOUS_VALUE } })'`
    using the recorded Lua boolean, and verify it with `getoption`. Repeat the
-   state/bind/client checks after the final reload and on a later profile
-   reapply. A new unmatched display/profile may have its own workspace planner;
-   inspect its strategy before relying on unattended hotplug.
+   state/bind/client checks after the final reload and after a later monitor
+   hotplug.
 
 The original stock tray, world clock, Advanced Audio Control, stock Agents and
 Pullbar-removal changes are preserved. Live UI, hardware hotplug, and native
 reconciliation need verification on io.
+
+## Retire hyprmoncfg for Omarchy 4.6 native monitors
+
+Haoshoku no longer installs, enables or imports hyprmoncfg; `--monitors` and
+`--hyprmoncfg-backup` exit 2. Omarchy 4.6 owns monitor mode, position, scale,
+rotation, hotplug and `GDK_SCALE`. Retiring a live install is a separately
+authorized host change. Run it as the desktop user inside the Hyprland session,
+or with that session's `HYPRLAND_INSTANCE_SIGNATURE` exported. Keep a recovery
+terminal open. Any failed check below means: stop and run the rollback.
+
+```bash
+STATE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/omarchy/monitors"
+HYPR="$HOME/.config/hypr"
+BACKUP="$HOME/.config/haoshoku/backups/hyprmoncfg-retire-$(date +%Y%m%d-%H%M%S)"
+```
+
+1. **Back up with checksums, recording content or prior absence.** Note the
+   late `dofile` loader block hyprmoncfg appended to `hyprland.lua`; it loads
+   `hyprmoncfg-monitors.lua` after Omarchy's own monitor config.
+
+   ```bash
+   mkdir -p "$BACKUP"
+   for f in "$HYPR/monitors.lua" "$HYPR/hyprmoncfg-monitors.lua" \
+            "$HYPR/hyprland.lua" "$STATE_DIR/settings"; do
+     name="$(basename "$f")"
+     if [ -e "$f" ]; then cp -a "$f" "$BACKUP/$name"; else : > "$BACKUP/$name.absent"; fi
+   done
+   hyprctl monitors -j > "$BACKUP/hyprctl-monitors.json"
+   systemctl --user is-enabled hyprmoncfgd.service > "$BACKUP/hyprmoncfgd.enabled" 2>&1 || true
+   systemctl --user is-active hyprmoncfgd.service > "$BACKUP/hyprmoncfgd.active" 2>&1 || true
+   omarchy plugin list --json > "$BACKUP/plugins.json"
+   cp -a "$HOME/.config/omarchy/shell.json" "$BACKUP/shell.json"
+   (cd "$BACKUP" && sha256sum -- * > SHA256SUMS)
+   ```
+
+   The `crmne.hyprmoncfg` plugin and bar state are in `plugins.json` and
+   `shell.json`; never write `shell.json` directly.
+2. **Stop hyprmoncfg.** Run `systemctl --user disable --now hyprmoncfgd.service`,
+   then verify `is-active` prints `inactive` and `is-enabled` prints `disabled`.
+   Run `omarchy plugin disable crmne.hyprmoncfg`, which also drops its bar
+   widget. Delete `$HYPR/hyprmoncfg-monitors.lua` and remove its loader block
+   from `$HYPR/hyprland.lua`, clearing the `omarchy_monitor_panel_settings = false`
+   it set, so Omarchy's monitor panel settings apply again.
+3. **Set native monitors.** In user-owned `$HYPR/monitors.lua`, set an explicit
+   `GDK_SCALE` (`1` on io; Omarchy's default is `2`) and any needed `vrr` rule.
+   A scale persisted by the monitor panel in `$STATE_DIR/settings` overrides
+   `monitors.lua`, so check it too. If running apps need the new value, propagate
+   it with `dbus-update-activation-environment GDK_SCALE`. Then apply each
+   monitor's resolution, rotation (`rotate 90` on the portrait screen), scale and
+   layout with the Omarchy monitor UI or `omarchy hyprland monitor`
+   (`omarchy-hyprland-monitor-resolution`, `omarchy-hyprland-monitor-rotate`,
+   `omarchy-hyprland-monitor-scaling`, `omarchy-hyprland-monitor-layout`);
+   read each command's usage on the host first.
+4. **Validate.** Require `hyprctl reload` to succeed and
+   `hyprctl configerrors` to print nothing after trimming whitespace. Verify the
+   effective `GDK_SCALE` in a newly launched app. Re-read `hyprctl monitors -j`
+   and compare every monitor with the plan: physical identity (make, model,
+   serial), mode and refresh, position, transform, and scale.
+
+**Rollback** on any failure or mismatch: verify `SHA256SUMS`, restore every
+backed-up file except `shell.json`, and delete each file that has an `.absent`
+marker. Never copy `shell.json` back; if `plugins.json` shows the plugin was
+enabled, run `omarchy plugin enable crmne.hyprmoncfg` and compare the bar with
+the backup. Re-enable and start `hyprmoncfgd.service` only if
+its recorded state was `enabled`/`active`. Run `hyprctl reload`, require empty
+`hyprctl configerrors`, and revalidate the original geometry against
+`hyprctl-monitors.json`.
