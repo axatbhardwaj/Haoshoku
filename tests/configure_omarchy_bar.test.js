@@ -130,13 +130,15 @@ function fakeOmarchy({
 			const [id, key, value, ...rest] = args;
 			const entry = findEntry(layout, id);
 			if (!entry) return { exitCode: 1, stdout: "", stderr: "not on bar" };
-			const parsed = rest.includes("--json") ? JSON.parse(value) : value;
+			// Omarchy 4.6's registry edits object entries only (PluginRegistry.qml:397).
 			if (typeof entry === "string") {
-				for (const section of Object.keys(layout)) {
-					const index = layout[section].indexOf(entry);
-					if (index !== -1) layout[section][index] = { id, [key]: parsed };
-				}
-			} else entry[key] = parsed;
+				return {
+					exitCode: 1,
+					stdout: "",
+					stderr: "omarchy-bar: widget entry must be an object",
+				};
+			}
+			entry[key] = rest.includes("--json") ? JSON.parse(value) : value;
 		} else {
 			return { exitCode: 2, stdout: "", stderr: `unexpected ${argv}` };
 		}
@@ -713,7 +715,9 @@ describe("Arch setup bar outcome", () => {
 			log.warning = originalWarning;
 		}
 
-		return warnings.find((message) => message.startsWith("Arch setup finished"));
+		return warnings.find((message) =>
+			message.startsWith("Arch setup finished"),
+		);
 	}
 
 	it("surfaces a partial bar outcome in the setup summary", async () => {
@@ -872,5 +876,144 @@ describe("declared widgets whose plugin is not installed", () => {
 		expect(
 			fixture.cli.calls.some((call) => call.includes("white.nights")),
 		).toBe(false);
+	});
+});
+
+describe("Omarchy 4.6 setter and plugin availability edge cases", () => {
+	it("refuses clearly instead of setting a managed key on a plain-string entry", async () => {
+		const shell = convergedShell({ form: "string" });
+		shell.bar.layout.center = shell.bar.layout.center.map((entry) =>
+			entry?.id === "omarchy.clock" ? "omarchy.clock" : entry,
+		);
+		const fixture = makeFixture({ shell });
+		const before = fs.readFileSync(fixture.liveShellPath);
+
+		const result = await configureOmarchyBar(fixture.opts);
+
+		expect(result).toEqual(
+			expect.objectContaining({
+				status: "refused",
+				changed: false,
+				partial: true,
+				blockedSettings: ["omarchy.clock.format"],
+			}),
+		);
+		expect(result.message).toContain("object");
+		expect(fixture.cli.mutations()).toEqual([]);
+		expect(fs.readFileSync(fixture.liveShellPath)).toEqual(before);
+	});
+
+	it("refuses a plain-string clone entry for a managed setting the same way", async () => {
+		const shell = convergedShell();
+		shell.bar.layout.center = shell.bar.layout.center.map((entry) =>
+			entry?.id === "omarchy.clock" ? "xzat.clock" : entry,
+		);
+		const fixture = makeFixture({
+			shell,
+			omarchy: {
+				plugins: stockPlugins([
+					{ id: "xzat.clock", enabled: true, clonedFrom: "omarchy.clock" },
+				]),
+			},
+		});
+
+		const result = await configureOmarchyBar(fixture.opts);
+
+		expect(result.blockedSettings).toEqual(["omarchy.clock.format"]);
+		expect(fixture.cli.mutations()).toEqual([]);
+	});
+
+	it("reports an uninstalled plugin even when a stale entry is already on the bar", async () => {
+		const fixture = makeFixture({
+			shell: convergedShell(),
+			omarchy: {
+				plugins: stockPlugins().filter(({ id }) => id !== "white.nights"),
+			},
+		});
+
+		const result = await configureOmarchyBar(fixture.opts);
+
+		expect(result).toEqual(
+			expect.objectContaining({
+				status: "refused",
+				changed: false,
+				partial: true,
+				missingPlugins: ["white.nights"],
+			}),
+		);
+		expect(fixture.cli.mutations()).toEqual([]);
+	});
+
+	it("never sets a managed key for a widget whose plugin is not installed", async () => {
+		const bar = shippedBar();
+		bar.settings["white.nights"] = { mode: "auto" };
+		const fixture = makeFixture({
+			bar,
+			shell: convergedShell({ omit: ["white.nights"] }),
+			omarchy: {
+				plugins: stockPlugins().filter(({ id }) => id !== "white.nights"),
+			},
+		});
+
+		const result = await configureOmarchyBar(fixture.opts);
+
+		expect(result).toEqual(
+			expect.objectContaining({
+				status: "refused",
+				changed: false,
+				partial: true,
+				missingPlugins: ["white.nights"],
+			}),
+		);
+		expect(fixture.cli.mutations()).toEqual([]);
+	});
+
+	it("names blocked settings in the Arch setup summary", async () => {
+		const { runCachyOSSetup } = await import("../src/os_scripts/cachyos.js");
+		const { log } = await import("../src/common/utils.js");
+		const warnings = [];
+		const originalWarning = log.warning;
+		log.warning = (message) => warnings.push(message);
+		const noop = async () => {};
+		try {
+			await runCachyOSSetup({
+				configureFleetSshImpl: async () => true,
+				configureTailscaleT3Impl: async () => true,
+				readDeviceTypeImpl: () => "pc",
+				promptDeviceTypeImpl: noop,
+				startSudoSessionImpl: async () => () => {},
+				prepareArchPackageManagerImpl: async () => true,
+				ensureRustToolchainImpl: noop,
+				ensureAurHelperImpl: async () => "paru",
+				installDevToolsImpl: noop,
+				commandExistsImpl: async () => true,
+				installSystemPackagesImpl: noop,
+				installFlatpakAppsImpl: noop,
+				configureUserAppsImpl: noop,
+				configureBraveManagedPoliciesImpl: noop,
+				configureHyprmoncfgImpl: noop,
+				configureOmarchyWorkspacesImpl: noop,
+				configureOmarchyPluginsImpl: noop,
+				configureOmarchyDictationImpl: noop,
+				configureKdeConnectCommandsImpl: noop,
+				configureOmarchyBarImpl: async () => ({
+					status: "refused",
+					changed: false,
+					partial: true,
+					unconverged: [],
+					missingPlugins: [],
+					blockedSettings: ["omarchy.clock.format"],
+				}),
+				configureOmazedImpl: noop,
+				configureOmarchyAppearanceImpl: noop,
+			});
+		} finally {
+			log.warning = originalWarning;
+		}
+
+		const summary = warnings.find((message) =>
+			message.startsWith("Arch setup finished"),
+		);
+		expect(summary).toContain("omarchy.clock.format needs an object bar entry");
 	});
 });
