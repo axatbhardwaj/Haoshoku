@@ -74,6 +74,57 @@
 			"reason": "reclaimed_by_overlay"
 		},
 		{
+			"config_file": "configs/omarchy/haoshoku/workspaces.lua",
+			"key_combination_taken": "SUPER, F",
+			"hl_unbind": "hl.unbind(\"SUPER + F\")",
+			"previous_binding": "o.bind(\"SUPER + F\", \"Full screen\", hl.dsp.window.fullscreen({ mode = \"fullscreen\" }))",
+			"moved_from_dispatcher": "fullscreen",
+			"moved_from_arg": "0",
+			"moved_to": "SUPER CTRL SHIFT, F",
+			"moved_to_dispatcher": "fullscreen",
+			"moved_to_arg": "0",
+			"reason": "displaced_by_workspace_toggle"
+		},
+		{
+			"config_file": "configs/omarchy/haoshoku/workspaces.lua",
+			"key_combination_taken": "SUPER, J",
+			"hl_unbind": "hl.unbind(\"SUPER + J\")",
+			"previous_binding": "o.bind(\"SUPER + J\", \"Toggle window split\", hl.dsp.layout(\"togglesplit\"))",
+			"moved_from_dispatcher": "layoutmsg",
+			"moved_from_arg": "togglesplit",
+			"moved_to": "SUPER CTRL SHIFT, J",
+			"moved_to_dispatcher": "layoutmsg",
+			"moved_to_arg": "togglesplit",
+			"reason": "displaced_by_workspace_toggle"
+		},
+		{
+			"config_file": "configs/omarchy/haoshoku/workspaces.lua",
+			"key_combination_taken": "SUPER SHIFT, X",
+			"hl_unbind": "hl.unbind(\"SUPER + SHIFT + X\")",
+			"previous_binding": "o.bind(\"SUPER + SHIFT + X\", \"X\", { webapp = \"https://x.com/\" })",
+			"moved_from_dispatcher": "webapp",
+			"moved_from_arg": "https://x.com/",
+			"reason": "superseded_by_workspace_toggle"
+		},
+		{
+			"config_file": "configs/omarchy/haoshoku/workspaces.lua",
+			"key_combination_taken": "SUPER SHIFT, T",
+			"hl_unbind": "hl.unbind(\"SUPER + SHIFT + T\")",
+			"previous_binding": "o.bind(\"SUPER + SHIFT + T\", \"Activity\", { tui = \"btop\" })",
+			"moved_from_dispatcher": "tui",
+			"moved_from_arg": "btop",
+			"reason": "reclaimed_by_overlay"
+		},
+		{
+			"config_file": "configs/omarchy/haoshoku/workspaces.lua",
+			"key_combination_taken": "SUPER, I",
+			"hl_unbind": "hl.unbind(\"SUPER + I\")",
+			"previous_binding": "o.bind(\"SUPER + I\", \"Switch input language\", \"omarchy-input-method cycle\")",
+			"moved_from_dispatcher": "exec",
+			"moved_from_arg": "omarchy-input-method cycle",
+			"reason": "reclaimed_by_overlay"
+		},
+		{
 			"config_file": "configs/omarchy/haoshoku/bindings.lua",
 			"key_combination_taken": "SUPER, T",
 			"hl_unbind": "hl.unbind(\"SUPER + T\")",
