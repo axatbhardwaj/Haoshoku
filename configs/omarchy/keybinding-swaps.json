@@ -81,18 +81,6 @@
 		},
 		{
 			"config_file": "configs/omarchy/haoshoku/bindings.lua",
-			"key_combination_taken": "SUPER, P",
-			"hl_unbind": "hl.unbind(\"SUPER + P\")",
-			"previous_binding": "bindd = SUPER, P, Pseudo window, pseudo",
-			"moved_from_dispatcher": "pseudo",
-			"moved_from_arg": "",
-			"moved_to": "SUPER CTRL SHIFT, P",
-			"moved_to_dispatcher": "pseudo",
-			"moved_to_arg": "",
-			"reason": "displaced_by_app_launcher"
-		},
-		{
-			"config_file": "configs/omarchy/haoshoku/bindings.lua",
 			"key_combination_taken": "SUPER, T",
 			"hl_unbind": "hl.unbind(\"SUPER + T\")",
 			"previous_binding": "bindd = SUPER, T, Toggle window floating/tiling, togglefloating",
@@ -110,10 +98,7 @@
 			"previous_binding": "bindd = SUPER, W, Close window, killactive",
 			"moved_from_dispatcher": "killactive",
 			"moved_from_arg": "",
-			"moved_to": "SUPER, Q",
-			"moved_to_dispatcher": "killactive",
-			"moved_to_arg": "",
-			"reason": "relocated_to_different_key"
+			"reason": "deleted_by_user"
 		},
 		{
 			"config_file": "configs/omarchy/haoshoku/bindings.lua",
@@ -126,74 +111,20 @@
 		},
 		{
 			"config_file": "configs/omarchy/haoshoku/bindings.lua",
-			"key_combination_taken": "SUPER, RETURN",
-			"hl_unbind": "hl.unbind(\"SUPER + RETURN\")",
-			"previous_binding": "bindd = SUPER, RETURN, Terminal, exec, uwsm-app -- xdg-terminal-exec --dir=\"$(omarchy-cmd-terminal-cwd)\"",
-			"moved_from_dispatcher": "exec",
-			"moved_from_arg": "uwsm-app -- xdg-terminal-exec --dir=\"$(omarchy-cmd-terminal-cwd)\"",
-			"reason": "reclaimed_by_overlay"
-		},
-		{
-			"config_file": "configs/omarchy/haoshoku/bindings.lua",
-			"key_combination_taken": "SHIFT SUPER, RETURN",
-			"hl_unbind": "hl.unbind(\"SUPER + SHIFT + RETURN\")",
-			"previous_binding": "bindd = SUPER SHIFT, RETURN, Browser, exec, omarchy-launch-browser",
-			"moved_from_dispatcher": "exec",
-			"moved_from_arg": "omarchy-launch-browser",
-			"reason": "reclaimed_by_overlay"
-		},
-		{
-			"config_file": "configs/omarchy/haoshoku/bindings.lua",
-			"key_combination_taken": "ALT SHIFT SUPER, F",
-			"hl_unbind": "hl.unbind(\"SUPER + SHIFT + ALT + F\")",
-			"previous_binding": "bindd = SUPER ALT SHIFT, F, File manager (cwd), exec, uwsm-app -- nautilus --new-window \"$(omarchy-cmd-terminal-cwd)\"",
-			"moved_from_dispatcher": "exec",
-			"moved_from_arg": "uwsm-app -- nautilus --new-window \"$(omarchy-cmd-terminal-cwd)\"",
-			"reason": "reclaimed_by_overlay"
-		},
-		{
-			"config_file": "configs/omarchy/haoshoku/bindings.lua",
-			"key_combination_taken": "SHIFT SUPER, B",
-			"hl_unbind": "hl.unbind(\"SUPER + SHIFT + B\")",
-			"previous_binding": "bindd = SUPER SHIFT, B, Browser, exec, omarchy-launch-browser",
-			"moved_from_dispatcher": "exec",
-			"moved_from_arg": "omarchy-launch-browser",
-			"reason": "reclaimed_by_overlay"
-		},
-		{
-			"config_file": "configs/omarchy/haoshoku/bindings.lua",
-			"key_combination_taken": "ALT SHIFT SUPER, B",
-			"hl_unbind": "hl.unbind(\"SUPER + SHIFT + ALT + B\")",
-			"previous_binding": "bindd = SUPER SHIFT ALT, B, Browser (private), exec, omarchy-launch-browser --private",
-			"moved_from_dispatcher": "exec",
-			"moved_from_arg": "omarchy-launch-browser --private",
-			"reason": "reclaimed_by_overlay"
-		},
-		{
-			"config_file": "configs/omarchy/haoshoku/bindings.lua",
-			"key_combination_taken": "ALT SHIFT SUPER, M",
-			"hl_unbind": "hl.unbind(\"SUPER + SHIFT + ALT + M\")",
-			"previous_binding": "bindd = SUPER SHIFT ALT, M, Music TUI, exec, omarchy-launch-or-focus-tui cliamp",
-			"moved_from_dispatcher": "exec",
-			"moved_from_arg": "omarchy-launch-or-focus-tui cliamp",
-			"reason": "reclaimed_by_overlay"
-		},
-		{
-			"config_file": "configs/omarchy/haoshoku/bindings.lua",
 			"key_combination_taken": "SHIFT SUPER, D",
 			"hl_unbind": "hl.unbind(\"SUPER + SHIFT + D\")",
-			"previous_binding": "bindd = SUPER SHIFT, D, Docker, exec, omarchy-launch-tui lazydocker",
-			"moved_from_dispatcher": "exec",
-			"moved_from_arg": "omarchy-launch-tui lazydocker",
+			"previous_binding": "o.bind(\"SUPER + SHIFT + D\", \"Docker\", { tui = \"omarchy-launch-docker-tui\" })",
+			"moved_from_dispatcher": "tui",
+			"moved_from_arg": "omarchy-launch-docker-tui",
 			"reason": "reclaimed_by_overlay"
 		},
 		{
 			"config_file": "configs/omarchy/haoshoku/bindings.lua",
 			"key_combination_taken": "SHIFT SUPER, W",
 			"hl_unbind": "hl.unbind(\"SUPER + SHIFT + W\")",
-			"previous_binding": "bindd = SUPER SHIFT, W, Typora, exec, uwsm-app -- typora --enable-wayland-ime",
-			"moved_from_dispatcher": "exec",
-			"moved_from_arg": "uwsm-app -- typora --enable-wayland-ime",
+			"previous_binding": "o.bind(\"SUPER + SHIFT + W\", \"Omawrite\", { launch = \"omawrite\" })",
+			"moved_from_dispatcher": "launch",
+			"moved_from_arg": "omawrite",
 			"reason": "reclaimed_by_overlay"
 		},
 		{
@@ -264,9 +195,9 @@
 			"config_file": "configs/omarchy/haoshoku/bindings.lua",
 			"key_combination_taken": "SUPER SHIFT, F",
 			"hl_unbind": "hl.unbind(\"SUPER + SHIFT + F\")",
-			"previous_binding": "bindd = SUPER SHIFT, F, File manager, exec, uwsm-app -- nautilus --new-window",
-			"moved_from_dispatcher": "exec",
-			"moved_from_arg": "uwsm-app -- nautilus --new-window",
+			"previous_binding": "o.bind(\"SUPER + SHIFT + F\", \"File manager\", { omarchy = \"files\" })",
+			"moved_from_dispatcher": "omarchy",
+			"moved_from_arg": "files",
 			"reason": "deleted_by_user"
 		},
 		{
