@@ -218,7 +218,7 @@ program
 	)
 	.option(
 		"--workspaces",
-		"Deploy the Lua workspace overlays and app helpers, create ~/.config/haoshoku/primary-app, and register the overlay requires in ~/.config/hypr/hyprland.lua",
+		"Deploy the Omarchy binding and workspace overlays plus the gaming helper, register the overlay requires in ~/.config/hypr/hyprland.lua, and back up then retire legacy workspace files once nothing uses them",
 	)
 	.option(
 		"--gaming",
@@ -234,7 +234,7 @@ program
 	)
 	.option(
 		"--gaming-omakade-autostart <state>",
-		"Set Omakade login autostart on workspace 2 (enabled or disabled)",
+		"Set Omakade login autostart; it opens on gaming slot 4 (enabled or disabled)",
 	)
 	.option(
 		"--omarchy-plugins",
