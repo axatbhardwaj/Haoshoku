@@ -4,6 +4,14 @@ import { commandExists, log, runCommand, runCommandCapture } from "../../common/
 import { meetsT3Floor } from "../../helpers/t3_tailscale.js";
 
 const ARCH_PACKAGE_NAME_PATTERN = /^(?![-.])[A-Za-z0-9@._+-]+$/;
+/** Replaced natively on Omarchy 4.6+ by Files (folio) and `omarchy icons`. */
+const OMARCHY_RETIRED_PACKAGES = ["nautilus", "yaru-icon-theme"];
+
+export function omarchyScopedPackages(packages, isOmarchy) {
+	return isOmarchy
+		? packages.filter((pkg) => !OMARCHY_RETIRED_PACKAGES.includes(pkg))
+		: packages;
+}
 
 export function normalizeArchPackageNames(packages) {
 	const valid = [];
