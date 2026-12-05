@@ -170,7 +170,7 @@ function evaluateTerm(term, scope, depth) {
 	const literal = term.match(/^"((?:[^"\\]|\\.)*)"$|^'((?:[^'\\]|\\.)*)'$/);
 	if (literal) return literal[1] ?? literal[2];
 	const keysym = term.match(/^keyboard\.key\(\s*["'](\w+)["']\s*\)$/);
-	if (keysym) return keysym[1];
+	if (keysym) return scope.keyMap[keysym[1]] ?? keysym[1];
 	const tostring = term.match(/^tostring\((.+)\)$/);
 	if (tostring) return evaluateNumber(tostring[1], scope);
 	if (/^\d+$/.test(term)) return term;
@@ -216,8 +216,11 @@ function loopValueCombinations(loops) {
 /**
  * Ordered bind/unbind operations with canonical chords. `o.rebind` yields an
  * unbind then a bind of the same chord; unresolvable chords are skipped.
+ * `keyMap` models Omarchy's layout-dependent `keyboard.key()`: it maps a
+ * keysym such as SLASH to the keycode a layout binds instead (e.g.
+ * `{ SLASH: "code:61" }` on German); unmapped keysyms resolve to themselves.
  */
-export function parseBindOperations(source) {
+export function parseBindOperations(source, { keyMap = {} } = {}) {
 	const { code, structure } = maskSource(source);
 	const loops = findLoops(structure);
 	const locals = [...code.matchAll(LOCAL_PATTERN)].map((match) => ({
@@ -237,6 +240,7 @@ export function parseBindOperations(source) {
 				index: call.index,
 				locals,
 				loopValues,
+				keyMap,
 			});
 			if (chord === null) continue;
 			CALL_OPERATIONS[api].forEach((type, offset) => {
@@ -263,11 +267,17 @@ function luaFilesBelow(fsImpl, directory) {
 		});
 }
 
-/** Canonical chords bound by every stock Lua file below `hyprDirectory`. */
-export function stockBindChords(hyprDirectory, { fsImpl = fs } = {}) {
+/**
+ * Canonical chords bound by every stock Lua file below `hyprDirectory`,
+ * resolving `keyboard.key()` through `keyMap` as parseBindOperations does.
+ */
+export function stockBindChords(
+	hyprDirectory,
+	{ fsImpl = fs, keyMap = {} } = {},
+) {
 	return new Set(
 		luaFilesBelow(fsImpl, hyprDirectory).flatMap((file) =>
-			parseBindOperations(fsImpl.readFileSync(file, "utf8"))
+			parseBindOperations(fsImpl.readFileSync(file, "utf8"), { keyMap })
 				.filter(({ type }) => type === "bind")
 				.map(({ chord }) => chord),
 		),
