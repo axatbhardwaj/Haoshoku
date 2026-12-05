@@ -292,7 +292,7 @@ export async function migrateOmarchy3To4({
 		};
 	}
 	const { major } = gate;
-	const baseRecoveryInstruction =
+	const recoveryInstruction =
 		"remove the appended require lines from hyprland.lua, then reboot";
 	const versionStep = { name: "version gate", status: "clean", major };
 	if (quattroShimIsActive(home, fsImpl)) {
@@ -307,7 +307,7 @@ export async function migrateOmarchy3To4({
 			status: "deferred",
 			steps: [versionStep, deferred],
 			manualAuthChecklist: [],
-			recoveryInstruction: baseRecoveryInstruction,
+			recoveryInstruction,
 		};
 	}
 
@@ -317,7 +317,6 @@ export async function migrateOmarchy3To4({
 		removeOrphans({ home, fsImpl, now }),
 		rewriteLiveThemePaths({ home, fsImpl, now }),
 	];
-	const recoveryInstruction = baseRecoveryInstruction;
 
 	let workspaces;
 	let deployFailure = null;
