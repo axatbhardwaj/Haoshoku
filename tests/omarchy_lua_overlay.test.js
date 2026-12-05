@@ -2,6 +2,11 @@ import { afterEach, describe, expect, it } from "bun:test";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import {
+	canonicalChord,
+	parseBindOperations,
+	stockBindChords,
+} from "../src/common/omarchy_binds.js";
 import { workspaceTargetFixture } from "./workspace_target_fixtures.js";
 
 const repoRoot = path.resolve(import.meta.dir, "..");
@@ -28,7 +33,20 @@ const specialWorkspacePath = path.join(
 	"scripts",
 	"haoshoku-special-workspace",
 );
-const omarchyDefaultHyprDirectory = "/usr/share/omarchy/default/hypr";
+// OMARCHY_DEFAULT_HYPR_DIR points the stock audit at a read-only mirror of a
+// live host's /usr/share/omarchy/default/hypr when this machine has none.
+const omarchyDefaultHyprDirectory =
+	process.env.OMARCHY_DEFAULT_HYPR_DIR ?? "/usr/share/omarchy/default/hypr";
+const bindingsPath = path.join(overlayDirectory, "bindings.lua");
+const stockIdenticalChords = [
+	"SUPER + Q",
+	"SUPER + RETURN",
+	"SUPER + SHIFT + RETURN",
+	"SUPER + SHIFT + B",
+	"SUPER + SHIFT + ALT + B",
+	"SUPER + ALT + SHIFT + F",
+	"SUPER + SHIFT + ALT + M",
+];
 
 function readExistingOverlays(paths = overlayPaths) {
 	return paths.flatMap((file) =>
@@ -47,37 +65,21 @@ function filesBelow(directory) {
 }
 
 function unbindCalls(source) {
-	return [...source.matchAll(/hl\.unbind\("([^"]+)"\)/g)].map(([call]) => call);
+	return parseBindOperations(source)
+		.filter(({ type }) => type === "unbind")
+		.map(({ chord }) => `hl.unbind("${chord}")`);
 }
 
 function canonicalUnbindCall(call) {
 	const chord = call.match(/^hl\.unbind\("([^"]+)"\)$/)?.[1] ?? "";
-	return `hl.unbind("${canonicalLuaChord(chord)}")`;
-}
-
-const modifierOrder = new Map(
-	["SUPER", "CTRL", "SHIFT", "ALT"].map((modifier, index) => [modifier, index]),
-);
-
-function canonicalLuaChord(chord) {
-	const parts = chord.split(" + ");
-	const key = parts.pop();
-	return [
-		...parts.toSorted(
-			(left, right) => modifierOrder.get(left) - modifierOrder.get(right),
-		),
-		key,
-	].join(" + ");
+	return `hl.unbind("${canonicalChord(chord)}")`;
 }
 
 function luaBindingOperations(source, owner) {
-	const executableSource = source.replace(/--.*$/gm, "");
-	return [
-		...executableSource.matchAll(/(hl\.unbind|o\.bind)\(\s*"([^"]+)"/g),
-	].map(([, operation, chord]) => ({
-		chord: canonicalLuaChord(chord),
+	return parseBindOperations(source).map(({ chord, type }) => ({
+		chord,
 		owner,
-		type: operation === "hl.unbind" ? "unbind" : "bind",
+		type,
 	}));
 }
 
@@ -136,7 +138,7 @@ function deletedKeyViolations(overlays, swaps) {
 	return swaps
 		.filter(({ reason }) => reason === "deleted_by_user")
 		.flatMap((swap) => {
-			const chord = canonicalLuaChord(
+			const chord = canonicalChord(
 				swap.hl_unbind.match(/^hl\.unbind\("([^"]+)"\)$/)?.[1] ?? "",
 			);
 			const unboundIn = operations
@@ -244,53 +246,107 @@ describe("Omarchy v4 Lua overlay", () => {
 		);
 	}
 
-	(fs.existsSync(omarchyDefaultHyprDirectory) ? it : it.skip)(
-		"matches every Lua unbind to an exact Omarchy v4 bind literal",
-		() => {
-			const overlayUnbinds = fs
-				.readdirSync(overlayDirectory, { withFileTypes: true })
-				// Dictation reclaims personal F9, not an Omarchy stock shortcut.
-				.filter(
-					(entry) =>
-						entry.isFile() &&
-						entry.name.endsWith(".lua") &&
-						entry.name !== "dictation.lua",
+	const liveIt = fs.existsSync(omarchyDefaultHyprDirectory) ? it : it.skip;
+
+	liveIt("matches every Lua unbind to a live Omarchy stock bind", () => {
+		const stock = stockBindChords(omarchyDefaultHyprDirectory);
+		const overlayUnbinds = fs
+			.readdirSync(overlayDirectory, { withFileTypes: true })
+			// Dictation reclaims personal F9, not an Omarchy stock shortcut.
+			.filter(
+				(entry) =>
+					entry.isFile() &&
+					entry.name.endsWith(".lua") &&
+					entry.name !== "dictation.lua",
+			)
+			.flatMap((entry) =>
+				parseBindOperations(
+					fs.readFileSync(path.join(overlayDirectory, entry.name), "utf8"),
 				)
-				.flatMap((entry) => {
-					const source = fs
-						.readFileSync(path.join(overlayDirectory, entry.name), "utf8")
-						.replace(/--.*$/gm, "");
-					return [...source.matchAll(/hl\.unbind\("([^"]+)"\)/g)].map(
-						([, chord]) => ({ chord, file: entry.name }),
-					);
-				});
-			const stockBinds = new Set(
-				filesBelow(omarchyDefaultHyprDirectory)
-					.filter((file) => file.endsWith(".lua"))
-					.flatMap((file) => {
-						const source = fs.readFileSync(file, "utf8").replace(/--.*$/gm, "");
-						const literalBinds = [
-							...source.matchAll(/o\.bind\(\s*"([^"]+)"/g),
-						].map(([, chord]) => chord);
-						const generatedWorkspaceBinds = [
-							...source.matchAll(
-								/o\.bind\(\s*"([^"]+)"\s*\.\. key,\s*"(?:Switch to|Move window(?: silently)? to) workspace "/g,
-							),
-						].flatMap(([, prefix]) =>
-							Array.from(
-								{ length: 10 },
-								(_, index) => `${prefix}code:${index + 10}`,
-							),
-						);
-						return [...literalBinds, ...generatedWorkspaceBinds];
-					}),
+					.filter(({ type }) => type === "unbind")
+					.map(({ chord }) => ({ chord, file: entry.name })),
 			);
 
-			expect(
-				overlayUnbinds.filter(({ chord }) => !stockBinds.has(chord)),
-			).toEqual([]);
+		expect(overlayUnbinds.filter(({ chord }) => !stock.has(chord))).toEqual([]);
+	});
+
+	liveIt(
+		"leaves no bindings.lua o.bind colliding with a live stock chord",
+		() => {
+			const stock = stockBindChords(omarchyDefaultHyprDirectory);
+			const unbound = new Set();
+			const collisions = [];
+			for (const operation of parseBindOperations(
+				fs.readFileSync(bindingsPath, "utf8"),
+			)) {
+				if (operation.type === "unbind") unbound.add(operation.chord);
+				else if (stock.has(operation.chord) && !unbound.has(operation.chord))
+					collisions.push(operation.chord);
+			}
+
+			expect(collisions).toEqual([]);
 		},
 	);
+
+	liveIt("keeps stock Files on SUPER + ALT + SHIFT + F", () => {
+		const applications = fs.readFileSync(
+			path.join(omarchyDefaultHyprDirectory, "bindings", "applications.lua"),
+			"utf8",
+		);
+
+		expect(applications).toContain(
+			'o.bind("SUPER + ALT + SHIFT + F", "File manager (cwd)", { omarchy = "files-cwd" })',
+		);
+	});
+
+	it("binds SUPER + E to Omarchy Files and leaves the cwd chord to stock", () => {
+		const source = fs.readFileSync(bindingsPath, "utf8");
+		const touched = parseBindOperations(source).map(({ chord }) => chord);
+
+		expect(source).toContain(
+			'o.bind("SUPER + E", "File manager", { omarchy = "files" })',
+		);
+		expect(touched).not.toContain(canonicalChord("SUPER + ALT + SHIFT + F"));
+		expect(
+			filesBelow(path.join(repoRoot, "configs", "omarchy"))
+				.filter((file) => fs.readFileSync(file, "utf8").includes("nautilus"))
+				.map((file) => path.relative(repoRoot, file)),
+		).toEqual([]);
+	});
+
+	it("drops stock-identical overrides and the retired SUPER + P pseudo slot", () => {
+		const operations = parseBindOperations(
+			fs.readFileSync(bindingsPath, "utf8"),
+		);
+		const touched = (chord) =>
+			operations
+				.filter((operation) => operation.chord === canonicalChord(chord))
+				.map(({ type }) => type);
+
+		expect(
+			Object.fromEntries(
+				stockIdenticalChords.map((chord) => [chord, touched(chord)]),
+			),
+		).toEqual(
+			Object.fromEntries(stockIdenticalChords.map((chord) => [chord, []])),
+		);
+		expect(touched("SUPER + P")).toEqual(["bind"]);
+		expect(touched("SUPER + CTRL + SHIFT + P")).toEqual([]);
+	});
+
+	it("uses o.rebind and declarative actions for same-key stock overrides", () => {
+		const source = fs.readFileSync(bindingsPath, "utf8");
+
+		expect(source).toContain(
+			'o.rebind("SUPER + SHIFT + D", "Docker", { tui = "lazydocker" })',
+		);
+		expect(source).toContain(
+			'o.rebind("SUPER + SHIFT + W", "Typora", { launch = "typora --enable-wayland-ime" })',
+		);
+		expect(source).toContain(
+			'o.bind("SUPER + Z", "Zed", { launch = "zeditor --new" })',
+		);
+	});
 
 	it("loads bindings before every workspace-overlay reclaim", () => {
 		const bindingsSource = fs.readFileSync(overlayPaths[0], "utf8");
@@ -510,6 +566,7 @@ describe("Omarchy v4 Lua overlay", () => {
 				{
 					unbind: count(source, /^hl\.unbind\(/gm),
 					bind: count(source, /^o\.bind\(/gm),
+					rebind: count(source, /^o\.rebind\(/gm),
 					window: count(source, /^o\.window\(/gm),
 					workspace: count(source, /^hl\.workspace_rule\(/gm),
 					execOnStart: count(source, /^o\.exec_on_start\(/gm),
@@ -520,8 +577,9 @@ describe("Omarchy v4 Lua overlay", () => {
 
 		expect(inventory).toEqual({
 			"bindings.lua": {
-				unbind: 30,
-				bind: 20,
+				unbind: 21,
+				bind: 10,
+				rebind: 2,
 				window: 0,
 				workspace: 0,
 				execOnStart: 0,
@@ -530,6 +588,7 @@ describe("Omarchy v4 Lua overlay", () => {
 			"workspaces-pc.lua": {
 				unbind: 4,
 				bind: 26,
+				rebind: 0,
 				window: 19,
 				workspace: 0,
 				execOnStart: 6,
@@ -538,6 +597,7 @@ describe("Omarchy v4 Lua overlay", () => {
 			"workspaces-laptop.lua": {
 				unbind: 4,
 				bind: 26,
+				rebind: 0,
 				window: 19,
 				workspace: 0,
 				execOnStart: 6,
@@ -546,6 +606,7 @@ describe("Omarchy v4 Lua overlay", () => {
 			"workspaces-io.lua": {
 				unbind: 20,
 				bind: 30,
+				rebind: 0,
 				window: 19,
 				workspace: 0,
 				execOnStart: 6,
