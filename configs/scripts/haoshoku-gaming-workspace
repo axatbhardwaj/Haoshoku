@@ -22,11 +22,11 @@
 # two, the only one of one.
 
 WORKSPACE_ID=
-GAMING_SLOT=4
+GAMING_SLOT=2
 # Only the live 4.6 workspaces.lua binds SUPER + SHIFT + G with this description,
 # so the running compositor's binds -- never a file on disk, which a passive
-# `Hyprland --verify-config` could touch -- decide when games move to slot 4.
-CUTOVER_BIND_DESCRIPTION="Toggle gaming slot 4"
+# `Hyprland --verify-config` could touch -- decide when games move to slot 2.
+CUTOVER_BIND_DESCRIPTION="Toggle gaming slot 2"
 # Until then the pre-4.6 overlay is live and places Omakade through its role
 # map, so games follow it there and Omakade and games move to slot 4 together.
 LEGACY_GAMING_SLOT=2
@@ -93,7 +93,7 @@ resolve_workspace() {
     | ($sorted | length) as $count
     | if $count == 0 then error("no connected monitor") else . end
     | (if $role == null then
-         [if $count <= 2 then $sorted[$count - 1] else $sorted[(($count + 1) / 2 | floor) - 1] end]
+         [if $count <= 2 then $sorted[0] else $sorted[(($count + 1) / 2 | floor) - 1] end]
        elif $role.monitor == "@single" then
          ([$sorted[] | select(.name | test("^(eDP|LVDS|DSI)"))] as $internal
           | if ($internal | length) == 1 then $internal else $sorted end)
