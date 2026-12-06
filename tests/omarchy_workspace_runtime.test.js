@@ -24,8 +24,6 @@ const appClasses = [
 	"io.github.tsouth89.Omakade",
 	"vesktop",
 	"teams-for-linux",
-	"TelegramDesktop",
-	"org.telegram.desktop",
 ];
 
 function run(scenario, options) {
@@ -52,26 +50,24 @@ function moves(entries) {
 
 describe("workspaces.lua geometric placement", () => {
 	luaIt(
-		"places 3-monitor apps by monitor.x with Gaming on middle slot 4",
+		"places 3-monitor apps by monitor.x with Gaming on middle slot 2",
 		() => {
 			expect(placements(threeMonitors)).toEqual(
 				moves([
 					["brave-www.notion.so__-Default", 41],
 					["com.haoshoku.ws7", 42],
 					["com.t3tools.T3Code", 31],
-					["dev.zed.Zed", 32],
-					["io.github.tsouth89.Omakade", 34],
+					["dev.zed.Zed", 33],
+					["io.github.tsouth89.Omakade", 32],
 					["vesktop", 21],
 					["teams-for-linux", 22],
-					["TelegramDesktop", 23],
-					["org.telegram.desktop", 23],
 				]),
 			);
 		},
 	);
 
 	luaIt(
-		"uses the 2-monitor default: left apps, then middle and right apps",
+		"uses the 2-monitor default: primary (1-10) on left, secondary (1-5) on right",
 		() => {
 			expect(
 				placements(`monitors = {
@@ -80,36 +76,32 @@ describe("workspaces.lua geometric placement", () => {
 }`),
 			).toEqual(
 				moves([
-					["brave-www.notion.so__-Default", 11],
-					["com.haoshoku.ws7", 12],
-					["com.t3tools.T3Code", 51],
-					["dev.zed.Zed", 52],
-					["io.github.tsouth89.Omakade", 54],
-					["vesktop", 55],
-					["teams-for-linux", 56],
-					["TelegramDesktop", 57],
-					["org.telegram.desktop", 57],
+					["brave-www.notion.so__-Default", 53],
+					["com.haoshoku.ws7", 14],
+					["com.t3tools.T3Code", 11],
+					["dev.zed.Zed", 13],
+					["io.github.tsouth89.Omakade", 12],
+					["vesktop", 51],
+					["teams-for-linux", 52],
 				]),
 			);
 		},
 	);
 
 	luaIt(
-		"keeps Teams and Telegram on separate slots of a single monitor",
+		"places all single-monitor apps inside 1-10 with Gaming on slot 2",
 		() => {
 			expect(
 				placements('monitors = { { name = "eDP-1", x = 0, block = 0 } }'),
 			).toEqual(
 				moves([
-					["brave-www.notion.so__-Default", 8],
-					["com.haoshoku.ws7", 3],
+					["brave-www.notion.so__-Default", 7],
+					["com.haoshoku.ws7", 4],
 					["com.t3tools.T3Code", 1],
-					["dev.zed.Zed", 2],
-					["io.github.tsouth89.Omakade", 4],
+					["dev.zed.Zed", 3],
+					["io.github.tsouth89.Omakade", 2],
 					["vesktop", 5],
 					["teams-for-linux", 6],
-					["TelegramDesktop", 7],
-					["org.telegram.desktop", 7],
 				]),
 			);
 		},
@@ -127,8 +119,8 @@ open("brave-www.notion.so__-Default", "notion")
 open("com.t3tools.T3Code", "t3")
 report(obs.moves)`);
 		expect(result.reports[0]).toEqual([
-			{ follow: false, window: "address:notion", workspace: "61" },
-			{ follow: false, window: "address:t3", workspace: "71" },
+			{ follow: false, window: "address:notion", workspace: "73" },
+			{ follow: false, window: "address:t3", workspace: "61" },
 		]);
 	});
 
@@ -157,7 +149,13 @@ emit("config.reloaded")
 open("vesktop")
 report(obs.moves)
 report(active_rules())`);
-			expect(result.reports).toEqual([{}, {}, {}, {}]);
+			const scrolling = {
+				"special:communication": {
+					layout: "scrolling",
+					workspace: "special:communication",
+				},
+			};
+			expect(result.reports).toEqual([{}, scrolling, {}, scrolling]);
 		},
 	);
 });
@@ -172,26 +170,25 @@ describe("workspaces.lua workspace rules", () => {
 		layout: "lua:haoshoku-portrait-rows",
 		workspace: range,
 	});
+	const scrollingRule = {
+		layout: "scrolling",
+		workspace: "special:communication",
+	};
 
 	luaIt(
-		"pins app slots persistently and lays out a whole odd-transform monitor in portrait rows",
+		"pins 1-10 on primary and 1-5 on side monitors, with portrait rows and scrolling comms",
 		() => {
 			const result = run(`${threeMonitors}
 load_workspaces()
 report(active_rules())`);
-			// The portrait layout uses a range selector of its own, so it never
-			// shares a rule with stock or user selectors and never pins spare slots.
-			expect(result.reports[0]).toEqual({
-				21: owned("21", "HDMI-A-1"),
-				22: owned("22", "HDMI-A-1"),
-				23: owned("23", "HDMI-A-1"),
-				31: owned("31", "DP-1"),
-				32: owned("32", "DP-1"),
-				34: owned("34", "DP-1"),
-				41: owned("41", "DP-2"),
-				42: owned("42", "DP-2"),
+			const expected = {
 				"r[41-50] m[DP-2]": portrait("r[41-50] m[DP-2]"),
-			});
+				"special:communication": scrollingRule,
+			};
+			for (let s = 1; s <= 5; s++) expected[String(20 + s)] = owned(String(20 + s), "HDMI-A-1");
+			for (let s = 1; s <= 10; s++) expected[String(30 + s)] = owned(String(30 + s), "DP-1");
+			for (let s = 1; s <= 5; s++) expected[String(40 + s)] = owned(String(40 + s), "DP-2");
+			expect(result.reports[0]).toEqual(expected);
 		},
 	);
 
@@ -211,7 +208,7 @@ end`);
 				expect(rules["r[41-50] m[DP-2]"]).toBeUndefined();
 				expect(rules["r[31-40] m[DP-1]"]).toEqual(portrait("r[31-40] m[DP-1]"));
 				expect(rules["41"]).toEqual(owned("41", "DP-2"));
-				expect(rules["33"]).toBeUndefined();
+				expect(rules["26"]).toBeUndefined();
 			}
 		},
 	);
@@ -222,7 +219,7 @@ end`);
 			const result = run(`${threeMonitors}
 -- o.workspace_mode saves numeric selectors like these before the module loads.
 local saved = hl.workspace_rule({ workspace = "31", layout = "scrolling", gaps_in = 12 })
-local spare = hl.workspace_rule({ workspace = "45", layout = "monocle" })
+local spare = hl.workspace_rule({ workspace = "29", layout = "monocle" })
 load_workspaces()
 monitors[2].transform = 0
 emit("monitor.layout_changed")
@@ -241,7 +238,7 @@ report({ saved = saved:is_enabled(), spare = spare:is_enabled(), rules = active_
 				persistent: false,
 				workspace: "31",
 			});
-			expect(rules["45"]).toEqual({ layout: "monocle", workspace: "45" });
+			expect(rules["29"]).toEqual({ layout: "monocle", workspace: "29" });
 		},
 	);
 
@@ -275,10 +272,12 @@ fire_timers()
 report(active_rules())`);
 		expect(result.reports[0]).toEqual({ pending: 1, still_pinned: true });
 		const after = result.reports[1];
-		for (const id of ["21", "22", "23"])
+		for (const id of ["21", "22", "23", "24", "25"])
 			expect(after[id].persistent).toBe(false);
+		expect(after["41"]).toEqual(owned("41", "DP-2"));
+		expect(after["50"]).toEqual(owned("50", "DP-2"));
 		expect(after["35"]).toEqual(owned("35", "DP-1"));
-		expect(after["37"].monitor).toBe("DP-1");
+		expect(after["36"].persistent).toBe(false);
 	});
 });
 
@@ -320,7 +319,9 @@ report(obs)`);
 			]);
 			expect(communication.exec).toEqual([
 				"[workspace special:communication silent] uwsm-app -- signal-desktop",
+				"[workspace special:communication silent] uwsm-app -- Telegram",
 			]);
+			expect(communication.focus).toEqual([{ monitor: "HDMI-A-1" }]);
 			expect(communication.toggles).toEqual(["communication"]);
 			expect(music.moves).toEqual({});
 			expect(music.exec).toEqual({});
@@ -384,6 +385,7 @@ report(obs.exec)`);
 			"[workspace special:1password silent] uwsm-app -- 1password",
 			"[workspace special:communication silent] uwsm-app -- signal-desktop",
 			"[workspace special:communication silent] uwsm-app -- haoshoku-chromium-flux --app=https://web.whatsapp.com/",
+			"[workspace special:communication silent] uwsm-app -- Telegram",
 		]);
 	});
 
@@ -562,7 +564,6 @@ report({ start = obs.start, exec = obs.exec, retired = still_bound })`);
 					"/usr/bin/kdeconnectd",
 					"[workspace special:steam silent] uwsm-app -- steam",
 					"uwsm-app -- t3code",
-					"uwsm-app -- Telegram",
 					"uwsm-app -- vesktop",
 					"uwsm-app -- teams-for-linux",
 					"uwsm-app -- haoshoku-chromium-flux --app=https://www.notion.so/",
@@ -610,7 +611,7 @@ report({ start = obs.start, exec = obs.exec, retired = still_bound })`);
 				"utf8",
 			);
 
-			expect(description).toBe("Toggle gaming slot 4");
+			expect(description).toBe("Toggle gaming slot 2");
 			expect(source).toContain(
 				`o.bind("SUPER + SHIFT + G", "${description}", "haoshoku-gaming-workspace toggle")`,
 			);
