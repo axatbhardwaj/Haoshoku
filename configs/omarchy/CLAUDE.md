@@ -4,9 +4,10 @@ Haoshoku owns the behavior overlays in `haoshoku/*.lua`. Omarchy 4 loads these
 modules through explicit `require()` calls after its defaults; do not reintroduce
 Omarchy 3 `source =` lines in `hyprland.conf`. The require wiring is maintained by
 the Omarchy workspace configurator, not by the overlay modules themselves.
-The dictation helper separately deploys `haoshoku/dictation.lua` and appends its
-require after personal bindings on io/iobook only. It reclaims unmodified F9
-with one generic start/stop hold pair; Superwhisper native hold stays `none`.
+Push-to-talk dictation uses Omarchy's stock Right Alt (`Alt_R`) hold. Haoshoku
+ships no dictation overlay: on io/iobook the dictation helper retires any deployed
+`haoshoku/dictation.lua`, its require, and Omarchy's legacy F9 hold line from
+personal `bindings.lua`. Superwhisper native hold stays `none`.
 
 Omarchy remains the owner of applying appearance and core defaults.
 `appearance.json` may select a public theme revision, a background within that
@@ -43,7 +44,6 @@ Workspace deploy and `--3-4-migrate` refuse before any write unless Omarchy is
 
 Documented exceptions to `o.rebind` and declarative actions:
 
-- `dictation.lua` keeps `o.bind_hold("F9", ...)`: it is Omarchy's native hold API.
 - Cross-key relocations keep `hl.unbind` plus `o.bind` on the new chord: only
   `T` (T3 Code). `F`, `J` and `Shift+X` are stock again since OM-4.
 - Unbind-only blocks stay `hl.unbind`: they guard overlay hazards.
