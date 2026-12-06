@@ -40,22 +40,23 @@ Superwhisper is the desktop dictation backend on io (`pc`) and iobook
 only when Superwhisper is absent. Existing installs keep their models and
 preferences; setup enables `superwhisper.service`, selects the backend with
 `omarchy-dictation-use superwhisper`, and sets only its native hold shortcut
-to `none` to avoid a duplicate F9 action.
+to `none` to avoid a duplicate push-to-talk action.
 
-Haoshoku deploys `configs/omarchy/haoshoku/dictation.lua` to
-`~/.config/hypr/haoshoku/dictation.lua` and loads it after personal bindings
-from `~/.config/hypr/hyprland.lua`. The module replaces any existing F9 pair
-with one generic `omarchy-dictation start` on hold and `omarchy-dictation stop`
-on release (transcribe and paste). Personal `~/.config/hypr/bindings.lua` stays
-intact; changed managed files and the main Lua config receive backups.
-An active Hyprland session reloads; otherwise the binding takes effect at login.
+Push-to-talk is Omarchy's stock Right Alt (`Alt_R`) hold; `Alt + Space`
+toggles. Haoshoku no longer binds F9. On io and iobook setup retires the old
+F9 hold: it removes `require("hypr.haoshoku.dictation")` from
+`~/.config/hypr/hyprland.lua`, moves `~/.config/hypr/haoshoku/dictation.lua`
+to a `.bak.<time>` copy, and drops only Omarchy's exact legacy F9
+`o.bind_hold(...)` line from personal `~/.config/hypr/bindings.lua`. Changed
+files receive backups; other personal bindings stay intact. An active Hyprland
+session reloads only when something changed.
 
 Speech Orb is retired from the manifest and managed bar. The dictation helper
 also disables an installed, enabled orb through
 `omarchy plugin disable io.github.nodrej.speech-orb`, and disables/stops a loaded
 `voxtype.service` without removing its package, configs or downloaded models.
 This retirement runs on engineering workers too, but iobox, iosatellite,
-unknown hosts and Debian/VPS never receive the desktop backend or F9 module.
+unknown hosts and Debian/VPS never receive the desktop backend.
 T3 voice settings and models remain independent and unchanged.
 
 For a focused migration, call `configureOmarchyDictation()` from

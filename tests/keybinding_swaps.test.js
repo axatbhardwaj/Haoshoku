@@ -27,7 +27,6 @@ const allowedReasons = new Set([
 const overlaySources = new Map(
 	[
 		"configs/omarchy/haoshoku/bindings.lua",
-		"configs/omarchy/haoshoku/dictation.lua",
 		"configs/omarchy/haoshoku/workspaces.lua",
 	].map((configFile) => [configFile, sourceFor(configFile)]),
 );
@@ -81,7 +80,6 @@ describe("Omarchy keybinding swaps", () => {
 	it("routes every registry entry to a shipped Lua overlay", () => {
 		const allowed = new Set([
 			"configs/omarchy/haoshoku/bindings.lua",
-			"configs/omarchy/haoshoku/dictation.lua",
 			"configs/omarchy/haoshoku/workspaces.lua",
 		]);
 

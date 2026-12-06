@@ -3,7 +3,6 @@ import { homedir, hostname as systemHostname } from "node:os";
 import path from "node:path";
 import { omarchyEnv } from "../common/omarchy_command.js";
 import { checkOmarchyV4 } from "../common/omarchy_version.js";
-import { PROJECT_ROOT } from "../common/paths.js";
 import {
 	commandExists,
 	log,
@@ -14,18 +13,50 @@ import {
 
 const ORB = "io.github.nodrej.speech-orb";
 const REQUIRE = 'require("hypr.haoshoku.dictation")';
+// Omarchy's migration 1793477875 kept F9 for existing users; Right Alt replaces it.
+const LEGACY_F9 =
+	'o.bind_hold("F9", "Start dictation (push-to-talk)", "omarchy-dictation start", "Stop dictation (push-to-talk)", "omarchy-dictation stop")';
 
-function replaceWithBackup(file, desired) {
-	if (fs.existsSync(file)) {
-		if (fs.readFileSync(file, "utf8") === desired) return;
-		let backup = `${file}.bak.${Date.now()}`;
-		while (fs.existsSync(backup)) backup += ".1";
-		fs.copyFileSync(file, backup, fs.constants.COPYFILE_EXCL);
-	}
-	fs.mkdirSync(path.dirname(file), { recursive: true });
+function backupPath(file) {
+	let backup = `${file}.bak.${Date.now()}`;
+	while (fs.existsSync(backup)) backup += ".1";
+	return backup;
+}
+
+/** Drop matching lines with a backup; returns whether the file changed. */
+function removeLines(file, matches) {
+	if (!fs.existsSync(file)) return false;
+	const original = fs.readFileSync(file, "utf8");
+	const newline = original.includes("\r\n") ? "\r\n" : "\n";
+	const lines = original.split(/\r\n|\n|\r/);
+	const kept = lines.filter((line) => !matches(line.trim()));
+	if (kept.length === lines.length) return false;
+	fs.copyFileSync(file, backupPath(file), fs.constants.COPYFILE_EXCL);
 	const temporary = `${file}.tmp.${process.pid}`;
-	fs.writeFileSync(temporary, desired);
+	fs.writeFileSync(temporary, kept.join(newline));
 	fs.renameSync(temporary, file);
+	return true;
+}
+
+/** Retire the F9 hold: Omarchy's stock Right Alt is the only push-to-talk key. */
+function retireF9(home) {
+	const hypr = path.join(home, ".config/hypr");
+	// Unwire the module before moving it so a reload never requires a missing file.
+	let changed = removeLines(
+		path.join(hypr, "hyprland.lua"),
+		(line) => line === REQUIRE,
+	);
+	const module = path.join(hypr, "haoshoku/dictation.lua");
+	if (fs.existsSync(module)) {
+		fs.renameSync(module, backupPath(module));
+		changed = true;
+	}
+	return (
+		removeLines(
+			path.join(hypr, "bindings.lua"),
+			(line) => line === LEGACY_F9,
+		) || changed
+	);
 }
 
 /** Retire old dictation everywhere; install the desktop backend only on io/iobook. */
@@ -98,23 +129,8 @@ export async function configureOmarchyDictation({
 		await run("superwhisper shortcuts set hold none");
 		await run("omarchy-dictation-use superwhisper");
 
-		replaceWithBackup(
-			path.join(home, ".config/hypr/haoshoku/dictation.lua"),
-			fs.readFileSync(
-				path.join(PROJECT_ROOT, "configs/omarchy/haoshoku/dictation.lua"),
-				"utf8",
-			),
-		);
-		const original = fs.readFileSync(main, "utf8");
-		const newline = original.includes("\r\n") ? "\r\n" : "\n";
-		const lines = original
-			.split(/\r\n|\n|\r/)
-			.filter((line) => line !== REQUIRE);
-		let text = lines.join(newline);
-		if (text && !text.endsWith(newline)) text += newline;
-		// Load after personal bindings so an existing generic F9 pair is replaced once.
-		replaceWithBackup(main, `${text}${REQUIRE}${newline}`);
-		if (env.HYPRLAND_INSTANCE_SIGNATURE) await run("hyprctl reload");
+		if (retireF9(home) && env.HYPRLAND_INSTANCE_SIGNATURE)
+			await run("hyprctl reload");
 		return { ok: true, desktop: true };
 	} catch (error) {
 		log.warning(error.message);

@@ -13,10 +13,6 @@ const overlayPaths = [
 	path.join(overlayDirectory, "bindings.lua"),
 	path.join(overlayDirectory, "workspaces.lua"),
 ];
-const allOverlayPaths = [
-	...overlayPaths,
-	path.join(overlayDirectory, "dictation.lua"),
-];
 const swapsPath = path.join(
 	repoRoot,
 	"configs",
@@ -255,13 +251,7 @@ describe("Omarchy v4 Lua overlay", () => {
 			const stock = stockBindChords(omarchyDefaultHyprDirectory, { keyMap });
 			const overlayUnbinds = fs
 				.readdirSync(overlayDirectory, { withFileTypes: true })
-				// Dictation reclaims personal F9, not an Omarchy stock shortcut.
-				.filter(
-					(entry) =>
-						entry.isFile() &&
-						entry.name.endsWith(".lua") &&
-						entry.name !== "dictation.lua",
-				)
+				.filter((entry) => entry.isFile() && entry.name.endsWith(".lua"))
 				.flatMap((entry) =>
 					parseBindOperations(
 						fs.readFileSync(path.join(overlayDirectory, entry.name), "utf8"),
@@ -525,12 +515,12 @@ describe("Omarchy v4 Lua overlay", () => {
 	});
 
 	it("links every distinct Lua unbind to exactly one registry entry in both directions", () => {
-		const missingLuaFiles = allOverlayPaths
+		const missingLuaFiles = overlayPaths
 			.filter((file) => !fs.existsSync(file))
 			.map((file) => path.relative(repoRoot, file));
 		const luaUnbinds = [
 			...new Set(
-				readExistingOverlays(allOverlayPaths).flatMap(({ source }) =>
+				readExistingOverlays(overlayPaths).flatMap(({ source }) =>
 					unbindCalls(source).map(canonicalUnbindCall),
 				),
 			),
@@ -580,7 +570,7 @@ describe("Omarchy v4 Lua overlay", () => {
 	});
 
 	it("parses every overlay with the strongest available Lua syntax checker", () => {
-		const results = allOverlayPaths.map((file) => {
+		const results = overlayPaths.map((file) => {
 			if (!fs.existsSync(file)) {
 				return {
 					file: path.relative(repoRoot, file),
@@ -596,7 +586,7 @@ describe("Omarchy v4 Lua overlay", () => {
 		});
 
 		expect(results).toEqual(
-			allOverlayPaths.map((file) => ({
+			overlayPaths.map((file) => ({
 				file: path.relative(repoRoot, file),
 				tool: Bun.which("luac")
 					? "luac -p"

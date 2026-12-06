@@ -169,51 +169,83 @@ it("refuses a bad plugin snapshot before installing another dictation backend", 
 	);
 });
 
-it("persists one F9 hold pair after personal bindings without editing them", async () => {
-	const { options, home } = fixture({ installed: true });
-	await configureOmarchyDictation(options);
-	await configureOmarchyDictation(options);
+const LEGACY_F9 =
+	'  o.bind_hold("F9", "Start dictation (push-to-talk)", "omarchy-dictation start", "Stop dictation (push-to-talk)", "omarchy-dictation stop")';
+
+function deployLegacyF9(home) {
 	const hypr = path.join(home, ".config/hypr");
-	const main = fs.readFileSync(path.join(hypr, "hyprland.lua"), "utf8");
-	expect(main.trim().split("\n")).toEqual([
-		'require("hypr.bindings")',
-		'require("hypr.haoshoku.dictation")',
-	]);
+	fs.mkdirSync(path.join(hypr, "haoshoku"), { recursive: true });
+	fs.writeFileSync(
+		path.join(hypr, "haoshoku/dictation.lua"),
+		'hl.unbind("F9")\n',
+	);
+	fs.appendFileSync(
+		path.join(hypr, "hyprland.lua"),
+		'require("hypr.haoshoku.dictation")\n',
+	);
+	fs.writeFileSync(
+		path.join(hypr, "bindings.lua"),
+		[
+			"if o.dictation_installed and o.dictation_installed() then",
+			'  o.rebind("SUPER + CTRL + X", "Toggle dictation", "omarchy-dictation toggle")',
+			LEGACY_F9,
+			"end",
+			'o.bind_hold("F9", "Mine", "my-start", "Mine", "my-stop")',
+			"",
+		].join("\n"),
+	);
+	return hypr;
+}
+
+it("retires the F9 module, its require and Omarchy's legacy F9 hold with backups", async () => {
+	const { options, commands, home } = fixture({ installed: true });
+	const hypr = deployLegacyF9(home);
+	const result = await configureOmarchyDictation({
+		...options,
+		env: { HYPRLAND_INSTANCE_SIGNATURE: "live" },
+	});
+	expect(result).toEqual({ ok: true, desktop: true });
+	expect(fs.readFileSync(path.join(hypr, "hyprland.lua"), "utf8")).toBe(
+		'require("hypr.bindings")\n',
+	);
+	expect(fs.existsSync(path.join(hypr, "haoshoku/dictation.lua"))).toBe(false);
+	expect(fs.readFileSync(path.join(hypr, "bindings.lua"), "utf8")).toBe(
+		[
+			"if o.dictation_installed and o.dictation_installed() then",
+			'  o.rebind("SUPER + CTRL + X", "Toggle dictation", "omarchy-dictation toggle")',
+			"end",
+			'o.bind_hold("F9", "Mine", "my-start", "Mine", "my-stop")',
+			"",
+		].join("\n"),
+	);
+	const backups = (dir, name) =>
+		fs.readdirSync(dir).filter((file) => file.startsWith(`${name}.bak.`));
+	expect(backups(hypr, "hyprland.lua")).toHaveLength(1);
+	expect(backups(hypr, "bindings.lua")).toHaveLength(1);
+	expect(backups(path.join(hypr, "haoshoku"), "dictation.lua")).toHaveLength(1);
+	expect(commands.at(-1)).toBe("hyprctl reload");
+});
+
+it("leaves clean configs untouched and skips reload on rerun", async () => {
+	const { options, commands, home } = fixture({ installed: true });
+	const env = { HYPRLAND_INSTANCE_SIGNATURE: "live" };
+	await configureOmarchyDictation({ ...options, env });
+	expect(commands).not.toContain("hyprctl reload");
+	const hypr = path.join(home, ".config/hypr");
+	expect(fs.readdirSync(hypr).sort()).toEqual(["bindings.lua", "hyprland.lua"]);
 	expect(fs.readFileSync(path.join(hypr, "bindings.lua"), "utf8")).toBe(
 		"-- personal F9 and unrelated bindings stay intact\n",
 	);
 });
 
-const lua = Bun.which("lua5.4") ?? Bun.which("lua");
-(lua ? it : it.skip)(
-	"executes exactly one generic F9 press/release pair over an existing pair",
-	async () => {
-		const { options, home } = fixture({ installed: true });
-		await configureOmarchyDictation(options);
-		const hypr = path.join(home, ".config/hypr");
-		fs.writeFileSync(
-			path.join(hypr, "bindings.lua"),
-			'o.bind_hold("F9", "Record", "voxtype record start", "Paste", "voxtype record stop")\n',
-		);
-		const result = Bun.spawnSync([
-			lua,
-			"-e",
-			`
-package.path = ${JSON.stringify(path.join(home, ".config/?.lua"))} .. ";" .. package.path
-local presses, releases = {}, {}
-hl = {unbind = function(key) assert(key == "F9"); presses = {}; releases = {} end}
-o = {bind_hold = function(key, _, start, _, stop)
-  assert(key == "F9"); table.insert(presses, start); table.insert(releases, stop)
-end}
-dofile(${JSON.stringify(path.join(hypr, "hyprland.lua"))})
-assert(#presses == 1 and presses[1] == "omarchy-dictation start")
-assert(#releases == 1 and releases[1] == "omarchy-dictation stop")
-`,
-		]);
-		expect(result.stderr.toString()).toBe("");
-		expect(result.exitCode).toBe(0);
-	},
-);
+it("does not retire F9 wiring on engineering workers", async () => {
+	const { options, home } = fixture({ hostname: "iobox", deviceType: "iobox" });
+	const hypr = deployLegacyF9(home);
+	await configureOmarchyDictation(options);
+	expect(fs.readFileSync(path.join(hypr, "bindings.lua"), "utf8")).toContain(
+		LEGACY_F9,
+	);
+});
 
 it.each([
 	"masked",
@@ -235,10 +267,7 @@ it.each([
 	]);
 	expect(
 		fs.readFileSync(path.join(home, ".config/hypr/hyprland.lua"), "utf8"),
-	).toContain('require("hypr.haoshoku.dictation")');
-	expect(
-		fs.existsSync(path.join(home, ".config/hypr/haoshoku/dictation.lua")),
-	).toBe(true);
+	).toBe('require("hypr.bindings")\n');
 });
 
 it.each([

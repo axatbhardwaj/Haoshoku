@@ -50,10 +50,11 @@ const REQUIRED_CAPABILITIES = {
 /** Overlay modules hyprland.lua must load, deployed as `<module>.lua`. */
 const OVERLAY_MODULES = ["bindings", "workspaces"];
 const GAMING_LINES = new Set([STEAM_AUTOSTART_LINE, OMAKADE_AUTOSTART_LINE]);
-/** Overlay modules hyprland.lua may load; dictation is wired by its own helper. */
-const MAIN_MODULES = new Set(["bindings", "workspaces", "dictation"]);
-/** Retired overlay modules; voa_desk was retired explicitly at OM-4 approval. */
+/** Overlay modules hyprland.lua may load. */
+const MAIN_MODULES = new Set(["bindings", "workspaces"]);
+/** Retired overlay modules; dictation's F9 hold gave way to stock Right Alt. */
 const RETIRED_MODULES = new Set([
+	"dictation",
 	"voa_desk",
 	"workspace_targets",
 	"primary_app",
@@ -63,6 +64,7 @@ const REQUIRE_CALL =
 	/(?<![\w.:])require\s*(?:\(\s*)?(?:"([^"\n]*)"|'([^'\n]*)'|\[(=*)\[(?:\r\n|\n)?([\s\S]*?)\]\3\])(?:\s*\))?/g;
 const HAOSHOKU_PREFIX = "hypr.haoshoku.";
 const LEGACY_FILES = [
+	".config/hypr/haoshoku/dictation.lua",
 	".config/hypr/haoshoku/voa_desk.lua",
 	".config/hypr/haoshoku/workspace_targets.lua",
 	".config/hypr/haoshoku/primary_app.lua",
@@ -343,7 +345,7 @@ function checkLegacyFiles(ctx) {
 			ctx.add(
 				"schema-drift",
 				"workspaces",
-				"Retired pre-4.6 workspace file is still deployed.",
+				"Retired Haoshoku file is still deployed.",
 				`~/${file}`,
 			);
 		}
@@ -388,8 +390,6 @@ function checkSwapRegistry(ctx, projectRoot, omarchyPath) {
 		);
 	}
 	for (const swap of swaps) {
-		// dictation.lua's F9 hold is personal and has no stock counterpart.
-		if (swap.config_file.endsWith("dictation.lua")) continue;
 		if (!stock.includes(swap.previous_binding)) {
 			ctx.add(
 				"schema-drift",

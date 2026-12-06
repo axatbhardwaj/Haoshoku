@@ -20,7 +20,7 @@ and audio. Standalone `--workspaces`, `--audio` and `--audio-backup` refuse
 both worker profiles. Reruns keep
 previously installed apps; switching profiles does not uninstall anything.
 Voxtype service and Speech Orb retirement still run on both worker profiles,
-without installing Superwhisper or deploying desktop dictation bindings.
+without installing Superwhisper or changing desktop dictation bindings.
 
 The Arch T3 step enables and verifies user linger. On both worker profiles it also masks and
 verifies `sleep.target`, `suspend.target`, `hibernate.target`,
