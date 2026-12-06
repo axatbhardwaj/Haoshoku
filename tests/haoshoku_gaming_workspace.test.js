@@ -81,7 +81,7 @@ describe("gaming workspace configuration", () => {
 
 	it("binds SUPER SHIFT G to the gaming workspace script", () => {
 		expect(readWorkspaces()).toContain(
-			'o.bind("SUPER + SHIFT + G", "Toggle gaming slot 4", "haoshoku-gaming-workspace toggle")',
+			'o.bind("SUPER + SHIFT + G", "Toggle gaming slot 2", "haoshoku-gaming-workspace toggle")',
 		);
 	});
 });
@@ -119,7 +119,7 @@ fi
 	// registers the slot-4 toggle description. Before that, the legacy role
 	// map (`roles`) still drives the pre-4.6 overlay's placement.
 	const liveBinds = [
-		{ key: "G", modmask: 65, description: "Toggle gaming slot 4" },
+		{ key: "G", modmask: 65, description: "Toggle gaming slot 2" },
 	];
 	const legacyBinds = [
 		{ key: "G", modmask: 65, description: "Toggle gaming workspace" },
@@ -200,34 +200,34 @@ fi
 			.filter((call) => call !== "monitors -j" && call !== "binds -j");
 	}
 
-	it("toggles into middle slot 4 and launches a missing Omakade there", async () => {
+	it("toggles into middle slot 2 and launches a missing Omakade there", async () => {
 		const result = await runToggle({ activeWorkspace: 31 });
 
 		expect(result).toEqual({ exitCode: 0, stderr: "" });
 		expect(calls()).toEqual([
 			"activeworkspace -j",
-			'dispatch hl.dsp.focus({ workspace = "34" })',
+			'dispatch hl.dsp.focus({ workspace = "32" })',
 			"clients -j",
-			'dispatch hl.dsp.exec_cmd("[workspace 34 silent] uwsm-app -- omakade")',
+			'dispatch hl.dsp.exec_cmd("[workspace 32 silent] uwsm-app -- omakade")',
 		]);
 	});
 
 	it("does not relaunch Omakade when it is already mapped", async () => {
 		const result = await runToggle({
 			activeWorkspace: 31,
-			clients: [{ class: "io.github.tsouth89.Omakade", workspace: { id: 34 } }],
+			clients: [{ class: "io.github.tsouth89.Omakade", workspace: { id: 32 } }],
 		});
 
 		expect(result).toEqual({ exitCode: 0, stderr: "" });
 		expect(calls()).toEqual([
 			"activeworkspace -j",
-			'dispatch hl.dsp.focus({ workspace = "34" })',
+			'dispatch hl.dsp.focus({ workspace = "32" })',
 			"clients -j",
 		]);
 	});
 
 	it("toggles out to the previous workspace without launching anything", async () => {
-		const result = await runToggle({ activeWorkspace: 34 });
+		const result = await runToggle({ activeWorkspace: 32 });
 
 		expect(result).toEqual({ exitCode: 0, stderr: "" });
 		expect(calls()).toEqual([
@@ -275,14 +275,14 @@ fi
 		]);
 	});
 
-	it("moves an Omakade stranded on the legacy slot into slot 4 after the cutover", async () => {
+	it("moves an Omakade stranded on another slot into slot 2 after the cutover", async () => {
 		const result = await runToggle({
 			activeWorkspace: 31,
 			clients: [
 				{
 					class: "io.github.tsouth89.Omakade",
 					address: "0xom",
-					workspace: { id: 32 },
+					workspace: { id: 34 },
 				},
 			],
 		});
@@ -290,17 +290,17 @@ fi
 		expect(result).toEqual({ exitCode: 0, stderr: "" });
 		expect(calls()).toEqual([
 			"activeworkspace -j",
-			'dispatch hl.dsp.focus({ workspace = "34" })',
+			'dispatch hl.dsp.focus({ workspace = "32" })',
 			"clients -j",
-			'dispatch hl.dsp.window.move({ workspace = "34", window = "address:0xom", follow = false })',
+			'dispatch hl.dsp.window.move({ workspace = "32", window = "address:0xom", follow = false })',
 		]);
 	});
 
 	it.each([
-		["four", "64"],
-		["two", "54"],
-		["tie", "74"],
-		["single", "4"],
+		["four", "62"],
+		["two", "12"],
+		["tie", "62"],
+		["single", "2"],
 	])("resolves the %s-monitor gaming slot geometrically", async (name, id) => {
 		const result = await runToggle({
 			topology: topologies[name],
