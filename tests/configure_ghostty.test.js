@@ -84,7 +84,11 @@ describe("configureGhostty", () => {
 			path.join(home, ".config", "ghostty", "config"),
 			"utf8",
 		);
-		expect(deployedConfig).toMatch(/^async-backend[ \t]*=[ \t]*epoll[ \t]*$/m);
+		const backends = Array.from(
+			deployedConfig.matchAll(/^async-backend[ \t]*=[ \t]*(\S+)[ \t]*$/gm),
+			(match) => match[1],
+		);
+		expect(backends).toEqual(["epoll"]);
 	});
 
 	it("guards the fish OSC fallback behind the active Omarchy theme", () => {
