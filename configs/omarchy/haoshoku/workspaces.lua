@@ -9,7 +9,9 @@
 local M = {}
 
 local PORTRAIT_LAYOUT = "haoshoku-portrait-rows"
-local GAMING_SLOT = 4
+local GAMING_SLOT = 2
+local PRIMARY_SLOTS = 10
+local SIDE_SLOTS = 5
 local LAUNCH_GUARD_SECONDS = 10
 
 -- Exact window classes per app. Matching is plain string equality: Lua
@@ -24,17 +26,17 @@ local ROLES = {
   gaming = { "io.github.tsouth89.Omakade" },
   vesktop = { "vesktop" },
   teams = { "teams-for-linux" },
-  telegram = { "TelegramDesktop", "org.telegram.desktop" },
 }
 
--- Local slots per monitor role. Middle slot 3 is deliberately free.
+-- Local slots per monitor role. Primary monitor pins 1-10; side monitors pin 1-5.
 local LEFT = { notion = 1, ghostty = 2 }
-local MIDDLE = { t3code = 1, zed = 2, gaming = GAMING_SLOT }
-local RIGHT = { vesktop = 1, teams = 2, telegram = 3 }
-local SECOND = { t3code = 1, zed = 2, gaming = GAMING_SLOT, vesktop = 5, teams = 6, telegram = 7 }
+local MIDDLE = { t3code = 1, gaming = GAMING_SLOT, zed = 3 }
+local RIGHT = { vesktop = 1, teams = 2 }
+local DUAL_PRIMARY = { t3code = 1, gaming = GAMING_SLOT, zed = 3, ghostty = 4 }
+local DUAL_SECONDARY = { vesktop = 1, teams = 2, notion = 3 }
 local SINGLE = {
-  t3code = 1, zed = 2, ghostty = 3, gaming = GAMING_SLOT,
-  vesktop = 5, teams = 6, telegram = 7, notion = 8,
+  t3code = 1, gaming = GAMING_SLOT, zed = 3, ghostty = 4,
+  vesktop = 5, teams = 6, notion = 7,
 }
 
 local function enabled()
@@ -60,20 +62,23 @@ function M.monitors(gone)
 end
 
 -- Which slots each monitor owns. Three or more monitors use the leftmost,
--- middle and rightmost; fewer fold the middle and right roles together.
+-- middle (primary, 1-10) and rightmost; two monitors use primary (1-10) + secondary (1-5).
 function M.assignments(monitors)
   local count = #monitors
   if count == 0 then
     return {}
   elseif count == 1 then
-    return { { monitor = monitors[1], slots = SINGLE } }
+    return { { monitor = monitors[1], slots = SINGLE, persistent = PRIMARY_SLOTS } }
   elseif count == 2 then
-    return { { monitor = monitors[1], slots = LEFT }, { monitor = monitors[2], slots = SECOND } }
+    return {
+      { monitor = monitors[1], slots = DUAL_PRIMARY, persistent = PRIMARY_SLOTS },
+      { monitor = monitors[2], slots = DUAL_SECONDARY, persistent = SIDE_SLOTS },
+    }
   end
   return {
-    { monitor = monitors[1], slots = LEFT },
-    { monitor = monitors[math.ceil(count / 2)], slots = MIDDLE },
-    { monitor = monitors[count], slots = RIGHT },
+    { monitor = monitors[1], slots = LEFT, persistent = SIDE_SLOTS },
+    { monitor = monitors[math.ceil(count / 2)], slots = MIDDLE, persistent = PRIMARY_SLOTS },
+    { monitor = monitors[count], slots = RIGHT, persistent = SIDE_SLOTS },
   }
 end
 
@@ -163,7 +168,7 @@ function M.apply(gone)
   local monitors = enabled() and M.monitors(gone) or {}
   local wanted = {}
   for _, assignment in ipairs(M.assignments(monitors)) do
-    for _, slot in pairs(assignment.slots) do
+    for slot = 1, assignment.persistent do
       wanted[tostring(o.workspaces.workspace_id(assignment.monitor, slot))] = assignment.monitor.name
     end
   end
@@ -193,8 +198,16 @@ end
 
 M.apply()
 hl.on("config.reloaded", function() M.apply() end)
-hl.on("monitor.added", function() M.apply() end)
-hl.on("monitor.layout_changed", function() M.apply() end)
+-- Also re-apply after a short delay when monitors arrive or rearrange so a
+-- slow-waking DisplayPort output settles after Omarchy assigns its block.
+hl.on("monitor.added", function()
+  M.apply()
+  hl.timer(function() M.apply() end, { type = "oneshot", timeout = 1 })
+end)
+hl.on("monitor.layout_changed", function()
+  M.apply()
+  hl.timer(function() M.apply() end, { type = "oneshot", timeout = 1 })
+end)
 -- Hyprland reports a removal from inside the monitor's teardown, where
 -- touching workspaces crashes it with mirrored outputs (see Omarchy's own
 -- monitor-workspaces.lua), so rebuild once the teardown has returned.
@@ -217,6 +230,7 @@ local OVERLAYS = {
       classes = { "brave-web.whatsapp.com__-Default" },
       command = "haoshoku-chromium-flux --app=https://web.whatsapp.com/",
     },
+    { classes = { "TelegramDesktop", "org.telegram.desktop" }, command = "Telegram" },
   },
   steam = { { classes = { "Steam", "steam" }, command = "steam" } },
   ["browser-flux"] = {
@@ -268,21 +282,35 @@ local function is_member(member, class)
   return false
 end
 
-local function shown_on_focused_monitor(workspace_name)
+local function shown_on_monitor(workspace_name, monitor)
   local workspace = hl.get_workspace(workspace_name)
-  local focused = hl.get_active_monitor()
   return workspace ~= nil and workspace.visible == true and workspace.monitor ~= nil
-    and focused ~= nil and workspace.monitor.name == focused.name
+    and monitor ~= nil and workspace.monitor.name == monitor.name
+end
+
+local function rightmost_monitor()
+  local monitors = M.monitors()
+  return #monitors > 0 and monitors[#monitors] or nil
 end
 
 -- Press once to gather and show the overlay, again to hide it. Hiding never
 -- moves or launches anything. Showing pulls members mapped elsewhere in
 -- silently and launches only the ones genuinely missing.
-function M.overlay(name)
+-- When options.monitor == "rightmost", the overlay always targets the rightmost
+-- monitor (secondary on 2 monitors, only monitor on 1): pressing while visible
+-- there from another monitor focuses it; pressing again hides it.
+function M.overlay(name, options)
   local target = "special:" .. name
+  local pin_rightmost = options and options.monitor == "rightmost"
   return function()
-    if shown_on_focused_monitor(target) then
-      hl.dispatch(hl.dsp.workspace.toggle_special(name))
+    local focused = hl.get_active_monitor()
+    local dest = pin_rightmost and rightmost_monitor() or focused
+    if shown_on_monitor(target, dest) then
+      if dest and focused and dest.name ~= focused.name then
+        hl.dispatch(hl.dsp.focus({ monitor = dest.name }))
+      else
+        hl.dispatch(hl.dsp.workspace.toggle_special(name))
+      end
       return
     end
 
@@ -306,6 +334,9 @@ function M.overlay(name)
       end
     end
 
+    if dest and (not focused or dest.name ~= focused.name) then
+      hl.dispatch(hl.dsp.focus({ monitor = dest.name }))
+    end
     hl.dispatch(hl.dsp.workspace.toggle_special(name))
   end
 end
@@ -324,7 +355,8 @@ o.window("^chatgpt$", { workspace = "special:assistants silent" })
 o.window("^com\\.anthropic\\.Claude$", { workspace = "special:assistants silent" })
 o.window("^(com\\.onepassword\\.OnePassword|1[Pp]assword)$", { workspace = "special:1password" })
 o.window("^[Ss]potify$", { workspace = "special:music" })
-o.window("^([Ss]ignal|brave-web\\.whatsapp\\.com__-Default)$", { workspace = "special:communication" })
+o.window("^([Ss]ignal|brave-web\\.whatsapp\\.com__-Default|TelegramDesktop|org\\.telegram\\.desktop)$", { workspace = "special:communication" })
+hl.workspace_rule({ workspace = "special:communication", layout = "scrolling" })
 
 -- A file dialog opened from a revealed overlay would open tiled on the normal
 -- workspace underneath and stay hidden behind it. Pinning a floating window
@@ -340,7 +372,7 @@ o.window("^com\\.jankeesvw\\.OmarchyMeetingRecorder$", { float = true, size = { 
 o.rebind("SUPER + O", "1Password overlay", M.overlay("1password"))
 o.bind("SUPER + CTRL + SHIFT + O", "Pop window out (float & pin)", "omarchy-hyprland-window-pop")
 o.rebind("SUPER + M", "Music overlay", M.overlay("music"))
-o.rebind("SUPER + G", "Communication overlay", M.overlay("communication"))
+o.rebind("SUPER + G", "Communication overlay", M.overlay("communication", { monitor = "rightmost" }))
 o.bind("SUPER + CTRL + SHIFT + G", "Toggle window grouping", hl.dsp.group.toggle())
 o.rebind("SUPER + S", "Steam overlay", M.overlay("steam"))
 o.bind("SUPER + B", "Browser overlay", M.overlay("browser-flux"))
@@ -385,18 +417,17 @@ o.bind("SUPER + T", "T3 Code", o.launch_sole("^com\\.t3tools\\.T3Code$", "t3code
 -- bindings.lua unbinds SUPER + SHIFT + G; hyprland.lua requires it first, so
 -- this later bind owns the chord.
 -- The description doubles as the cutover signal: haoshoku-gaming-workspace
--- reads the live binds and uses slot 4 only once this module is loaded.
-o.bind("SUPER + SHIFT + G", "Toggle gaming slot 4", "haoshoku-gaming-workspace toggle")
+-- reads the live binds and uses slot 2 only once this module is loaded.
+o.bind("SUPER + SHIFT + G", "Toggle gaming slot 2", "haoshoku-gaming-workspace toggle")
 
 o.exec_on_start("haoshoku-default-browser")
 -- Hyprland does not process XDG autostart, so
 -- /etc/xdg/autostart/org.kde.kdeconnect.daemon.desktop never fires. Start explicitly
 -- instead of relying on incidental D-Bus activation for phone sync after login.
 o.exec_on_start("/usr/bin/kdeconnectd")
--- Steam lives in special:steam (SUPER + S) and autostarts silently there at login; Omakade opens on gaming slot 4 (SUPER + SHIFT + G).
+-- Steam lives in special:steam (SUPER + S) and autostarts silently there at login; Omakade opens on gaming slot 2 (SUPER + SHIFT + G).
 o.exec_on_start("[workspace special:steam silent] uwsm-app -- steam")
 o.launch_on_start("t3code")
-o.launch_on_start("Telegram")
 o.launch_on_start("vesktop")
 o.launch_on_start("teams-for-linux")
 o.launch_on_start("haoshoku-chromium-flux --app=https://www.notion.so/")
