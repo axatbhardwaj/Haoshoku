@@ -362,8 +362,9 @@ report(obs)`);
 	luaIt("guards a launch in flight against repeated presses", () => {
 		const result = run(`${threeMonitors}
 load_workspaces()
+active_monitor = "DP-2"
 press("SUPER + M")
-visible_special["special:music"] = "DP-1"
+visible_special["special:music"] = "DP-2"
 press("SUPER + M")
 visible_special["special:music"] = nil
 clock = clock + 3
@@ -542,6 +543,21 @@ report(obs)`);
 				{ window: "address:0xsg" },
 			]);
 			expect(observed.other).toEqual([{ kind: "swap", value: { direction: "l" } }]);
+		},
+	);
+
+	luaIt(
+		"opens X and Spotify on the portrait monitor when one is connected",
+		() => {
+			const result = run(`${threeMonitors}
+load_workspaces()
+press("SUPER + SHIFT + X")
+press("SUPER + M")
+report(obs.focus)`);
+			expect(result.reports[0]).toEqual([
+				{ monitor: "DP-2" },
+				{ monitor: "DP-2" },
+			]);
 		},
 	);
 });
