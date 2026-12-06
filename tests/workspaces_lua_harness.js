@@ -91,6 +91,7 @@ hl = {
   dsp = {
     window = {
       move = function(options) return action("move", options) end,
+      swap = function(options) return action("swap", options) end,
       float = function(options) return action("float", options) end,
       fullscreen = function(options) return action("fullscreen", options) end,
       close = function() return action("close") end,
