@@ -73,6 +73,20 @@ describe("configureGhostty", () => {
 		expect(opacity[1]).toBe("0.70");
 	});
 
+	it("uses the epoll async backend so idle Ghostty does not inflate Linux IO PSI", async () => {
+		await configureGhostty({
+			home,
+			env: {},
+			projectRoot: path.join(import.meta.dir, ".."),
+		});
+
+		const deployedConfig = fs.readFileSync(
+			path.join(home, ".config", "ghostty", "config"),
+			"utf8",
+		);
+		expect(deployedConfig).toMatch(/^async-backend[ \t]*=[ \t]*epoll[ \t]*$/m);
+	});
+
 	it("guards the fish OSC fallback behind the active Omarchy theme", () => {
 		const source = fs.readFileSync(
 			path.join(import.meta.dir, "..", "configs", "fish", "config.fish"),
