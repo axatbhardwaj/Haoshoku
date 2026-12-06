@@ -29,6 +29,10 @@ if [[ "\${HYPR_REQUIRE_SIGNATURE:-}" == 1 && -z "\${HYPRLAND_INSTANCE_SIGNATURE:
 fi
 if [[ "$1 $2" == "clients -j" ]]; then
   printf '%s\\n' "$HYPR_CLIENTS"
+elif [[ "$1 $2" == "monitors -j" && -n "\${HYPR_MONITORS:-}" ]]; then
+  printf '%s\\n' "$HYPR_MONITORS"
+elif [[ "$1" == "dispatch" && -n "\${HYPR_DISPATCH_LOG:-}" ]]; then
+  printf '%s\\n' "$2" >> "$HYPR_DISPATCH_LOG"
 fi
 `,
 		);
@@ -398,6 +402,66 @@ printf '%s\\0' flux-wrapper "$@" > "$ROUTER_CALL"
 		expect(forwardedArguments()).toEqual([
 			...fluxLaunch(),
 			"https://safe.example/trailing-data",
+		]);
+	});
+
+	it("reveals special:browser-flux and focuses the existing window before opening a link", async () => {
+		const dispatchLog = path.join(directory, "dispatch.log");
+		const result = await run(
+			JSON.stringify([
+				{ class: "chromium-flux", address: "0xold", focusHistoryID: 5 },
+				{ class: "chromium-flux", address: "0xrecent", focusHistoryID: 2 },
+			]),
+			["https://example.test/from-link"],
+			{
+				env: {
+					HYPR_DISPATCH_LOG: dispatchLog,
+					HYPR_MONITORS: JSON.stringify([
+						{ name: "DP-1", focused: true, specialWorkspace: { name: "" } },
+					]),
+				},
+			},
+		);
+
+		expect(result.exitCode).toBe(0);
+		expect(fs.readFileSync(dispatchLog, "utf8").trim().split("\n")).toEqual([
+			'hl.dsp.workspace.toggle_special("browser-flux")',
+			'hl.dsp.focus({ window = "address:0xrecent" })',
+		]);
+		expect(forwardedArguments()).toEqual([
+			...fluxLaunch(),
+			"https://example.test/from-link",
+		]);
+	});
+
+	it("does not hide special:browser-flux when it is already visible on the focused monitor", async () => {
+		const dispatchLog = path.join(directory, "dispatch.log");
+		const result = await run(
+			JSON.stringify([
+				{ class: "chromium-flux", address: "0xrecent", focusHistoryID: 1 },
+			]),
+			["https://example.test/already-open"],
+			{
+				env: {
+					HYPR_DISPATCH_LOG: dispatchLog,
+					HYPR_MONITORS: JSON.stringify([
+						{
+							name: "DP-1",
+							focused: true,
+							specialWorkspace: { name: "special:browser-flux" },
+						},
+					]),
+				},
+			},
+		);
+
+		expect(result.exitCode).toBe(0);
+		expect(fs.readFileSync(dispatchLog, "utf8").trim().split("\n")).toEqual([
+			'hl.dsp.focus({ window = "address:0xrecent" })',
+		]);
+		expect(forwardedArguments()).toEqual([
+			...fluxLaunch(),
+			"https://example.test/already-open",
 		]);
 	});
 });
