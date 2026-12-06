@@ -115,9 +115,7 @@ function fixture({ deviceType = "pc" } = {}) {
 			JSON.stringify(healthyShell(), null, 2),
 		);
 	}
-	const literals = swaps
-		.filter((swap) => !swap.config_file.endsWith("dictation.lua"))
-		.map((swap) => swap.previous_binding);
+	const literals = swaps.map((swap) => swap.previous_binding);
 	write(
 		path.join(omarchyPath, "default", "hypr", "bindings.lua"),
 		`${literals.join("\n")}\n`,
@@ -300,7 +298,7 @@ describe("runOmarchyDoctor on a desktop", () => {
 		expect(doctorExitCode(findings)).toBe(0);
 	});
 
-	it("classifies extra hyprland.lua requires, keeping the dictation module", async () => {
+	it("classifies extra hyprland.lua requires, flagging the retired dictation module", async () => {
 		const f = fixture();
 		fs.appendFileSync(
 			path.join(f.hypr, "hyprland.lua"),
@@ -309,6 +307,7 @@ describe("runOmarchyDoctor on a desktop", () => {
 		const { findings } = await f.run();
 
 		expect(findings.map((x) => [x.class, x.evidence])).toEqual([
+			["schema-drift", 'require("hypr.haoshoku.dictation")'],
 			["schema-drift", 'require("hypr.haoshoku.voa_desk")'],
 			["schema-drift", 'require("hypr.haoshoku.workspace_targets")'],
 			["personal", 'require("hypr.haoshoku.my_tweaks")'],
@@ -561,7 +560,7 @@ describe("runOmarchyDoctor on a desktop", () => {
 		);
 	});
 
-	it("reports stale swap-registry stock literals as schema-drift but skips personal F9", async () => {
+	it("reports stale swap-registry stock literals as schema-drift", async () => {
 		const f = fixture();
 		const stock = path.join(f.omarchyPath, "default", "hypr", "bindings.lua");
 		const literal = swaps.find((s) =>
@@ -574,7 +573,6 @@ describe("runOmarchyDoctor on a desktop", () => {
 		const { findings } = await f.run();
 
 		expect(classes(findings)).toEqual(["schema-drift"]);
-		expect(JSON.stringify(findings)).not.toContain("F9");
 	});
 });
 
