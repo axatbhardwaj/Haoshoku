@@ -265,6 +265,7 @@ local OVERLAYS = {
   assistants = {
     { classes = { "chatgpt" }, command = "codex-desktop" },
     { classes = { "com.anthropic.Claude" }, command = "claude-desktop" },
+    { classes = { "Antigravity", "antigravity" }, command = "antigravity" },
   },
   stash = {},
 }
@@ -293,15 +294,49 @@ local function rightmost_monitor()
   return #monitors > 0 and monitors[#monitors] or nil
 end
 
+-- Arrange mapped windows inside an ordered scrolling overlay to match the
+-- declaration order in OVERLAYS[name] from left to right.
+local function order_overlay(name)
+  local members = OVERLAYS[name]
+  if not members or #members < 2 then
+    return
+  end
+  local target = "special:" .. name
+  local items = {}
+  for _, window in ipairs(hl.get_windows()) do
+    if window.workspace and window.workspace.name == target and window.at and window.at.x ~= nil then
+      for rank, member in ipairs(members) do
+        if is_member(member, window.class) then
+          items[#items + 1] = { window = window, rank = rank, x = window.at.x }
+          break
+        end
+      end
+    end
+  end
+  table.sort(items, function(a, b) return a.x < b.x end)
+  for i = 2, #items do
+    local j = i
+    while j > 1 and items[j - 1].rank > items[j].rank do
+      hl.dispatch(hl.dsp.focus({ window = "address:" .. items[j].window.address }))
+      hl.dispatch(hl.dsp.window.swap({ direction = "l" }))
+      items[j - 1], items[j] = items[j], items[j - 1]
+      j = j - 1
+    end
+  end
+end
+
 -- Press once to gather and show the overlay, again to hide it. Hiding never
 -- moves or launches anything. Showing pulls members mapped elsewhere in
 -- silently and launches only the ones genuinely missing.
 -- When options.monitor == "rightmost", the overlay always targets the rightmost
 -- monitor (secondary on 2 monitors, only monitor on 1): pressing while visible
 -- there from another monitor focuses it; pressing again hides it.
+-- When options.ordered == true, mapped members are sorted left-to-right to
+-- match OVERLAYS[name] order.
 function M.overlay(name, options)
   local target = "special:" .. name
   local pin_rightmost = options and options.monitor == "rightmost"
+  local ordered = options and options.ordered == true
   return function()
     local focused = hl.get_active_monitor()
     local dest = pin_rightmost and rightmost_monitor() or focused
@@ -338,6 +373,9 @@ function M.overlay(name, options)
       hl.dispatch(hl.dsp.focus({ monitor = dest.name }))
     end
     hl.dispatch(hl.dsp.workspace.toggle_special(name))
+    if ordered then
+      order_overlay(name)
+    end
   end
 end
 
@@ -353,10 +391,14 @@ o.window("^brave-www\\.twitch\\.tv__-Default$", { workspace = "special:twitch" }
 o.window("^brave-x\\.com__-Default$", { workspace = "special:x" })
 o.window("^chatgpt$", { workspace = "special:assistants silent" })
 o.window("^com\\.anthropic\\.Claude$", { workspace = "special:assistants silent" })
+o.window("^[Aa]ntigravity$", { workspace = "special:assistants silent" })
 o.window("^(com\\.onepassword\\.OnePassword|1[Pp]assword)$", { workspace = "special:1password" })
 o.window("^[Ss]potify$", { workspace = "special:music" })
 o.window("^([Ss]ignal|brave-web\\.whatsapp\\.com__-Default|TelegramDesktop|org\\.telegram\\.desktop)$", { workspace = "special:communication" })
 hl.workspace_rule({ workspace = "special:communication", layout = "scrolling" })
+hl.workspace_rule({ workspace = "special:assistants", layout = "scrolling" })
+hl.workspace_rule({ workspace = "special:stash", layout = "scrolling" })
+hl.workspace_rule({ workspace = "special:browser-flux", layout = "scrolling" })
 
 -- A file dialog opened from a revealed overlay would open tiled on the normal
 -- workspace underneath and stay hidden behind it. Pinning a floating window
@@ -372,7 +414,7 @@ o.window("^com\\.jankeesvw\\.OmarchyMeetingRecorder$", { float = true, size = { 
 o.rebind("SUPER + O", "1Password overlay", M.overlay("1password"))
 o.bind("SUPER + CTRL + SHIFT + O", "Pop window out (float & pin)", "omarchy-hyprland-window-pop")
 o.rebind("SUPER + M", "Music overlay", M.overlay("music"))
-o.rebind("SUPER + G", "Communication overlay", M.overlay("communication", { monitor = "rightmost" }))
+o.rebind("SUPER + G", "Communication overlay", M.overlay("communication", { monitor = "rightmost", ordered = true }))
 o.bind("SUPER + CTRL + SHIFT + G", "Toggle window grouping", hl.dsp.group.toggle())
 o.rebind("SUPER + S", "Steam overlay", M.overlay("steam"))
 o.bind("SUPER + B", "Browser overlay", M.overlay("browser-flux"))
@@ -385,7 +427,7 @@ o.rebind("SUPER + F", "Re:ANIME overlay", M.overlay("reanime"))
 o.bind("SUPER + CTRL + SHIFT + F", "Full screen", hl.dsp.window.fullscreen({ mode = "fullscreen" }))
 o.rebind("SUPER + SHIFT + T", "Twitch overlay", M.overlay("twitch"))
 o.rebind("SUPER + SHIFT + X", "X overlay", M.overlay("x"))
-o.rebind("SUPER + I", "AI assistants overlay", M.overlay("assistants"))
+o.rebind("SUPER + I", "AI assistants overlay", M.overlay("assistants", { ordered = true }))
 o.bind("SUPER + CTRL + SHIFT + S", "Toggle scratchpad", hl.dsp.workspace.toggle_special("scratchpad"))
 o.rebind("SUPER + ALT + S", "Stash overlay", M.overlay("stash"))
 o.rebind("SUPER + SHIFT + S", "Stash focused window", hl.dsp.window.move({ workspace = "special:stash", follow = false }))
