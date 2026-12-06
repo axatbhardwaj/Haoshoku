@@ -294,6 +294,24 @@ local function rightmost_monitor()
   return #monitors > 0 and monitors[#monitors] or nil
 end
 
+local function portrait_monitor()
+  for _, monitor in ipairs(M.monitors()) do
+    if (monitor.transform or 0) % 2 == 1 then
+      return monitor
+    end
+  end
+  return nil
+end
+
+local function target_monitor(preference, focused)
+  if preference == "rightmost" then
+    return rightmost_monitor() or focused
+  elseif preference == "portrait" then
+    return portrait_monitor() or focused
+  end
+  return focused
+end
+
 -- Arrange mapped windows inside an ordered scrolling overlay to match the
 -- declaration order in OVERLAYS[name] from left to right.
 local function order_overlay(name)
@@ -335,11 +353,11 @@ end
 -- match OVERLAYS[name] order.
 function M.overlay(name, options)
   local target = "special:" .. name
-  local pin_rightmost = options and options.monitor == "rightmost"
+  local monitor_pref = options and options.monitor
   local ordered = options and options.ordered == true
   return function()
     local focused = hl.get_active_monitor()
-    local dest = pin_rightmost and rightmost_monitor() or focused
+    local dest = target_monitor(monitor_pref, focused)
     if shown_on_monitor(target, dest) then
       if dest and focused and dest.name ~= focused.name then
         hl.dispatch(hl.dsp.focus({ monitor = dest.name }))
@@ -413,7 +431,7 @@ o.window("^com\\.jankeesvw\\.OmarchyMeetingRecorder$", { float = true, size = { 
 -- SUPER + CTRL + SHIFT + the same key where it is worth keeping.
 o.rebind("SUPER + O", "1Password overlay", M.overlay("1password"))
 o.bind("SUPER + CTRL + SHIFT + O", "Pop window out (float & pin)", "omarchy-hyprland-window-pop")
-o.rebind("SUPER + M", "Music overlay", M.overlay("music"))
+o.rebind("SUPER + M", "Music overlay", M.overlay("music", { monitor = "portrait" }))
 o.rebind("SUPER + G", "Communication overlay", M.overlay("communication", { monitor = "rightmost", ordered = true }))
 o.bind("SUPER + CTRL + SHIFT + G", "Toggle window grouping", hl.dsp.group.toggle())
 o.rebind("SUPER + S", "Steam overlay", M.overlay("steam"))
@@ -426,7 +444,7 @@ o.bind("SUPER + R", "Crunchyroll overlay", M.overlay("crunchyroll"))
 o.rebind("SUPER + F", "Re:ANIME overlay", M.overlay("reanime"))
 o.bind("SUPER + CTRL + SHIFT + F", "Full screen", hl.dsp.window.fullscreen({ mode = "fullscreen" }))
 o.rebind("SUPER + SHIFT + T", "Twitch overlay", M.overlay("twitch"))
-o.rebind("SUPER + SHIFT + X", "X overlay", M.overlay("x"))
+o.rebind("SUPER + SHIFT + X", "X overlay", M.overlay("x", { monitor = "portrait" }))
 o.rebind("SUPER + I", "AI assistants overlay", M.overlay("assistants", { ordered = true }))
 o.bind("SUPER + CTRL + SHIFT + S", "Toggle scratchpad", hl.dsp.workspace.toggle_special("scratchpad"))
 o.rebind("SUPER + ALT + S", "Stash overlay", M.overlay("stash"))
