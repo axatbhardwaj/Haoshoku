@@ -150,9 +150,21 @@ open("vesktop")
 report(obs.moves)
 report(active_rules())`);
 			const scrolling = {
+				"special:assistants": {
+					layout: "scrolling",
+					workspace: "special:assistants",
+				},
+				"special:browser-flux": {
+					layout: "scrolling",
+					workspace: "special:browser-flux",
+				},
 				"special:communication": {
 					layout: "scrolling",
 					workspace: "special:communication",
+				},
+				"special:stash": {
+					layout: "scrolling",
+					workspace: "special:stash",
 				},
 			};
 			expect(result.reports).toEqual([{}, scrolling, {}, scrolling]);
@@ -170,20 +182,23 @@ describe("workspaces.lua workspace rules", () => {
 		layout: "lua:haoshoku-portrait-rows",
 		workspace: range,
 	});
-	const scrollingRule = {
+	const scrollingRule = (workspace) => ({
 		layout: "scrolling",
-		workspace: "special:communication",
-	};
+		workspace,
+	});
 
 	luaIt(
-		"pins 1-10 on primary and 1-5 on side monitors, with portrait rows and scrolling comms",
+		"pins 1-10 on primary and 1-5 on side monitors, with portrait rows and scrolling overlays",
 		() => {
 			const result = run(`${threeMonitors}
 load_workspaces()
 report(active_rules())`);
 			const expected = {
 				"r[41-50] m[DP-2]": portrait("r[41-50] m[DP-2]"),
-				"special:communication": scrollingRule,
+				"special:assistants": scrollingRule("special:assistants"),
+				"special:browser-flux": scrollingRule("special:browser-flux"),
+				"special:communication": scrollingRule("special:communication"),
+				"special:stash": scrollingRule("special:stash"),
 			};
 			for (let s = 1; s <= 5; s++) expected[String(20 + s)] = owned(String(20 + s), "HDMI-A-1");
 			for (let s = 1; s <= 10; s++) expected[String(30 + s)] = owned(String(30 + s), "DP-1");
@@ -504,7 +519,29 @@ report(obs)`);
 				"[workspace special:x silent] uwsm-app -- haoshoku-chromium-flux --app=https://x.com/",
 				"[workspace special:assistants silent] uwsm-app -- codex-desktop",
 				"[workspace special:assistants silent] uwsm-app -- claude-desktop",
+				"[workspace special:assistants silent] uwsm-app -- antigravity",
 			]);
+		},
+	);
+
+	luaIt(
+		"orders special:communication left-to-right as Signal, WhatsApp, Telegram",
+		() => {
+			const result = run(`${threeMonitors}
+load_workspaces()
+windows = {
+  { class = "brave-web.whatsapp.com__-Default", address = "0xwa", workspace = { id = -98, name = "special:communication" }, at = { x = 100, y = 0 } },
+  { class = "signal", address = "0xsg", workspace = { id = -98, name = "special:communication" }, at = { x = 200, y = 0 } },
+  { class = "org.telegram.desktop", address = "0xtg", workspace = { id = -98, name = "special:communication" }, at = { x = 300, y = 0 } },
+}
+press("SUPER + G")
+report(obs)`);
+			const [observed] = result.reports;
+			expect(observed.focus).toEqual([
+				{ monitor: "HDMI-A-1" },
+				{ window: "address:0xsg" },
+			]);
+			expect(observed.other).toEqual([{ kind: "swap", value: { direction: "l" } }]);
 		},
 	);
 });
