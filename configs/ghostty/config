@@ -24,3 +24,6 @@ keybind = shift+enter=text:\x1b\r
 # Ghostty asks before closing a surface with a running process; kitty does not,
 # and this is a tiling setup where windows get closed constantly.
 confirm-close-surface = false
+
+# Avoid io_uring idle waits inflating Linux /proc/pressure/io (pingdotgg/t3code#44899).
+async-backend = epoll
