@@ -560,6 +560,47 @@ report(obs.focus)`);
 			]);
 		},
 	);
+
+	luaIt(
+		"shifts T3 Code between Primary slot 1 and Portrait slot 3 via Meta+Alt+T or workspace click",
+		() => {
+			const result = run(`${threeMonitors}
+load_workspaces()
+windows = {
+  { class = "com.t3tools.T3Code", address = "0xt3", workspace = { id = 31, name = "31" } },
+}
+press("SUPER + ALT + T")
+report({ moves = obs.moves, focus = obs.focus })
+reset()
+windows[1].workspace = { id = 43, name = "43" }
+press("SUPER + ALT + T")
+report({ moves = obs.moves, focus = obs.focus })
+reset()
+windows[1].workspace = { id = 31, name = "31" }
+emit("workspace.active", { id = 43 })
+report(obs.moves)
+reset()
+windows[1].workspace = { id = 43, name = "43" }
+emit("workspace.active", { id = 31 })
+report(obs.moves)`);
+			const [toPortrait, toPrimary, clickPortrait, clickPrimary] =
+				result.reports;
+			expect(toPortrait).toEqual({
+				moves: [{ follow: false, window: "address:0xt3", workspace: "43" }],
+				focus: [{ workspace: "43" }],
+			});
+			expect(toPrimary).toEqual({
+				moves: [{ follow: false, window: "address:0xt3", workspace: "31" }],
+				focus: [{ workspace: "31" }],
+			});
+			expect(clickPortrait).toEqual([
+				{ follow: false, window: "address:0xt3", workspace: "43" },
+			]);
+			expect(clickPrimary).toEqual([
+				{ follow: false, window: "address:0xt3", workspace: "31" },
+			]);
+		},
+	);
 });
 
 describe("workspaces.lua runtime essentials", () => {
