@@ -10,6 +10,7 @@ local M = {}
 
 local PORTRAIT_LAYOUT = "haoshoku-portrait-rows"
 local GAMING_SLOT = 2
+local T3_PORTRAIT_SLOT = 3
 local PRIMARY_SLOTS = 10
 local SIDE_SLOTS = 5
 local LAUNCH_GUARD_SECONDS = 10
@@ -473,7 +474,66 @@ o.bind("SUPER + CTRL + F1", "Focus leftmost monitor", function() focus_monitor(1
 o.bind("SUPER + CTRL + F2", "Focus middle monitor", function() focus_monitor(2) end)
 o.bind("SUPER + CTRL + F3", "Focus rightmost monitor", function() focus_monitor(3) end)
 
+local function t3_destinations()
+  if not enabled() then
+    return nil, nil
+  end
+  local primary_id = M.target("t3code")
+  local portrait_mon = portrait_monitor()
+  local portrait_id = portrait_mon and o.workspaces.workspace_id(portrait_mon, T3_PORTRAIT_SLOT) or nil
+  if portrait_id == primary_id then
+    portrait_id = nil
+  end
+  return primary_id, portrait_id
+end
+
+local function summon_t3(target_id)
+  local target_str = tostring(target_id)
+  local moved = false
+  for _, window in ipairs(hl.get_windows()) do
+    if window.class == "com.t3tools.T3Code" then
+      moved = true
+      if not (window.workspace and tostring(window.workspace.id) == target_str) then
+        hl.dispatch(hl.dsp.window.move({ workspace = target_str, window = "address:" .. window.address, follow = false }))
+      end
+    end
+  end
+  return moved
+end
+
+hl.on("workspace.active", function(workspace)
+  if not workspace or workspace.id == nil then
+    return
+  end
+  local primary_id, portrait_id = t3_destinations()
+  if portrait_id and (workspace.id == portrait_id or workspace.id == primary_id) then
+    summon_t3(workspace.id)
+  end
+end)
+
+local function toggle_t3_portrait()
+  local primary_id, portrait_id = t3_destinations()
+  local target_id = portrait_id or primary_id
+  if not target_id then
+    return
+  end
+  if portrait_id and primary_id then
+    for _, window in ipairs(hl.get_windows()) do
+      if window.class == "com.t3tools.T3Code" and window.workspace and window.workspace.id == portrait_id then
+        target_id = primary_id
+        break
+      end
+    end
+  end
+  local found = summon_t3(target_id)
+  if not found then
+    hl.exec_cmd("[workspace " .. tostring(target_id) .. " silent] " .. o.launch("t3code"))
+  end
+  hl.dispatch(hl.dsp.focus({ workspace = tostring(target_id) }))
+end
+
 o.bind("SUPER + T", "T3 Code", o.launch_sole("^com\\.t3tools\\.T3Code$", "t3code"))
+o.bind("SUPER + ALT + T", "Toggle T3 Code on portrait monitor", toggle_t3_portrait)
 -- bindings.lua unbinds SUPER + SHIFT + G; hyprland.lua requires it first, so
 -- this later bind owns the chord.
 -- The description doubles as the cutover signal: haoshoku-gaming-workspace
