@@ -494,7 +494,7 @@ report(obs)`);
 			]);
 			expect(observed.exec).toEqual([
 				"[workspace special:youtube silent] uwsm-app -- haoshoku-chromium-flux --app=https://youtube.com/",
-				"[workspace special:netflix silent] uwsm-app -- haoshoku-chromium-flux --disable-gpu --no-first-run --no-default-browser-check --app=https://www.netflix.com/",
+				"[workspace special:netflix silent] uwsm-app -- brave-origin --user-data-dir=$HOME/.config/brave-haoshoku/netflix --disable-gpu --no-first-run --no-default-browser-check --app=https://www.netflix.com/",
 				"[workspace special:jiohotstar silent] uwsm-app -- haoshoku-chromium-flux --app=https://www.jiohotstar.com/",
 				"[workspace special:crunchyroll silent] uwsm-app -- haoshoku-chromium-flux --app=https://www.crunchyroll.com/",
 				"[workspace special:reanime silent] uwsm-app -- haoshoku-chromium-flux --app=https://reanime.to/home",
