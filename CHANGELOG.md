@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 12.10.11 - 2026-12-07
 
 - Make Omarchy's stock Right Alt (`Alt_R`) the only push-to-talk dictation key: drop the Haoshoku F9 hold overlay, and on io/iobook retire a deployed `haoshoku/dictation.lua`, its require and Omarchy's legacy F9 hold line in personal `bindings.lua` (with backups).
 
