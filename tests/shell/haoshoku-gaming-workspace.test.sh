@@ -111,7 +111,7 @@ printf '#!/bin/sh\nexit 0\n' > "$TD/binds-empty"
 printf '#!/bin/sh\nexit 1\n' > "$TD/binds-failing"
 cat > "$TD/binds-live" <<'EOS'
 #!/bin/sh
-echo '[{"description":"Toggle gaming slot 4"}]'
+echo '[{"description":"Toggle gaming slot 2"}]'
 EOS
 chmod +x "$TD/binds-empty" "$TD/binds-failing" "$TD/binds-live"
 is "an empty binds reply is not a live cutover" \
