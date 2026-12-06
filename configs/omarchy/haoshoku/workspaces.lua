@@ -228,7 +228,9 @@ local OVERLAYS = {
   netflix = {
     {
       classes = { "brave-www.netflix.com__-Default" },
-      command = "haoshoku-chromium-flux --disable-gpu --no-first-run --no-default-browser-check --app=https://www.netflix.com/",
+      -- Separate profile so --disable-gpu starts its own process instead of
+      -- joining the running GPU-enabled flux browser process.
+      command = "brave-origin --user-data-dir=$HOME/.config/brave-haoshoku/netflix --disable-gpu --no-first-run --no-default-browser-check --app=https://www.netflix.com/",
     },
   },
   jiohotstar = {
