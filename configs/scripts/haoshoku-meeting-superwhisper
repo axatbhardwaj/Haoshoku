@@ -1,0 +1,65 @@
+#!/usr/bin/env bash
+# Meeting Recorder action: transcribe the saved meeting with Superwhisper.
+#
+# Mixes separate mic.ogg + computer.ogg tracks via ffmpeg when present so both
+# sides of the call are transcribed; otherwise transcribes $MEETING_AUDIO
+# directly. Writes superwhisper-transcript.md alongside the meeting's own
+# transcript.md (preserving the word-timed waveform player) and copies the
+# transcript to the clipboard when wl-copy is available.
+set -euo pipefail
+
+if ! command -v superwhisper >/dev/null 2>&1; then
+	echo "superwhisper is not installed" >&2
+	exit 1
+fi
+
+meeting_dir="${MEETING_DIR:-${1:-$PWD}}"
+if [[ -f "$meeting_dir" ]]; then
+	audio_input="$meeting_dir"
+	meeting_dir="$(dirname -- "$meeting_dir")"
+else
+	mic_file="$meeting_dir/mic.ogg"
+	computer_file="$meeting_dir/computer.ogg"
+	if [[ -f "$mic_file" && -f "$computer_file" ]]; then
+		if ! command -v ffmpeg >/dev/null 2>&1; then
+			echo "ffmpeg is required to mix mic.ogg and computer.ogg" >&2
+			exit 1
+		fi
+		tmp_audio="$(mktemp --suffix=.wav "${TMPDIR:-/tmp}/haoshoku-meeting-sw-XXXXXX")"
+		trap 'rm -f "$tmp_audio"' EXIT
+		ffmpeg -loglevel error -y -i "$mic_file" -i "$computer_file" \
+			-filter_complex "amix=inputs=2:duration=longest" -ac 1 -ar 16000 "$tmp_audio"
+		audio_input="$tmp_audio"
+	elif [[ -n "${MEETING_AUDIO:-}" && -f "$MEETING_AUDIO" ]]; then
+		audio_input="$MEETING_AUDIO"
+	elif [[ -f "$meeting_dir/audio.ogg" ]]; then
+		audio_input="$meeting_dir/audio.ogg"
+	else
+		echo "No meeting audio found in $meeting_dir" >&2
+		exit 1
+	fi
+fi
+
+transcript="$(superwhisper transcribe "$audio_input")"
+if [[ -z "${transcript//[[:space:]]/}" ]]; then
+	echo "Superwhisper returned an empty transcript" >&2
+	exit 1
+fi
+
+out_file="$meeting_dir/superwhisper-transcript.md"
+title="${MEETING_TITLE:-Meeting}"
+date_str="${MEETING_DATE:-}"
+{
+	printf '# %s (Superwhisper)\n' "$title"
+	if [[ -n "$date_str" ]]; then
+		printf '\nDate: %s\n' "$date_str"
+	fi
+	printf '\n%s\n' "$transcript"
+} > "$out_file"
+
+if command -v wl-copy >/dev/null 2>&1 && [[ -n "${WAYLAND_DISPLAY:-}" ]]; then
+	printf '%s\n' "$transcript" | wl-copy 2>/dev/null || true
+	echo "Saved superwhisper-transcript.md (copied to clipboard)"
+else
+	echo "Saved superwhisper-transcript.md"
+fi
