@@ -5,6 +5,13 @@ Executor HTTPS MCP endpoint and its authentication available:
 
 ```bash
 # Supply EXECUTOR_AUTHORIZATION securely in this process environment first.
+# Layered T3 MCP gateway (recommended for T3 fleet hosts):
+haoshoku --executor-clients https://executor.example.net/mcp --executor-targets t3
+
+# Layered T3 MCP gateway + Hermes (e.g. VPS running both):
+haoshoku --executor-clients https://executor.example.net/mcp --executor-targets t3,hermes
+
+# Standalone per-harness Claude Code + Codex (default when --executor-targets is omitted):
 haoshoku --executor-clients https://executor.example.net/mcp
 ```
 
@@ -17,7 +24,8 @@ sessions do not need this environment variable. HTTPS is required;
 ports and endpoint paths such as `/mcp` are supported, credentials/query/fragment
 are rejected. This endpoint differs from `--server-executor`'s origin-only input.
 
-The command adds an `executor` HTTP entry for **both Claude Code and Codex**.
+The command adds an `executor` HTTP entry for the selected `--executor-targets`
+(comma-separated subset of `t3`, `hermes`, `claude`, `codex`; default: `claude,codex`).
 It requires no root privileges or harness subprocess and can run from any directory.
 It is separate from server provisioning and never creates accounts, keys, policy
 rules, or integrations. It is not part of default OS setup and cannot be combined
@@ -25,10 +33,16 @@ with another mode or `--os`.
 
 Supported configuration locations:
 
-- Claude Code: `$HOME/.claude.json`, or `$CLAUDE_CONFIG_DIR/.claude.json` when that
+- T3 Code MCP gateway (`t3`): `$T3CODE_HOME/userdata/settings.json`, defaulting to
+  `$HOME/.t3/userdata/settings.json`. The entry lives in `mcpServers.executor` with
+  `enabled: true` and `transport: { type: "http", url, headers: [{ name: "Authorization", value, sensitive: false }] }`.
+- Hermes (`hermes`): `$HERMES_HOME/config.yaml`, defaulting to
+  `$HOME/.hermes/config.yaml`. The `mcp_servers.executor` block sets `url`,
+  `headers.Authorization`, and `enabled: true`.
+- Claude Code (`claude`): `$HOME/.claude.json`, or `$CLAUDE_CONFIG_DIR/.claude.json` when that
   override is nonempty. The entry lives in the top-level `mcpServers` map (user
   scope), with `headers.Authorization` set to the complete supplied header.
-- Codex: `$CODEX_HOME/config.toml`, defaulting to `$HOME/.codex/config.toml`.
+- Codex (`codex`): `$CODEX_HOME/config.toml`, defaulting to `$HOME/.codex/config.toml`.
   The `[mcp_servers.executor]` table uses
   `http_headers = { Authorization = "Bearer <API key/token>" }`.
 
