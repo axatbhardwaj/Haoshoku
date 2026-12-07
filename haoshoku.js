@@ -120,7 +120,13 @@ if (retiredOption) {
 	process.exit(2);
 }
 
-const { clientMode, clientEndpoint, executorIndex, executorOrigin } = preflightExecutorArgs();
+const {
+	clientMode,
+	clientEndpoint,
+	clientTargets,
+	executorIndex,
+	executorOrigin,
+} = preflightExecutorArgs();
 
 const program = new Command();
 
@@ -189,7 +195,11 @@ program
 	)
 	.option(
 		"--executor-clients <https-endpoint>",
-		"Register Executor HTTP MCP for Claude Code and Codex (user scope, opt-in)",
+		"Register Executor HTTP MCP for selected targets (default: claude,codex; opt-in)",
+	)
+	.option(
+		"--executor-targets <list>",
+		"Comma-separated targets for --executor-clients: t3, hermes, claude, codex",
 	)
 	.option(
 		"--gh-stack",
@@ -341,6 +351,9 @@ const runLog = informational
 						process.argv[1],
 						"--executor-clients",
 						"[https-endpoint]",
+						...(clientTargets
+							? ["--executor-targets", clientTargets.join(",")]
+							: []),
 					]
 				: executorIndex === -1
 					? process.argv
@@ -378,7 +391,12 @@ async function runAction(options) {
 	}
 
 	if (options.executorClients) {
-		if (!(await configureExecutorClients(clientEndpoint))) process.exitCode = 1;
+		if (
+			!(await configureExecutorClients(clientEndpoint, {
+				targets: clientTargets,
+			}))
+		)
+			process.exitCode = 1;
 		return;
 	}
 
