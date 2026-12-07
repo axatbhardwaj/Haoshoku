@@ -41,6 +41,7 @@ function deployModeFeaturesFromCli() {
 		"--server-executor",
 		// Client registration requires explicit endpoint/auth; covered by the opt-in keeper.
 		"--executor-clients",
+		"--executor-targets",
 		"--claude-update",
 		// Full Omarchy setup sets icons through --omarchy-appearance; this flag
 		// takes an explicit theme override outside the default setup path.
