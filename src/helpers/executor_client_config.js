@@ -61,23 +61,96 @@ function parseCodexConfig(text) {
 	return Bun.TOML.parse(text);
 }
 
+function parseHermesConfig(text) {
+	if (!text.trim()) return {};
+	const parsed = Bun.YAML.parse(text);
+	if (parsed === null || parsed === undefined) return {};
+	if (!object(parsed)) throw new Error();
+	return parsed;
+}
+
+function insertHermesExecutor(original, url, authorization) {
+	const block = [
+		"  executor:",
+		`    url: ${JSON.stringify(url)}`,
+		"    headers:",
+		`      Authorization: ${JSON.stringify(authorization)}`,
+		"    enabled: true",
+		"",
+	].join("\n");
+	if (!original || !original.trim()) return `mcp_servers:\n${block}`;
+	const lines = original.match(/[^\n]*\n|[^\n]+$/g) ?? [];
+	const headerIndex = lines.findIndex((line) =>
+		/^mcp_servers\s*:\s*(?:#.*)?\r?\n?$/.test(line),
+	);
+	if (headerIndex !== -1) {
+		const nextLines = [...lines];
+		if (!nextLines[headerIndex].endsWith("\n")) nextLines[headerIndex] += "\n";
+		nextLines.splice(headerIndex + 1, 0, block);
+		const planned = nextLines.join("");
+		// Verify planned YAML parses cleanly before returning.
+		parseHermesConfig(planned);
+		return planned;
+	}
+	if (/^mcp_servers\s*:/m.test(original)) {
+		throw new ExecutorClientError(
+			"Hermes config is malformed or unsupported for additive setup; use block-style mcp_servers YAML, then retry. Configs left intact.",
+		);
+	}
+	const sep = original.endsWith("\n") ? "\n" : "\n\n";
+	const planned = `${original}${sep}mcp_servers:\n${block}`;
+	parseHermesConfig(planned);
+	return planned;
+}
+
+function expectedEntry(client, url, authorization) {
+	if (client === "Claude Code") {
+		return {
+			type: "http",
+			url,
+			headers: { Authorization: authorization },
+		};
+	}
+	if (client === "T3 Code") {
+		return {
+			enabled: true,
+			transport: {
+				type: "http",
+				url,
+				headers: [
+					{
+						name: "Authorization",
+						value: authorization,
+						sensitive: false,
+					},
+				],
+			},
+		};
+	}
+	if (client === "Hermes") {
+		return {
+			url,
+			headers: { Authorization: authorization },
+			enabled: true,
+		};
+	}
+	return { url, http_headers: { Authorization: authorization } };
+}
+
 export function planExecutorClientConfig(client, original, url, authorization) {
-	const expected =
-		client === "Claude Code"
-			? {
-					type: "http",
-					url,
-					headers: { Authorization: authorization },
-				}
-			: { url, http_headers: { Authorization: authorization } };
+	const isJsonClient = client === "Claude Code" || client === "T3 Code";
+	const expected = expectedEntry(client, url, authorization);
 	let config, node, servers;
 	try {
-		if (client === "Claude Code") {
+		if (isJsonClient) {
 			const text = original ?? "{}\n";
 			node = jsonObjects(text);
 			config = JSON.parse(text);
 			if (!object(config)) throw new Error();
 			servers = config.mcpServers;
+		} else if (client === "Hermes") {
+			config = parseHermesConfig(original ?? "");
+			servers = config.mcp_servers;
 		} else {
 			config = parseCodexConfig(original ?? "");
 			servers = config.mcp_servers;
@@ -94,11 +167,14 @@ export function planExecutorClientConfig(client, original, url, authorization) {
 			`${client} executor entry conflicts; reconcile it manually in the effective user config, then retry. Both configs left intact.`,
 		);
 	}
-	if (client === "Claude Code") {
+	if (isJsonClient) {
 		const text = original ?? "{}\n";
 		return servers
 			? insertKey(text, node.members.get("mcpServers"), "executor", expected)
 			: insertKey(text, node, "mcpServers", { executor: expected });
+	}
+	if (client === "Hermes") {
+		return insertHermesExecutor(original, url, authorization);
 	}
 	// Extending an inline TOML table is forbidden by TOML even though Bun's
 	// parser currently accepts it. Preserve it and ask for explicit reconciliation.

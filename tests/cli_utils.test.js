@@ -16,7 +16,7 @@ function registeredModeFlags(source) {
 		),
 	]
 		.map((match) => match[2].match(/--[a-z0-9-]+/)[0])
-		.filter((flag) => flag !== "--os")
+		.filter((flag) => flag !== "--os" && flag !== "--executor-targets")
 		.map((flag) =>
 			flag
 				.slice(2)
