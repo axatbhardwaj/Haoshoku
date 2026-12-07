@@ -11,6 +11,45 @@ const DEFAULT_MANIFEST_PATH = path.join(
 	"common",
 	"omarchy-plugins.json",
 );
+const MEETING_RECORDER_PLUGIN_ID = "jankeesvw.meeting-recorder";
+const MEETING_RECORDER_SUPERWHISPER_ACTION = [
+	"[[action]]",
+	'name = "Transcribe with Superwhisper"',
+	'command = "haoshoku-meeting-superwhisper"',
+].join("\n");
+
+/**
+ * Idempotently add the Superwhisper transcription action to Meeting Recorder's
+ * config.toml without overwriting any existing user settings or actions.
+ */
+export function ensureMeetingRecorderSuperwhisperAction({
+	home = homedir(),
+	fsImpl = fs,
+} = {}) {
+	const configDir = path.join(home, ".config", "omarchy-meeting-recorder");
+	const configPath = path.join(configDir, "config.toml");
+	const existing = fsImpl.existsSync(configPath)
+		? fsImpl.readFileSync(configPath, "utf8")
+		: "";
+	if (existing.includes("haoshoku-meeting-superwhisper")) {
+		return { changed: false, configPath };
+	}
+	fsImpl.mkdirSync(configDir, { recursive: true });
+	const prefix =
+		existing.length === 0
+			? ""
+			: existing.endsWith("\n\n")
+				? existing
+				: existing.endsWith("\n")
+					? `${existing}\n`
+					: `${existing}\n\n`;
+	fsImpl.writeFileSync(
+		configPath,
+		`${prefix}${MEETING_RECORDER_SUPERWHISPER_ACTION}\n`,
+		"utf8",
+	);
+	return { changed: true, configPath };
+}
 
 /**
  * Reconcile the plugin manifest in common/omarchy-plugins.json with the
@@ -273,6 +312,14 @@ export async function configureOmarchyPlugins({
 			);
 			failed.push(plugin.id);
 		}
+	}
+
+	if (
+		installedIds.includes(MEETING_RECORDER_PLUGIN_ID) ||
+		enabledIds.includes(MEETING_RECORDER_PLUGIN_ID) ||
+		alreadyReady.includes(MEETING_RECORDER_PLUGIN_ID)
+	) {
+		ensureMeetingRecorderSuperwhisperAction({ home, fsImpl });
 	}
 
 	printManualAuthChecklist();
