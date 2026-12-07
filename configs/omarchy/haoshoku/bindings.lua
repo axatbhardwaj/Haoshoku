@@ -30,6 +30,11 @@ hl.unbind("SUPER + W")
 o.bind("SUPER + E", "File manager", { omarchy = "files" })
 -- Always open a new Zed window on SUPER+Z, rather than focusing an existing one.
 o.bind("SUPER + Z", "Zed", { launch = "zeditor --new" })
+o.bind(
+  "SUPER + ALT + R",
+  "Meeting Recorder",
+  o.launch_sole("^com\\.jankeesvw\\.OmarchyMeetingRecorder$", "omarchy-meeting-recorder")
+)
 o.rebind("SUPER + SHIFT + D", "Docker", { tui = "lazydocker" })
 o.rebind("SUPER + SHIFT + W", "Typora", { launch = "typora --enable-wayland-ime" })
 
