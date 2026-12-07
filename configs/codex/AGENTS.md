@@ -231,3 +231,10 @@ providerInstances) or account homes (`~/.codex-alt`, `~/.claude-alt`), run
 real binaries for `binaryPath`, never bare names or `~/.local/bin` mise
 wrappers. Never leave real files or backups inside a Codex shadow home except
 `auth.json`.
+
+## Periodic sweeps (set 2026-12-08)
+
+- Use Claude Sonnet (`claude-sonnet-5-5`, `effort: high`) for periodic sweep
+  workers (such as VOA collectors and status/triage sweeps), never Opus.
+- Keep `axstack-author` and `axstack-reviewer-secondary` on Opus `medium` in
+  the mixed preset; reserve Opus `high` for planning and design candidates.
