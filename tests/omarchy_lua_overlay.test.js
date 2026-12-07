@@ -642,7 +642,7 @@ describe("Omarchy v4 Lua overlay", () => {
 		expect(inventory).toEqual({
 			"bindings.lua": {
 				unbind: 18,
-				bind: 7,
+				bind: 8,
 				rebind: 2,
 				window: 0,
 				workspace: 0,
