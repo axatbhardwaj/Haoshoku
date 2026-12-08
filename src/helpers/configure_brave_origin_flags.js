@@ -55,12 +55,18 @@ function isValidOverrides(value) {
 	);
 }
 
+function readConfigText(configFile, fsImpl) {
+	return fsImpl.existsSync(configFile)
+		? fsImpl.readFileSync(configFile, "utf8")
+		: null;
+}
+
 // Returns the overrides object, or null when the config must block the write.
-function readOverrides(configFile, fsImpl) {
-	if (!fsImpl.existsSync(configFile)) return {};
+function readOverrides(configText) {
+	if (configText === null) return {};
 	let config;
 	try {
-		config = JSON.parse(fsImpl.readFileSync(configFile, "utf8"));
+		config = JSON.parse(configText);
 	} catch {
 		log.warning(
 			"Malformed ~/.haoshoku.json; leaving brave-origin-flags.conf unchanged.",
@@ -103,13 +109,16 @@ export async function configureBraveOriginFlags({
 	systemFlagsFile = SYSTEM_FLAGS_FILE,
 	fsImpl = fs,
 	commandExistsImpl = commandExists,
+	// Raw ~/.haoshoku.json text captured by the caller (null = absent), so setup
+	// steps that repair the file earlier cannot mask a malformed original.
+	configText = readConfigText(path.join(home, ".haoshoku.json"), fsImpl),
 } = {}) {
 	if (!(await commandExistsImpl("brave-origin"))) {
 		log.info("Brave Origin not found. Skipping flags configuration.");
 		return { changed: false, skipped: true };
 	}
 
-	const overrides = readOverrides(path.join(home, ".haoshoku.json"), fsImpl);
+	const overrides = readOverrides(configText);
 	if (!overrides) return { changed: false, skipped: true };
 
 	const base = readBaseFlags(
@@ -128,6 +137,14 @@ export async function configureBraveOriginFlags({
 	);
 	const content = `${applyOverrides(base, overrides).join("\n")}\n`;
 	const outputFile = path.join(home, ".config", "brave-origin-flags.conf");
+	if (
+		fsImpl.lstatSync(outputFile, { throwIfNoEntry: false })?.isSymbolicLink()
+	) {
+		log.warning(
+			"~/.config/brave-origin-flags.conf is a symlink; leaving it unchanged.",
+		);
+		return { changed: false, skipped: true };
+	}
 
 	if (
 		fsImpl.existsSync(outputFile) &&
