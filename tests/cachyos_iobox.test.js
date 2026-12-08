@@ -40,6 +40,7 @@ describe("iobox full setup", () => {
 			},
 			configureTailscaleT3Impl: record("tailscale-t3", true),
 			configureFleetSshImpl: record("fleet-ssh", true),
+			configureBraveOriginFlagsImpl: async () => {},
 			configureBraveManagedPoliciesImpl: record("brave-policies"),
 			configureOmarchyWorkspacesImpl: record("workspaces"),
 			configureOmarchyPluginsImpl: record("plugins"),
@@ -239,6 +240,7 @@ it.each([
 					events.push("t3");
 					return true;
 				},
+				configureBraveOriginFlagsImpl: async () => {},
 				configureBraveManagedPoliciesImpl: async () => {},
 				configureOmarchyWorkspacesImpl: async () => {},
 				configureOmarchyPluginsImpl: async () => {},
