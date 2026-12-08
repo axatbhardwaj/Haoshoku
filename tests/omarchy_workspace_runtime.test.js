@@ -17,7 +17,7 @@ monitors = {
 active_monitor = "DP-1"
 `;
 const appClasses = [
-	"brave-www.notion.so__-Default",
+	"notion",
 	"com.haoshoku.ws7",
 	"com.t3tools.T3Code",
 	"dev.zed.Zed",
@@ -54,7 +54,7 @@ describe("workspaces.lua geometric placement", () => {
 		() => {
 			expect(placements(threeMonitors)).toEqual(
 				moves([
-					["brave-www.notion.so__-Default", 41],
+					["notion", 41],
 					["com.haoshoku.ws7", 42],
 					["com.t3tools.T3Code", 31],
 					["dev.zed.Zed", 33],
@@ -76,7 +76,7 @@ describe("workspaces.lua geometric placement", () => {
 }`),
 			).toEqual(
 				moves([
-					["brave-www.notion.so__-Default", 53],
+					["notion", 53],
 					["com.haoshoku.ws7", 14],
 					["com.t3tools.T3Code", 11],
 					["dev.zed.Zed", 13],
@@ -95,7 +95,7 @@ describe("workspaces.lua geometric placement", () => {
 				placements('monitors = { { name = "eDP-1", x = 0, block = 0 } }'),
 			).toEqual(
 				moves([
-					["brave-www.notion.so__-Default", 7],
+					["notion", 7],
 					["com.haoshoku.ws7", 4],
 					["com.t3tools.T3Code", 1],
 					["dev.zed.Zed", 3],
@@ -115,7 +115,7 @@ monitors = {
   { name = "HDMI-A-2", x = -1920, block = 9, is_mirror = true },
 }
 load_workspaces()
-open("brave-www.notion.so__-Default", "notion")
+open("notion", "notion")
 open("com.t3tools.T3Code", "t3")
 report(obs.moves)`);
 		expect(result.reports[0]).toEqual([
@@ -128,8 +128,8 @@ report(obs.moves)`);
 		const result = run(`${threeMonitors}
 load_workspaces()
 for _, class in ipairs({
-  "com.mitchellh.ghostty", "brave-wwwXnotion.so__-Default",
-  "brave-www.notion.so__-Defaults", "teams-for-linux2", "Vesktop", "dev.zed.Zed-preview",
+  "com.mitchellh.ghostty", "brave-www.notion.so__-Default", "Notion",
+  "notion-desktop", "teams-for-linux2", "Vesktop", "dev.zed.Zed-preview",
 }) do open(class) end
 report(obs.moves)`);
 		expect(result.reports).toEqual([{}]);
@@ -660,7 +660,7 @@ report({ start = obs.start, exec = obs.exec, retired = still_bound })`);
 					"uwsm-app -- t3code",
 					"uwsm-app -- vesktop",
 					"uwsm-app -- teams-for-linux",
-					"uwsm-app -- haoshoku-chromium-flux --app=https://www.notion.so/",
+					"uwsm-app -- notion-desktop",
 					"uwsm-app -- ghostty --class=com.haoshoku.ws7",
 				],
 			});
