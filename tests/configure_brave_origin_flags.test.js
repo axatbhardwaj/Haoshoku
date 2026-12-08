@@ -4,10 +4,7 @@ import os from "node:os";
 import path from "node:path";
 
 import { log } from "../src/common/utils.js";
-import {
-	BUILTIN_BRAVE_ORIGIN_FLAGS,
-	configureBraveOriginFlags,
-} from "../src/helpers/configure_brave_origin_flags.js";
+import { configureBraveOriginFlags } from "../src/helpers/configure_brave_origin_flags.js";
 
 describe("configureBraveOriginFlags", () => {
 	let root;
@@ -101,12 +98,18 @@ describe("configureBraveOriginFlags", () => {
 	it("uses the built-in Omarchy flag list when no stock file exists", async () => {
 		await run();
 
-		expect(output().split("\n").slice(0, -1)).toEqual(
-			BUILTIN_BRAVE_ORIGIN_FLAGS,
+		expect(output()).toBe(
+			[
+				"--ozone-platform=wayland",
+				"--ozone-platform-hint=wayland",
+				"--password-store=gnome-libsecret",
+				"--enable-features=TouchpadOverscrollHistoryNavigation,OverlayScrollbar,AcceleratedVideoDecodeLinuxGL,AcceleratedVideoDecodeLinuxZeroCopyGL,AcceleratedVideoEncoder",
+				"--load-extension=/usr/share/omarchy/default/chromium/extensions/copy-url,/usr/share/omarchy/default/chromium/extensions/yt-dlp,/usr/share/omarchy/default/chromium/extensions/whatsapp-slim",
+				"--no-default-browser-check",
+				"--no-first-run",
+				"",
+			].join("\n"),
 		);
-		expect(BUILTIN_BRAVE_ORIGIN_FLAGS).toContain("--ozone-platform=wayland");
-		expect(BUILTIN_BRAVE_ORIGIN_FLAGS).toContain("--no-first-run");
-		expect(BUILTIN_BRAVE_ORIGIN_FLAGS).toHaveLength(7);
 	});
 
 	it("appends extra flags that are not already present", async () => {
