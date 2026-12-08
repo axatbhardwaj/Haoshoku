@@ -1,5 +1,9 @@
 import { describe, expect, it } from "bun:test";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { log } from "../../src/common/utils.js";
+import { configureBraveOriginFlags } from "../../src/helpers/configure_brave_origin_flags.js";
 import { prepareArchPackageManager, runCachyOSSetup } from "../../src/os_scripts/cachyos.js";
 
 describe("Arch package-manager preflight", () => {
@@ -459,7 +463,11 @@ describe("Arch package-manager preflight", () => {
 		}
 	});
 
-	function braveOriginFlagsRun({ deviceType, flagsImpl }) {
+	function braveOriginFlagsRun({
+		deviceType,
+		flagsImpl,
+		promptDeviceTypeImpl = async () => {},
+	}) {
 		return runCachyOSSetup({
 			configureFleetSshImpl: async () => true,
 			configureTailscaleT3Impl: async () => true,
@@ -472,7 +480,7 @@ describe("Arch package-manager preflight", () => {
 			installSystemPackagesImpl: async () => {},
 			installFlatpakAppsImpl: async () => {},
 			readDeviceTypeImpl: () => deviceType,
-			promptDeviceTypeImpl: async () => {},
+			promptDeviceTypeImpl,
 			configureUserAppsImpl: async () => {},
 			configureBraveOriginFlagsImpl: flagsImpl,
 			configureBraveManagedPoliciesImpl: async () => true,
@@ -500,6 +508,48 @@ describe("Arch package-manager preflight", () => {
 
 		expect(result).toBe(true);
 		expect(calls).toBe(0);
+	});
+
+	// Regression: device-type persistence repairs a malformed ~/.haoshoku.json
+	// before the flags step, which must still see the original malformed file.
+	it("keeps hand-written Brave Origin flags when setup starts with malformed config", async () => {
+		const home = os.homedir();
+		const configFile = path.join(home, ".haoshoku.json");
+		const flagsFile = path.join(home, ".config", "brave-origin-flags.conf");
+		const originalConfig = fs.existsSync(configFile)
+			? fs.readFileSync(configFile, "utf8")
+			: null;
+		const warnings = [];
+		const originalWarning = log.warning;
+		log.warning = (message) => warnings.push(message);
+		try {
+			fs.writeFileSync(configFile, "{ not json");
+			fs.mkdirSync(path.dirname(flagsFile), { recursive: true });
+			fs.writeFileSync(flagsFile, "--hand-written\n");
+
+			const result = await braveOriginFlagsRun({
+				deviceType: "pc",
+				promptDeviceTypeImpl: async () => {
+					fs.writeFileSync(configFile, '{"deviceType":"pc"}\n');
+				},
+				flagsImpl: (options) =>
+					configureBraveOriginFlags({
+						...options,
+						home,
+						systemFlagsFile: path.join(home, "missing-chrome-flags.conf"),
+						commandExistsImpl: async () => true,
+					}),
+			});
+
+			expect(result).toBe(true);
+			expect(fs.readFileSync(flagsFile, "utf8")).toBe("--hand-written\n");
+			expect(warnings.some((w) => w.includes("Malformed"))).toBe(true);
+		} finally {
+			log.warning = originalWarning;
+			fs.rmSync(flagsFile, { force: true });
+			if (originalConfig === null) fs.rmSync(configFile, { force: true });
+			else fs.writeFileSync(configFile, originalConfig);
+		}
 	});
 
 	it("continues Omarchy setup when Brave Origin flags configuration throws", async () => {
