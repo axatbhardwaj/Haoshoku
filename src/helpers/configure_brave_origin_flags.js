@@ -55,15 +55,31 @@ function isValidOverrides(value) {
 	);
 }
 
-function readConfigText(configFile, fsImpl) {
-	return fsImpl.existsSync(configFile)
-		? fsImpl.readFileSync(configFile, "utf8")
-		: null;
+export const UNREADABLE_CONFIG = Symbol("unreadable ~/.haoshoku.json");
+
+/**
+ * Raw ~/.haoshoku.json text, null when absent, or UNREADABLE_CONFIG when it
+ * exists but cannot be read (directory, permissions). Never throws.
+ */
+export function readHaoshokuConfigText(home = homedir(), fsImpl = fs) {
+	const configFile = path.join(home, ".haoshoku.json");
+	if (!fsImpl.existsSync(configFile)) return null;
+	try {
+		return fsImpl.readFileSync(configFile, "utf8");
+	} catch {
+		return UNREADABLE_CONFIG;
+	}
 }
 
 // Returns the overrides object, or null when the config must block the write.
 function readOverrides(configText) {
 	if (configText === null) return {};
+	if (configText === UNREADABLE_CONFIG) {
+		log.warning(
+			"Unreadable ~/.haoshoku.json; leaving brave-origin-flags.conf unchanged.",
+		);
+		return null;
+	}
 	let config;
 	try {
 		config = JSON.parse(configText);
@@ -109,16 +125,20 @@ export async function configureBraveOriginFlags({
 	systemFlagsFile = SYSTEM_FLAGS_FILE,
 	fsImpl = fs,
 	commandExistsImpl = commandExists,
-	// Raw ~/.haoshoku.json text captured by the caller (null = absent), so setup
-	// steps that repair the file earlier cannot mask a malformed original.
-	configText = readConfigText(path.join(home, ".haoshoku.json"), fsImpl),
+	// readHaoshokuConfigText() result captured by the caller, so setup steps
+	// that repair the file earlier cannot mask a malformed original.
+	configText,
 } = {}) {
 	if (!(await commandExistsImpl("brave-origin"))) {
 		log.info("Brave Origin not found. Skipping flags configuration.");
 		return { changed: false, skipped: true };
 	}
 
-	const overrides = readOverrides(configText);
+	const overrides = readOverrides(
+		configText === undefined
+			? readHaoshokuConfigText(home, fsImpl)
+			: configText,
+	);
 	if (!overrides) return { changed: false, skipped: true };
 
 	const base = readBaseFlags(
