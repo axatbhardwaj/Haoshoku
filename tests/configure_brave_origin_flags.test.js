@@ -255,6 +255,74 @@ describe("configureBraveOriginFlags", () => {
 		expect(warnings).toEqual([]);
 	});
 
+	// Fail closed: only a genuinely absent ~/.haoshoku.json means "no overrides".
+	const configPath = () => path.join(home, ".haoshoku.json");
+	const failingFs = (method, code) => ({
+		...fs,
+		[method]: (file, ...rest) => {
+			if (file === configPath()) {
+				throw Object.assign(new Error(`${code}: injected`), { code });
+			}
+			return fs[method](file, ...rest);
+		},
+	});
+	const injected = ["lstatSync", "readFileSync"].flatMap((method) =>
+		["EACCES", "ELOOP", "EIO"].map((code) => [
+			`${method} ${code}`,
+			"skip",
+			() => writeConfig({}),
+			failingFs(method, code),
+		]),
+	);
+	it.each([
+		["a genuinely absent config", "--stock\n", () => {}],
+		[
+			"a readable symlink",
+			"--stock\n--extra\n",
+			() => {
+				const target = path.join(root, "real.json");
+				fs.writeFileSync(
+					target,
+					JSON.stringify({ braveOriginFlags: { extra: ["--extra"] } }),
+				);
+				fs.symlinkSync(target, configPath());
+			},
+		],
+		[
+			"a dangling symlink",
+			"skip",
+			() => fs.symlinkSync(path.join(root, "missing.json"), configPath()),
+		],
+		[
+			"a symlink loop",
+			"skip",
+			() => fs.symlinkSync(configPath(), configPath()),
+		],
+		["an array root", "skip", () => writeConfig("[]")],
+		["a null root", "skip", () => writeConfig("null")],
+		["a number root", "skip", () => writeConfig("42")],
+		["a string root", "skip", () => writeConfig('"x"')],
+		...injected,
+	])("config read for %s", async (_label, expected, arrange, fsImpl = fs) => {
+		fs.mkdirSync(path.dirname(systemFlagsFile), { recursive: true });
+		fs.writeFileSync(systemFlagsFile, "--stock\n");
+		fs.mkdirSync(path.dirname(outputFile), { recursive: true });
+		fs.writeFileSync(outputFile, "--hand-written\n");
+		arrange();
+
+		const result = await run({ fsImpl });
+
+		if (expected === "skip") {
+			expect(result).toEqual({ changed: false, skipped: true });
+			expect(output()).toBe("--hand-written\n");
+			expect(warnings).toHaveLength(1);
+		} else {
+			expect(result).toEqual({ changed: true, skipped: false });
+			expect(output()).toBe(expected);
+			expect(warnings).toEqual([]);
+		}
+	});
+
 	it("does nothing when Brave Origin is not installed", async () => {
 		const result = await run({ commandExistsImpl: async () => false });
 
