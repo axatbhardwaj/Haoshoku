@@ -128,7 +128,7 @@ widgets. Haoshoku no longer bundles `xzat.tray`; an existing copy under
 
 Placement and overlay membership compare window classes with exact string
 equality, never Lua patterns: Brave app classes contain `-`. Placed roles are
-Notion `brave-www.notion.so__-Default`, Ghostty `com.haoshoku.ws7` (never the
+Notion `notion`, Ghostty `com.haoshoku.ws7` (never the
 generic `com.mitchellh.ghostty`), T3 Code `com.t3tools.T3Code`, Zed
 `dev.zed.Zed`, Omakade `io.github.tsouth89.Omakade`, `vesktop`,
 `teams-for-linux` and Telegram `TelegramDesktop` / `org.telegram.desktop`.
