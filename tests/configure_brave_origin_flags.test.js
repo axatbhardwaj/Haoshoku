@@ -196,6 +196,43 @@ describe("configureBraveOriginFlags", () => {
 		expect(fs.statSync(outputFile).mtime.getTime()).toBe(past.getTime());
 	});
 
+	it("warns and leaves a symlinked destination and its target untouched", async () => {
+		const target = path.join(root, "other.conf");
+		fs.writeFileSync(target, "precious\n");
+		fs.mkdirSync(path.dirname(outputFile), { recursive: true });
+		fs.symlinkSync(target, outputFile);
+
+		const result = await run();
+
+		expect(result).toEqual({ changed: false, skipped: true });
+		expect(fs.readFileSync(target, "utf8")).toBe("precious\n");
+		expect(fs.lstatSync(outputFile).isSymbolicLink()).toBe(true);
+		expect(warnings).toHaveLength(1);
+	});
+
+	it("validates a supplied config snapshot instead of the current file", async () => {
+		fs.mkdirSync(path.dirname(outputFile), { recursive: true });
+		fs.writeFileSync(outputFile, "--hand-written\n");
+		writeConfig({ deviceType: "pc" });
+
+		const result = await run({ configText: "{ not json" });
+
+		expect(result).toEqual({ changed: false, skipped: true });
+		expect(output()).toBe("--hand-written\n");
+		expect(warnings).toHaveLength(1);
+	});
+
+	it("treats a null config snapshot as no overrides", async () => {
+		fs.mkdirSync(path.dirname(systemFlagsFile), { recursive: true });
+		fs.writeFileSync(systemFlagsFile, "--a\n");
+		writeConfig("{ not json");
+
+		await run({ configText: null });
+
+		expect(output()).toBe("--a\n");
+		expect(warnings).toEqual([]);
+	});
+
 	it("does nothing when Brave Origin is not installed", async () => {
 		const result = await run({ commandExistsImpl: async () => false });
 
