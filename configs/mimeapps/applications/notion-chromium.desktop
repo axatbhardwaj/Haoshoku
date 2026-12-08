@@ -1,9 +1,0 @@
-[Desktop Entry]
-Version=1.0
-Type=Application
-Name=Genesis Block | Notion
-Comment=Open Notion in the shared Flux profile
-Exec=haoshoku-chromium-flux --app=https://www.notion.so/
-Terminal=false
-Categories=Office;Utility;
-StartupWMClass=brave-www.notion.so__-Default

@@ -265,7 +265,7 @@ focused-monitor navigation. See
 [workspace policy and migration](README/omarchy-workspaces.md) for the 1- and
 2-monitor layouts, overlays, legacy-file retirement and the io check.
 
-All managed browser and web-app launches, including WhatsApp, Notion and
+All managed browser and web-app launches, including WhatsApp and
 legacy KDE browser shortcuts, share `~/.config/brave-haoshoku/flux`. The default
 `haoshoku-browser.desktop` dispatcher launches Brave Origin directly on Flux.
 Valid custom registries in `~/.haoshoku.json` are preserved, but secondary

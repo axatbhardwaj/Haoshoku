@@ -18,7 +18,7 @@ local LAUNCH_GUARD_SECONDS = 10
 -- Exact window classes per app. Matching is plain string equality: Lua
 -- patterns would read the "-" in these classes as a quantifier.
 local ROLES = {
-  notion = { "brave-www.notion.so__-Default" },
+  notion = { "notion" },
   -- Only the dedicated instance; ordinary com.mitchellh.ghostty terminals
   -- (SUPER + RETURN) stay on whichever monitor opened them.
   ghostty = { "com.haoshoku.ws7" },
@@ -550,7 +550,7 @@ o.exec_on_start("[workspace special:steam silent] uwsm-app -- steam")
 o.launch_on_start("t3code")
 o.launch_on_start("vesktop")
 o.launch_on_start("teams-for-linux")
-o.launch_on_start("haoshoku-chromium-flux --app=https://www.notion.so/")
+o.launch_on_start("notion-desktop")
 o.launch_on_start("ghostty --class=com.haoshoku.ws7")
 
 return M

@@ -495,7 +495,6 @@ describe("seeded configs/mimeapps/ (in-tree static config)", () => {
 
 	it.each([
 		["whatsapp-web.desktop", "https://web.whatsapp.com/"],
-		["notion-chromium.desktop", "https://www.notion.so/"],
 	])("launches deployed %s through Flux without global GPU flags", async (desktop, url) => {
 		await mimeapps.syncMimeappsConfig({
 			home: tmpHome,
@@ -648,29 +647,42 @@ describe("seeded configs/mimeapps/ (in-tree static config)", () => {
 		expect(content).not.toContain("Nautilus");
 	});
 
-	it("routes notion:// links to the Notion app in Flux", () => {
+	it("routes notion:// links to Notion Desktop and retires the Flux web-app launcher", async () => {
 		const content = fs.readFileSync(
 			path.join(CONFIGS_MIMEAPPS_DIR, "mimeapps.list"),
 			"utf8",
 		);
-		const desktop = fs.readFileSync(
-			path.join(
-				CONFIGS_MIMEAPPS_DIR,
-				"applications",
-				"notion-chromium.desktop",
-			),
-			"utf8",
+		const applications = path.join(tmpHome, ".local", "share", "applications");
+		fs.mkdirSync(applications, { recursive: true });
+		fs.writeFileSync(
+			path.join(applications, "notion-chromium.desktop"),
+			"[Desktop Entry]\nExec=haoshoku-chromium-flux --app=https://www.notion.so/\n",
 		);
 
+		await mimeapps.syncMimeappsConfig({
+			home: tmpHome,
+			projectRoot: PROJECT_ROOT,
+		});
+
 		expect(content).toContain(
-			"x-scheme-handler/notion=notion-chromium.desktop",
+			"x-scheme-handler/notion=com.notion.app.desktop.notion.desktop",
 		);
 		expect(content).not.toContain("x-scheme-handler/notion=cohesion.desktop");
-		expect(desktop).toContain("Name=Genesis Block | Notion");
-		expect(desktop).toContain(
-			`Exec=haoshoku-chromium-flux --app=https://www.notion.so/`,
+		expect(content).not.toContain(
+			"x-scheme-handler/notion=notion-chromium.desktop",
 		);
-		expect(desktop).toContain("StartupWMClass=brave-www.notion.so__-Default");
+		expect(
+			fs.existsSync(
+				path.join(
+					CONFIGS_MIMEAPPS_DIR,
+					"applications",
+					"notion-chromium.desktop",
+				),
+			),
+		).toBe(false);
+		expect(
+			fs.existsSync(path.join(applications, "notion-chromium.desktop")),
+		).toBe(false);
 	});
 
 	it("covers every managed desktop entry with either a deployed handler or installed package", () => {
@@ -702,6 +714,7 @@ describe("seeded configs/mimeapps/ (in-tree static config)", () => {
 			"chatgpt.desktop": "openai-codex-desktop",
 			"chromium.desktop": "chromium",
 			"com.anthropic.Claude.desktop": "claude-desktop",
+			"com.notion.app.desktop.notion.desktop": "notion-desktop",
 			"com.t3tools.T3Code.desktop": "t3code-bin",
 			"dev.zed.Zed.desktop": "zed",
 		};

@@ -76,5 +76,6 @@ windsurf
 t3code-bin
 tailscale
 omarchy-meeting-recorder-bin
+notion-desktop
 
 yaru-icon-theme

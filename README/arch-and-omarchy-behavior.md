@@ -76,7 +76,7 @@ The Arch setup:
   once `haoshoku --gaming-split-lock` has installed its narrow sudoers rule
   (Division 2 otherwise sits near 50 fps with an idle CPU and GPU);
 - uses one Brave Origin profile, `~/.config/brave-haoshoku/flux`, for all
-  managed browser and web-app launches, including WhatsApp and Notion;
+  managed browser and web-app launches, including WhatsApp;
   existing Brave/Chromium profile data is left untouched without migration;
 - installs packaged Omazed and safely points Zed at its generated theme so Zed
   follows the active Omarchy palette. Haoshoku never runs Omazed's manual
