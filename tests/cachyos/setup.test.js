@@ -552,6 +552,43 @@ describe("Arch package-manager preflight", () => {
 		}
 	});
 
+	it("continues setup and keeps hand-written Brave flags when ~/.haoshoku.json is unreadable", async () => {
+		const home = os.homedir();
+		const configFile = path.join(home, ".haoshoku.json");
+		const flagsFile = path.join(home, ".config", "brave-origin-flags.conf");
+		const backup = path.join(home, ".haoshoku.json.test-backup");
+		const hadConfig = fs.existsSync(configFile);
+		if (hadConfig) fs.renameSync(configFile, backup);
+		const warnings = [];
+		const originalWarning = log.warning;
+		log.warning = (message) => warnings.push(message);
+		try {
+			fs.mkdirSync(configFile);
+			fs.mkdirSync(path.dirname(flagsFile), { recursive: true });
+			fs.writeFileSync(flagsFile, "--hand-written\n");
+
+			const result = await braveOriginFlagsRun({
+				deviceType: "pc",
+				flagsImpl: (options) =>
+					configureBraveOriginFlags({
+						...options,
+						home,
+						systemFlagsFile: path.join(home, "missing-chrome-flags.conf"),
+						commandExistsImpl: async () => true,
+					}),
+			});
+
+			expect(result).toBe(true);
+			expect(fs.readFileSync(flagsFile, "utf8")).toBe("--hand-written\n");
+			expect(warnings).toHaveLength(1);
+		} finally {
+			log.warning = originalWarning;
+			fs.rmSync(flagsFile, { force: true });
+			fs.rmSync(configFile, { recursive: true, force: true });
+			if (hadConfig) fs.renameSync(backup, configFile);
+		}
+	});
+
 	it("continues Omarchy setup when Brave Origin flags configuration throws", async () => {
 		const warnings = [];
 		const originalWarning = log.warning;
