@@ -67,6 +67,7 @@ describe("Omarchy deviceType routing", () => {
 					detectDeviceTypeImpl: () => null,
 					promptFn: async () => ({ device: "laptop" }),
 				}),
+			configureBraveOriginFlagsImpl: async () => {},
 			configureBraveManagedPoliciesImpl: async () => true,
 			configureOmarchyWorkspacesImpl: () =>
 				configureOmarchyWorkspaces({ home, ...v4Dependencies }),

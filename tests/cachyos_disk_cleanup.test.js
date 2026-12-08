@@ -49,6 +49,7 @@ describe("Arch daily disk cleanup", () => {
 				},
 				configureTailscaleT3Impl: async () => true,
 				configureFleetSshImpl: async () => true,
+				configureBraveOriginFlagsImpl: async () => {},
 				configureBraveManagedPoliciesImpl: noop,
 				configureOmarchyWorkspacesImpl: noop,
 				configureOmarchyPluginsImpl: noop,

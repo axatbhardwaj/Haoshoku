@@ -20,6 +20,10 @@ import { configureAudio } from "../helpers/configure_audio.js";
 import { configureAxstack } from "../helpers/configure_axstack.js";
 import { configureBash } from "../helpers/configure_bash.js";
 import { configureBraveManagedPolicies } from "../helpers/configure_brave_managed_policies.js";
+import {
+	configureBraveOriginFlags,
+	readHaoshokuConfigText,
+} from "../helpers/configure_brave_origin_flags.js";
 import { configureSplitLockSudoers } from "../helpers/configure_split_lock_sudoers.js";
 import { configureChromiumProfiles } from "../helpers/configure_chromium_profiles.js";
 import { configureClaude } from "../helpers/configure_claude.js";
@@ -452,6 +456,7 @@ export async function runCachyOSSetup({
 	promptDeviceTypeImpl = promptDeviceType,
 	readDeviceTypeImpl = readDeviceType,
 	configureBraveManagedPoliciesImpl = configureBraveManagedPolicies,
+	configureBraveOriginFlagsImpl = configureBraveOriginFlags,
 	configureOmarchyWorkspacesImpl = configureOmarchyWorkspaces,
 	configureOmarchyPluginsImpl = configureOmarchyPlugins,
 	configureOmarchyDictationImpl = configureOmarchyDictation,
@@ -462,6 +467,7 @@ export async function runCachyOSSetup({
 	startSudoSessionImpl = startSudoSession,
 } = {}) {
 	const configureBraveManagedPolicies = configureBraveManagedPoliciesImpl;
+	const configureBraveOriginFlags = configureBraveOriginFlagsImpl;
 	const configureOmarchyWorkspaces = configureOmarchyWorkspacesImpl;
 	const configureOmarchyPlugins = configureOmarchyPluginsImpl;
 	const configureOmarchyDictation = configureOmarchyDictationImpl;
@@ -470,6 +476,9 @@ export async function runCachyOSSetup({
 	const configureOmazed = configureOmazedImpl;
 	const configureOmarchyAppearance = configureOmarchyAppearanceImpl;
 
+	// Device-type persistence repairs a malformed ~/.haoshoku.json; snapshot it
+	// first so the Brave Origin flags step still refuses to override from it.
+	const haoshokuConfigText = readHaoshokuConfigText(HOME);
 	await promptDeviceTypeImpl();
 	const deviceType = readDeviceTypeImpl(HOME);
 	const isWorker = isEngineeringWorker(deviceType);
@@ -544,6 +553,13 @@ export async function runCachyOSSetup({
 			} catch (err) {
 				log.warning(
 					`Brave managed-policy configuration failed (${err?.message ?? err}) — continuing with remaining Omarchy setup.`,
+				);
+			}
+			try {
+				await configureBraveOriginFlags({ configText: haoshokuConfigText });
+			} catch (err) {
+				log.warning(
+					`Brave Origin flags configuration failed (${err?.message ?? err}) — continuing with remaining Omarchy setup.`,
 				);
 			}
 			try {

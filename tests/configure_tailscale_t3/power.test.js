@@ -259,6 +259,7 @@ describe("Arch full setup always-on failures", () => {
 				installSystemPackagesImpl: async () => {},
 				configureUserAppsImpl: async () => {},
 				installFlatpakAppsImpl: async () => {},
+				configureBraveOriginFlagsImpl: async () => {},
 				configureBraveManagedPoliciesImpl: async () => {},
 				configureOmarchyWorkspacesImpl: async () => {},
 				configureOmarchyPluginsImpl: async () => {},

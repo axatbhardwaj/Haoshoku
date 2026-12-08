@@ -292,6 +292,7 @@ describe("selected integration retirement", () => {
 						installSystemPackagesImpl: noop, installFlatpakAppsImpl: noop,
 						configureFleetSshImpl: async () => true,
 						configureTailscaleT3Impl: record("t3"),
+						configureBraveOriginFlagsImpl: async () => {},
 						configureBraveManagedPoliciesImpl: noop,
 						configureOmarchyWorkspacesImpl: noop, configureOmarchyPluginsImpl: noop,
 						configureOmarchyDictationImpl: noop, configureKdeConnectCommandsImpl: noop,

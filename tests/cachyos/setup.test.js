@@ -1,5 +1,9 @@
-import { describe, expect, it } from "bun:test";
+import { afterEach, describe, expect, it } from "bun:test";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { log } from "../../src/common/utils.js";
+import { configureBraveOriginFlags } from "../../src/helpers/configure_brave_origin_flags.js";
 import { prepareArchPackageManager, runCachyOSSetup } from "../../src/os_scripts/cachyos.js";
 
 describe("Arch package-manager preflight", () => {
@@ -31,6 +35,7 @@ describe("Arch package-manager preflight", () => {
 			installSystemPackagesImpl: unreachable,
 			installFlatpakAppsImpl: unreachable,
 			configureUserAppsImpl: unreachable,
+			configureBraveOriginFlagsImpl: unreachable,
 			configureBraveManagedPoliciesImpl: unreachable,
 			configureOmarchyWorkspacesImpl: unreachable,
 			configureOmarchyPluginsImpl: unreachable,
@@ -75,6 +80,7 @@ describe("Arch package-manager preflight", () => {
 			installSystemPackagesImpl: unreachable,
 			installFlatpakAppsImpl: unreachable,
 			configureUserAppsImpl: unreachable,
+			configureBraveOriginFlagsImpl: unreachable,
 			configureBraveManagedPoliciesImpl: unreachable,
 			configureOmarchyWorkspacesImpl: unreachable,
 			configureOmarchyPluginsImpl: unreachable,
@@ -116,6 +122,7 @@ describe("Arch package-manager preflight", () => {
 			installSystemPackagesImpl: unreachable,
 			installFlatpakAppsImpl: unreachable,
 			configureUserAppsImpl: unreachable,
+			configureBraveOriginFlagsImpl: unreachable,
 			configureBraveManagedPoliciesImpl: unreachable,
 			configureOmarchyWorkspacesImpl: unreachable,
 			configureOmarchyPluginsImpl: unreachable,
@@ -216,6 +223,7 @@ describe("Arch package-manager preflight", () => {
 			installSystemPackagesImpl: unreachable,
 			installFlatpakAppsImpl: unreachable,
 			configureUserAppsImpl: unreachable,
+			configureBraveOriginFlagsImpl: unreachable,
 			configureBraveManagedPoliciesImpl: unreachable,
 			configureOmarchyWorkspacesImpl: unreachable,
 			configureOmarchyPluginsImpl: unreachable,
@@ -258,6 +266,7 @@ describe("Arch package-manager preflight", () => {
 			installSystemPackagesImpl: unreachable,
 			installFlatpakAppsImpl: unreachable,
 			configureUserAppsImpl: unreachable,
+			configureBraveOriginFlagsImpl: unreachable,
 			configureBraveManagedPoliciesImpl: unreachable,
 			configureOmarchyWorkspacesImpl: unreachable,
 			configureOmarchyPluginsImpl: unreachable,
@@ -296,6 +305,7 @@ describe("Arch package-manager preflight", () => {
 				readDeviceTypeImpl: () => "pc",
 				promptDeviceTypeImpl: record("device-type"),
 				configureUserAppsImpl: record("user-apps"),
+				configureBraveOriginFlagsImpl: record("brave-origin-flags", true),
 				configureBraveManagedPoliciesImpl: async (options) => {
 					expect(options).toEqual({ nonInteractiveSudo: true });
 					events.push("brave-policies");
@@ -325,6 +335,7 @@ describe("Arch package-manager preflight", () => {
 				"flatpaks",
 				"user-apps",
 				"brave-policies",
+				"brave-origin-flags",
 				"workspaces",
 				"plugins",
 				"kde-connect-commands",
@@ -369,6 +380,7 @@ describe("Arch package-manager preflight", () => {
 			installSystemPackagesImpl: async () => {},
 			installFlatpakAppsImpl: async () => {},
 			configureUserAppsImpl: async () => {},
+			configureBraveOriginFlagsImpl: async () => {},
 			configureBraveManagedPoliciesImpl: async () => {},
 			configureOmarchyWorkspacesImpl: async () => {},
 			configureOmarchyPluginsImpl: record("plugins"),
@@ -413,6 +425,7 @@ describe("Arch package-manager preflight", () => {
 					readDeviceTypeImpl: () => "pc",
 					promptDeviceTypeImpl: async () => {},
 					configureUserAppsImpl: async () => {},
+					configureBraveOriginFlagsImpl: async () => {},
 					configureBraveManagedPoliciesImpl: async () => {
 						events.push("brave-policies");
 						throw new Error("policy write failed");
@@ -450,6 +463,205 @@ describe("Arch package-manager preflight", () => {
 		}
 	});
 
+	function braveOriginFlagsRun({
+		deviceType,
+		flagsImpl,
+		promptDeviceTypeImpl = async () => {},
+	}) {
+		return runCachyOSSetup({
+			configureFleetSshImpl: async () => true,
+			configureTailscaleT3Impl: async () => true,
+			startSudoSessionImpl: async () => () => {},
+			prepareArchPackageManagerImpl: async () => true,
+			ensureRustToolchainImpl: async () => {},
+			ensureAurHelperImpl: async () => "paru",
+			installDevToolsImpl: async () => {},
+			commandExistsImpl: async () => true,
+			installSystemPackagesImpl: async () => {},
+			installFlatpakAppsImpl: async () => {},
+			readDeviceTypeImpl: () => deviceType,
+			promptDeviceTypeImpl,
+			configureUserAppsImpl: async () => {},
+			configureBraveOriginFlagsImpl: flagsImpl,
+			configureBraveManagedPoliciesImpl: async () => true,
+			configureOmarchyWorkspacesImpl: async () => {},
+			configureOmarchyPluginsImpl: async () => {},
+			configureOmarchyDictationImpl: async () => {},
+			configureKdeConnectCommandsImpl: async () => {},
+			configureOmarchyBarImpl: async () => {},
+			configureOmazedImpl: async () => {},
+			configureOmarchyAppearanceImpl: async () => {},
+		});
+	}
+
+	it.each([
+		"iobox",
+		"iosatellite",
+	])("skips Brave Origin flags on the %s Omarchy worker", async (deviceType) => {
+		let calls = 0;
+		const result = await braveOriginFlagsRun({
+			deviceType,
+			flagsImpl: async () => {
+				calls += 1;
+			},
+		});
+
+		expect(result).toBe(true);
+		expect(calls).toBe(0);
+	});
+
+	// Regression: device-type persistence repairs a malformed ~/.haoshoku.json
+	// before the flags step, which must still see the original malformed file.
+	it("keeps hand-written Brave Origin flags when setup starts with malformed config", async () => {
+		const home = os.homedir();
+		const configFile = path.join(home, ".haoshoku.json");
+		const flagsFile = path.join(home, ".config", "brave-origin-flags.conf");
+		const originalConfig = fs.existsSync(configFile)
+			? fs.readFileSync(configFile, "utf8")
+			: null;
+		const warnings = [];
+		const originalWarning = log.warning;
+		log.warning = (message) => warnings.push(message);
+		try {
+			fs.writeFileSync(configFile, "{ not json");
+			fs.mkdirSync(path.dirname(flagsFile), { recursive: true });
+			fs.writeFileSync(flagsFile, "--hand-written\n");
+
+			const result = await braveOriginFlagsRun({
+				deviceType: "pc",
+				promptDeviceTypeImpl: async () => {
+					fs.writeFileSync(configFile, '{"deviceType":"pc"}\n');
+				},
+				flagsImpl: (options) =>
+					configureBraveOriginFlags({
+						...options,
+						home,
+						systemFlagsFile: path.join(home, "missing-chrome-flags.conf"),
+						commandExistsImpl: async () => true,
+					}),
+			});
+
+			expect(result).toBe(true);
+			expect(fs.readFileSync(flagsFile, "utf8")).toBe("--hand-written\n");
+			expect(warnings.some((w) => w.includes("Malformed"))).toBe(true);
+		} finally {
+			log.warning = originalWarning;
+			fs.rmSync(flagsFile, { force: true });
+			if (originalConfig === null) fs.rmSync(configFile, { force: true });
+			else fs.writeFileSync(configFile, originalConfig);
+		}
+	});
+
+	it("continues setup and keeps hand-written Brave flags when ~/.haoshoku.json is unreadable", async () => {
+		const home = os.homedir();
+		const configFile = path.join(home, ".haoshoku.json");
+		const flagsFile = path.join(home, ".config", "brave-origin-flags.conf");
+		const backup = path.join(home, ".haoshoku.json.test-backup");
+		const hadConfig = fs.existsSync(configFile);
+		if (hadConfig) fs.renameSync(configFile, backup);
+		const warnings = [];
+		const originalWarning = log.warning;
+		log.warning = (message) => warnings.push(message);
+		try {
+			fs.mkdirSync(configFile);
+			fs.mkdirSync(path.dirname(flagsFile), { recursive: true });
+			fs.writeFileSync(flagsFile, "--hand-written\n");
+
+			const result = await braveOriginFlagsRun({
+				deviceType: "pc",
+				flagsImpl: (options) =>
+					configureBraveOriginFlags({
+						...options,
+						home,
+						systemFlagsFile: path.join(home, "missing-chrome-flags.conf"),
+						commandExistsImpl: async () => true,
+					}),
+			});
+
+			expect(result).toBe(true);
+			expect(fs.readFileSync(flagsFile, "utf8")).toBe("--hand-written\n");
+			expect(warnings).toHaveLength(1);
+		} finally {
+			log.warning = originalWarning;
+			fs.rmSync(flagsFile, { force: true });
+			fs.rmSync(configFile, { recursive: true, force: true });
+			if (hadConfig) fs.renameSync(backup, configFile);
+		}
+	});
+
+	describe("with ~/.haoshoku.json linked into an untraversable directory", () => {
+		const home = os.homedir();
+		const configFile = path.join(home, ".haoshoku.json");
+		const flagsFile = path.join(home, ".config", "brave-origin-flags.conf");
+		const lockedDir = path.join(home, "locked-haoshoku-dir");
+		const backup = path.join(home, ".haoshoku.json.test-backup");
+
+		afterEach(() => {
+			if (fs.existsSync(lockedDir)) fs.chmodSync(lockedDir, 0o755);
+			fs.rmSync(lockedDir, { recursive: true, force: true });
+			fs.rmSync(flagsFile, { force: true });
+			fs.rmSync(configFile, { force: true });
+			if (fs.existsSync(backup)) fs.renameSync(backup, configFile);
+		});
+
+		// Skipped as root: root ignores mode 000, so the link stays readable and
+		// the case would prove nothing.
+		it.skipIf(process.getuid?.() === 0)(
+			"keeps hand-written Brave flags during setup",
+			async () => {
+				if (fs.existsSync(configFile)) fs.renameSync(configFile, backup);
+				fs.mkdirSync(lockedDir);
+				fs.writeFileSync(path.join(lockedDir, "haoshoku.json"), "{}");
+				fs.symlinkSync(path.join(lockedDir, "haoshoku.json"), configFile);
+				fs.chmodSync(lockedDir, 0o000);
+				fs.mkdirSync(path.dirname(flagsFile), { recursive: true });
+				fs.writeFileSync(flagsFile, "--hand-written\n");
+				const warnings = [];
+				const originalWarning = log.warning;
+				log.warning = (message) => warnings.push(message);
+				try {
+					const result = await braveOriginFlagsRun({
+						deviceType: "pc",
+						flagsImpl: (options) =>
+							configureBraveOriginFlags({
+								...options,
+								home,
+								systemFlagsFile: path.join(home, "missing-chrome-flags.conf"),
+								commandExistsImpl: async () => true,
+							}),
+					});
+
+					expect(result).toBe(true);
+					expect(fs.readFileSync(flagsFile, "utf8")).toBe("--hand-written\n");
+					expect(warnings).toHaveLength(1);
+				} finally {
+					log.warning = originalWarning;
+				}
+			},
+		);
+	});
+
+	it("continues Omarchy setup when Brave Origin flags configuration throws", async () => {
+		const warnings = [];
+		const originalWarning = log.warning;
+		log.warning = (message) => warnings.push(message);
+		try {
+			const result = await braveOriginFlagsRun({
+				deviceType: "pc",
+				flagsImpl: async () => {
+					throw new Error("flags write failed");
+				},
+			});
+
+			expect(result).toBe(true);
+			expect(warnings).toHaveLength(1);
+			expect(warnings[0]).toContain("flags write failed");
+			expect(warnings[0]).toContain("continuing");
+		} finally {
+			log.warning = originalWarning;
+		}
+	});
+
 	for (const failingStep of ["workspaces", "plugins", "bar"]) {
 		it(`warns and continues Omarchy setup when the ${failingStep} device variant is missing`, async () => {
 			const events = [];
@@ -478,6 +690,7 @@ describe("Arch package-manager preflight", () => {
 					readDeviceTypeImpl: () => "pc",
 					promptDeviceTypeImpl: async () => {},
 					configureUserAppsImpl: async () => {},
+					configureBraveOriginFlagsImpl: async () => {},
 					configureBraveManagedPoliciesImpl: async () => true,
 					configureHyprmoncfgImpl: step("hyprmoncfg"),
 					configureOmarchyWorkspacesImpl: step("workspaces"),
@@ -532,6 +745,7 @@ describe("Arch T3 phone access integration", () => {
 				installSystemPackagesImpl: async () => events.push("packages"),
 				installFlatpakAppsImpl: async () => {},
 				configureUserAppsImpl: async () => events.push("user-apps"),
+				configureBraveOriginFlagsImpl: async () => {},
 				configureBraveManagedPoliciesImpl: async () => {},
 				configureOmarchyWorkspacesImpl: async () => {},
 				configureOmarchyPluginsImpl: async () => {},

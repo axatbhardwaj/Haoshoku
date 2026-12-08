@@ -390,6 +390,7 @@ describe("Arch full setup T3 failure summary", () => {
 					if (outcome === "throws") throw new Error("T3 probe unavailable");
 					return configureTailscaleT3({ ...f.options, ...options });
 				},
+				configureBraveOriginFlagsImpl: async () => {},
 				configureBraveManagedPoliciesImpl: async () => {},
 				configureOmarchyWorkspacesImpl: async () => {},
 				configureOmarchyPluginsImpl: async () => {},

@@ -20,6 +20,25 @@ describe("configureChromiumProfiles", () => {
 
 	afterEach(() => fs.rmSync(home, { recursive: true, force: true }));
 
+	// Mutation caught: rebuilding the config from known keys would drop the
+	// braveOriginFlags overrides read by configureBraveOriginFlags.
+	it("preserves braveOriginFlags overrides when seeding the registry", () => {
+		const braveOriginFlags = {
+			extra: ["--password-store=basic"],
+			disable: ["--load-extension"],
+		};
+		fs.writeFileSync(configFile, JSON.stringify({ braveOriginFlags }));
+
+		const result = configureChromiumProfiles({ home });
+		const configured = JSON.parse(fs.readFileSync(configFile, "utf8"));
+
+		expect(result).toEqual({ changed: true, skipped: false });
+		expect(configured).toEqual({
+			braveOriginFlags,
+			chromiumProfiles: DEFAULT_CHROMIUM_PROFILES,
+		});
+	});
+
 	// Mutation caught: replacing the whole config instead of merging drops
 	// unrelated user settings when the browser registry is first introduced.
 	it("seeds the default registry while preserving unrelated configuration", () => {
