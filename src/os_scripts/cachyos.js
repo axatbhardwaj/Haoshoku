@@ -20,7 +20,10 @@ import { configureAudio } from "../helpers/configure_audio.js";
 import { configureAxstack } from "../helpers/configure_axstack.js";
 import { configureBash } from "../helpers/configure_bash.js";
 import { configureBraveManagedPolicies } from "../helpers/configure_brave_managed_policies.js";
-import { configureBraveOriginFlags } from "../helpers/configure_brave_origin_flags.js";
+import {
+	configureBraveOriginFlags,
+	readHaoshokuConfigText,
+} from "../helpers/configure_brave_origin_flags.js";
 import { configureSplitLockSudoers } from "../helpers/configure_split_lock_sudoers.js";
 import { configureChromiumProfiles } from "../helpers/configure_chromium_profiles.js";
 import { configureClaude } from "../helpers/configure_claude.js";
@@ -475,10 +478,7 @@ export async function runCachyOSSetup({
 
 	// Device-type persistence repairs a malformed ~/.haoshoku.json; snapshot it
 	// first so the Brave Origin flags step still refuses to override from it.
-	const haoshokuConfigPath = path.join(HOME, ".haoshoku.json");
-	const haoshokuConfigText = fs.existsSync(haoshokuConfigPath)
-		? fs.readFileSync(haoshokuConfigPath, "utf8")
-		: null;
+	const haoshokuConfigText = readHaoshokuConfigText(HOME);
 	await promptDeviceTypeImpl();
 	const deviceType = readDeviceTypeImpl(HOME);
 	const isWorker = isEngineeringWorker(deviceType);
