@@ -16,6 +16,8 @@ const RETIRED_DESKTOP_HANDLERS = [
 	"brave-dcokohelbbehjlcjjfmhfbpdgfjcoopf-Default.desktop",
 	// Called the retired haoshoku-special-workspace helper.
 	"twitch.desktop",
+	// Replaced by the official Omarchy notion-desktop package.
+	"notion-chromium.desktop",
 ];
 
 /**
