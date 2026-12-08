@@ -233,6 +233,28 @@ describe("configureBraveOriginFlags", () => {
 		expect(warnings).toEqual([]);
 	});
 
+	it("warns and skips without throwing when ~/.haoshoku.json is unreadable", async () => {
+		fs.mkdirSync(path.join(home, ".haoshoku.json"));
+		fs.mkdirSync(path.dirname(outputFile), { recursive: true });
+		fs.writeFileSync(outputFile, "--hand-written\n");
+
+		const result = await run();
+
+		expect(result).toEqual({ changed: false, skipped: true });
+		expect(output()).toBe("--hand-written\n");
+		expect(warnings).toHaveLength(1);
+	});
+
+	it("checks for Brave Origin before reading ~/.haoshoku.json", async () => {
+		fs.mkdirSync(path.join(home, ".haoshoku.json"));
+
+		const result = await run({ commandExistsImpl: async () => false });
+
+		expect(result).toEqual({ changed: false, skipped: true });
+		expect(fs.existsSync(outputFile)).toBe(false);
+		expect(warnings).toEqual([]);
+	});
+
 	it("does nothing when Brave Origin is not installed", async () => {
 		const result = await run({ commandExistsImpl: async () => false });
 
