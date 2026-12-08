@@ -44,11 +44,13 @@ function isFlagList(value) {
 	);
 }
 
+function isPlainObject(value) {
+	return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
 function isValidOverrides(value) {
 	return (
-		value !== null &&
-		typeof value === "object" &&
-		!Array.isArray(value) &&
+		isPlainObject(value) &&
 		Object.keys(value).every(
 			(key) => OVERRIDE_KEYS.includes(key) && isFlagList(value[key]),
 		)
@@ -58,13 +60,14 @@ function isValidOverrides(value) {
 export const UNREADABLE_CONFIG = Symbol("unreadable ~/.haoshoku.json");
 
 /**
- * Raw ~/.haoshoku.json text, null when absent, or UNREADABLE_CONFIG when it
- * exists but cannot be read (directory, permissions). Never throws.
+ * Raw ~/.haoshoku.json text, null only when no entry exists, or
+ * UNREADABLE_CONFIG for any other failure (dangling or looping links,
+ * directories, permissions, I/O). Fails closed and never throws.
  */
 export function readHaoshokuConfigText(home = homedir(), fsImpl = fs) {
 	const configFile = path.join(home, ".haoshoku.json");
-	if (!fsImpl.existsSync(configFile)) return null;
 	try {
+		if (!fsImpl.lstatSync(configFile, { throwIfNoEntry: false })) return null;
 		return fsImpl.readFileSync(configFile, "utf8");
 	} catch {
 		return UNREADABLE_CONFIG;
@@ -89,7 +92,13 @@ function readOverrides(configText) {
 		);
 		return null;
 	}
-	const overrides = config?.braveOriginFlags;
+	if (!isPlainObject(config)) {
+		log.warning(
+			"~/.haoshoku.json must contain an object; leaving brave-origin-flags.conf unchanged.",
+		);
+		return null;
+	}
+	const overrides = config.braveOriginFlags;
 	if (overrides === undefined) return {};
 	if (!isValidOverrides(overrides)) {
 		log.warning(
