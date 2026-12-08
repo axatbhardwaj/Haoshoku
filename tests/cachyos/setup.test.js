@@ -1,4 +1,4 @@
-import { describe, expect, it } from "bun:test";
+import { afterEach, describe, expect, it } from "bun:test";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -587,6 +587,58 @@ describe("Arch package-manager preflight", () => {
 			fs.rmSync(configFile, { recursive: true, force: true });
 			if (hadConfig) fs.renameSync(backup, configFile);
 		}
+	});
+
+	describe("with ~/.haoshoku.json linked into an untraversable directory", () => {
+		const home = os.homedir();
+		const configFile = path.join(home, ".haoshoku.json");
+		const flagsFile = path.join(home, ".config", "brave-origin-flags.conf");
+		const lockedDir = path.join(home, "locked-haoshoku-dir");
+		const backup = path.join(home, ".haoshoku.json.test-backup");
+
+		afterEach(() => {
+			if (fs.existsSync(lockedDir)) fs.chmodSync(lockedDir, 0o755);
+			fs.rmSync(lockedDir, { recursive: true, force: true });
+			fs.rmSync(flagsFile, { force: true });
+			fs.rmSync(configFile, { force: true });
+			if (fs.existsSync(backup)) fs.renameSync(backup, configFile);
+		});
+
+		// Skipped as root: root ignores mode 000, so the link stays readable and
+		// the case would prove nothing.
+		it.skipIf(process.getuid?.() === 0)(
+			"keeps hand-written Brave flags during setup",
+			async () => {
+				if (fs.existsSync(configFile)) fs.renameSync(configFile, backup);
+				fs.mkdirSync(lockedDir);
+				fs.writeFileSync(path.join(lockedDir, "haoshoku.json"), "{}");
+				fs.symlinkSync(path.join(lockedDir, "haoshoku.json"), configFile);
+				fs.chmodSync(lockedDir, 0o000);
+				fs.mkdirSync(path.dirname(flagsFile), { recursive: true });
+				fs.writeFileSync(flagsFile, "--hand-written\n");
+				const warnings = [];
+				const originalWarning = log.warning;
+				log.warning = (message) => warnings.push(message);
+				try {
+					const result = await braveOriginFlagsRun({
+						deviceType: "pc",
+						flagsImpl: (options) =>
+							configureBraveOriginFlags({
+								...options,
+								home,
+								systemFlagsFile: path.join(home, "missing-chrome-flags.conf"),
+								commandExistsImpl: async () => true,
+							}),
+					});
+
+					expect(result).toBe(true);
+					expect(fs.readFileSync(flagsFile, "utf8")).toBe("--hand-written\n");
+					expect(warnings).toHaveLength(1);
+				} finally {
+					log.warning = originalWarning;
+				}
+			},
+		);
 	});
 
 	it("continues Omarchy setup when Brave Origin flags configuration throws", async () => {
