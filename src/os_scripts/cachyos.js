@@ -473,6 +473,12 @@ export async function runCachyOSSetup({
 	const configureOmazed = configureOmazedImpl;
 	const configureOmarchyAppearance = configureOmarchyAppearanceImpl;
 
+	// Device-type persistence repairs a malformed ~/.haoshoku.json; snapshot it
+	// first so the Brave Origin flags step still refuses to override from it.
+	const haoshokuConfigPath = path.join(HOME, ".haoshoku.json");
+	const haoshokuConfigText = fs.existsSync(haoshokuConfigPath)
+		? fs.readFileSync(haoshokuConfigPath, "utf8")
+		: null;
 	await promptDeviceTypeImpl();
 	const deviceType = readDeviceTypeImpl(HOME);
 	const isWorker = isEngineeringWorker(deviceType);
@@ -550,7 +556,7 @@ export async function runCachyOSSetup({
 				);
 			}
 			try {
-				await configureBraveOriginFlags();
+				await configureBraveOriginFlags({ configText: haoshokuConfigText });
 			} catch (err) {
 				log.warning(
 					`Brave Origin flags configuration failed (${err?.message ?? err}) — continuing with remaining Omarchy setup.`,
