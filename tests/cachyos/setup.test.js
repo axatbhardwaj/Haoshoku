@@ -31,6 +31,7 @@ describe("Arch package-manager preflight", () => {
 			installSystemPackagesImpl: unreachable,
 			installFlatpakAppsImpl: unreachable,
 			configureUserAppsImpl: unreachable,
+			configureBraveOriginFlagsImpl: unreachable,
 			configureBraveManagedPoliciesImpl: unreachable,
 			configureOmarchyWorkspacesImpl: unreachable,
 			configureOmarchyPluginsImpl: unreachable,
@@ -75,6 +76,7 @@ describe("Arch package-manager preflight", () => {
 			installSystemPackagesImpl: unreachable,
 			installFlatpakAppsImpl: unreachable,
 			configureUserAppsImpl: unreachable,
+			configureBraveOriginFlagsImpl: unreachable,
 			configureBraveManagedPoliciesImpl: unreachable,
 			configureOmarchyWorkspacesImpl: unreachable,
 			configureOmarchyPluginsImpl: unreachable,
@@ -116,6 +118,7 @@ describe("Arch package-manager preflight", () => {
 			installSystemPackagesImpl: unreachable,
 			installFlatpakAppsImpl: unreachable,
 			configureUserAppsImpl: unreachable,
+			configureBraveOriginFlagsImpl: unreachable,
 			configureBraveManagedPoliciesImpl: unreachable,
 			configureOmarchyWorkspacesImpl: unreachable,
 			configureOmarchyPluginsImpl: unreachable,
@@ -216,6 +219,7 @@ describe("Arch package-manager preflight", () => {
 			installSystemPackagesImpl: unreachable,
 			installFlatpakAppsImpl: unreachable,
 			configureUserAppsImpl: unreachable,
+			configureBraveOriginFlagsImpl: unreachable,
 			configureBraveManagedPoliciesImpl: unreachable,
 			configureOmarchyWorkspacesImpl: unreachable,
 			configureOmarchyPluginsImpl: unreachable,
@@ -258,6 +262,7 @@ describe("Arch package-manager preflight", () => {
 			installSystemPackagesImpl: unreachable,
 			installFlatpakAppsImpl: unreachable,
 			configureUserAppsImpl: unreachable,
+			configureBraveOriginFlagsImpl: unreachable,
 			configureBraveManagedPoliciesImpl: unreachable,
 			configureOmarchyWorkspacesImpl: unreachable,
 			configureOmarchyPluginsImpl: unreachable,
@@ -296,6 +301,7 @@ describe("Arch package-manager preflight", () => {
 				readDeviceTypeImpl: () => "pc",
 				promptDeviceTypeImpl: record("device-type"),
 				configureUserAppsImpl: record("user-apps"),
+				configureBraveOriginFlagsImpl: record("brave-origin-flags", true),
 				configureBraveManagedPoliciesImpl: async (options) => {
 					expect(options).toEqual({ nonInteractiveSudo: true });
 					events.push("brave-policies");
@@ -325,6 +331,7 @@ describe("Arch package-manager preflight", () => {
 				"flatpaks",
 				"user-apps",
 				"brave-policies",
+				"brave-origin-flags",
 				"workspaces",
 				"plugins",
 				"kde-connect-commands",
@@ -369,6 +376,7 @@ describe("Arch package-manager preflight", () => {
 			installSystemPackagesImpl: async () => {},
 			installFlatpakAppsImpl: async () => {},
 			configureUserAppsImpl: async () => {},
+			configureBraveOriginFlagsImpl: async () => {},
 			configureBraveManagedPoliciesImpl: async () => {},
 			configureOmarchyWorkspacesImpl: async () => {},
 			configureOmarchyPluginsImpl: record("plugins"),
@@ -413,6 +421,7 @@ describe("Arch package-manager preflight", () => {
 					readDeviceTypeImpl: () => "pc",
 					promptDeviceTypeImpl: async () => {},
 					configureUserAppsImpl: async () => {},
+					configureBraveOriginFlagsImpl: async () => {},
 					configureBraveManagedPoliciesImpl: async () => {
 						events.push("brave-policies");
 						throw new Error("policy write failed");
@@ -450,6 +459,70 @@ describe("Arch package-manager preflight", () => {
 		}
 	});
 
+	function braveOriginFlagsRun({ deviceType, flagsImpl }) {
+		return runCachyOSSetup({
+			configureFleetSshImpl: async () => true,
+			configureTailscaleT3Impl: async () => true,
+			startSudoSessionImpl: async () => () => {},
+			prepareArchPackageManagerImpl: async () => true,
+			ensureRustToolchainImpl: async () => {},
+			ensureAurHelperImpl: async () => "paru",
+			installDevToolsImpl: async () => {},
+			commandExistsImpl: async () => true,
+			installSystemPackagesImpl: async () => {},
+			installFlatpakAppsImpl: async () => {},
+			readDeviceTypeImpl: () => deviceType,
+			promptDeviceTypeImpl: async () => {},
+			configureUserAppsImpl: async () => {},
+			configureBraveOriginFlagsImpl: flagsImpl,
+			configureBraveManagedPoliciesImpl: async () => true,
+			configureOmarchyWorkspacesImpl: async () => {},
+			configureOmarchyPluginsImpl: async () => {},
+			configureOmarchyDictationImpl: async () => {},
+			configureKdeConnectCommandsImpl: async () => {},
+			configureOmarchyBarImpl: async () => {},
+			configureOmazedImpl: async () => {},
+			configureOmarchyAppearanceImpl: async () => {},
+		});
+	}
+
+	it.each([
+		"iobox",
+		"iosatellite",
+	])("skips Brave Origin flags on the %s Omarchy worker", async (deviceType) => {
+		let calls = 0;
+		const result = await braveOriginFlagsRun({
+			deviceType,
+			flagsImpl: async () => {
+				calls += 1;
+			},
+		});
+
+		expect(result).toBe(true);
+		expect(calls).toBe(0);
+	});
+
+	it("continues Omarchy setup when Brave Origin flags configuration throws", async () => {
+		const warnings = [];
+		const originalWarning = log.warning;
+		log.warning = (message) => warnings.push(message);
+		try {
+			const result = await braveOriginFlagsRun({
+				deviceType: "pc",
+				flagsImpl: async () => {
+					throw new Error("flags write failed");
+				},
+			});
+
+			expect(result).toBe(true);
+			expect(warnings).toHaveLength(1);
+			expect(warnings[0]).toContain("flags write failed");
+			expect(warnings[0]).toContain("continuing");
+		} finally {
+			log.warning = originalWarning;
+		}
+	});
+
 	for (const failingStep of ["workspaces", "plugins", "bar"]) {
 		it(`warns and continues Omarchy setup when the ${failingStep} device variant is missing`, async () => {
 			const events = [];
@@ -478,6 +551,7 @@ describe("Arch package-manager preflight", () => {
 					readDeviceTypeImpl: () => "pc",
 					promptDeviceTypeImpl: async () => {},
 					configureUserAppsImpl: async () => {},
+					configureBraveOriginFlagsImpl: async () => {},
 					configureBraveManagedPoliciesImpl: async () => true,
 					configureHyprmoncfgImpl: step("hyprmoncfg"),
 					configureOmarchyWorkspacesImpl: step("workspaces"),
@@ -532,6 +606,7 @@ describe("Arch T3 phone access integration", () => {
 				installSystemPackagesImpl: async () => events.push("packages"),
 				installFlatpakAppsImpl: async () => {},
 				configureUserAppsImpl: async () => events.push("user-apps"),
+				configureBraveOriginFlagsImpl: async () => {},
 				configureBraveManagedPoliciesImpl: async () => {},
 				configureOmarchyWorkspacesImpl: async () => {},
 				configureOmarchyPluginsImpl: async () => {},
