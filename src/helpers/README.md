@@ -4,8 +4,9 @@
 
 Haoshoku manages an explicit, portable policy surface:
 
-- `configs/claude/{CLAUDE.md,statusline-command.sh,gitignore.template}`
-- `configs/codex/AGENTS.md` and `configs/codex/status-line.toml`
+- `configs/agent-profile/PROFILE.md` (single shared agent instructions source deployed via `--agents` to `~/.claude/CLAUDE.md`, `~/.codex/AGENTS.md`, `~/.config/opencode/AGENTS.md`, and `~/.gemini/GEMINI.md`)
+- `configs/claude/{statusline-command.sh,gitignore.template}`
+- `configs/codex/status-line.toml`
 
 The Codex status-line file contains only `tui.status_line`. `--codex` merges
 that value into `~/.codex/config.toml`, preserving other settings and keeping a

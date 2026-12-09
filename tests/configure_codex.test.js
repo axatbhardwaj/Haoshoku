@@ -12,8 +12,8 @@ import {
 } from "../src/helpers/configure_codex.js";
 
 describe("CODEX_PERSONAL_FILES manifest", () => {
-	it("tracks only the live personal policy", () => {
-		expect(CODEX_PERSONAL_FILES).toEqual([{ src: "AGENTS.md" }]);
+	it("defers shared instructions to PROFILE.md (--agents)", () => {
+		expect(CODEX_PERSONAL_FILES).toEqual([]);
 	});
 });
 
@@ -29,47 +29,6 @@ describe("Codex config round trip", () => {
 	});
 
 	afterEach(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
-
-	it("deploys AGENTS.md into a fresh ~/.codex", async () => {
-		fs.writeFileSync(path.join(configsDir, "AGENTS.md"), "BUNDLE");
-		await syncCodexConfig({ srcDir: configsDir, codexHome });
-		expect(fs.readFileSync(path.join(codexDir, "AGENTS.md"), "utf-8")).toBe(
-			"BUNDLE",
-		);
-	});
-
-	it("backs up a differing live AGENTS.md before overwriting", async () => {
-		fs.mkdirSync(codexDir, { recursive: true });
-		fs.writeFileSync(path.join(codexDir, "AGENTS.md"), "LIVE");
-		fs.writeFileSync(path.join(configsDir, "AGENTS.md"), "BUNDLE");
-		await syncCodexConfig({ srcDir: configsDir, codexHome });
-		expect(fs.readFileSync(path.join(codexDir, "AGENTS.md.bak"), "utf-8")).toBe(
-			"LIVE",
-		);
-	});
-
-	it("backs up the live AGENTS.md into the bundle", async () => {
-		fs.mkdirSync(codexDir, { recursive: true });
-		fs.writeFileSync(path.join(codexDir, "AGENTS.md"), "LIVE-EDIT");
-		await backupCodexConfig({ srcDir: configsDir, codexHome });
-		expect(fs.readFileSync(path.join(configsDir, "AGENTS.md"), "utf-8")).toBe(
-			"LIVE-EDIT",
-		);
-	});
-
-	it("makes the exact live home portable during AGENTS.md backup", async () => {
-		fs.mkdirSync(codexDir, { recursive: true });
-		fs.writeFileSync(
-			path.join(codexDir, "AGENTS.md"),
-			`skill=${codexHome}/.agents/skills/model-routing/SKILL.md\nother=/home/alice/private\n`,
-		);
-
-		await backupCodexConfig({ srcDir: configsDir, codexHome });
-
-		expect(fs.readFileSync(path.join(configsDir, "AGENTS.md"), "utf8")).toBe(
-			"skill=~/.agents/skills/model-routing/SKILL.md\nother=/home/alice/private\n",
-		);
-	});
 
 	it("merges the native footer while preserving unrelated config and a private rollback", async () => {
 		fs.mkdirSync(codexDir, { recursive: true });
@@ -126,14 +85,10 @@ describe("Codex config round trip", () => {
 		expect(fs.existsSync(path.join(configsDir, "config.toml"))).toBe(false);
 	});
 
-	it("backs up AGENTS.md when the live config has no footer", async () => {
+	it("skips status-line backup when the live config has no footer", async () => {
 		fs.mkdirSync(codexDir, { recursive: true });
-		fs.writeFileSync(path.join(codexDir, "AGENTS.md"), "LIVE");
 		fs.writeFileSync(path.join(codexDir, "config.toml"), 'model = "private"\n');
 		await backupCodexConfig({ srcDir: configsDir, codexHome });
-		expect(fs.readFileSync(path.join(configsDir, "AGENTS.md"), "utf8")).toBe(
-			"LIVE",
-		);
 		expect(fs.existsSync(path.join(configsDir, "status-line.toml"))).toBe(
 			false,
 		);
@@ -300,7 +255,7 @@ describe("Codex installation", () => {
 		expect(result).toEqual({ ok: false, reason: "install command failed" });
 	});
 
-	it("installs Codex before syncing AGENTS.md", async () => {
+	it("installs Codex before syncing status-line.toml", async () => {
 		const tmpDir = fs.mkdtempSync(
 			path.join(os.tmpdir(), "haoshoku-codex-configure-"),
 		);
@@ -309,7 +264,10 @@ describe("Codex installation", () => {
 			const codexHome = path.join(tmpDir, "codex-home");
 			const codexDir = path.join(codexHome, ".codex");
 			fs.mkdirSync(configsDir, { recursive: true });
-			fs.writeFileSync(path.join(configsDir, "AGENTS.md"), "BUNDLE");
+			fs.writeFileSync(
+				path.join(configsDir, "status-line.toml"),
+				'[tui]\nstatus_line = ["git-branch"]\n',
+			);
 
 			const commands = [];
 			await configureCodex({
@@ -319,16 +277,18 @@ describe("Codex installation", () => {
 					commandExists: () => false,
 					run: async (command) => {
 						commands.push(command);
-						expect(fs.existsSync(path.join(codexDir, "AGENTS.md"))).toBe(false);
+						expect(fs.existsSync(path.join(codexDir, "config.toml"))).toBe(false);
 						return true;
 					},
 				},
 			});
 
 			expect(commands).toEqual(["bun install -g @openai/codex"]);
-			expect(fs.readFileSync(path.join(codexDir, "AGENTS.md"), "utf-8")).toBe(
-				"BUNDLE",
-			);
+			expect(
+				Bun.TOML.parse(
+					fs.readFileSync(path.join(codexDir, "config.toml"), "utf-8"),
+				).tui.status_line,
+			).toEqual(["git-branch"]);
 		} finally {
 			fs.rmSync(tmpDir, { recursive: true, force: true });
 		}
@@ -363,39 +323,4 @@ describe("explicit Codex CLI mode", () => {
 			fs.rmSync(home, { recursive: true, force: true });
 		}
 	});
-});
-
-describe("Axstack instruction ownership in Codex profiles", () => {
-	for (const operation of ["sync", "backup"]) {
-		it(`${operation} respects Axstack instruction ownership`, async () => {
-			const scratch = fs.mkdtempSync(
-				path.join(os.tmpdir(), "haoshoku-owned-profile-"),
-			);
-			try {
-				const configsDir = path.join(scratch, "bundle");
-				const home = path.join(scratch, "home");
-				const live = path.join(home, ".codex", "AGENTS.md");
-				fs.mkdirSync(configsDir, { recursive: true });
-				fs.mkdirSync(path.dirname(live), { recursive: true });
-				const block =
-					"<!-- axstack:begin v1 -->\nAxstack-owned bytes\n<!-- axstack:end -->";
-				fs.writeFileSync(path.join(configsDir, "AGENTS.md"), "UPDATED\n");
-				fs.writeFileSync(
-					live,
-					`${operation === "sync" ? "OLD" : "UPDATED"}\n\n${block}\n`,
-				);
-				if (operation === "sync") {
-					await syncCodexConfig({ srcDir: configsDir, codexHome: home });
-				} else {
-					await backupCodexConfig({ srcDir: configsDir, codexHome: home });
-					expect(
-						fs.readFileSync(path.join(configsDir, "AGENTS.md"), "utf8"),
-					).toBe("UPDATED\n");
-				}
-				expect(fs.readFileSync(live, "utf8")).toBe(`UPDATED\n\n${block}\n`);
-			} finally {
-				fs.rmSync(scratch, { recursive: true });
-			}
-		});
-	}
 });

@@ -26,8 +26,8 @@ describe("backupClaudeConfig() guards PERSONAL_FILES", () => {
 		configsDir = path.join(tmpDir, "configs", "claude");
 		claudeHome = path.join(tmpDir, "claude-home");
 		const liveClaudeDir = path.join(claudeHome, ".claude");
-		liveClaudeMdPath = path.join(liveClaudeDir, "CLAUDE.md");
-		bundledClaudeMdPath = path.join(configsDir, "CLAUDE.md");
+		liveClaudeMdPath = path.join(liveClaudeDir, ".gitignore");
+		bundledClaudeMdPath = path.join(configsDir, "gitignore.template");
 		bundledStatuslinePath = path.join(configsDir, "statusline-command.sh");
 		bundledPolicyPath = path.join(configsDir, "agents", "policy.md");
 		bundledClaudeMdBefore = Buffer.from("# Sanitised\nrepo=/path/to/repo\n");
@@ -209,12 +209,12 @@ describe("backupClaudeConfig() guards statusline-command.sh", () => {
 		const configsDir = path.join(tmpDir, "configs", "claude");
 		const claudeHome = path.join(tmpDir, "claude-home");
 		const liveClaudeDir = path.join(claudeHome, ".claude");
-		const liveClaudeMdPath = path.join(liveClaudeDir, "CLAUDE.md");
+		const liveClaudeMdPath = path.join(liveClaudeDir, ".gitignore");
 		const liveStatuslinePath = path.join(
 			liveClaudeDir,
 			"statusline-command.sh",
 		);
-		const bundledClaudeMdPath = path.join(configsDir, "CLAUDE.md");
+		const bundledClaudeMdPath = path.join(configsDir, "gitignore.template");
 		const bundledStatuslinePath = path.join(
 			configsDir,
 			"statusline-command.sh",

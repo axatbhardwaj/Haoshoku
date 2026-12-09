@@ -32,13 +32,9 @@ describe("PERSONAL_FILES manifest", () => {
 		expect(srcs).toContain("statusline-command.sh");
 	});
 
-	it("keeps the managed surface to the three portable root files", () => {
+	it("keeps the managed surface to the two Claude-specific root files", () => {
 		const srcs = PERSONAL_FILES.map((f) => f.src);
-		expect(srcs).toEqual([
-			"CLAUDE.md",
-			"statusline-command.sh",
-			"gitignore.template",
-		]);
+		expect(srcs).toEqual(["statusline-command.sh", "gitignore.template"]);
 	});
 
 	it("does not contain a real .gitignore that could filter the bundle", () => {
@@ -107,44 +103,16 @@ describe("portable Claude backup boundary", () => {
 				claudeHome,
 			});
 
-			expect(summary).toEqual({ backedUp: 3, refused: 0 });
+			expect(summary).toEqual({ backedUp: 2, refused: 0 });
 			expect(fs.existsSync(path.join(backupDir, "agents"))).toBe(false);
 			expect(fs.existsSync(path.join(backupDir, "skills"))).toBe(false);
-			expect(fs.readFileSync(path.join(backupDir, "CLAUDE.md"), "utf8")).toBe(
-				"# Personal policy\n",
-			);
+			expect(fs.existsSync(path.join(backupDir, "CLAUDE.md"))).toBe(false);
 			expect(
 				fs.readFileSync(path.join(backupDir, "statusline-command.sh"), "utf8"),
 			).toBe("#!/bin/sh\n");
 			expect(
 				fs.readFileSync(path.join(backupDir, "gitignore.template"), "utf8"),
 			).toBe("*\n");
-		} finally {
-			fs.rmSync(claudeHome, { recursive: true, force: true });
-			fs.rmSync(backupDir, { recursive: true, force: true });
-		}
-	});
-
-	it("makes the exact live home portable during CLAUDE.md backup", async () => {
-		const claudeHome = fs.mkdtempSync(
-			path.join(os.tmpdir(), "haoshoku-claude-portable-"),
-		);
-		const backupDir = fs.mkdtempSync(
-			path.join(os.tmpdir(), "haoshoku-claude-portable-output-"),
-		);
-		try {
-			const claudeDir = path.join(claudeHome, ".claude");
-			fs.mkdirSync(claudeDir, { recursive: true });
-			fs.writeFileSync(
-				path.join(claudeDir, "CLAUDE.md"),
-				`skill=${claudeHome}/.agents/skills/model-routing/SKILL.md\n`,
-			);
-
-			await backupClaudeConfig({ srcDir: backupDir, claudeHome });
-
-			expect(fs.readFileSync(path.join(backupDir, "CLAUDE.md"), "utf8")).toBe(
-				"skill=~/.agents/skills/model-routing/SKILL.md\n",
-			);
 		} finally {
 			fs.rmSync(claudeHome, { recursive: true, force: true });
 			fs.rmSync(backupDir, { recursive: true, force: true });
@@ -296,10 +264,13 @@ describe("syncClaudeConfig() respects the Claude home git index", () => {
 	});
 
 	it("logs the tracked destination and policy-repository reason when skipping", async () => {
-		const livePath = path.join(claudeDir, "CLAUDE.md");
-		fs.writeFileSync(livePath, "# Private policy\n");
-		fs.writeFileSync(path.join(configsDir, "CLAUDE.md"), "# Public bundle\n");
-		const add = Bun.spawnSync(["git", "add", "--", "CLAUDE.md"], {
+		const livePath = path.join(claudeDir, "statusline-command.sh");
+		fs.writeFileSync(livePath, "# Private statusline\n");
+		fs.writeFileSync(
+			path.join(configsDir, "statusline-command.sh"),
+			"# Public bundle\n",
+		);
+		const add = Bun.spawnSync(["git", "add", "--", "statusline-command.sh"], {
 			cwd: claudeDir,
 			stderr: "pipe",
 			stdout: "pipe",
@@ -320,10 +291,10 @@ describe("syncClaudeConfig() respects the Claude home git index", () => {
 		}
 
 		expect(infoLogs.join("\n")).toContain(
-			"Skipped CLAUDE.md: tracked by the git repository at the Claude home",
+			"Skipped statusline-command.sh: tracked by the git repository at the Claude home",
 		);
 		expect(infoLogs.join("\n")).toContain(
-			`Recover a missing file with: git -C "${claudeDir}" restore -- "CLAUDE.md"`,
+			`Recover a missing file with: git -C "${claudeDir}" restore -- "statusline-command.sh"`,
 		);
 	});
 
@@ -373,8 +344,11 @@ describe("syncClaudeConfig() respects the Claude home git index", () => {
 	});
 
 	it("does not let case-insensitive pathspec matching suppress a deploy", async () => {
-		fs.writeFileSync(path.join(claudeDir, "claude.md"), "# Lowercase policy\n");
-		const add = Bun.spawnSync(["git", "add", "--", "claude.md"], {
+		fs.writeFileSync(
+			path.join(claudeDir, "STATUSLINE-COMMAND.SH"),
+			"# Uppercase statusline\n",
+		);
+		const add = Bun.spawnSync(["git", "add", "--", "STATUSLINE-COMMAND.SH"], {
 			cwd: claudeDir,
 			stderr: "pipe",
 			stdout: "pipe",
@@ -394,11 +368,13 @@ describe("syncClaudeConfig() respects the Claude home git index", () => {
 			}
 		}
 
-		expect(fs.existsSync(path.join(claudeDir, "CLAUDE.md"))).toBe(true);
-		expectAllBundleFilesDeployed();
-		expect(fs.readFileSync(path.join(claudeDir, "claude.md"), "utf-8")).toBe(
-			"# Lowercase policy\n",
+		expect(fs.existsSync(path.join(claudeDir, "statusline-command.sh"))).toBe(
+			true,
 		);
+		expectAllBundleFilesDeployed();
+		expect(
+			fs.readFileSync(path.join(claudeDir, "STATUSLINE-COMMAND.SH"), "utf-8"),
+		).toBe("# Uppercase statusline\n");
 	});
 
 	it("fails open and deploys all files when the Claude home is not a git repository", async () => {
@@ -605,20 +581,26 @@ describe("syncClaudeConfig() preserves differing live personal files via .bak", 
 		fs.rmSync(tmpDir, { recursive: true, force: true });
 	});
 
-	it("backs up a differing live CLAUDE.md before overwriting it", async () => {
-		const liveClaudeMd = "# Live personal policy\n";
-		const bundledClaudeMd = "# Bundled policy\n";
-		fs.writeFileSync(path.join(claudeDir, "CLAUDE.md"), liveClaudeMd);
-		fs.writeFileSync(path.join(configsDir, "CLAUDE.md"), bundledClaudeMd);
+	it("backs up a differing live statusline-command.sh before overwriting it", async () => {
+		const liveStatusline = "#!/bin/sh\necho live\n";
+		const bundledStatusline = "#!/bin/sh\necho bundled\n";
+		fs.writeFileSync(
+			path.join(claudeDir, "statusline-command.sh"),
+			liveStatusline,
+		);
+		fs.writeFileSync(
+			path.join(configsDir, "statusline-command.sh"),
+			bundledStatusline,
+		);
 
 		await syncClaudeConfig({ srcDir: configsDir, claudeHome });
 
 		expect(
-			fs.readFileSync(path.join(claudeDir, "CLAUDE.md.bak"), "utf-8"),
-		).toBe(liveClaudeMd);
-		expect(fs.readFileSync(path.join(claudeDir, "CLAUDE.md"), "utf-8")).toBe(
-			bundledClaudeMd,
-		);
+			fs.readFileSync(path.join(claudeDir, "statusline-command.sh.bak"), "utf-8"),
+		).toBe(liveStatusline);
+		expect(
+			fs.readFileSync(path.join(claudeDir, "statusline-command.sh"), "utf-8"),
+		).toBe(bundledStatusline);
 	});
 });
 
@@ -984,39 +966,4 @@ describe("Claude root manifest keeps undeclared directories untouched", () => {
 			})),
 		);
 	});
-});
-
-describe("Axstack instruction ownership in Claude profiles", () => {
-	for (const operation of ["sync", "backup"]) {
-		it(`${operation} respects Axstack instruction ownership`, async () => {
-			const scratch = fs.mkdtempSync(
-				path.join(os.tmpdir(), "haoshoku-owned-profile-"),
-			);
-			try {
-				const configsDir = path.join(scratch, "bundle");
-				const home = path.join(scratch, "home");
-				const live = path.join(home, ".claude", "CLAUDE.md");
-				fs.mkdirSync(configsDir, { recursive: true });
-				fs.mkdirSync(path.dirname(live), { recursive: true });
-				const block =
-					"<!-- axstack:begin v1 -->\nAxstack-owned bytes\n<!-- axstack:end -->";
-				fs.writeFileSync(path.join(configsDir, "CLAUDE.md"), "UPDATED\n");
-				fs.writeFileSync(
-					live,
-					`${operation === "sync" ? "OLD" : "UPDATED"}\n\n${block}\n`,
-				);
-				if (operation === "sync") {
-					await syncClaudeConfig({ srcDir: configsDir, claudeHome: home });
-				} else {
-					await backupClaudeConfig({ srcDir: configsDir, claudeHome: home });
-					expect(
-						fs.readFileSync(path.join(configsDir, "CLAUDE.md"), "utf8"),
-					).toBe("UPDATED\n");
-				}
-				expect(fs.readFileSync(live, "utf8")).toBe(`UPDATED\n\n${block}\n`);
-			} finally {
-				fs.rmSync(scratch, { recursive: true });
-			}
-		});
-	}
 });
