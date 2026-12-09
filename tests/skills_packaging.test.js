@@ -36,7 +36,7 @@ it("packs retained agent tools without the any selected retired payload or helpe
 			"src/helpers/configure_hermes_relay.js",
 			"src/helpers/configure_t3_code_server.js",
 			"configs/claude/statusline-command.sh",
-			"configs/codex/AGENTS.md",
+			"configs/codex/status-line.toml",
 			"configs/agent-profile/PROFILE.md",
 		])
 			expect(files).toContain(file);
