@@ -232,9 +232,13 @@ real binaries for `binaryPath`, never bare names or `~/.local/bin` mise
 wrappers. Never leave real files or backups inside a Codex shadow home except
 `auth.json`.
 
-## Periodic sweeps (set 2026-12-08)
+## Orchestrators and periodic sweeps (updated 2026-12-09)
 
-- Use Claude Sonnet (`claude-sonnet-5-5`, `effort: high`) for periodic sweep
-  workers (such as VOA collectors and status/triage sweeps), never Opus.
+- Keep orchestrators (main T3 threads and `defaultModelSelection` across all
+  fleet hosts) on Gemini 4 Neon High (`antigravity` / `gemini-4-neon`,
+  `thought_level: high`).
+- Use Gemini 4 Neon Medium (`antigravity` / `gemini-4-neon`,
+  `thought_level: medium`) for periodic sweep workers (VOA collectors,
+  status/triage sweeps, PR auto-merger) instead of Sonnet or Opus.
 - Keep `axstack-author` and `axstack-reviewer-secondary` on Opus `medium` in
   the mixed preset; reserve Opus `high` for planning and design candidates.
