@@ -70,15 +70,18 @@ test("release bundle runs help and deploys a real config without Bun or the chec
 		const help = spawnSync(binary, ["--help"], options);
 		expect(help.status).toBe(0);
 		expect(help.stdout).toContain("Usage: haoshoku");
-		const packagedConfig = path.join(installed, "configs/codex/AGENTS.md");
+		const packagedConfig = path.join(installed, "configs/agent-profile/PROFILE.md");
 		expect(fs.existsSync(packagedConfig)).toBe(true);
 		// Distinguish the shipped asset from the still-readable build checkout.
 		const expected = `${fs.readFileSync(packagedConfig, "utf8")}\nPackaged asset probe\n`;
 		fs.writeFileSync(packagedConfig, expected);
-		const deploy = spawnSync(binary, ["--codex"], options);
+		const deploy = spawnSync(binary, ["--agents"], options);
 		expect(deploy.status).toBe(0);
 		expect(fs.existsSync(path.join(home, ".codex/AGENTS.md"))).toBe(true);
 		expect(fs.readFileSync(path.join(home, ".codex/AGENTS.md"), "utf8")).toBe(
+			expected,
+		);
+		expect(fs.readFileSync(path.join(home, ".gemini/GEMINI.md"), "utf8")).toBe(
 			expected,
 		);
 		const axstack = spawnSync(binary, ["--axstack"], options);
