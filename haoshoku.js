@@ -154,20 +154,20 @@ program
 	.option("--os <type>", "Specify the target OS (arch, debian-server)")
 	.option(
 		"--claude",
-		"Deploy Claude Code config (CLAUDE.md, statusline, .gitignore)",
+		"Deploy Claude Code config (statusline, .gitignore)",
 	)
 	.option(
 		"--claude-backup",
-		"Backup Claude Code config (CLAUDE.md, statusline, .gitignore)",
+		"Backup Claude Code config (statusline, .gitignore)",
 	)
 	.option("--claude-update", "Redeploy the packaged Claude Code config")
 	.option(
 		"--codex",
-		"Deploy Codex AGENTS.md and native status line to ~/.codex/",
+		"Deploy Codex native status line to ~/.codex/",
 	)
 	.option(
 		"--codex-backup",
-		"Backup Codex AGENTS.md and status line to configs/codex/",
+		"Backup Codex native status line to configs/codex/",
 	)
 	.option(
 		"--agents",
