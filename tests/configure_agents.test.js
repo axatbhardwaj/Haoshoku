@@ -33,54 +33,43 @@ describe("AGENT_TARGETS manifest", () => {
 });
 
 describe("bundled shared agent profile", () => {
-	it("leaves Axstack instruction ownership to its installer", () => {
-		for (const relativePath of [
-			"configs/agent-profile/PROFILE.md",
+	it("retires legacy duplicate CLAUDE.md and AGENTS.md copies in configs/", () => {
+		for (const retiredPath of [
 			"configs/claude/CLAUDE.md",
 			"configs/codex/AGENTS.md",
 		]) {
 			expect(
-				fs.readFileSync(path.join(import.meta.dir, "..", relativePath), "utf8"),
-				relativePath,
-			).not.toContain("axstack:begin");
-		}
-	});
-	it("keeps bundled global templates aligned with the shared agent profile", () => {
-		const read = (relativePath) =>
-			fs.readFileSync(path.join(import.meta.dir, "..", relativePath), "utf8");
-		const profile = read("configs/agent-profile/PROFILE.md");
-		for (const relativePath of [
-			"configs/codex/AGENTS.md",
-			"configs/claude/CLAUDE.md",
-		]) {
-			const template = read(relativePath);
-			expect(template, relativePath).toContain("## Merging and tooling");
-			expect(template, relativePath).toBe(profile);
-			expect(template, relativePath).toContain("T3 Code orchestration");
-			expect(template, relativePath).toContain("Axstack workflows");
+				fs.existsSync(path.join(import.meta.dir, "..", retiredPath)),
+				retiredPath,
+			).toBe(false);
 		}
 	});
 
+	it("leaves Axstack instruction ownership to its installer", () => {
+		const profile = fs.readFileSync(
+			path.join(import.meta.dir, "..", "configs/agent-profile/PROFILE.md"),
+			"utf8",
+		);
+		expect(profile).not.toContain("axstack:begin");
+		expect(profile).toContain("## Merging and tooling");
+		expect(profile).toContain("T3 Code orchestration");
+		expect(profile).toContain("Axstack workflows");
+	});
+
 	it("routes Notion and Linear MCP access through Executor", () => {
-		for (const relativePath of [
-			"configs/agent-profile/PROFILE.md",
-			"configs/claude/CLAUDE.md",
-			"configs/codex/AGENTS.md",
-		]) {
-			const profile = fs.readFileSync(
-				path.join(import.meta.dir, "..", relativePath),
-				"utf8",
-			);
-			expect(profile).toContain(
-				"Use the configured `executor` MCP for Notion and Linear access",
-			);
-			expect(profile).toContain("including both\nNotion accounts.");
-			expect(profile).toContain(
-				"Use Linear only for repositories in the `defi-com` GitHub organization.",
-			);
-			expect(profile).toContain("Keep specs for other repositories on GitHub");
-			expect(profile).not.toMatch(/orca-linear|`orca linear/i);
-		}
+		const profile = fs.readFileSync(
+			path.join(import.meta.dir, "..", "configs/agent-profile/PROFILE.md"),
+			"utf8",
+		);
+		expect(profile).toContain(
+			"Use the configured `executor` MCP for Notion and Linear access",
+		);
+		expect(profile).toContain("including both\nNotion accounts.");
+		expect(profile).toContain(
+			"Use Linear only for repositories in the `defi-com` GitHub organization.",
+		);
+		expect(profile).toContain("Keep specs for other repositories on GitHub");
+		expect(profile).not.toMatch(/orca-linear|`orca linear/i);
 	});
 
 	it("ships the glass inline-report rule and its re-runnable check", () => {
@@ -88,27 +77,24 @@ describe("bundled shared agent profile", () => {
 		expect(fs.existsSync(path.join(import.meta.dir, "..", checkPath))).toBe(
 			true,
 		);
-		for (const relativePath of [
-			"configs/agent-profile/PROFILE.md",
-			"configs/claude/CLAUDE.md",
-			"configs/codex/AGENTS.md",
+		const profile = fs
+			.readFileSync(
+				path.join(import.meta.dir, "..", "configs/agent-profile/PROFILE.md"),
+				"utf8",
+			)
+			.replace(/\s+/g, " ");
+		expect(profile).toContain(
+			"show it inline in the reply, not behind links.",
+		);
+		for (const phrase of [
+			"For inline T3 reports",
+			"keep `html`, `body` and the outer wrapper transparent",
+			"Use a 34% theme-card tint by default",
+			"Keep text and data marks opaque",
+			"Preview before rendering",
+			`\`node ${checkPath}\``,
 		]) {
-			const profile = fs
-				.readFileSync(path.join(import.meta.dir, "..", relativePath), "utf8")
-				.replace(/\s+/g, " ");
-			expect(profile, relativePath).toContain(
-				"show it inline in the reply, not behind links.",
-			);
-			for (const phrase of [
-				"For inline T3 reports",
-				"keep `html`, `body` and the outer wrapper transparent",
-				"Use a 34% theme-card tint by default",
-				"Keep text and data marks opaque",
-				"Preview before rendering",
-				`\`node ${checkPath}\``,
-			]) {
-				expect(profile, relativePath).toContain(phrase);
-			}
+			expect(profile).toContain(phrase);
 		}
 	});
 });
