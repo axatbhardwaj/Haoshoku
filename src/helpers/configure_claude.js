@@ -2,17 +2,7 @@ import fs from "node:fs";
 import { homedir } from "node:os";
 import path from "node:path";
 import { PROJECT_ROOT } from "../common/paths.js";
-import {
-	log,
-	portabilizeHome,
-	runCommand,
-	safeCopyFile,
-} from "../common/utils.js";
-
-import {
-	stripAxstackBlock,
-	syncAgentInstructions,
-} from "./agent_instructions.js";
+import { log, runCommand, safeCopyFile } from "../common/utils.js";
 
 const HOME = homedir();
 
@@ -51,8 +41,8 @@ const GIT_REPOSITORY_ENV_VARS = [
 // ~/.claude.json is deliberately NOT tracked: it is Claude Code runtime
 // state (caches, usage stats, per-project session metadata, oauthAccount),
 // not reproducible config — backing it up would leak account metadata.
+// Agent instructions live in configs/agent-profile/PROFILE.md (--agents).
 export const PERSONAL_FILES = [
-	{ src: "CLAUDE.md" },
 	{ src: "statusline-command.sh" },
 	// The deny-first ignore makes a tracked ~/.claude safe. It is stored under a
 	// .template name because a real .gitignore here would be honoured by git and
@@ -152,8 +142,7 @@ export async function syncClaudeConfig(options = {}) {
 				);
 			} else {
 				fs.mkdirSync(path.dirname(destPath), { recursive: true });
-				if (file.src === "CLAUDE.md") syncAgentInstructions(srcPath, destPath);
-				else safeCopyFile(srcPath, destPath);
+				safeCopyFile(srcPath, destPath);
 				log.info(`Copied ${file.src} to ${liveFile}`);
 			}
 		} else {
@@ -183,16 +172,8 @@ function findAbsoluteHomePath(content) {
 }
 
 /** Copy one live Claude file into the bundle unless its contents leak a home path. */
-function backupClaudeFile(srcPath, destPath, summary, portableHome = null) {
-	const original = fs.readFileSync(srcPath);
-	const content = portableHome
-		? Buffer.from(
-				portabilizeHome(
-					stripAxstackBlock(original.toString("utf8")),
-					portableHome,
-				),
-			)
-		: original;
+function backupClaudeFile(srcPath, destPath, summary) {
+	const content = fs.readFileSync(srcPath);
 	const absoluteHomePath = findAbsoluteHomePath(content);
 	if (absoluteHomePath) {
 		summary.refused += 1;
@@ -203,8 +184,7 @@ function backupClaudeFile(srcPath, destPath, summary, portableHome = null) {
 	}
 
 	fs.mkdirSync(path.dirname(destPath), { recursive: true });
-	if (portableHome) fs.writeFileSync(destPath, content);
-	else fs.copyFileSync(srcPath, destPath);
+	fs.copyFileSync(srcPath, destPath);
 	summary.backedUp += 1;
 	return true;
 }
@@ -225,14 +205,7 @@ export async function backupClaudeConfig(options = {}) {
 		const liveFile = file.dest ?? file.src;
 		const livePath = claudeFilePath(liveFile, claudeHome);
 		if (fs.existsSync(livePath)) {
-			if (
-				backupClaudeFile(
-					livePath,
-					path.join(srcDir, file.src),
-					summary,
-					file.src === "CLAUDE.md" ? claudeHome : null,
-				)
-			) {
+			if (backupClaudeFile(livePath, path.join(srcDir, file.src), summary)) {
 				log.info(`Backed up ${liveFile} to ${file.src}`);
 			}
 		}
