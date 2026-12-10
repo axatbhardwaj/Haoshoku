@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased
+
+- Fix the Hyprland login default-browser repair: run `xdg-settings` without `BROWSER` and `XDG_CURRENT_DESKTOP` (like `omarchy-default-browser`) so Omarchy's `hyprland-mimeapps.list` no longer rolls back http and aborts the `xdg-mime` associations.
+- Add `--executor-targets` to wire Executor into the T3 MCP gateway and Hermes.
+- Add a Superwhisper transcription action to Meeting Recorder.
+- Bind Meeting Recorder to `Meta+Alt+R`.
+- Keep orchestrators on Gemini 4 Neon High and periodic sweeps on Gemini 4 Neon Medium.
+- Manage Brave Origin flags from Omarchy's chrome defaults.
+- Replace the Notion web app with Notion Desktop.
+- Retire the duplicate `configs/claude/CLAUDE.md` and `configs/codex/AGENTS.md` in favor of `PROFILE.md`.
+
 ## 12.10.11 - 2026-12-07
 
 - Make Omarchy's stock Right Alt (`Alt_R`) the only push-to-talk dictation key: drop the Haoshoku F9 hold overlay, and on io/iobook retire a deployed `haoshoku/dictation.lua`, its require and Omarchy's legacy F9 hold line in personal `bindings.lua` (with backups).
