@@ -22,11 +22,18 @@ beforeEach(() => {
 	callLog = path.join(directory, "calls");
 	fs.mkdirSync(commandDirectory);
 
-	for (const command of ["xdg-settings", "xdg-mime"]) {
+	// Real xdg-settings verifies through the desktop-specific mimeapps list
+	// (e.g. Omarchy's hyprland-mimeapps.list) and exits 4 on mismatch.
+	const guards = {
+		"xdg-settings":
+			'if [ -n "${BROWSER+set}" ] || [ -n "$XDG_CURRENT_DESKTOP" ]; then exit 4; fi\n',
+		"xdg-mime": "",
+	};
+	for (const [command, guard] of Object.entries(guards)) {
 		const executable = path.join(commandDirectory, command);
 		fs.writeFileSync(
 			executable,
-			`#!/bin/sh\nprintf '%s' '${command}' >> "$CALL_LOG"\nprintf ' %s' "$@" >> "$CALL_LOG"\nprintf '\\n' >> "$CALL_LOG"\n`,
+			`#!/bin/sh\nprintf '%s' '${command}' >> "$CALL_LOG"\nprintf ' %s' "$@" >> "$CALL_LOG"\nprintf '\\n' >> "$CALL_LOG"\n${guard}`,
 		);
 		fs.chmodSync(executable, 0o755);
 	}
@@ -37,11 +44,13 @@ afterEach(() => {
 });
 
 describe("haoshoku-default-browser login repair", () => {
-	it("registers the Haoshoku router for every browser URL association", () => {
+	it("registers the Haoshoku router for every browser URL association under a Hyprland session", () => {
 		const result = spawnSync(SCRIPT, [], {
 			env: {
 				...process.env,
+				BROWSER: "/fake/browser",
 				CALL_LOG: callLog,
+				XDG_CURRENT_DESKTOP: "Hyprland",
 				PATH: `${commandDirectory}:/usr/bin`,
 			},
 			encoding: "utf8",
