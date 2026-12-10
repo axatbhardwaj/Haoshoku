@@ -3,7 +3,10 @@ set -euo pipefail
 
 readonly desktop_id="haoshoku-browser.desktop"
 
-xdg-settings set default-web-browser "$desktop_id"
+# Clear BROWSER and XDG_CURRENT_DESKTOP like omarchy-default-browser: under
+# Hyprland, xdg-settings verifies via hyprland-mimeapps.list (Omarchy's browser),
+# rolls back x-scheme-handler/http and exits 4, aborting this script.
+env -u BROWSER XDG_CURRENT_DESKTOP= xdg-settings set default-web-browser "$desktop_id"
 
 for mime_type in \
 	text/html \
