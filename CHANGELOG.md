@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 12.11.0 - 2026-12-10
 
 - Fix the Hyprland login default-browser repair: run `xdg-settings` without `BROWSER` and `XDG_CURRENT_DESKTOP` (like `omarchy-default-browser`) so Omarchy's `hyprland-mimeapps.list` no longer rolls back http and aborts the `xdg-mime` associations.
 - Add `--executor-targets` to wire Executor into the T3 MCP gateway and Hermes.
