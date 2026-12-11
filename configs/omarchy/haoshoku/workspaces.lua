@@ -455,7 +455,7 @@ end
 
 local function parent_pid(pid)
   local stat = pid and pid > 1 and read_proc(pid, "stat")
-  return stat and tonumber(stat:match("^%d+ %(.+%) %S+ (%d+)")) or nil
+  return stat and tonumber(stat:match("^%d+ %(.*%) %S+ (%d+)%s")) or nil
 end
 
 -- Games keep the process-tree watcher in haoshoku-gaming-workspace.
@@ -471,50 +471,74 @@ local function is_game_window(window)
   end
   local env = window.pid and window.pid > 0 and read_proc(window.pid, "environ")
   local game_id = env and ("\0" .. env):match("%zSteamGameId=(%d+)%z")
-  return game_id ~= nil and game_id ~= "0"
+  return game_id ~= nil and game_id:match("[1-9]") ~= nil
 end
 
 local function visible_special(name)
   if not name or name:sub(1, 8) ~= "special:" then
-    return false
+    return nil
   end
   local workspace = hl.get_workspace(name)
-  return workspace ~= nil and workspace.visible == true
+  return workspace ~= nil and workspace.visible == true and workspace or nil
+end
+
+local function monitor_name(window)
+  return (window.monitor and window.monitor.name)
+    or (window.workspace and window.workspace.monitor and window.workspace.monitor.name)
 end
 
 -- The visible special workspace of another window in the same process family.
+-- One browser process can own overlays revealed on several monitors; then only
+-- the one on the popup's own monitor qualifies, and an ambiguous popup stays put.
 local function owner_special(window)
   local pid = window.pid
   if not pid or pid <= 1 then
     return nil
   end
   local ppid = parent_pid(pid)
+  local owners, count = {}, 0
   for _, other in ipairs(hl.get_windows()) do
     local name = other.workspace and other.workspace.name
-    if other.address ~= window.address and other.pid and other.pid > 1 and visible_special(name)
-      and (other.pid == pid or other.pid == ppid or parent_pid(other.pid) == pid) then
-      return name
+    local workspace = other.address ~= window.address and other.pid and other.pid > 1
+      and owners[name] == nil and visible_special(name)
+    if workspace and (other.pid == pid or other.pid == ppid or parent_pid(other.pid) == pid) then
+      owners[name] = (workspace.monitor and workspace.monitor.name) or monitor_name(other) or false
+      count = count + 1
     end
   end
+  if count <= 1 then
+    return (next(owners))
+  end
+  local here = monitor_name(window)
+  local found
+  for name, monitor in pairs(owners) do
+    if here and monitor == here then
+      if found then
+        return nil
+      end
+      found = name
+    end
+  end
+  return found
 end
 
 -- Popups and dialogs from an app in a revealed overlay would otherwise open
 -- on the normal workspace underneath it. Move them onto that overlay and focus
 -- them; a hidden overlay never steals focus. Windows already on a special
--- workspace, and untitled XWayland popups (Steam hover tooltips and menus), are
--- left alone: focusing them warps the cursor away from the pointer.
+-- workspace, and untitled popups (Steam hover tooltips and menus), are left
+-- alone: focusing them warps the cursor away from the pointer. Cheap guards run
+-- before the game check, which reads /proc.
 hl.on("window.open", function(window)
-  if not window or not window.address or window.pinned
-    or (window.xwayland and (not window.title or window.title == ""))
-    or role_of(window.class) or is_game_window(window) then
+  if not window or not window.address or window.pinned or not window.title or window.title == "" then
     return
   end
   local name = window.workspace and window.workspace.name
-  if name and name:sub(1, 8) == "special:" then
+  if (name and name:sub(1, 8) == "special:")
+    or role_of(window.class) or overlay_of(window.class) or is_game_window(window) then
     return
   end
   local address = "address:" .. window.address
-  local owner = not overlay_of(window.class) and owner_special(window)
+  local owner = owner_special(window)
   if owner then
     hl.dispatch(hl.dsp.window.move({ workspace = owner, window = address, follow = false }))
     hl.dispatch(hl.dsp.focus({ window = address }))
