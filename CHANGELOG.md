@@ -2,8 +2,8 @@
 
 ## Unreleased
 
-- Keep popups and dialogs from apps in a revealed special workspace (overlays such as `special:browser-flux` or `special:steam`) on that overlay and focused, instead of opening unfocused or on the workspace underneath; games and other declared overlays are never pulled in, and a hidden overlay never steals focus.
-- Float Steam's secondary windows (dialogs, Properties, Friends List) centered in `special:steam`; only the main Steam window tiles.
+- Move titled child popups and dialogs that an app in a revealed special workspace (such as `special:browser-flux`) opens on the normal workspace underneath back onto that overlay, and focus them. Games, other declared overlays, windows already on a special workspace, and untitled XWayland popups such as Steam hover tooltips and menus are left alone, so the cursor stays at the pointer. A hidden overlay never steals focus.
+- Float Steam's secondary windows (dialogs, Properties, Friends List) in `special:steam` without centering them; only the main Steam window tiles.
 
 ## 12.11.0 - 2026-12-10
 
