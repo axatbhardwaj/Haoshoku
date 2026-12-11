@@ -469,17 +469,39 @@ local function is_game_window(window)
   if o.has_tag and (o.has_tag(window, "game") or o.has_tag(window, "steam-game")) then
     return true
   end
+  -- XWayland windows report pid 0 when XRes cannot supply one.
   local env = window.pid and window.pid > 0 and read_proc(window.pid, "environ")
   local game_id = env and ("\0" .. env):match("%zSteamGameId=(%d+)%z")
-  return game_id ~= nil and game_id:match("[1-9]") ~= nil
+  return game_id and game_id:match("[1-9]") ~= nil or false
 end
 
-local function visible_special(name)
-  if not name or name:sub(1, 8) ~= "special:" then
+-- A workspace rule's default_name relabels workspace.name ("Flux"); the
+-- canonical address ("special:browser-flux") and the typed flag stay put.
+local function workspace_address(workspace)
+  return workspace and (workspace.addressable_name or workspace.name) or nil
+end
+
+local function is_special_workspace(workspace)
+  if not workspace then
+    return false
+  end
+  if workspace.special ~= nil then
+    return workspace.special == true
+  end
+  local address = workspace_address(workspace)
+  return address ~= nil and address:sub(1, 8) == "special:"
+end
+
+-- The canonical address and live state of a revealed special workspace.
+local function visible_special(workspace)
+  local address = workspace_address(workspace)
+  if not is_special_workspace(workspace) or workspace.visible == false or not address or address == "" then
     return nil
   end
-  local workspace = hl.get_workspace(name)
-  return workspace ~= nil and workspace.visible == true and workspace or nil
+  local live = (workspace.visible == true and workspace) or hl.get_workspace(address)
+  if live and live.visible == true then
+    return address, live
+  end
 end
 
 local function monitor_name(window)
@@ -498,10 +520,12 @@ local function owner_special(window)
   local ppid = parent_pid(pid)
   local owners, count = {}, 0
   for _, other in ipairs(hl.get_windows()) do
-    local name = other.workspace and other.workspace.name
-    local workspace = other.address ~= window.address and other.pid and other.pid > 1
-      and owners[name] == nil and visible_special(name)
-    if workspace and (other.pid == pid or other.pid == ppid or parent_pid(other.pid) == pid) then
+    local name, workspace
+    if other.address ~= window.address and other.pid and other.pid > 1
+      and owners[workspace_address(other.workspace)] == nil then
+      name, workspace = visible_special(other.workspace)
+    end
+    if name and (other.pid == pid or other.pid == ppid or parent_pid(other.pid) == pid) then
       owners[name] = (workspace.monitor and workspace.monitor.name) or monitor_name(other) or false
       count = count + 1
     end
@@ -532,8 +556,7 @@ hl.on("window.open", function(window)
   if not window or not window.address or window.pinned or not window.title or window.title == "" then
     return
   end
-  local name = window.workspace and window.workspace.name
-  if (name and name:sub(1, 8) == "special:")
+  if is_special_workspace(window.workspace)
     or role_of(window.class) or overlay_of(window.class) or is_game_window(window) then
     return
   end
