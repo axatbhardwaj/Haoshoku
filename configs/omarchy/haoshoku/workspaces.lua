@@ -399,10 +399,11 @@ function M.overlay(name, options)
 end
 
 -- Members launched from elsewhere (Walker, a link) still land in their overlay.
--- Steam secondary windows (dialogs, Properties, Friends List) float centered
--- like Omarchy's steam.lua; only the main Steam window tiles.
-o.window("^[Ss]team$", { workspace = "special:steam silent", float = true, center = true })
-o.window("^SteamWebhelper$", { workspace = "special:steam", float = true, center = true })
+-- Steam secondary windows (dialogs, Properties, Friends List) float like
+-- Omarchy's steam.lua; only the main Steam window tiles. Never center them:
+-- Steam menus and hover tooltips share class "steam" and must stay at the pointer.
+o.window("^[Ss]team$", { workspace = "special:steam silent", float = true })
+o.window("^SteamWebhelper$", { workspace = "special:steam", float = true })
 o.window({ class = "^[Ss]team$", title = "^Steam$" }, { workspace = "special:steam silent", tile = true })
 o.window("^chromium-flux$", { workspace = "special:browser-flux" })
 o.window("^brave-youtube\\.com__-Default$", { workspace = "special:youtube" })
@@ -498,21 +499,21 @@ local function owner_special(window)
 end
 
 -- Popups and dialogs from an app in a revealed overlay would otherwise open
--- unfocused, or on the normal workspace underneath it. Keep them on that
--- overlay and focused; a hidden overlay never steals focus.
+-- on the normal workspace underneath it. Move them onto that overlay and focus
+-- them; a hidden overlay never steals focus. Windows already on a special
+-- workspace, and untitled XWayland popups (Steam hover tooltips and menus), are
+-- left alone: focusing them warps the cursor away from the pointer.
 hl.on("window.open", function(window)
   if not window or not window.address or window.pinned
+    or (window.xwayland and (not window.title or window.title == ""))
     or role_of(window.class) or is_game_window(window) then
     return
   end
-  local address = "address:" .. window.address
   local name = window.workspace and window.workspace.name
   if name and name:sub(1, 8) == "special:" then
-    if visible_special(name) then
-      hl.dispatch(hl.dsp.focus({ window = address }))
-    end
     return
   end
+  local address = "address:" .. window.address
   local owner = not overlay_of(window.class) and owner_special(window)
   if owner then
     hl.dispatch(hl.dsp.window.move({ workspace = owner, window = address, follow = false }))
