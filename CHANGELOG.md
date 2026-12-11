@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- Keep popups and dialogs from apps in a revealed special workspace (overlays such as `special:browser-flux` or `special:steam`) on that overlay and focused, instead of opening unfocused or on the workspace underneath; games and other declared overlays are never pulled in, and a hidden overlay never steals focus.
+- Float Steam's secondary windows (dialogs, Properties, Friends List) centered in `special:steam`; only the main Steam window tiles.
+
 ## 12.11.0 - 2026-12-10
 
 - Fix the Hyprland login default-browser repair: run `xdg-settings` without `BROWSER` and `XDG_CURRENT_DESKTOP` (like `omarchy-default-browser`) so Omarchy's `hyprland-mimeapps.list` no longer rolls back http and aborts the `xdg-mime` associations.
