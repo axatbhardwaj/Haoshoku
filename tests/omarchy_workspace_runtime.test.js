@@ -735,3 +735,132 @@ report(rows)`);
 		]);
 	});
 });
+
+// Fake pids above Linux's pid_max, so /proc lookups never hit a real process.
+describe("workspaces.lua special-workspace popups", () => {
+	luaIt(
+		"tiles only the main Steam window and floats secondary Steam windows centered",
+		() => {
+			const result = run(`${threeMonitors}
+load_workspaces()
+report(obs.window_rules)`);
+			const steam = result.reports[0].filter((rule) =>
+				JSON.stringify(rule.match).includes("team"),
+			);
+			expect(steam).toEqual([
+				{
+					match: "^[Ss]team$",
+					workspace: "special:steam silent",
+					float: true,
+					center: true,
+				},
+				{
+					match: "^SteamWebhelper$",
+					workspace: "special:steam",
+					float: true,
+					center: true,
+				},
+				{
+					match: { class: "^[Ss]team$", title: "^Steam$" },
+					workspace: "special:steam silent",
+					tile: true,
+				},
+			]);
+			expect(steam.some((rule) => rule.pin)).toBe(false);
+		},
+	);
+
+	luaIt(
+		"focuses a dialog opening inside a visible special workspace, never a hidden one",
+		() => {
+			const result = run(`${threeMonitors}
+load_workspaces()
+local steam = { id = -99, name = "special:steam" }
+visible_special["special:steam"] = "DP-1"
+open("steam", "0xdlg", steam)
+report(obs)
+reset()
+visible_special["special:steam"] = nil
+open("steam", "0xdlg2", steam)
+report(obs)`);
+			const [visible, hidden] = result.reports;
+			expect(visible.focus).toEqual([{ window: "address:0xdlg" }]);
+			expect(visible.moves).toEqual({});
+			expect(hidden.focus).toEqual({});
+			expect(hidden.moves).toEqual({});
+		},
+	);
+
+	luaIt(
+		"moves an unassigned child popup into the visible overlay of its owner and focuses it",
+		() => {
+			const result = run(`${threeMonitors}
+load_workspaces()
+local flux = { class = "chromium-flux", address = "0xflux", pid = 9000001,
+  workspace = { id = -97, name = "special:browser-flux" } }
+windows = { flux }
+visible_special["special:browser-flux"] = "DP-1"
+for _, class in ipairs({ "", "brave-oauth-popup" }) do
+  local popup = { class = class, address = "0xpop" .. #windows, pid = 9000001,
+    workspace = { id = 31, name = "31" } }
+  table.insert(windows, popup)
+  emit("window.open", popup)
+end
+report(obs)
+reset()
+visible_special["special:browser-flux"] = nil
+local late = { class = "", address = "0xlate", pid = 9000001, workspace = { id = 31, name = "31" } }
+table.insert(windows, late)
+emit("window.open", late)
+report(obs)`);
+			const [shown, hidden] = result.reports;
+			expect(shown.moves).toEqual([
+				{
+					follow: false,
+					window: "address:0xpop1",
+					workspace: "special:browser-flux",
+				},
+				{
+					follow: false,
+					window: "address:0xpop2",
+					workspace: "special:browser-flux",
+				},
+			]);
+			expect(shown.focus).toEqual([
+				{ window: "address:0xpop1" },
+				{ window: "address:0xpop2" },
+			]);
+			expect(hidden.moves).toEqual({});
+			expect(hidden.focus).toEqual({});
+		},
+	);
+
+	luaIt(
+		"never hijacks games or sibling declared overlays sharing the owner's process",
+		() => {
+			const result = run(`${threeMonitors}
+load_workspaces()
+o.has_tag = function(window, tag) return window.tags ~= nil and window.tags[tag] == true end
+windows = { { class = "chromium-flux", address = "0xflux", pid = 9000001,
+  workspace = { id = -97, name = "special:browser-flux" } } }
+visible_special["special:browser-flux"] = "DP-1"
+local candidates = {
+  { class = "gamescope", address = "0xg1" },
+  { class = "steam_app_753640", address = "0xg2" },
+  { class = "steam_proton", address = "0xg3" },
+  { class = "", address = "0xg4", tags = { game = true } },
+  { class = "", address = "0xg5", tags = { ["steam-game"] = true } },
+  { class = "brave-x.com__-Default", address = "0xx" },
+}
+for _, window in ipairs(candidates) do
+  window.pid = 9000001
+  window.workspace = { id = 31, name = "31" }
+  table.insert(windows, window)
+  emit("window.open", window)
+end
+report(obs)`);
+			expect(result.reports[0].moves).toEqual({});
+			expect(result.reports[0].focus).toEqual({});
+		},
+	);
+});
