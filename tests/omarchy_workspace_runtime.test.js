@@ -739,7 +739,7 @@ report(rows)`);
 // Fake pids above Linux's pid_max, so /proc lookups never hit a real process.
 describe("workspaces.lua special-workspace popups", () => {
 	luaIt(
-		"tiles only the main Steam window and floats secondary Steam windows centered",
+		"tiles only the main Steam window and floats secondary Steam windows at the pointer",
 		() => {
 			const result = run(`${threeMonitors}
 load_workspaces()
@@ -748,51 +748,62 @@ report(obs.window_rules)`);
 				JSON.stringify(rule.match).includes("team"),
 			);
 			expect(steam).toEqual([
-				{
-					match: "^[Ss]team$",
-					workspace: "special:steam silent",
-					float: true,
-					center: true,
-				},
-				{
-					match: "^SteamWebhelper$",
-					workspace: "special:steam",
-					float: true,
-					center: true,
-				},
+				{ match: "^[Ss]team$", workspace: "special:steam silent", float: true },
+				{ match: "^SteamWebhelper$", workspace: "special:steam", float: true },
 				{
 					match: { class: "^[Ss]team$", title: "^Steam$" },
 					workspace: "special:steam silent",
 					tile: true,
 				},
 			]);
-			expect(steam.some((rule) => rule.pin)).toBe(false);
+			expect(steam.some((rule) => rule.pin || rule.center)).toBe(false);
 		},
 	);
 
 	luaIt(
-		"focuses a dialog opening inside a visible special workspace, never a hidden one",
+		"leaves windows opening inside a visible or hidden special workspace alone",
 		() => {
 			const result = run(`${threeMonitors}
 load_workspaces()
 local steam = { id = -99, name = "special:steam" }
 visible_special["special:steam"] = "DP-1"
 open("steam", "0xdlg", steam)
-report(obs)
-reset()
 visible_special["special:steam"] = nil
 open("steam", "0xdlg2", steam)
 report(obs)`);
-			const [visible, hidden] = result.reports;
-			expect(visible.focus).toEqual([{ window: "address:0xdlg" }]);
-			expect(visible.moves).toEqual({});
-			expect(hidden.focus).toEqual({});
-			expect(hidden.moves).toEqual({});
+			expect(result.reports[0].focus).toEqual({});
+			expect(result.reports[0].moves).toEqual({});
 		},
 	);
 
 	luaIt(
-		"moves an unassigned child popup into the visible overlay of its owner and focuses it",
+		"never moves or focuses untitled XWayland popups such as Steam tooltips",
+		() => {
+			const result = run(`${threeMonitors}
+load_workspaces()
+windows = { { class = "steam", address = "0xsteam", pid = 9000001,
+  workspace = { id = -99, name = "special:steam" } } }
+visible_special["special:steam"] = "DP-1"
+for index, tip in ipairs({
+  { class = "steam", title = "" },
+  { class = "", title = "" },
+  { class = "" },
+}) do
+  tip.address = "0xtip" .. index
+  tip.pid = 9000001
+  tip.xwayland = true
+  tip.workspace = { id = 31, name = "31" }
+  table.insert(windows, tip)
+  emit("window.open", tip)
+end
+report(obs)`);
+			expect(result.reports[0].moves).toEqual({});
+			expect(result.reports[0].focus).toEqual({});
+		},
+	);
+
+	luaIt(
+		"moves a titled child popup into the visible overlay of its owner and focuses it",
 		() => {
 			const result = run(`${threeMonitors}
 load_workspaces()
@@ -800,16 +811,21 @@ local flux = { class = "chromium-flux", address = "0xflux", pid = 9000001,
   workspace = { id = -97, name = "special:browser-flux" } }
 windows = { flux }
 visible_special["special:browser-flux"] = "DP-1"
-for _, class in ipairs({ "", "brave-oauth-popup" }) do
-  local popup = { class = class, address = "0xpop" .. #windows, pid = 9000001,
-    workspace = { id = 31, name = "31" } }
+for _, popup in ipairs({
+  { class = "", title = "Sign in" },
+  { class = "brave-oauth-popup", title = "Steam Dialog", xwayland = true },
+}) do
+  popup.address = "0xpop" .. #windows
+  popup.pid = 9000001
+  popup.workspace = { id = 31, name = "31" }
   table.insert(windows, popup)
   emit("window.open", popup)
 end
 report(obs)
 reset()
 visible_special["special:browser-flux"] = nil
-local late = { class = "", address = "0xlate", pid = 9000001, workspace = { id = 31, name = "31" } }
+local late = { class = "", title = "Sign in", address = "0xlate", pid = 9000001,
+  workspace = { id = 31, name = "31" } }
 table.insert(windows, late)
 emit("window.open", late)
 report(obs)`);
