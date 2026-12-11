@@ -145,8 +145,9 @@ window class, identically to Chromium. Keeping those literal strings avoids a
 registry migration that could risk a duplicate-class validation hazard. Future
 maintainers must not “fix” the apparent naming mismatch.
 
-Steam stays in `special:steam` with `tile = true` to override Omarchy’s stock
-floating rule. Game windows use the process-tree watcher in
+Steam stays in `special:steam`. Only the main window (`title = "^Steam$"`)
+tiles, overriding Omarchy’s stock floating rule; secondary Steam windows float
+without centering, so menus and hover tooltips stay at the pointer. Game windows use the process-tree watcher in
 `haoshoku-gaming-workspace place`, not class rules. Gaming is middle slot 4;
 the script keeps the legacy role map's slot 2 until the live compositor's binds
 show the `Toggle gaming slot 4` description (`CUTOVER_BIND_DESCRIPTION` in the

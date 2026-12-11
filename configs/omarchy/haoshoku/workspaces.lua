@@ -399,7 +399,12 @@ function M.overlay(name, options)
 end
 
 -- Members launched from elsewhere (Walker, a link) still land in their overlay.
-o.window("^[Ss]team$", { workspace = "special:steam silent", tile = true })
+-- Steam secondary windows (dialogs, Properties, Friends List) float like
+-- Omarchy's steam.lua; only the main Steam window tiles. Never center them:
+-- Steam menus and hover tooltips share class "steam" and must stay at the pointer.
+o.window("^[Ss]team$", { workspace = "special:steam silent", float = true })
+o.window("^SteamWebhelper$", { workspace = "special:steam", float = true })
+o.window({ class = "^[Ss]team$", title = "^Steam$" }, { workspace = "special:steam silent", tile = true })
 o.window("^chromium-flux$", { workspace = "special:browser-flux" })
 o.window("^brave-youtube\\.com__-Default$", { workspace = "special:youtube" })
 o.window("^brave-www\\.netflix\\.com__-Default$", { workspace = "special:netflix" })
@@ -427,6 +432,141 @@ hl.workspace_rule({ workspace = "special:browser-flux", layout = "scrolling" })
 o.window("^xdg-desktop-portal-gtk$", { float = true, pin = true, center = true })
 o.window("^folio-chooser$", { float = true, pin = true, center = true })
 o.window("^com\\.jankeesvw\\.OmarchyMeetingRecorder$", { float = true, size = { 480, 700 }, center = true })
+
+local function overlay_of(class)
+  for name, members in pairs(OVERLAYS) do
+    for _, member in ipairs(members) do
+      if is_member(member, class) then
+        return "special:" .. name
+      end
+    end
+  end
+end
+
+local function read_proc(pid, file_name)
+  local file = io.open("/proc/" .. tostring(pid) .. "/" .. file_name, "rb")
+  if not file then
+    return nil
+  end
+  local content = file:read("*a")
+  file:close()
+  return content
+end
+
+local function parent_pid(pid)
+  local stat = pid and pid > 1 and read_proc(pid, "stat")
+  return stat and tonumber(stat:match("^%d+ %(.*%) %S+ (%d+)%s")) or nil
+end
+
+-- Games keep the process-tree watcher in haoshoku-gaming-workspace.
+local function is_game_window(window)
+  local class = window.class or ""
+  local app_id = class:sub(11)
+  if class == "steam_proton" or class == "gamescope"
+    or (class:sub(1, 10) == "steam_app_" and app_id ~= "" and app_id:match("^%d+$") ~= nil) then
+    return true
+  end
+  if o.has_tag and (o.has_tag(window, "game") or o.has_tag(window, "steam-game")) then
+    return true
+  end
+  -- XWayland windows report pid 0 when XRes cannot supply one.
+  local env = window.pid and window.pid > 0 and read_proc(window.pid, "environ")
+  local game_id = env and ("\0" .. env):match("%zSteamGameId=(%d+)%z")
+  return game_id and game_id:match("[1-9]") ~= nil or false
+end
+
+-- A workspace rule's default_name relabels workspace.name ("Flux"); the
+-- canonical address ("special:browser-flux") and the typed flag stay put.
+local function workspace_address(workspace)
+  return workspace and (workspace.addressable_name or workspace.name) or nil
+end
+
+local function is_special_workspace(workspace)
+  if not workspace then
+    return false
+  end
+  if workspace.special ~= nil then
+    return workspace.special == true
+  end
+  local address = workspace_address(workspace)
+  return address ~= nil and address:sub(1, 8) == "special:"
+end
+
+-- The canonical address and live state of a revealed special workspace.
+local function visible_special(workspace)
+  local address = workspace_address(workspace)
+  if not is_special_workspace(workspace) or workspace.visible == false or not address or address == "" then
+    return nil
+  end
+  local live = (workspace.visible == true and workspace) or hl.get_workspace(address)
+  if live and live.visible == true then
+    return address, live
+  end
+end
+
+local function monitor_name(window)
+  return (window.monitor and window.monitor.name)
+    or (window.workspace and window.workspace.monitor and window.workspace.monitor.name)
+end
+
+-- The visible special workspace of another window in the same process family.
+-- One browser process can own overlays revealed on several monitors; then only
+-- the one on the popup's own monitor qualifies, and an ambiguous popup stays put.
+local function owner_special(window)
+  local pid = window.pid
+  if not pid or pid <= 1 then
+    return nil
+  end
+  local ppid = parent_pid(pid)
+  local owners, count = {}, 0
+  for _, other in ipairs(hl.get_windows()) do
+    local name, workspace
+    if other.address ~= window.address and other.pid and other.pid > 1
+      and owners[workspace_address(other.workspace)] == nil then
+      name, workspace = visible_special(other.workspace)
+    end
+    if name and (other.pid == pid or other.pid == ppid or parent_pid(other.pid) == pid) then
+      owners[name] = (workspace.monitor and workspace.monitor.name) or monitor_name(other) or false
+      count = count + 1
+    end
+  end
+  if count <= 1 then
+    return (next(owners))
+  end
+  local here = monitor_name(window)
+  local found
+  for name, monitor in pairs(owners) do
+    if here and monitor == here then
+      if found then
+        return nil
+      end
+      found = name
+    end
+  end
+  return found
+end
+
+-- Popups and dialogs from an app in a revealed overlay would otherwise open
+-- on the normal workspace underneath it. Move them onto that overlay and focus
+-- them; a hidden overlay never steals focus. Windows already on a special
+-- workspace, and untitled popups (Steam hover tooltips and menus), are left
+-- alone: focusing them warps the cursor away from the pointer. Cheap guards run
+-- before the game check, which reads /proc.
+hl.on("window.open", function(window)
+  if not window or not window.address or window.pinned or not window.title or window.title == "" then
+    return
+  end
+  if is_special_workspace(window.workspace)
+    or role_of(window.class) or overlay_of(window.class) or is_game_window(window) then
+    return
+  end
+  local address = "address:" .. window.address
+  local owner = owner_special(window)
+  if owner then
+    hl.dispatch(hl.dsp.window.move({ workspace = owner, window = address, follow = false }))
+    hl.dispatch(hl.dsp.focus({ window = address }))
+  end
+end)
 
 -- Each overlay reclaims a stock chord with o.rebind; the stock action moves to
 -- SUPER + CTRL + SHIFT + the same key where it is worth keeping.

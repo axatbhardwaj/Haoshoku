@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- Move titled child popups and dialogs that an app in a revealed special workspace (such as `special:browser-flux`) opens on the normal workspace underneath back onto that overlay, and focus them. When one process owns overlays revealed on several monitors, the popup joins the one on its own monitor and stays put when that is ambiguous. Games, other declared overlays, windows already on a special workspace, and untitled popups (XWayland or Wayland, such as Steam hover tooltips and menus) are left alone, so the cursor stays at the pointer. A hidden overlay never steals focus.
+- Float Steam's secondary windows (dialogs, Properties, Friends List) in `special:steam` without centering them; only the main Steam window tiles.
+
 ## 12.11.0 - 2026-12-10
 
 - Fix the Hyprland login default-browser repair: run `xdg-settings` without `BROWSER` and `XDG_CURRENT_DESKTOP` (like `omarchy-default-browser`) so Omarchy's `hyprland-mimeapps.list` no longer rolls back http and aborts the `xdg-mime` associations.

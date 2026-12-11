@@ -64,9 +64,9 @@ function nativeState(topology) {
 }
 
 describe("gaming workspace configuration", () => {
-	it("routes Steam windows silently to special:steam and tiles them", () => {
+	it("routes Steam silently to special:steam and tiles only its main window", () => {
 		expect(readWorkspaces()).toContain(
-			'o.window("^[Ss]team$", { workspace = "special:steam silent", tile = true })',
+			'o.window({ class = "^[Ss]team$", title = "^Steam$" }, { workspace = "special:steam silent", tile = true })',
 		);
 	});
 
