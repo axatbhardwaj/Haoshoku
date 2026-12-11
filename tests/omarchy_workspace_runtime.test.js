@@ -737,6 +737,21 @@ report(rows)`);
 });
 
 // Fake pids above Linux's pid_max, so /proc lookups never hit a real process.
+// A visible special:browser-flux owned by chromium-flux, for popup scenarios.
+const fluxOwner = `${threeMonitors}
+load_workspaces()
+flux = { class = "chromium-flux", address = "0xflux", pid = 9000001,
+  workspace = { id = -97, name = "special:browser-flux" } }
+windows = { flux }
+visible_special["special:browser-flux"] = "DP-1"
+function open_popup(popup)
+  popup.address = popup.address or "0xpop" .. #windows
+  popup.pid = popup.pid or 9000001
+  popup.workspace = popup.workspace or { id = 31, name = "31" }
+  table.insert(windows, popup)
+  emit("window.open", popup)
+end`;
+
 describe("workspaces.lua special-workspace popups", () => {
 	luaIt(
 		"tiles only the main Steam window and floats secondary Steam windows at the pointer",
@@ -763,13 +778,14 @@ report(obs.window_rules)`);
 	luaIt(
 		"leaves windows opening inside a visible or hidden special workspace alone",
 		() => {
-			const result = run(`${threeMonitors}
-load_workspaces()
+			const result = run(`${fluxOwner}
 local steam = { id = -99, name = "special:steam" }
 visible_special["special:steam"] = "DP-1"
-open("steam", "0xdlg", steam)
+open_popup({ class = "steam", title = "Properties", workspace = steam })
+-- Shares the visible flux owner's pid, so only the special: guard keeps it put.
+open_popup({ class = "", title = "Sign in", workspace = steam })
 visible_special["special:steam"] = nil
-open("steam", "0xdlg2", steam)
+open_popup({ class = "steam", title = "Properties", workspace = steam })
 report(obs)`);
 			expect(result.reports[0].focus).toEqual({});
 			expect(result.reports[0].moves).toEqual({});
@@ -777,25 +793,18 @@ report(obs)`);
 	);
 
 	luaIt(
-		"never moves or focuses untitled XWayland popups such as Steam tooltips",
+		"never moves or focuses untitled popups on XWayland or Wayland",
 		() => {
-			const result = run(`${threeMonitors}
-load_workspaces()
-windows = { { class = "steam", address = "0xsteam", pid = 9000001,
-  workspace = { id = -99, name = "special:steam" } } }
-visible_special["special:steam"] = "DP-1"
-for index, tip in ipairs({
-  { class = "steam", title = "" },
+			const result = run(`${fluxOwner}
+for _, popup in ipairs({
+  { class = "steam", title = "", xwayland = true },
+  { class = "", title = "", xwayland = true },
+  { class = "", xwayland = true },
+  { class = "", title = "", xwayland = false },
+  { class = "", xwayland = false },
   { class = "", title = "" },
   { class = "" },
-}) do
-  tip.address = "0xtip" .. index
-  tip.pid = 9000001
-  tip.xwayland = true
-  tip.workspace = { id = 31, name = "31" }
-  table.insert(windows, tip)
-  emit("window.open", tip)
-end
+}) do open_popup(popup) end
 report(obs)`);
 			expect(result.reports[0].moves).toEqual({});
 			expect(result.reports[0].focus).toEqual({});
@@ -805,29 +814,13 @@ report(obs)`);
 	luaIt(
 		"moves a titled child popup into the visible overlay of its owner and focuses it",
 		() => {
-			const result = run(`${threeMonitors}
-load_workspaces()
-local flux = { class = "chromium-flux", address = "0xflux", pid = 9000001,
-  workspace = { id = -97, name = "special:browser-flux" } }
-windows = { flux }
-visible_special["special:browser-flux"] = "DP-1"
-for _, popup in ipairs({
-  { class = "", title = "Sign in" },
-  { class = "brave-oauth-popup", title = "Steam Dialog", xwayland = true },
-}) do
-  popup.address = "0xpop" .. #windows
-  popup.pid = 9000001
-  popup.workspace = { id = 31, name = "31" }
-  table.insert(windows, popup)
-  emit("window.open", popup)
-end
+			const result = run(`${fluxOwner}
+open_popup({ class = "", title = "Sign in" })
+open_popup({ class = "brave-oauth-popup", title = "Steam Dialog", xwayland = true })
 report(obs)
 reset()
 visible_special["special:browser-flux"] = nil
-local late = { class = "", title = "Sign in", address = "0xlate", pid = 9000001,
-  workspace = { id = 31, name = "31" } }
-table.insert(windows, late)
-emit("window.open", late)
+open_popup({ class = "", title = "Sign in", address = "0xlate" })
 report(obs)`);
 			const [shown, hidden] = result.reports;
 			expect(shown.moves).toEqual([
@@ -852,31 +845,131 @@ report(obs)`);
 	);
 
 	luaIt(
-		"never hijacks games or sibling declared overlays sharing the owner's process",
+		"never hijacks games, pinned windows, placed roles or sibling declared overlays",
+		() => {
+			const result = run(`${fluxOwner}
+o.has_tag = function(window, tag) return window.tags ~= nil and window.tags[tag] == true end
+for _, popup in ipairs({
+  { class = "gamescope", title = "Game" },
+  { class = "steam_app_753640", title = "Game" },
+  { class = "steam_proton", title = "Game" },
+  { class = "", title = "Game", tags = { game = true } },
+  { class = "", title = "Game", tags = { ["steam-game"] = true } },
+  { class = "", title = "Picture in picture", pinned = true },
+  { class = "notion", title = "Notion" },
+  { class = "brave-x.com__-Default", title = "X" },
+}) do open_popup(popup) end
+report(obs)`);
+			// The notion role is still placed on its app slot by the role handler.
+			expect(result.reports[0].moves).toEqual([
+				{ follow: false, window: "address:0xpop7", workspace: "41" },
+			]);
+			expect(result.reports[0].focus).toEqual({});
+		},
+	);
+
+	luaIt(
+		"routes a shared-pid popup to the overlay on its own monitor, never an ambiguous one",
 		() => {
 			const result = run(`${threeMonitors}
 load_workspaces()
-o.has_tag = function(window, tag) return window.tags ~= nil and window.tags[tag] == true end
-windows = { { class = "chromium-flux", address = "0xflux", pid = 9000001,
-  workspace = { id = -97, name = "special:browser-flux" } } }
+local flux = { class = "chromium-flux", address = "0xflux", pid = 9000001,
+  workspace = { id = -97, name = "special:browser-flux" } }
+local x = { class = "brave-x.com__-Default", address = "0xx", pid = 9000001,
+  workspace = { id = -96, name = "special:x" } }
 visible_special["special:browser-flux"] = "DP-1"
-local candidates = {
-  { class = "gamescope", address = "0xg1" },
-  { class = "steam_app_753640", address = "0xg2" },
-  { class = "steam_proton", address = "0xg3" },
-  { class = "", address = "0xg4", tags = { game = true } },
-  { class = "", address = "0xg5", tags = { ["steam-game"] = true } },
-  { class = "brave-x.com__-Default", address = "0xx" },
+visible_special["special:x"] = "DP-2"
+local cases = {
+  { order = { flux, x }, monitor = "DP-1" },
+  { order = { x, flux }, monitor = "DP-1" },
+  { order = { flux, x }, monitor = "HDMI-A-1" },
+  { order = { x, flux } },
 }
-for _, window in ipairs(candidates) do
-  window.pid = 9000001
-  window.workspace = { id = 31, name = "31" }
-  table.insert(windows, window)
-  emit("window.open", window)
+for index, case in ipairs(cases) do
+  reset()
+  local popup = { class = "", title = "Sign in", address = "0xpop" .. index, pid = 9000001,
+    monitor = case.monitor and { name = case.monitor } or nil, workspace = { id = 31, name = "31" } }
+  windows = { case.order[1], case.order[2], popup }
+  emit("window.open", popup)
+  report(obs.moves)
+end`);
+			const [fluxFirst, xFirst, otherMonitor, unknownMonitor] = result.reports;
+			expect(fluxFirst).toEqual([
+				{
+					follow: false,
+					window: "address:0xpop1",
+					workspace: "special:browser-flux",
+				},
+			]);
+			expect(xFirst).toEqual([
+				{
+					follow: false,
+					window: "address:0xpop2",
+					workspace: "special:browser-flux",
+				},
+			]);
+			expect(otherMonitor).toEqual({});
+			expect(unknownMonitor).toEqual({});
+		},
+	);
+
+	luaIt(
+		"counts one overlay once even when its monitor is unknown",
+		() => {
+			const result = run(`${fluxOwner}
+visible_special["special:browser-flux"] = "UNKNOWN-1"
+table.insert(windows, { class = "chromium-flux", address = "0xflux2", pid = 9000001,
+  workspace = { id = -97, name = "special:browser-flux" } })
+open_popup({ class = "", title = "Sign in" })
+report(obs.moves)`);
+			expect(result.reports[0]).toEqual([
+				{
+					follow: false,
+					window: "address:0xpop2",
+					workspace: "special:browser-flux",
+				},
+			]);
+		},
+	);
+
+	luaIt(
+		"reads parent pids and SteamGameId from procfs in both process directions",
+		() => {
+			const result = run(`${fluxOwner}
+local proc = {}
+local real_open = io.open
+io.open = function(file_path, mode)
+  local content = proc[file_path]
+  if content then
+    return { read = function() return content end, close = function() end }
+  end
+  if file_path:sub(1, 6) == "/proc/" then return nil end
+  return real_open(file_path, mode)
 end
-report(obs)`);
-			expect(result.reports[0].moves).toEqual({});
-			expect(result.reports[0].focus).toEqual({});
+local moved = {}
+local function try(label, owner_pid, popup_pid, files)
+  proc, flux.pid = files, owner_pid
+  reset()
+  open_popup({ class = "", title = "Sign in", pid = popup_pid, address = "0x" .. label })
+  moved[label] = #obs.moves
+end
+try("empty_comm", 41, 42, { ["/proc/42/stat"] = "42 () S 41 41 41 0" })
+try("spaced_comm", 41, 42, { ["/proc/42/stat"] = "42 (my ) name) S 41 41 41 0" })
+try("malformed", 41, 42, { ["/proc/42/stat"] = "42 malformed" })
+try("popup_is_parent", 51, 50, { ["/proc/51/stat"] = "51 (owner) S 50 1 1 0" })
+try("steam_game", 41, 41, { ["/proc/41/environ"] = "A=1\\0SteamGameId=753640\\0" })
+try("steam_zero", 41, 41, { ["/proc/41/environ"] = "A=1\\0SteamGameId=0\\0" })
+try("steam_zeros", 41, 41, { ["/proc/41/environ"] = "SteamGameId=000\\0B=2\\0" })
+report(moved)`);
+			expect(result.reports[0]).toEqual({
+				empty_comm: 1,
+				malformed: 0,
+				popup_is_parent: 1,
+				spaced_comm: 1,
+				steam_game: 0,
+				steam_zero: 1,
+				steam_zeros: 1,
+			});
 		},
 	);
 });
