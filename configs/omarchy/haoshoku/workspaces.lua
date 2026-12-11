@@ -399,7 +399,11 @@ function M.overlay(name, options)
 end
 
 -- Members launched from elsewhere (Walker, a link) still land in their overlay.
-o.window("^[Ss]team$", { workspace = "special:steam silent", tile = true })
+-- Steam secondary windows (dialogs, Properties, Friends List) float centered
+-- like Omarchy's steam.lua; only the main Steam window tiles.
+o.window("^[Ss]team$", { workspace = "special:steam silent", float = true, center = true })
+o.window("^SteamWebhelper$", { workspace = "special:steam", float = true, center = true })
+o.window({ class = "^[Ss]team$", title = "^Steam$" }, { workspace = "special:steam silent", tile = true })
 o.window("^chromium-flux$", { workspace = "special:browser-flux" })
 o.window("^brave-youtube\\.com__-Default$", { workspace = "special:youtube" })
 o.window("^brave-www\\.netflix\\.com__-Default$", { workspace = "special:netflix" })
@@ -427,6 +431,94 @@ hl.workspace_rule({ workspace = "special:browser-flux", layout = "scrolling" })
 o.window("^xdg-desktop-portal-gtk$", { float = true, pin = true, center = true })
 o.window("^folio-chooser$", { float = true, pin = true, center = true })
 o.window("^com\\.jankeesvw\\.OmarchyMeetingRecorder$", { float = true, size = { 480, 700 }, center = true })
+
+local function overlay_of(class)
+  for name, members in pairs(OVERLAYS) do
+    for _, member in ipairs(members) do
+      if is_member(member, class) then
+        return "special:" .. name
+      end
+    end
+  end
+end
+
+local function read_proc(pid, file_name)
+  local file = io.open("/proc/" .. tostring(pid) .. "/" .. file_name, "rb")
+  if not file then
+    return nil
+  end
+  local content = file:read("*a")
+  file:close()
+  return content
+end
+
+local function parent_pid(pid)
+  local stat = pid and pid > 1 and read_proc(pid, "stat")
+  return stat and tonumber(stat:match("^%d+ %(.+%) %S+ (%d+)")) or nil
+end
+
+-- Games keep the process-tree watcher in haoshoku-gaming-workspace.
+local function is_game_window(window)
+  local class = window.class or ""
+  local app_id = class:sub(11)
+  if class == "steam_proton" or class == "gamescope"
+    or (class:sub(1, 10) == "steam_app_" and app_id ~= "" and app_id:match("^%d+$") ~= nil) then
+    return true
+  end
+  if o.has_tag and (o.has_tag(window, "game") or o.has_tag(window, "steam-game")) then
+    return true
+  end
+  local env = window.pid and window.pid > 0 and read_proc(window.pid, "environ")
+  local game_id = env and ("\0" .. env):match("%zSteamGameId=(%d+)%z")
+  return game_id ~= nil and game_id ~= "0"
+end
+
+local function visible_special(name)
+  if not name or name:sub(1, 8) ~= "special:" then
+    return false
+  end
+  local workspace = hl.get_workspace(name)
+  return workspace ~= nil and workspace.visible == true
+end
+
+-- The visible special workspace of another window in the same process family.
+local function owner_special(window)
+  local pid = window.pid
+  if not pid or pid <= 1 then
+    return nil
+  end
+  local ppid = parent_pid(pid)
+  for _, other in ipairs(hl.get_windows()) do
+    local name = other.workspace and other.workspace.name
+    if other.address ~= window.address and other.pid and other.pid > 1 and visible_special(name)
+      and (other.pid == pid or other.pid == ppid or parent_pid(other.pid) == pid) then
+      return name
+    end
+  end
+end
+
+-- Popups and dialogs from an app in a revealed overlay would otherwise open
+-- unfocused, or on the normal workspace underneath it. Keep them on that
+-- overlay and focused; a hidden overlay never steals focus.
+hl.on("window.open", function(window)
+  if not window or not window.address or window.pinned
+    or role_of(window.class) or is_game_window(window) then
+    return
+  end
+  local address = "address:" .. window.address
+  local name = window.workspace and window.workspace.name
+  if name and name:sub(1, 8) == "special:" then
+    if visible_special(name) then
+      hl.dispatch(hl.dsp.focus({ window = address }))
+    end
+    return
+  end
+  local owner = not overlay_of(window.class) and owner_special(window)
+  if owner then
+    hl.dispatch(hl.dsp.window.move({ workspace = owner, window = address, follow = false }))
+    hl.dispatch(hl.dsp.focus({ window = address }))
+  end
+end)
 
 -- Each overlay reclaims a stock chord with o.rebind; the stock action moves to
 -- SUPER + CTRL + SHIFT + the same key where it is worth keeping.
