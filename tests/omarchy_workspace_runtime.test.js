@@ -933,6 +933,52 @@ report(obs.moves)`);
 	);
 
 	luaIt(
+		"skips popups with an unknown pid without reading procfs or erroring",
+		() => {
+			const result = run(`${fluxOwner}
+local reads = 0
+local real_open = io.open
+io.open = function(file_path, mode)
+  if file_path:sub(1, 6) == "/proc/" then reads = reads + 1 end
+  return real_open(file_path, mode)
+end
+open_popup({ class = "", title = "Sign in", pid = 0 })
+open_popup({ class = "", title = "Sign in", pid = -1 })
+report({ reads = reads, moves = #obs.moves, focus = #obs.focus })`);
+			expect(result.exitCode).toBe(0);
+			expect(result.reports[0]).toEqual({ focus: 0, moves: 0, reads: 0 });
+		},
+	);
+
+	luaIt(
+		"routes by the canonical special address when a workspace has a custom label",
+		() => {
+			const result = run(`${fluxOwner}
+local labelled = { id = -97, name = "Flux", addressable_name = "special:browser-flux", special = true }
+flux.workspace = labelled
+open_popup({ class = "", title = "Sign in" })
+report(obs)
+reset()
+table.insert(windows, { class = "brave-x.com__-Default", address = "0xx", pid = 9000001,
+  workspace = { id = -96, name = "special:x" } })
+visible_special["special:x"] = "DP-2"
+open_popup({ class = "", title = "Sign in", workspace = labelled })
+report(obs)`);
+			const [buried, inside] = result.reports;
+			expect(buried.moves).toEqual([
+				{
+					follow: false,
+					window: "address:0xpop1",
+					workspace: "special:browser-flux",
+				},
+			]);
+			expect(buried.focus).toEqual([{ window: "address:0xpop1" }]);
+			expect(inside.moves).toEqual({});
+			expect(inside.focus).toEqual({});
+		},
+	);
+
+	luaIt(
 		"reads parent pids and SteamGameId from procfs in both process directions",
 		() => {
 			const result = run(`${fluxOwner}
