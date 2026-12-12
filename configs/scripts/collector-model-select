@@ -1,0 +1,115 @@
+#!/usr/bin/env bun
+// collector-model-select [--dry-run]
+// Axstack chooses the provider. The local map owns the existing T3 task IDs.
+import { Database } from "bun:sqlite";
+import { execFileSync } from "node:child_process";
+import { readFileSync } from "node:fs";
+import { isAbsolute, join } from "node:path";
+
+const home = process.env.HOME;
+const role = "axstack-sweeper";
+const effortKeys = new Map([
+	["antigravity", "thought_level"],
+	["claudeAgent", "effort"],
+	["codex", "reasoningEffort"],
+]);
+
+function pickProvider() {
+	// The systemd user unit may omit ~/.local/bin from PATH.
+	const picker = Bun.which("axstack-quota", {
+		PATH: [join(home, ".local/bin"), process.env.PATH]
+			.filter(Boolean)
+			.join(":"),
+	});
+	if (!picker) return null;
+	const output = execFileSync(picker, ["pick", "--role", role, "--json"], {
+		encoding: "utf8",
+		stdio: ["ignore", "pipe", "pipe"],
+		timeout: 30000,
+	});
+	const choice = JSON.parse(output);
+	if (choice?.action !== "pick" || choice.role !== role) return null;
+
+	// Maps are keyed by T3 driver, which can differ from the instance ID.
+	const { provider, instanceId, model, options } = choice.modelSelection ?? {};
+	const key = effortKeys.get(provider);
+	if (!key || options?.[key] !== "medium") return null;
+	if (
+		choice.target?.providerInstanceId !== instanceId ||
+		choice.target?.model !== model ||
+		choice.target?.options?.[key] !== "medium"
+	)
+		return null;
+	if (typeof instanceId !== "string" || !instanceId.trim()) return null;
+	if (typeof model !== "string" || !model.trim()) return null;
+	return provider;
+}
+
+function switchSchedules(chosen) {
+	const tasks = JSON.parse(
+		readFileSync(join(home, ".config/collector-model-select.json"), "utf8"),
+	);
+	if (!Object.hasOwn(tasks, chosen)) throw Error("unmapped provider");
+	// Legacy Grok rows may still need disabling, but cannot win a v2 pick.
+	if (Object.keys(tasks).some((key) => key !== "grok" && !effortKeys.has(key)))
+		throw Error("unknown schedule provider");
+	const ids = Object.values(tasks);
+	if (
+		ids.some((id) => typeof id !== "string" || !id.trim()) ||
+		new Set(ids).size !== ids.length
+	)
+		throw Error("invalid schedule map");
+
+	const db = new Database(join(home, ".t3/userdata/statev2.sqlite"), {
+		readwrite: true,
+		create: false,
+	});
+	try {
+		db.exec("PRAGMA busy_timeout = 10000");
+		const read = db.prepare(
+			"SELECT enabled FROM scheduled_tasks WHERE task_id = ?",
+		);
+		const update = db.prepare(`UPDATE scheduled_tasks
+			SET enabled = ?, next_run_at = ?, updated_at = ? WHERE task_id = ?`);
+		return db
+			.transaction(() => {
+				const now = new Date().toISOString();
+				const changed = [];
+				for (const [provider, id] of Object.entries(tasks)) {
+					const current = read.get(id)?.enabled;
+					if (current !== 0 && current !== 1)
+						throw Error("schedule unavailable");
+					const enabled = Number(provider === chosen);
+					if (current === enabled) continue;
+					if (update.run(enabled, enabled ? now : null, now, id).changes !== 1)
+						throw Error("schedule update failed");
+					changed.push(`${provider}=${enabled ? "on" : "off"}`);
+				}
+				return changed;
+			})
+			.immediate();
+	} finally {
+		db.close();
+	}
+}
+
+function main(args) {
+	const dryRun = args.includes("--dry-run");
+	let reason = "invalid arguments";
+	try {
+		if (args.some((arg) => arg !== "--dry-run") || !home || !isAbsolute(home))
+			throw Error();
+		reason = "quota choice unavailable";
+		const chosen = pickProvider();
+		if (!chosen) throw Error();
+		reason = "schedule switch unavailable";
+		const changed = dryRun ? [] : switchSchedules(chosen);
+		console.log(JSON.stringify({ chosen, dryRun, changed }));
+	} catch {
+		// Never forward picker diagnostics, raw quota output or local task IDs.
+		console.log(JSON.stringify({ chosen: null, dryRun, changed: [], reason }));
+		process.exitCode = 2;
+	}
+}
+
+if (import.meta.main) main(process.argv.slice(2));
