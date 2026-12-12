@@ -15,6 +15,7 @@ coverage/
 dist/
 out/
 video/out/
+video/wallpapers/
 *.tgz
 
 # Historical design artifacts are retained in Git, not shipped at runtime
