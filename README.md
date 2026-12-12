@@ -129,6 +129,47 @@ account-local deployment, proof gates and scoped rollback.
 T3 Code owns agent orchestration, and Axstack supplies routing policy.
 Claude/Codex runtime state and `settings.json` remain machine-local.
 
+### Collector schedule selection
+
+The Bun script `configs/scripts/collector-model-select` calls
+`axstack-quota pick --role axstack-sweeper --json`. Axstack handles quota
+access. The selector uses `modelSelection.provider` to choose an existing
+T3 schedule. It never rewrites the task's model, prompt or recurrence.
+
+Before deploying on a collector host, keep the selector timer inactive.
+Check that Bun and the v2 `axstack-quota` executable are available to the
+service. The selector checks `~/.local/bin` before the service PATH.
+Verify `~/.config/collector-model-select.json` maps each provider
+(`antigravity`, `claudeAgent`, `codex`) to a distinct existing collector
+task ID in `~/.t3/userdata/statev2.sqlite`. Check the tasks' models and
+medium effort in T3. Include a legacy `grok` row only if it still exists
+and should be disabled when another provider wins.
+
+From the reviewed checkout, preview before replacing the local script.
+Dry-run only checks the pick. It skips the map and database. Axstack may
+refresh its quota cache.
+
+```bash
+bun configs/scripts/collector-model-select --dry-run
+# After a valid pick and the mapping checks above, install just this script.
+install -Dm755 --backup=numbered configs/scripts/collector-model-select \
+  "$HOME/.local/bin/collector-model-select"
+"$HOME/.local/bin/collector-model-select" --dry-run
+```
+
+`bun haoshoku.js --scripts` also installs it, along with all other user
+scripts and retired-script cleanup. Neither install starts a timer.
+On an authorized run without `--dry-run`, the chosen task becomes due
+immediately if newly enabled. Other enabled mapped tasks lose their next
+run. Unchanged rows keep their cadence. Exit 2 means no switch was made.
+Check the picker, map and task IDs before retrying.
+
+Profile sync is separate. When authorized, run `bun haoshoku.js --agents`
+from the merged checkout as each target user. Verify the four files match
+the bundled profile plus their respective pre-sync Axstack routing blocks
+byte for byte. Avoid `--agents-backup` during rollout, as it writes in the
+opposite direction.
+
 ### Current reconciliation and authority
 
 The approved [setup reconciliation r2 and Claude/Codex addendum](docs/specs/2026-10-07-setup-reconciliation-r2.md)
