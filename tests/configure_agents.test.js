@@ -56,6 +56,71 @@ describe("bundled shared agent profile", () => {
 		expect(profile).toContain("Axstack workflows");
 	});
 
+	describe("merge and review policy", () => {
+		const profile = fs
+			.readFileSync(
+				path.join(import.meta.dir, "..", "configs/agent-profile/PROFILE.md"),
+				"utf8",
+			)
+			.replace(/\s+/g, " ");
+
+		function expectRules(...rules) {
+			for (const rule of rules) expect(profile).toContain(rule);
+		}
+
+		it("gates automatic merge on approval and verified impact", () => {
+			expect(profile).not.toMatch(
+				/Auto-merge my PRs on green CI|No approval waits/,
+			);
+			expectRules(
+				"Auto-merge only authorized green own PRs below staging",
+				"dev and nondeploying library main",
+				"all gates pass, including fresh independent approval at the exact head and base",
+				"Never auto-merge peer PRs",
+				"targets, deployment triggers and downstream effects before setting `--effect`",
+				"Investigate unknowns",
+			);
+		});
+
+		it("separates sensitive review from mandatory holds", () => {
+			expect(profile).not.toMatch(
+				/Stop at merge-ready only|Hold only for merge stops/,
+			);
+			expectRules(
+				"Migrations, auth, secrets, money paths and prod config require enhanced review",
+				"`--security` on both reviewer dispatch and `pr facts`",
+				"human consent for staging or higher merges or promotions",
+				"live effects including releases on any branch",
+				"irreversible acts",
+				"explicit repository protections and human-only credentials",
+			);
+		});
+
+		it("finishes safe reviews and escalates stalls automatically", () => {
+			expectRules(
+				"Finish safe review even after a High",
+				"findings block approval and merge even with green CI",
+				"fix in scope autonomously",
+				"automatically runs `axstack-council`",
+				"3 blind high seats",
+				"a cap blocks progress, review or repair stalls",
+				"a High ends review early or stalled work is adopted",
+			);
+		});
+
+		it("allows one proven recovery window across PRs", () => {
+			expect(profile).not.toContain("max two rounds");
+			expectRules(
+				"all three completed proposals and prior rounds in T3",
+				"prove the repair with a regression check",
+				"`--after-council` on reviewer dispatch (actual `--round`) and `pr facts`",
+				"one non-renewable +2 window (2 to 4 ordinary, 3 to 5 security)",
+				"restarts and replacement PRs never reset the budget",
+				"keep Draft evidence and open findings",
+			);
+		});
+	});
+
 	it("routes Notion and Linear MCP access through Executor", () => {
 		const profile = fs.readFileSync(
 			path.join(import.meta.dir, "..", "configs/agent-profile/PROFILE.md"),
