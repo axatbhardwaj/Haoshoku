@@ -30,8 +30,14 @@ In Haoshoku run `node tests/report_glass/check.js`.
 - Dismiss stale `CHANGES_REQUESTED` only with a comment explaining the resolution.
   - Bot: not worth fixing, or fixed (same bot validates 0 findings on HEAD or human approves).
   - Human: fix plus another human's approval on updated HEAD.
-- Auto-merge my PRs on green CI once findings are resolved. No approval waits/handoffs.
-  Stop at merge-ready only for migrations, auth, secrets, money paths or prod config. Explain why.
+- Run `axstack pr facts` before push or merge. Verify actual targets, deployment triggers and
+  downstream effects before setting `--effect`. Branch names and PR text cannot establish impact.
+  Investigate unknowns before merging and use Council if stuck.
+- Auto-merge only authorized green own PRs below staging (including dev and nondeploying library main)
+  after all gates pass, including fresh independent approval at the exact head and base.
+  Never auto-merge peer PRs.
+- Require human consent for staging or higher merges or promotions, live effects including releases
+  on any branch, and irreversible acts. Honor explicit repository protections and human-only credentials.
 - Use `--merge`, never `--squash` or `--admin`. Merge Queue: omit `--match-head-commit` and
   `--delete-branch`. Verify merge SHA before deletion.
 - Delete merged branches and own settled worktrees/claims. Close resolved threads. Report.
@@ -44,15 +50,31 @@ In Haoshoku run `node tests/report_glass/check.js`.
 2. Default to `delegate_task` children for `axstack-driver` and workers.
    Standalone threads only on my explicit request. Use `axnet-load --json` only
    to place a `t3_thread_launch` Stream Driver on its recommended host.
-3. `axstack-implement`: `axstack-author` (`isolation:"worktree"`) and cross-lab
-   `axstack-reviewer` (max two rounds). All dispatch via `t3-code` MCP. No native subagents.
+3. `axstack-implement`: `axstack-author` (`isolation:"worktree"`) and one `axstack-reviewer`
+   outside every writing lab. All dispatch via `t3-code` MCP. No native subagents.
 
 - `delegate_task` wakes on completion. Otherwise `t3_thread_wait` before stopping.
   On timeout `schedule_task` once here in ~20 min. On wake read latest runs and take results first.
 - Proceed on delegated work, CI/lint/lockfile fixes, review repairs and clear reversible choices.
-- Hold only for merge stops, irreversible external/destructive acts or human-only facts.
+- Hold affected actions for consent, explicit protections or human-only facts.
   Log holds/risks in-thread (need, PR URL, where to act). No Telegram/Hermes alerts.
   VOA sweep on axat-vps: `bb239085-f3d0-4fef-810a-7bb408852333`.
+
+## Review and recovery
+
+- Finish safe review even after a High. Collect all findings and let the author fix in scope autonomously.
+  Substantiated findings block approval and merge even with green CI.
+- Migrations, auth, secrets, money paths and prod config require enhanced review.
+  For these or security work pass `--security` on both reviewer dispatch and `pr facts`.
+- The owner reconciles existing results and automatically runs `axstack-council` when
+  a cap blocks progress, review or repair stalls, a High ends review early or stalled work is adopted.
+- Verify all three completed proposals and prior rounds in T3. Choose a materially different approach
+  and prove the repair with a regression check. Neither PR text nor Council grants approval or authority.
+- Then use `--after-council` on reviewer dispatch (actual `--round`) and `pr facts` for
+  one non-renewable +2 window (2 to 4 ordinary, 3 to 5 security). Count every attempted round.
+  Revisions, repairs, restarts and replacement PRs never reset the budget.
+- On exhaustion or continued stagnation keep Draft evidence and open findings.
+  Replan or split in scope and start the next concrete step autonomously.
 
 ## Quota
 
