@@ -117,13 +117,21 @@ export async function installMeetingRecorder({
 	const changes = () =>
 		links.filter(([dest, name]) => needsLink(fs, dest, root, name));
 	const run = async (argv, cwd) => {
+		const commandEnv = omarchyEnv(env);
+		if (argv[0] === "cargo") {
+			// rustup may have been installed after this process started.
+			const cargoBin = path.join(
+				env.CARGO_HOME || path.join(home, ".cargo"),
+				"bin",
+			);
+			commandEnv.PATH = [env.PATH, cargoBin]
+				.filter(Boolean)
+				.join(path.delimiter);
+			commandEnv.CARGO_TARGET_DIR = path.join(cwd, "target");
+		}
 		const { exitCode, stdout, stderr } = await runCommand(argv, {
 			cwd,
-			env: omarchyEnv(
-				argv[0] === "cargo"
-					? { ...env, CARGO_TARGET_DIR: path.join(cwd, "target") }
-					: env,
-			),
+			env: commandEnv,
 		});
 		if (exitCode !== 0)
 			throw new Error(
@@ -144,20 +152,6 @@ export async function installMeetingRecorder({
 	}
 	const pending = changes();
 	const usesCohere = migrateMeetingRecorderConfig(home, fs);
-	const data =
-		env.XDG_DATA_HOME && path.isAbsolute(env.XDG_DATA_HOME)
-			? env.XDG_DATA_HOME
-			: share;
-	const model = path.join(
-		data,
-		"superwhisper/models/cohere-transcribe-03-2026-Q4_K_M.gguf",
-	);
-	if (usesCohere && !fs.existsSync(model)) {
-		log.info(
-			"Requesting the local Superwhisper Cohere model (1.56 GB). Wait for installation before transcribing.",
-		);
-		await run(["superwhisper", "models", "download", "cohere-transcription"]);
-	}
 	const registered = path.join(release, ".registered");
 	if (pending.length || !fs.existsSync(registered)) {
 		fs.rmSync(registered, { force: true });
@@ -174,5 +168,32 @@ export async function installMeetingRecorder({
 		fs.writeFileSync(registered, "", { flag: "wx" });
 	} else if (!known) {
 		await run(["omarchy-shell", "shell", "rescanPlugins"]);
+	}
+
+	const data =
+		env.XDG_DATA_HOME && path.isAbsolute(env.XDG_DATA_HOME)
+			? env.XDG_DATA_HOME
+			: share;
+	const model = path.join(
+		data,
+		"superwhisper/models/cohere-transcribe-03-2026-Q4_K_M.gguf",
+	);
+	if (usesCohere && !fs.existsSync(model)) {
+		log.info(
+			"Requesting the local Superwhisper Cohere model (1.56 GB). Wait for installation before transcribing.",
+		);
+		const command = [
+			"superwhisper",
+			"models",
+			"download",
+			"cohere-transcription",
+		];
+		try {
+			await run(command);
+		} catch {
+			log.warning(
+				`Recorder installed. Local transcription needs Superwhisper and its offline model. Install Superwhisper and retry: ${command.join(" ")}`,
+			);
+		}
 	}
 }
