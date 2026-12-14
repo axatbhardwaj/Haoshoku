@@ -31,6 +31,7 @@ function fixture() {
 	fs.writeFileSync(path.join(share, model), "installed");
 	const calls = [];
 	const cargoPaths = [];
+	const rescans = [];
 	const { lines, logImpl } = makeLog();
 	const run = ({
 		snapshot = installedJson([id]),
@@ -41,13 +42,14 @@ function fixture() {
 		let pin;
 		return configureOmarchyPlugins({
 			home,
-			env: { HOME: home, PATH: "/usr/bin" },
+			env: { HOME: home, PATH: "/usr/bin", OMARCHY_PATH: "/shim" },
 			logImpl,
 			manifest: manifest.filter((plugin) => plugin.id === id),
 			versionResult: { exitCode: 0, stdout: "Omarchy 4.6.0" },
 			runCommandImpl: async (argv, { cwd, env }) => {
 				const cmd = argv.join(" ");
 				calls.push(cmd);
+				if (cmd === rescan) rescans.push(env);
 				if (fail && cmd.startsWith(fail))
 					return { exitCode: 2, stderr: "fixture error" };
 				if (cmd === list) return { exitCode: 0, stdout: snapshot };
@@ -89,6 +91,7 @@ function fixture() {
 		calls,
 		lines,
 		cargoPaths,
+		rescans,
 	};
 }
 
@@ -268,4 +271,18 @@ it("keeps the fork registered and warns if the model download fails", async () =
 	expect(lines.warning.join(" ")).toContain(download);
 	expect((await run()).failed).toEqual([]);
 	expect(calls).toEqual([list, download]);
+});
+
+it("isolates Cargo overrides and guards both fresh and cached rescans", async () => {
+	const { run, rescans } = fixture();
+	for (let i = 0; i < 2; ++i)
+		expect((await run({ snapshot: installedJson([]) })).installed).toEqual([
+			id,
+		]);
+	expect(rescans).toHaveLength(2);
+	for (const env of rescans) {
+		expect(env.OMARCHY_PATH).toBe("/usr/share/omarchy");
+		expect(env.PATH).toBe("/usr/bin");
+		expect(env.CARGO_TARGET_DIR).toBeUndefined();
+	}
 });
