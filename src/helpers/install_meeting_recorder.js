@@ -116,22 +116,21 @@ export async function installMeetingRecorder({
 	];
 	const changes = () =>
 		links.filter(([dest, name]) => needsLink(fs, dest, root, name));
+	// rustup may have been installed after this process started. Keep its
+	// search path and local build output scoped to Cargo.
+	const cargoBin = path.join(
+		env.CARGO_HOME || path.join(home, ".cargo"),
+		"bin",
+	);
+	const cargoEnv = (cwd) => ({
+		...env,
+		PATH: [env.PATH, cargoBin].filter(Boolean).join(path.delimiter),
+		CARGO_TARGET_DIR: path.join(cwd, "target"),
+	});
 	const run = async (argv, cwd) => {
-		const commandEnv = omarchyEnv(env);
-		if (argv[0] === "cargo") {
-			// rustup may have been installed after this process started.
-			const cargoBin = path.join(
-				env.CARGO_HOME || path.join(home, ".cargo"),
-				"bin",
-			);
-			commandEnv.PATH = [env.PATH, cargoBin]
-				.filter(Boolean)
-				.join(path.delimiter);
-			commandEnv.CARGO_TARGET_DIR = path.join(cwd, "target");
-		}
 		const { exitCode, stdout, stderr } = await runCommand(argv, {
 			cwd,
-			env: commandEnv,
+			env: omarchyEnv(argv[0] === "cargo" ? cargoEnv(cwd) : env),
 		});
 		if (exitCode !== 0)
 			throw new Error(
