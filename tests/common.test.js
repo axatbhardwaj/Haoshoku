@@ -53,7 +53,7 @@ describe("Common Files", () => {
 		]);
 	});
 
-	it("includes omarchy-meeting-recorder-bin for the Meeting Recorder plugin", () => {
+	it("ships build and runtime dependencies for the recorder fork", () => {
 		const plugins = JSON.parse(
 			fs.readFileSync(path.join(COMMON_DIR, "omarchy-plugins.json"), "utf-8"),
 		);
@@ -65,8 +65,23 @@ describe("Common Files", () => {
 			.readFileSync(path.join(COMMON_DIR, "paru_applist.txt"), "utf-8")
 			.trim()
 			.split("\n");
-		expect(
-			packages.filter((entry) => entry === "omarchy-meeting-recorder-bin"),
-		).toEqual(["omarchy-meeting-recorder-bin"]);
+		expect(packages).not.toContain("omarchy-meeting-recorder-bin");
+		expect(packages).toEqual(
+			expect.arrayContaining([
+				"git",
+				"cmake",
+				"clang",
+				"gtk4",
+				"libadwaita",
+				"libpulse",
+				"ffmpeg",
+				"pipewire",
+				"vulkan-headers",
+				"shaderc",
+				"vulkan-icd-loader",
+				"shared-mime-info",
+				"xdg-utils",
+			]),
+		);
 	});
 });
