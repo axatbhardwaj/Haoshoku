@@ -44,10 +44,13 @@ running `cargo build --release --locked`. It links the cached build into
 `/usr/bin` if the old package is still installed. After resolving a build
 or file conflict, rerun `haoshoku --omarchy-plugins`.
 
-Setup backs up changed recorder configs, removes the exact Haoshoku action
-and migrates the legacy `superwhisper` model to `large-v3-turbo`. Other
-local model choices stay intact. The recorder verifies its model download
-on first use if needed and leaves desktop dictation settings alone.
+The fork uses Superwhisper's installed Cohere Transcribe model for meetings
+and imports. It runs the local recognition worker directly, independently of
+dictation, and never falls back to Cloud. Setup requests the 1.56 GB model
+if missing. Check `superwhisper models show` for `cohere-transcription`
+before your first meeting. Setup preserves explicit local model choices and
+backs up the recorder config before removing the old Haoshoku action.
+Automatic chapters still send transcript text to the configured agent.
 
 Superwhisper is the desktop dictation backend on io (`pc`) and iobook
 (`laptop`). Setup uses `omarchy-install-dictation-superwhisper --background`
