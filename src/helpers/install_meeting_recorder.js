@@ -105,7 +105,8 @@ export async function installMeetingRecorder({
 		throw new Error("Missing recorder source or invalid commit");
 	const share = path.join(home, ".local/share");
 	const mime = path.join(share, "mime");
-	const root = path.join(share, "haoshoku", APP);
+	// install.sh atomically replaces ~/.local/share/haoshoku on every upgrade.
+	const root = path.join(home, ".local/lib/haoshoku", APP);
 	const release = path.join(root, REVISION);
 	const links = [
 		[path.join(home, ".local/bin", APP), APP],
