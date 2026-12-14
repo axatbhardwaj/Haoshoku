@@ -44,6 +44,11 @@ In Haoshoku run `node tests/report_glass/check.js`.
   for arming Merge Queue under the Low-only rule below. Never auto-merge peer PRs.
 - Require human consent for staging or higher merges or promotions, live effects including releases
   on any branch, and irreversible acts. Honor explicit repository protections and human-only credentials.
+- I give standing human consent for in-scope deployments of my personal projects like Haoshoku,
+  including live rollouts. Verify that the project and all targets are personal.
+  This consent satisfies Axstack's live deployment gate. Do not ask again. All other gates still apply.
+- Require my explicit consent for work or official deployments and whenever ownership or targets
+  are unclear or mixed.
 - Use `--merge`, never `--squash` or `--admin`. Merge Queue: omit `--match-head-commit` and
   `--delete-branch`. Verify merge SHA before deletion.
 - Delete merged branches and own settled worktrees/claims. Close resolved threads. Report.
