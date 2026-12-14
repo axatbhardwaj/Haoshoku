@@ -28,8 +28,11 @@ In Haoshoku run `node tests/report_glass/check.js`.
 
 - Semantic commits, one file, ~200 lines. Header/body/footer ≤72 chars per line.
 - `--force-with-lease` OK on own feature branches.
-- Request only the human I name. Ask if needed but unnamed. No teams (`org/team`), bulk or repeat requests.
+- Request reviews only from humans I name. Ask if needed but unnamed. No teams (`org/team`) or bulk requests.
   Remove unrequested CODEOWNERS reviewers.
+- Use GitHub's formal `Request review` for each authorized human. After addressing their feedback,
+  use `Re-request review` when ready for another pass. Comments, replies and mentions never substitute.
+  Check GitHub before either action. Skip reviewers with pending requests. Verify each request on GitHub afterward.
 - Dismiss stale `CHANGES_REQUESTED` only with a comment explaining the resolution.
   - Bot: not worth fixing, or fixed (same bot validates 0 findings on HEAD or human approves).
   - Human: fix plus another human's approval on updated HEAD.
