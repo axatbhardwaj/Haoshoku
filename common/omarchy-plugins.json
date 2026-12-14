@@ -37,7 +37,7 @@
 	},
 	{
 		"id": "jankeesvw.meeting-recorder",
-		"localPath": "/usr/share/omarchy-meeting-recorder/plugin",
+		"url": "https://github.com/axatbhardwaj/omarchy-meeting-recorder.git",
 		"manualAuth": null
 	}
 ]
