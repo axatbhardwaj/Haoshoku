@@ -10,16 +10,8 @@ const MANAGED_ACTION = [
 // other tables and customized actions byte for byte.
 function migrate(text) {
 	const lines = text.split(/(?<=\n)/);
-	let inTable = false;
 	for (let i = 0; i < lines.length; i++) {
 		const line = lines[i].trim();
-		if (line.startsWith("[")) inTable = true;
-		if (!inTable) {
-			lines[i] = lines[i].replace(
-				/^([ \t]*model[ \t]*=[ \t]*)"superwhisper"(?=[ \t]*(?:#|\r?\n|$))/,
-				'$1"large-v3-turbo"',
-			);
-		}
 		if (line !== "[[action]]") continue;
 		if (
 			!MANAGED_ACTION.every((expected, n) => lines[i + n]?.trim() === expected)
@@ -38,11 +30,17 @@ function migrate(text) {
 export function migrateMeetingRecorderConfig(home, fs) {
 	const file = path.join(home, ".config/omarchy-meeting-recorder/config.toml");
 	const stat = fs.lstatSync(file, { throwIfNoEntry: false });
-	if (!stat) return;
+	if (!stat) return true;
 	if (!stat.isFile()) throw new Error(`Refusing to overwrite ${file}`);
 	const original = fs.readFileSync(file, "utf8");
+	// Mirror the recorder's first model setting. A missing setting selects Cohere.
+	const model = original
+		.match(/^[ \t]*model[ \t]*=([^#\r\n]*)/m)?.[1]
+		.trim()
+		.replace(/^["']|["']$/g, "");
+	const usesCohere = !model || model.toLowerCase() === "superwhisper";
 	const updated = migrate(original);
-	if (updated === original) return;
+	if (updated === original) return usesCohere;
 	if (/"""|'''/.test(original))
 		throw new Error(`Review multiline strings before migrating ${file}`);
 	const backup = `${file}.bak.${Date.now()}`;
@@ -50,4 +48,5 @@ export function migrateMeetingRecorderConfig(home, fs) {
 	const temporary = `${backup}.tmp`;
 	fs.writeFileSync(temporary, updated, { flag: "wx", mode: stat.mode });
 	fs.renameSync(temporary, file);
+	return usesCohere;
 }
