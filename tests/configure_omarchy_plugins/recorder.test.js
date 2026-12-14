@@ -1,0 +1,194 @@
+import { afterEach, expect, it } from "bun:test";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import manifest from "../../common/omarchy-plugins.json";
+import { configureOmarchyPlugins } from "../../src/helpers/configure_omarchy_plugins.js";
+import { makeLog, installedJson } from "./fixtures.js";
+
+const app = "omarchy-meeting-recorder";
+const id = "jankeesvw.meeting-recorder";
+const legacy = `/usr/share/${app}/plugin`;
+const list = "omarchy plugin list --json";
+const rescan = "omarchy-shell shell rescanPlugins";
+const enable = `omarchy plugin enable ${id}`;
+const homes = [];
+afterEach(() => {
+	for (const home of homes.splice(0)) fs.rmSync(home, { recursive: true });
+});
+
+function fixture() {
+	const home = fs.mkdtempSync(path.join(os.tmpdir(), "recorder setup-"));
+	homes.push(home);
+	const link = path.join(home, ".config/omarchy/plugins", id);
+	const config = path.join(home, ".config", app, "config.toml");
+	const bin = path.join(home, ".local/bin", app);
+	const share = path.join(home, ".local/share");
+	const mime = path.join(share, "mime");
+	const calls = [];
+	const { lines, logImpl } = makeLog();
+	const run = ({
+		snapshot = installedJson([id]),
+		fail,
+		wrongHead = false,
+	} = {}) => {
+		calls.length = 0;
+		let pin;
+		return configureOmarchyPlugins({
+			home,
+			logImpl,
+			manifest: manifest.filter((plugin) => plugin.id === id),
+			versionResult: { exitCode: 0, stdout: "Omarchy 4.6.0" },
+			runCommandImpl: async (argv, { cwd }) => {
+				const cmd = argv.join(" ");
+				calls.push(cmd);
+				if (fail && cmd.startsWith(fail))
+					return { exitCode: 2, stderr: "fixture error" };
+				if (cmd === list) return { exitCode: 0, stdout: snapshot };
+				if (argv[1] === "fetch") pin = argv.at(-1);
+				if (argv[1] === "rev-parse")
+					return {
+						exitCode: 0,
+						stdout: wrongHead ? "bad revision" : `${pin}\n`,
+					};
+				if (argv[0] === "cargo") {
+					for (const dir of ["target/release", "plugin", "data"])
+						fs.mkdirSync(path.join(cwd, dir), { recursive: true });
+					for (const asset of [
+						`target/release/${app}`,
+						`data/${app}.desktop`,
+						`data/${app}.xml`,
+						"plugin/Widget.qml",
+					])
+						fs.writeFileSync(path.join(cwd, asset), asset, { mode: 0o755 });
+					fs.writeFileSync(
+						path.join(cwd, "plugin/manifest.json"),
+						JSON.stringify({ id }),
+					);
+				}
+				return { exitCode: 0, stdout: "" };
+			},
+		});
+	};
+	fs.mkdirSync(path.dirname(link), { recursive: true });
+	return { link, config, bin, share, mime, run, calls, lines };
+}
+
+it("builds the verified fork and registers user assets before enabling it", async () => {
+	const { link, config, bin, share, mime, run, calls } = fixture();
+	const result = await run({ snapshot: installedJson([]) });
+	expect(result.installed).toEqual([id]);
+	expect(calls).toEqual([
+		list,
+		"git init",
+		expect.stringMatching(
+			/^git fetch --depth=1 https:\/\/github\.com\/axatbhardwaj\/omarchy-meeting-recorder\.git [a-f0-9]{40}$/,
+		),
+		"git checkout --detach FETCH_HEAD",
+		"git rev-parse HEAD",
+		"cargo build --release --locked",
+		`update-mime-database ${mime}`,
+		`xdg-mime default ${app}.desktop application/x-omarchy-meeting`,
+		rescan,
+		enable,
+	]);
+	expect(fs.readFileSync(bin, "utf8")).toBe(`target/release/${app}`);
+	expect(fs.statSync(bin).mode & 0o777).toBe(0o755);
+	expect(
+		fs.readFileSync(path.join(share, "applications", `${app}.desktop`), "utf8"),
+	).toBe(`data/${app}.desktop`);
+	expect(
+		fs.readFileSync(path.join(mime, "packages", `${app}.xml`), "utf8"),
+	).toBe(`data/${app}.xml`);
+	expect(fs.readFileSync(path.join(link, "Widget.qml"), "utf8")).toBe(
+		"plugin/Widget.qml",
+	);
+	expect(fs.existsSync(config)).toBe(false);
+});
+
+it("switches the old link and legacy config even when enabled, then reuses the build", async () => {
+	const { link, config, bin, run, calls } = fixture();
+	fs.symlinkSync(legacy, link);
+	fs.mkdirSync(path.dirname(config), { recursive: true });
+	fs.writeFileSync(config, 'model = "superwhisper"\n');
+	expect((await run()).failed).toEqual([]);
+	expect(fs.readlinkSync(link)).not.toBe(legacy);
+	expect(calls.at(-1)).toBe(rescan);
+	expect(fs.readFileSync(config, "utf8")).toBe('model = "large-v3-turbo"\n');
+	expect((await run()).alreadyReady).toEqual([id]);
+	expect(calls).toEqual([list]);
+	fs.unlinkSync(bin);
+	expect(
+		(await run({ snapshot: installedJson([], { disabled: [id] }) })).enabled,
+	).toEqual([id]);
+	expect(fs.existsSync(bin)).toBe(true);
+	expect(calls).not.toContain("cargo build --release --locked");
+	expect(calls.at(-1)).toBe(enable);
+});
+
+it.each([
+	"[]",
+	'[{"id":"omarchy.menu","enabled":true},null]',
+])("does no work for an untrusted snapshot %s", async (snapshot) => {
+	const { run, calls, share } = fixture();
+	expect((await run({ snapshot })).snapshotUnavailable).toBe(true);
+	expect(calls).toEqual([list]);
+	expect(fs.existsSync(share)).toBe(false);
+});
+
+it.each([
+	"git fetch",
+	"git checkout",
+	"wrong head",
+	"cargo build",
+])("does not replace legacy files after %s failure", async (fail) => {
+	const { run, link, bin, calls, lines, config } = fixture();
+	fs.symlinkSync(legacy, link);
+	fs.mkdirSync(path.dirname(config), { recursive: true });
+	fs.writeFileSync(config, 'model = "superwhisper"');
+	expect(
+		(await run({ fail, wrongHead: fail === "wrong head" })).failed,
+	).toEqual([id]);
+	if (fail !== "cargo build")
+		expect(calls).not.toContain("cargo build --release --locked");
+	expect(fs.readlinkSync(link)).toBe(legacy);
+	expect(fs.existsSync(bin)).toBe(false);
+	expect(fs.readFileSync(config, "utf8")).toBe('model = "superwhisper"');
+	expect(lines.warning.join(" ")).toContain(id);
+});
+
+it.each([
+	"update-mime-database",
+	"xdg-mime",
+	rescan,
+])("reports %s failures and retries without rebuilding", async (fail) => {
+	const { run, calls, lines } = fixture();
+	expect((await run({ fail })).failed).toEqual([id]);
+	expect(lines.warning.join(" ")).toContain("fixture error");
+	expect((await run()).failed).toEqual([]);
+	expect(calls.some((cmd) => cmd.startsWith(fail))).toBe(true);
+	expect(calls).not.toContain("cargo build --release --locked");
+});
+
+it("refuses a personal plugin symlink or binary", async () => {
+	const { run, link, bin } = fixture();
+	fs.symlinkSync("/mine", link);
+	expect((await run()).failed).toEqual([id]);
+	expect(fs.readlinkSync(link)).toBe("/mine");
+	fs.unlinkSync(link);
+	fs.mkdirSync(path.dirname(bin), { recursive: true });
+	fs.writeFileSync(bin, "mine");
+	expect((await run()).failed).toEqual([id]);
+	expect(fs.readFileSync(bin, "utf8")).toBe("mine");
+});
+
+it("refuses a cached release redirected to an unrelated directory", async () => {
+	const { run, bin, calls } = fixture();
+	expect((await run()).failed).toEqual([]);
+	const release = path.dirname(fs.readlinkSync(bin));
+	const moved = `${release}-moved`;
+	fs.renameSync(release, moved);
+	fs.symlinkSync(moved, release);
+	expect((await run()).failed).toEqual([id]);
+	expect(calls).toEqual([list]);
+});
