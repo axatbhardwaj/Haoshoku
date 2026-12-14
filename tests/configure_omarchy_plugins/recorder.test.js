@@ -30,6 +30,7 @@ function fixture() {
 	fs.mkdirSync(path.dirname(path.join(share, model)), { recursive: true });
 	fs.writeFileSync(path.join(share, model), "installed");
 	const calls = [];
+	const cargoPaths = [];
 	const { lines, logImpl } = makeLog();
 	const run = ({
 		snapshot = installedJson([id]),
@@ -40,11 +41,11 @@ function fixture() {
 		let pin;
 		return configureOmarchyPlugins({
 			home,
-			env: { HOME: home },
+			env: { HOME: home, PATH: "/usr/bin" },
 			logImpl,
 			manifest: manifest.filter((plugin) => plugin.id === id),
 			versionResult: { exitCode: 0, stdout: "Omarchy 4.6.0" },
-			runCommandImpl: async (argv, { cwd }) => {
+			runCommandImpl: async (argv, { cwd, env }) => {
 				const cmd = argv.join(" ");
 				calls.push(cmd);
 				if (fail && cmd.startsWith(fail))
@@ -57,6 +58,7 @@ function fixture() {
 						stdout: wrongHead ? "bad revision" : `${pin}\n`,
 					};
 				if (argv[0] === "cargo") {
+					cargoPaths.push(env.PATH);
 					for (const dir of ["target/release", "plugin", "data"])
 						fs.mkdirSync(path.join(cwd, dir), { recursive: true });
 					for (const asset of [
@@ -76,7 +78,18 @@ function fixture() {
 		});
 	};
 	fs.mkdirSync(path.dirname(link), { recursive: true });
-	return { link, config, bin, share, mime, run, calls, lines };
+	return {
+		home,
+		link,
+		config,
+		bin,
+		share,
+		mime,
+		run,
+		calls,
+		lines,
+		cargoPaths,
+	};
 }
 
 it("builds the verified fork and registers user assets before enabling it", async () => {
@@ -227,4 +240,32 @@ it("survives the binary installer's Haoshoku directory swap", async () => {
 	expect(fs.existsSync(link)).toBe(true);
 	expect((await run()).failed).toEqual([]);
 	expect(calls).toEqual([list]);
+});
+
+it("finds cargo installed by rustup in the current setup process", async () => {
+	const { home, run, cargoPaths } = fixture();
+	expect((await run()).failed).toEqual([]);
+	expect(cargoPaths[0].split(":")).toContain(path.join(home, ".cargo/bin"));
+	expect(cargoPaths[0].split(":")).toContain("/usr/bin");
+});
+
+it("keeps the fork registered and warns if the model download fails", async () => {
+	const { link, config, share, run, calls, lines, bin } = fixture();
+	fs.unlinkSync(path.join(share, model));
+	fs.symlinkSync(legacy, link);
+	fs.mkdirSync(path.dirname(config), { recursive: true });
+	fs.writeFileSync(
+		config,
+		'model = "superwhisper"\n[[action]]\nname = "Transcribe with Superwhisper"\ncommand = "haoshoku-meeting-superwhisper"\n',
+	);
+	expect(
+		(await run({ snapshot: installedJson([]), fail: download })).installed,
+	).toEqual([id]);
+	expect(fs.existsSync(bin)).toBe(true);
+	expect(fs.readlinkSync(link)).not.toBe(legacy);
+	expect(fs.readFileSync(config, "utf8")).toBe('model = "superwhisper"\n');
+	expect(calls.indexOf(rescan)).toBeLessThan(calls.indexOf(download));
+	expect(lines.warning.join(" ")).toContain(download);
+	expect((await run()).failed).toEqual([]);
+	expect(calls).toEqual([list, download]);
 });
