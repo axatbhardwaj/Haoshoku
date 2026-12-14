@@ -76,6 +76,20 @@ describe("bundled shared agent profile", () => {
 			);
 		});
 
+		it("requires formal GitHub review requests and re-requests", () => {
+			expect(profile).not.toContain("bulk or repeat requests");
+			expectRules(
+				"Request reviews only from humans I name. Ask if needed but unnamed",
+				"No teams (`org/team`) or bulk requests",
+				"Remove unrequested CODEOWNERS reviewers",
+				"Use GitHub's formal `Request review` for each authorized human",
+				"After addressing their feedback, use `Re-request review` when ready for another pass",
+				"Comments, replies and mentions never substitute",
+				"Check GitHub before either action. Skip reviewers with pending requests",
+				"Verify each request on GitHub afterward",
+			);
+		});
+
 		it("gates automatic merge on approval and verified impact", () => {
 			expect(profile).not.toMatch(
 				/Auto-merge my PRs on green CI|No approval waits/,
