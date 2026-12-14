@@ -4,7 +4,10 @@ import path from "node:path";
 import { PROJECT_ROOT } from "../common/paths.js";
 import { omarchyEnv, runOmarchy } from "../common/omarchy_command.js";
 import { checkOmarchyV4 } from "../common/omarchy_version.js";
-import { migrateMeetingRecorderConfig } from "./migrate_meeting_recorder_config.js";
+import {
+	RECORDER_ID,
+	installMeetingRecorder,
+} from "./install_meeting_recorder.js";
 import { log } from "../common/utils.js";
 
 const DEFAULT_MANIFEST_PATH = path.join(
@@ -12,19 +15,19 @@ const DEFAULT_MANIFEST_PATH = path.join(
 	"common",
 	"omarchy-plugins.json",
 );
-const MEETING_RECORDER_PLUGIN_ID = "jankeesvw.meeting-recorder";
 
 /**
  * Reconcile the plugin manifest in common/omarchy-plugins.json with the
  * plugins already known to `omarchy plugin list --json`.
  *
- * - Missing plugin → `omarchy plugin add <url> --enable --yes` (fully
+ * - Meeting Recorder has a pinned source build, reconciled even when enabled.
+ * - Other missing plugins → `omarchy plugin add <url> --enable --yes` (fully
  *   non-interactive: --enable enables it, --yes accepts the install prompt).
  * - Installed but disabled → enable-only action. Upstream docs don't pin a
  *   subcommand for this, so we use the symmetric
  *   `omarchy plugin enable <id>`; re-running `plugin add` for an
  *   already-installed plugin would be wrong.
- * - Installed and enabled → no action.
+ * - Other installed and enabled plugins → no action.
  *
  * Haoshoku owns liveness (existence and enablement) and reconciles it every run.
  * `disableOnInstall` fires only when Haoshoku first creates a plugin and is never
@@ -102,13 +105,18 @@ export async function configureOmarchyPlugins({
 					`expected a JSON array from plugin list, got ${parsed === null ? "null" : typeof parsed}`,
 				);
 			}
-			installed = parsed;
 			if (
 				parsed.some(
 					(plugin) =>
-						typeof plugin?.id === "string" && plugin.id.startsWith("omarchy."),
+						typeof plugin?.id !== "string" ||
+						!plugin.id ||
+						typeof plugin.enabled !== "boolean",
 				)
 			) {
+				throw new Error("invalid plugin id or enabled state");
+			}
+			installed = parsed;
+			if (parsed.some((plugin) => plugin.id.startsWith("omarchy."))) {
 				listOk = true;
 			} else {
 				snapshotFailureReason =
@@ -149,10 +157,19 @@ export async function configureOmarchyPlugins({
 	for (const plugin of plugins) {
 		const state = stateById.get(plugin.id);
 		try {
-			if (plugin.id === MEETING_RECORDER_PLUGIN_ID) {
-				migrateMeetingRecorderConfig(home, fsImpl);
+			const recorder = plugin.id === RECORDER_ID;
+			if (recorder) {
+				await installMeetingRecorder({
+					home,
+					fs: fsImpl,
+					url: plugin.url,
+					known: !!state,
+					log: logImpl,
+					runCommand: runCommandImpl,
+					env,
+				});
 			}
-			if (!state) {
+			if (!state && !recorder) {
 				let added;
 				try {
 					if (plugin.localPath) {
@@ -258,7 +275,7 @@ export async function configureOmarchyPlugins({
 					);
 					failed.push(plugin.id);
 				}
-			} else if (!state.enabled) {
+			} else if (!state?.enabled) {
 				const enabled = await runOmarchyCommand([
 					"omarchy",
 					"plugin",
@@ -267,7 +284,7 @@ export async function configureOmarchyPlugins({
 				]);
 				if (enabled.exitCode === 0) {
 					logImpl.success(`Enabled Omarchy plugin ${plugin.id}.`);
-					enabledIds.push(plugin.id);
+					(state ? enabledIds : installedIds).push(plugin.id);
 				} else {
 					logImpl.warning(
 						`Omarchy plugin ${plugin.id} enable failed (exit code ${enabled.exitCode}) — continuing.`,
