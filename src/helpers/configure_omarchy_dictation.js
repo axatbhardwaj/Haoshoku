@@ -127,6 +127,7 @@ export async function configureOmarchyDictation({
 			await run("omarchy-install-dictation-superwhisper --background");
 		await run("systemctl --user enable --now superwhisper.service");
 		await run("superwhisper shortcuts set hold none");
+		await run("superwhisper models select cloud");
 		await run("omarchy-dictation-use superwhisper");
 
 		if (retireF9(home) && env.HYPRLAND_INSTANCE_SIGNATURE)
