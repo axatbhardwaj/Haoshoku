@@ -398,7 +398,7 @@ describe("Omarchy plugin installer", () => {
 		]);
 	});
 
-	it("ships a manifest on disk with exactly the 7 expected plugins", () => {
+	it("ships a manifest on disk with exactly the 8 expected plugins", () => {
 		const EXPECTED_PLUGINS = [
 			{
 				id: "white.nights",
@@ -438,7 +438,7 @@ describe("Omarchy plugin installer", () => {
 			},
 			{
 				id: "jankeesvw.meeting-recorder",
-				localPath: "/usr/share/omarchy-meeting-recorder/plugin",
+				url: "https://github.com/axatbhardwaj/omarchy-meeting-recorder.git",
 				manualAuth: null,
 			},
 		];
@@ -460,7 +460,9 @@ describe("Omarchy plugin installer", () => {
 	});
 
 	it("links, rescans, and enables a localPath plugin when installed on disk", async () => {
-		const root = fs.mkdtempSync(path.join(os.tmpdir(), "omarchy-local-plugin-"));
+		const root = fs.mkdtempSync(
+			path.join(os.tmpdir(), "omarchy-local-plugin-"),
+		);
 		try {
 			const sourceDir = path.join(root, "share", "plugin");
 			const home = path.join(root, "home");
@@ -470,7 +472,7 @@ describe("Omarchy plugin installer", () => {
 			const result = await configureOmarchyPlugins({
 				manifest: [
 					{
-						id: "jankeesvw.meeting-recorder",
+						id: "example.local",
 						localPath: sourceDir,
 						manualAuth: null,
 					},
@@ -492,16 +494,16 @@ describe("Omarchy plugin installer", () => {
 				".config",
 				"omarchy",
 				"plugins",
-				"jankeesvw.meeting-recorder",
+				"example.local",
 			);
 			expect(fs.lstatSync(linkPath).isSymbolicLink()).toBe(true);
 			expect(fs.readlinkSync(linkPath)).toBe(sourceDir);
 			expect(calls).toEqual([
 				["omarchy", "plugin", "list", "--json"],
 				["omarchy-shell", "shell", "rescanPlugins"],
-				["omarchy", "plugin", "enable", "jankeesvw.meeting-recorder"],
+				["omarchy", "plugin", "enable", "example.local"],
 			]);
-			expect(result.installed).toEqual(["jankeesvw.meeting-recorder"]);
+			expect(result.installed).toEqual(["example.local"]);
 			expect(result.failed).toEqual([]);
 		} finally {
 			fs.rmSync(root, { recursive: true, force: true });
@@ -514,8 +516,8 @@ describe("Omarchy plugin installer", () => {
 		const result = await configureOmarchyPlugins({
 			manifest: [
 				{
-					id: "jankeesvw.meeting-recorder",
-					localPath: "/nonexistent/omarchy-meeting-recorder/plugin",
+					id: "example.local",
+					localPath: "/nonexistent/example/plugin",
 					manualAuth: null,
 				},
 			],
@@ -529,7 +531,7 @@ describe("Omarchy plugin installer", () => {
 
 		expect(calls).toEqual([["omarchy", "plugin", "list", "--json"]]);
 		expect(result.installed).toEqual([]);
-		expect(result.failed).toEqual(["jankeesvw.meeting-recorder"]);
+		expect(result.failed).toEqual(["example.local"]);
 		expect(lines.warning.join("\n")).toContain("local path");
 	});
 });
