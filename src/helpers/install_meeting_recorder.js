@@ -4,7 +4,7 @@ import { migrateMeetingRecorderConfig } from "./migrate_meeting_recorder_config.
 
 export const RECORDER_ID = "jankeesvw.meeting-recorder";
 const APP = "omarchy-meeting-recorder";
-const REVISION = "7065fcc2b14e68ac42b9ec32c93ce74e1b09d811";
+const REVISION = "228ed58f600bc8cdac6d98e196dfd42641470c55";
 const FULL_SHA = /^[a-f0-9]{40}$/;
 const assets = [
 	[APP, `target/release/${APP}`],
