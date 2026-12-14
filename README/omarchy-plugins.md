@@ -1,10 +1,10 @@
 ## Omarchy plugins
 
 On Arch-family desktops, Haoshoku installs the plugins listed in
-[`common/omarchy-plugins.json`](../common/omarchy-plugins.json) by running
-`omarchy plugin add <url> --enable --yes` for each one. Each repository is
-cloned and enabled at its current default branch HEAD — there is no commit
-or tag pinning. An entry may declare `disableOnInstall` to switch off a stock
+[`common/omarchy-plugins.json`](../common/omarchy-plugins.json). Except for
+Meeting Recorder, setup runs `omarchy plugin add <url> --enable --yes` at
+the repository's current default branch HEAD.
+An entry may declare `disableOnInstall` to switch off a stock
 widget it replaces. That list is applied only when Haoshoku first creates the
 plugin and is never re-applied, so a user can re-enable a displaced widget
 without a later Haoshoku run overriding the choice. Every run otherwise
@@ -35,12 +35,26 @@ disabled on first install. To remove it, run
 plugin and bar layout; for a lasting change, also remove its manifest entry and
 restore `omarchy.audio` in `configs/omarchy/bar.json`.
 
+Meeting Recorder (`Meta+Alt+R`) transcribes locally. Setup verifies the
+[pinned commit](../src/helpers/install_meeting_recorder.js) of
+[the fork](https://github.com/axatbhardwaj/omarchy-meeting-recorder) before
+running `cargo build --release --locked`. It links the cached build into
+`~/.local/bin`, registers the desktop and MIME files, and replaces the old
+`/usr/share` widget link even when enabled. Keep `~/.local/bin` ahead of
+`/usr/bin` if the old package is still installed. After resolving a build
+or file conflict, rerun `haoshoku --omarchy-plugins`.
+
+Setup backs up changed recorder configs, removes the exact Haoshoku action
+and migrates the legacy `superwhisper` model to `large-v3-turbo`. Other
+local model choices stay intact. The recorder verifies its model download
+on first use if needed and leaves desktop dictation settings alone.
+
 Superwhisper is the desktop dictation backend on io (`pc`) and iobook
 (`laptop`). Setup uses `omarchy-install-dictation-superwhisper --background`
-only when Superwhisper is absent. Existing installs keep their models and
-preferences; setup enables `superwhisper.service`, selects the backend with
-`omarchy-dictation-use superwhisper`, and sets only its native hold shortcut
-to `none` to avoid a duplicate push-to-talk action.
+only when Superwhisper is absent. Each desktop dictation run enables
+`superwhisper.service`, selects Cloud with `superwhisper models select cloud`
+and selects the backend with `omarchy-dictation-use superwhisper`. Its native
+hold shortcut is set to `none` to avoid a duplicate push-to-talk action.
 
 Push-to-talk is Omarchy's stock Right Alt (`Alt_R`) hold; `Alt + Space`
 toggles. Haoshoku no longer binds F9. On io and iobook setup retires the old
