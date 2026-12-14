@@ -144,6 +144,15 @@ describe("bundled shared agent profile", () => {
 			);
 		});
 
+		it("limits standing deployment consent to verified personal projects and targets", () => {
+			expectRules(
+				"I give standing human consent for in-scope deployments of my personal projects like Haoshoku, including live rollouts",
+				"Verify that the project and all targets are personal",
+				"This consent satisfies Axstack's live deployment gate. Do not ask again. All other gates still apply.",
+				"Require my explicit consent for work or official deployments and whenever ownership or targets are unclear or mixed",
+			);
+		});
+
 		it("finishes safe reviews and escalates stalls automatically", () => {
 			expectRules(
 				"Finish safe review even after a High",
