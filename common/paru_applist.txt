@@ -75,7 +75,19 @@ warp-terminal-bin
 windsurf
 t3code-bin
 tailscale
-omarchy-meeting-recorder-bin
+git
+cmake
+clang
+gtk4
+libadwaita
+libpulse
+pipewire
+ffmpeg
+vulkan-headers
+shaderc
+vulkan-icd-loader
+shared-mime-info
+xdg-utils
 notion-desktop
 
 yaru-icon-theme
