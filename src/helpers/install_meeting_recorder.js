@@ -4,7 +4,7 @@ import { migrateMeetingRecorderConfig } from "./migrate_meeting_recorder_config.
 
 export const RECORDER_ID = "jankeesvw.meeting-recorder";
 const APP = "omarchy-meeting-recorder";
-const REVISION = "668d98baaf59475534619829919f50234fcc613c";
+const REVISION = "7065fcc2b14e68ac42b9ec32c93ce74e1b09d811";
 const FULL_SHA = /^[a-f0-9]{40}$/;
 const assets = [
 	[APP, `target/release/${APP}`],
@@ -142,7 +142,21 @@ export async function installMeetingRecorder({
 		await buildRelease(fs, run, url, release);
 	}
 	const pending = changes();
-	migrateMeetingRecorderConfig(home, fs);
+	const usesCohere = migrateMeetingRecorderConfig(home, fs);
+	const data =
+		env.XDG_DATA_HOME && path.isAbsolute(env.XDG_DATA_HOME)
+			? env.XDG_DATA_HOME
+			: share;
+	const model = path.join(
+		data,
+		"superwhisper/models/cohere-transcribe-03-2026-Q4_K_M.gguf",
+	);
+	if (usesCohere && !fs.existsSync(model)) {
+		log.info(
+			"Requesting the local Superwhisper Cohere model (1.56 GB). Wait for installation before transcribing.",
+		);
+		await run(["superwhisper", "models", "download", "cohere-transcription"]);
+	}
 	const registered = path.join(release, ".registered");
 	if (pending.length || !fs.existsSync(registered)) {
 		fs.rmSync(registered, { force: true });
