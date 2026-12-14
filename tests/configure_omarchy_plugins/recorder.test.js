@@ -12,6 +12,8 @@ const legacy = `/usr/share/${app}/plugin`;
 const list = "omarchy plugin list --json";
 const rescan = "omarchy-shell shell rescanPlugins";
 const enable = `omarchy plugin enable ${id}`;
+const model = "superwhisper/models/cohere-transcribe-03-2026-Q4_K_M.gguf";
+const download = "superwhisper models download cohere-transcription";
 const homes = [];
 afterEach(() => {
 	for (const home of homes.splice(0)) fs.rmSync(home, { recursive: true });
@@ -25,6 +27,8 @@ function fixture() {
 	const bin = path.join(home, ".local/bin", app);
 	const share = path.join(home, ".local/share");
 	const mime = path.join(share, "mime");
+	fs.mkdirSync(path.dirname(path.join(share, model)), { recursive: true });
+	fs.writeFileSync(path.join(share, model), "installed");
 	const calls = [];
 	const { lines, logImpl } = makeLog();
 	const run = ({
@@ -36,6 +40,7 @@ function fixture() {
 		let pin;
 		return configureOmarchyPlugins({
 			home,
+			env: { HOME: home },
 			logImpl,
 			manifest: manifest.filter((plugin) => plugin.id === id),
 			versionResult: { exitCode: 0, stdout: "Omarchy 4.6.0" },
@@ -106,7 +111,7 @@ it("builds the verified fork and registers user assets before enabling it", asyn
 	expect(fs.existsSync(config)).toBe(false);
 });
 
-it("switches the old link and legacy config even when enabled, then reuses the build", async () => {
+it("switches the old link and keeps Superwhisper selected even when enabled, then reuses the build", async () => {
 	const { link, config, bin, run, calls } = fixture();
 	fs.symlinkSync(legacy, link);
 	fs.mkdirSync(path.dirname(config), { recursive: true });
@@ -114,7 +119,7 @@ it("switches the old link and legacy config even when enabled, then reuses the b
 	expect((await run()).failed).toEqual([]);
 	expect(fs.readlinkSync(link)).not.toBe(legacy);
 	expect(calls.at(-1)).toBe(rescan);
-	expect(fs.readFileSync(config, "utf8")).toBe('model = "large-v3-turbo"\n');
+	expect(fs.readFileSync(config, "utf8")).toBe('model = "superwhisper"\n');
 	expect((await run()).alreadyReady).toEqual([id]);
 	expect(calls).toEqual([list]);
 	fs.unlinkSync(bin);
@@ -133,7 +138,7 @@ it.each([
 	const { run, calls, share } = fixture();
 	expect((await run({ snapshot })).snapshotUnavailable).toBe(true);
 	expect(calls).toEqual([list]);
-	expect(fs.existsSync(share)).toBe(false);
+	expect(fs.existsSync(path.join(share, "haoshoku"))).toBe(false);
 });
 
 it.each([
@@ -190,5 +195,18 @@ it("refuses a cached release redirected to an unrelated directory", async () => 
 	fs.renameSync(release, moved);
 	fs.symlinkSync(moved, release);
 	expect((await run()).failed).toEqual([id]);
+	expect(calls).toEqual([list]);
+});
+
+it("requests only missing Cohere weights and never switches dictation", async () => {
+	const { share, run, calls, config } = fixture();
+	fs.unlinkSync(path.join(share, model));
+	expect((await run()).failed).toEqual([]);
+	expect(calls.filter((cmd) => cmd.startsWith("superwhisper"))).toEqual([
+		download,
+	]);
+	fs.mkdirSync(path.dirname(config), { recursive: true });
+	fs.writeFileSync(config, 'model = "small.en"\n');
+	expect((await run()).failed).toEqual([]);
 	expect(calls).toEqual([list]);
 });
