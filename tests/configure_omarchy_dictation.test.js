@@ -90,7 +90,7 @@ it("retires the old daemon and orb before installing the official background bac
 	);
 });
 
-it("preserves installed Superwhisper preferences, models and T3 voice on rerun", async () => {
+it("selects Cloud on rerun while preserving downloaded models and T3 voice", async () => {
 	const { options, commands, home } = fixture({ installed: true });
 	const preserved = [
 		".config/superwhisper/settings.json",
@@ -108,6 +108,7 @@ it("preserves installed Superwhisper preferences, models and T3 voice on rerun",
 		"systemctl --user enable --now superwhisper.service",
 	);
 	expect(commands).toContain("superwhisper shortcuts set hold none");
+	expect(commands).toContain("superwhisper models select cloud");
 	expect(commands).toContain("omarchy-dictation-use superwhisper");
 	expect(commands).not.toContain(
 		"omarchy-install-dictation-superwhisper --background",
@@ -124,6 +125,7 @@ it("enables desktop dictation on iobook's laptop profile", async () => {
 		deviceType: "laptop",
 	});
 	await configureOmarchyDictation(options);
+	expect(commands).toContain("superwhisper models select cloud");
 	expect(commands).toContain(
 		"omarchy-install-dictation-superwhisper --background",
 	);
@@ -154,6 +156,7 @@ it.each([
 	"systemctl --user disable --now voxtype.service",
 	"omarchy plugin disable io.github.nodrej.speech-orb",
 	"omarchy-install-dictation-superwhisper --background",
+	"superwhisper models select cloud",
 ])("reports failure and stops migration when %s fails", async (fail) => {
 	const { options, commands } = fixture({ fail });
 	const result = await configureOmarchyDictation(options);
@@ -364,6 +367,7 @@ it("gives omarchy commands the system OMARCHY_PATH and keeps plain env elsewhere
 		["omarchy-install-dictation-superwhisper --background", omarchyEnv],
 		["systemctl --user enable --now superwhisper.service", env],
 		["superwhisper shortcuts set hold none", env],
+		["superwhisper models select cloud", env],
 		["omarchy-dictation-use superwhisper", omarchyEnv],
 	]);
 	expect(env.OMARCHY_PATH).toBe("/live/shim");
