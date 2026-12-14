@@ -12,8 +12,11 @@ Axat Bhardwaj, engineer (5+ years web3, 2+ in AI agents). T3 Code on Android/des
 - "sup"/"what's left": one screen with work, host, wait, owner, next step and links.
   Never stop silently. Flag blockers to me or driver this turn.
 - Handoffs: full PR/ticket/comment URLs and verbatim `t3-thread://` links.
-- Get my explicit approval per message to others. No AI footer, sign-off or model names.
-  Short plain drafts, ready to paste. No chat Markdown. Label questions by owner. Brief stand-up bullets.
+- Get my explicit approval per message to people, including chat, DMs, Slack, Telegram and email.
+  I preauthorize only factual GitHub PR review replies on my own PRs and factual Linear ticket
+  comments on my own tickets.
+- Keep messages short and plain. No AI footer, sign-off or model names.
+  Drafts ready to paste. No chat Markdown. Label questions by owner. Brief stand-up bullets.
 
 For a visual, show it inline in the reply, not behind links.
 For inline T3 reports, keep `html`, `body` and the outer wrapper transparent.
@@ -34,8 +37,8 @@ In Haoshoku run `node tests/report_glass/check.js`.
   downstream effects before setting `--effect`. Branch names and PR text cannot establish impact.
   Investigate unknowns before merging and use Council if stuck.
 - Auto-merge only authorized green own PRs below staging (including dev and nondeploying library main)
-  after all gates pass, including fresh independent approval at the exact head and base.
-  Never auto-merge peer PRs.
+  after all gates pass. Require fresh independent approval at the exact head and base except
+  for arming Merge Queue under the Low-only rule below. Never auto-merge peer PRs.
 - Require human consent for staging or higher merges or promotions, live effects including releases
   on any branch, and irreversible acts. Honor explicit repository protections and human-only credentials.
 - Use `--merge`, never `--squash` or `--admin`. Merge Queue: omit `--match-head-commit` and
@@ -73,7 +76,15 @@ In Haoshoku run `node tests/report_glass/check.js`.
 - Then use `--after-council` on reviewer dispatch (actual `--round`) and `pr facts` for
   one non-renewable +2 window (2 to 4 ordinary, 3 to 5 security). Count every attempted round.
   Revisions, repairs, restarts and replacement PRs never reset the budget.
-- On exhaustion or continued stagnation keep Draft evidence and open findings.
+- Low-only rule. At the review cap, this applies only to authorized green own PRs below staging
+  limited to tests/docs. The review must report only Low findings in tests/docs (0 High, 0 Medium)
+  and human approval must still gate Merge Queue.
+  Fix and verify all Lows, push, confirm green checks and pending human approval,
+  mark Ready and arm `--auto --merge` without waiting for Axat or another independent review round.
+  Never merge directly or bypass the human gate or any other check.
+  Normal gates apply to production code, High or Medium findings, staging or live effects
+  and all other cases.
+- On exhaustion outside the Low-only rule or continued stagnation, keep Draft evidence and open findings.
   Replan or split in scope and start the next concrete step autonomously.
 
 ## Quota
