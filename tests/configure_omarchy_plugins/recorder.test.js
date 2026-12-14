@@ -138,7 +138,7 @@ it.each([
 	const { run, calls, share } = fixture();
 	expect((await run({ snapshot })).snapshotUnavailable).toBe(true);
 	expect(calls).toEqual([list]);
-	expect(fs.existsSync(path.join(share, "haoshoku"))).toBe(false);
+	expect(fs.existsSync(path.join(share, "../lib/haoshoku"))).toBe(false);
 });
 
 it.each([
@@ -207,6 +207,24 @@ it("requests only missing Cohere weights and never switches dictation", async ()
 	]);
 	fs.mkdirSync(path.dirname(config), { recursive: true });
 	fs.writeFileSync(config, 'model = "small.en"\n');
+	expect((await run()).failed).toEqual([]);
+	expect(calls).toEqual([list]);
+});
+
+it("survives the binary installer's Haoshoku directory swap", async () => {
+	const { share, run, bin, link, calls } = fixture();
+	const install = path.join(share, "haoshoku");
+	const previous = path.join(share, ".haoshoku.previous");
+	fs.mkdirSync(previous);
+	fs.symlinkSync(previous, install);
+	expect((await run()).failed).toEqual([]);
+	fs.unlinkSync(install);
+	const next = path.join(share, ".haoshoku.next");
+	fs.mkdirSync(next);
+	fs.symlinkSync(next, install);
+	fs.rmSync(previous, { recursive: true });
+	expect(fs.existsSync(bin)).toBe(true);
+	expect(fs.existsSync(link)).toBe(true);
 	expect((await run()).failed).toEqual([]);
 	expect(calls).toEqual([list]);
 });
