@@ -45,7 +45,7 @@ it("retires the old meeting helper without invoking Superwhisper", () => {
 	expect(result.stderr.toString()).toContain("retired");
 });
 
-it("migrates only the legacy model and exact managed action, once", () => {
+it("keeps the Superwhisper model and removes only the managed action, once", () => {
 	const personal =
 		'[[action]]\nname = "Mine"\ncommand = "haoshoku-meeting-superwhisper --custom"\n';
 	const extra = `${action}auto = true\n`;
@@ -56,7 +56,7 @@ it("migrates only the legacy model and exact managed action, once", () => {
 		run();
 		expect(read()).toBe(
 			(
-				'model = "large-v3-turbo" # previous\n' +
+				'model = "superwhisper" # previous\n' +
 				personal +
 				extra +
 				other
@@ -94,7 +94,7 @@ it("does not rewrite a linked config or silently report success", () => {
 });
 
 it("leaves ambiguous multiline TOML strings intact", () => {
-	const config = 'notes = """\nmodel = "superwhisper"\n"""\n';
+	const config = `notes = """\n${action}[[other]]\n"""\n`;
 	const { run, read } = fixture(config);
 	expect(run).toThrow("multiline");
 	expect(read()).toBe(config);
