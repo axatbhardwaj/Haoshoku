@@ -1,5 +1,14 @@
 # Changelog
 
+## 12.12.0 - 2026-12-14
+
+- Simplify the shared agent profile and update T3 routing (#273).
+- Add optional 4K Aurora over Alpine Lake video wallpapers, including a silent loop with eased turns. Both stay out of the npm package (#274, #275).
+- Select an existing collector schedule using the Axstack v2 sweeper quota pick (#276).
+- Align merge consent and review recovery with Axstack Council (#277).
+- Require approval for each message except factual GitHub review replies on your own PRs and factual Linear comments on your own tickets.
+- At the review cap, allow arming a human-gated Merge Queue for your own authorized green tests/docs-only PRs below staging after fixing and verifying all Low-only findings.
+
 ## 12.11.1 - 2026-12-12
 
 - Move titled child popups and dialogs that an app in a revealed special workspace (such as `special:browser-flux`) opens on the normal workspace underneath back onto that overlay, and focus them. When one process owns overlays revealed on several monitors, the popup joins the one on its own monitor and stays put when that is ambiguous. Games, other declared overlays, windows already on a special workspace, and untitled popups (XWayland or Wayland, such as Steam hover tooltips and menus) are left alone, so the cursor stays at the pointer. A hidden overlay never steals focus.

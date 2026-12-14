@@ -56,7 +56,7 @@ describe("bundled shared agent profile", () => {
 		expect(profile).toContain("Axstack workflows");
 	});
 
-	describe("merge and review policy", () => {
+	describe("messaging, merge and review policy", () => {
 		const profile = fs
 			.readFileSync(
 				path.join(import.meta.dir, "..", "configs/agent-profile/PROFILE.md"),
@@ -68,6 +68,14 @@ describe("bundled shared agent profile", () => {
 			for (const rule of rules) expect(profile).toContain(rule);
 		}
 
+		it("requires per-message consent outside two factual updates on own work", () => {
+			expectRules(
+				"Get my explicit approval per message to people, including chat, DMs, Slack, Telegram and email",
+				"I preauthorize only factual GitHub PR review replies on my own PRs and factual Linear ticket comments on my own tickets.",
+				"Keep messages short and plain. No AI footer, sign-off or model names.",
+			);
+		});
+
 		it("gates automatic merge on approval and verified impact", () => {
 			expect(profile).not.toMatch(
 				/Auto-merge my PRs on green CI|No approval waits/,
@@ -75,10 +83,36 @@ describe("bundled shared agent profile", () => {
 			expectRules(
 				"Auto-merge only authorized green own PRs below staging",
 				"dev and nondeploying library main",
-				"all gates pass, including fresh independent approval at the exact head and base",
+				"Require fresh independent approval at the exact head and base except for arming Merge Queue under the Low-only rule below",
 				"Never auto-merge peer PRs",
 				"targets, deployment triggers and downstream effects before setting `--effect`",
 				"Investigate unknowns",
+			);
+		});
+
+		it("limits the review-cap exception to verified fixes behind a human gate", () => {
+			const rule =
+				profile
+					.split(" - ")
+					.find((bullet) => bullet.startsWith("Low-only rule")) ?? "";
+			expect(rule).toContain(
+				"At the review cap, this applies only to authorized green own PRs below staging limited to tests/docs",
+			);
+			expect(rule).toContain(
+				"only Low findings in tests/docs (0 High, 0 Medium)",
+			);
+			expect(rule).toContain("human approval must still gate Merge Queue");
+			expect(rule).toContain(
+				"Fix and verify all Lows, push, confirm green checks and pending human approval,",
+			);
+			expect(rule).toContain(
+				"mark Ready and arm `--auto --merge` without waiting for Axat or another independent review round",
+			);
+			expect(rule).toContain(
+				"Never merge directly or bypass the human gate or any other check",
+			);
+			expectRules(
+				"Normal gates apply to production code, High or Medium findings, staging or live effects and all other cases",
 			);
 		});
 
@@ -116,7 +150,7 @@ describe("bundled shared agent profile", () => {
 				"`--after-council` on reviewer dispatch (actual `--round`) and `pr facts`",
 				"one non-renewable +2 window (2 to 4 ordinary, 3 to 5 security)",
 				"restarts and replacement PRs never reset the budget",
-				"keep Draft evidence and open findings",
+				"On exhaustion outside the Low-only rule or continued stagnation, keep Draft evidence and open findings",
 			);
 		});
 	});
