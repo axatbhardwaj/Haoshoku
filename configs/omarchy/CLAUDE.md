@@ -13,8 +13,7 @@ Omarchy remains the owner of applying appearance and core defaults.
 `appearance.json` may select a public theme revision, a background within that
 theme, a font, and exact legacy revisions eligible for recoverable replacement;
 the appearance helper must hand those values to Omarchy's own commands rather
-than copying generated current-theme state. Outside the
-[narrow appearance carve-outs](#narrow-appearance-carve-outs), do not add theme,
+than copying generated current-theme state. Do not add theme,
 wallpaper, Waybar, Walker, terminal, lock-screen, animation, decoration, or other
 visual settings to the Haoshoku Lua overlays. Defaults MAY be displaced when a
 two-key toggle needs the slot, but every distinct `hl.unbind()` literal must have
@@ -138,10 +137,13 @@ Overlay members are 1Password `com.onepassword.OnePassword` / `1Password` /
 Steam `steam` / `Steam`. Read windows with `hl.get_windows()`; `hl.get_clients`
 is not an Omarchy 4.6 API.
 
-The `browser-flux` overlay has one member, Ardia (`ardia`). Little Ardia
-(`ardia-little`) stays independent even when it shares Ardia's process.
-The Brave Origin fallback retains `--class=chromium-flux`. Keep that exact
-Wayland class to avoid a registry migration and duplicate-class conflicts.
+The profile class `chromium-flux` is intentionally retained
+unchanged even though the browser is now Brave Origin. They are opaque Wayland
+class strings, not brand labels: Brave Origin launched with
+`--class=chromium-flux` stamps that exact string as its
+window class, identically to Chromium. Keeping those literal strings avoids a
+registry migration that could risk a duplicate-class validation hazard. Future
+maintainers must not “fix” the apparent naming mismatch.
 
 Steam stays in `special:steam`. Only the main window (`title = "^Steam$"`)
 tiles, overriding Omarchy’s stock floating rule; secondary Steam windows float
@@ -170,13 +172,10 @@ One appearance carve-out is **`hooks/theme-set.d/`**: its post-processing hooks
 run AFTER Omarchy sets a theme. They do not author Omarchy appearance; they adjust
 downstream artifacts that Omarchy generates.
 
-`workspaces.lua` permits two kinds of browser appearance rules:
-
-- Profile-identifying `border_color` rules must match an exact Haoshoku-owned
-  profile class (currently only `chromium-flux`).
-- Aurora glass sets opacity to `0.88` when active and `0.84` when inactive
-  for `ardia`, `ardia-little` and Brave web apps matching `^brave-.*__-Default$`.
-  Apply the override for the six Brave streaming apps last so video stays
-  fully opaque (`1.0` in both states).
-
-All other opacity, blur, decoration and theme settings stay with Omarchy.
+A second, narrow appearance carve-out permits per-profile browser border colours
+in `workspaces.lua`, but only when the rule matches the exact
+Haoshoku-owned profile class (currently only `chromium-flux`). Those opaque classes are
+registry/launcher contracts that no Omarchy theme or other component can know.
+This permits only profile-identifying `border_color` window rules; it does not
+permit theme, wallpaper, decoration, opacity, blur, or general visual settings in
+this overlay.
