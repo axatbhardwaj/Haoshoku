@@ -93,7 +93,15 @@ async function ensureSigningKey(fsImpl, run, capture) {
 		)
 			throw new Error("Cannot download signing key");
 		const inspected = await capture(
-			["gpg", "--batch", "--show-keys", "--with-colons", "--fingerprint", "--", file],
+			[
+				"gpg",
+				"--batch",
+				"--show-keys",
+				"--with-colons",
+				"--fingerprint",
+				"--",
+				file,
+			],
 			{ env: { ...process.env, GNUPGHOME: stage } },
 		);
 		if (!matchesPin(inspected))
@@ -119,6 +127,31 @@ function binaryExists(fsImpl, binaryPath) {
 	} catch (error) {
 		if (error.code === "ENOENT") return false;
 		throw error;
+	}
+}
+
+async function installFlags(addedRepo, isOmarchy, capture) {
+	if (!addedRepo) {
+		const probe = await capture("pacman -Si ardia-bin", {
+			expectFailure: true,
+		});
+		if (probe.exitCode === 0) return "-S";
+	}
+	// Omarchy already upgraded and guards -Syu. Plain Arch must upgrade on sync.
+	return isOmarchy ? "-Sy" : "-Syu";
+}
+
+function deployHook(fsImpl, source, destination) {
+	const dir = path.dirname(destination);
+	fsImpl.mkdirSync(dir, { recursive: true });
+	const stage = fsImpl.mkdtempSync(path.join(dir, ".ardia-"));
+	try {
+		const file = path.join(stage, "hook");
+		fsImpl.copyFileSync(source, file);
+		fsImpl.chmodSync(file, 0o755);
+		fsImpl.renameSync(file, destination);
+	} finally {
+		fsImpl.rmSync(stage, { recursive: true, force: true });
 	}
 }
 
@@ -160,34 +193,50 @@ export async function configureArdiaRepo({
 		const source = path.join(projectRoot, "configs", HOOK);
 		const configured = () =>
 			hasArdiaRepoSection(fsImpl.readFileSync(pacmanConfPath, "utf8"));
-		if (!configured()) {
-			// Share the locked append with refreshes, including on plain Arch.
-			const written = await runCommandImpl(["bash", source], {
-				env: { ...process.env, PACMAN_CONF: pacmanConfPath },
-			});
-			if (!written || !configured())
+		const addedRepo = !configured();
+		const hookOptions = {
+			env: { ...process.env, PACMAN_CONF: pacmanConfPath },
+		};
+		let offset;
+		if (addedRepo) {
+			const result = await captureCommandImpl(
+				["bash", source, "--setup"],
+				hookOptions,
+			);
+			if (result.exitCode !== 0 || !configured())
 				throw new Error(`Cannot update ${pacmanConfPath}`);
+			offset = result.stdout.trim();
+		}
+
+		reason = "package-install";
+		const flags = await installFlags(addedRepo, isOmarchy, captureCommandImpl);
+		const install = `sudo -n pacman ${flags} --needed --noconfirm ardia-bin`;
+		try {
+			if (!(await runCommandImpl(install)))
+				throw new Error("Could not install ardia-bin");
+		} catch (error) {
+			// Only the process that appended the block receives its byte offset.
+			if (offset) {
+				const rollback = ["bash", source, "--rollback", offset];
+				if (!(await runCommandImpl(rollback, hookOptions)))
+					throw new Error(
+						`${error.message}. Ardia rollback failed. Check ${pacmanConfPath}`,
+					);
+			}
+			throw error;
 		}
 
 		if (isOmarchy) {
 			reason = "omarchy-hook";
-			const destination = path.join(home, ".config", HOOK);
-			fsImpl.mkdirSync(path.dirname(destination), { recursive: true });
-			fsImpl.copyFileSync(source, destination);
-			fsImpl.chmodSync(destination, 0o755);
+			deployHook(fsImpl, source, path.join(home, ".config", HOOK));
 		}
-
-		// prepareArchPackageManager already upgraded the system. Sync the new repo.
-		reason = "package-install";
-		if (
-			!(await runCommandImpl(
-				"sudo -n pacman -Sy --needed --noconfirm ardia-bin",
-			))
-		)
-			throw new Error("Could not install ardia-bin");
 		return { ok: true, skipped: false };
 	} catch (error) {
-		logImpl.warning(`Ardia setup failed (${reason}): ${error.message}`);
+		const message =
+			reason === "omarchy-hook"
+				? "ardia-bin is installed but the Omarchy refresh hook could not be deployed"
+				: `Ardia setup failed (${reason})`;
+		logImpl.warning(`${message}: ${error.message}`);
 		return { ok: false, skipped: false, reason };
 	}
 }
