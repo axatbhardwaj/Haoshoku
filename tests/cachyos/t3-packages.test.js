@@ -68,6 +68,7 @@ describe("bounded T3 package hold in full Arch setup", () => {
 				configureFleetSshImpl: async () => { events.push("fleet-ssh"); return true; },
 				configureBraveOriginFlagsImpl: async () => {},
 				configureBraveManagedPoliciesImpl: noop,
+				configureArdiaThemeImpl: async () => {},
 				configureOmarchyWorkspacesImpl: async () => events.push("workspaces"),
 				configureOmarchyPluginsImpl: noop,
 				configureOmarchyDictationImpl: noop,
