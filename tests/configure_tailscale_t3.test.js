@@ -392,7 +392,6 @@ describe("Arch full setup T3 failure summary", () => {
 				},
 				configureBraveOriginFlagsImpl: async () => {},
 				configureBraveManagedPoliciesImpl: async () => {},
-				configureArdiaThemeImpl: async () => {},
 				configureOmarchyWorkspacesImpl: async () => {},
 				configureOmarchyPluginsImpl: async () => {},
 				configureOmarchyDictationImpl: async () => {},
