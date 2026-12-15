@@ -235,7 +235,7 @@ local OVERLAYS = {
   },
   steam = { { classes = { "Steam", "steam" }, command = "steam" } },
   ["browser-flux"] = {
-    { classes = { "ardia" }, command = "ardia" },
+    { classes = { "chromium-flux" }, command = "haoshoku-chromium-flux" },
   },
   youtube = {
     { classes = { "brave-youtube.com__-Default" }, command = "haoshoku-chromium-flux --app=https://youtube.com/" },
@@ -405,7 +405,7 @@ end
 o.window("^[Ss]team$", { workspace = "special:steam silent", float = true })
 o.window("^SteamWebhelper$", { workspace = "special:steam", float = true })
 o.window({ class = "^[Ss]team$", title = "^Steam$" }, { workspace = "special:steam silent", tile = true })
-o.window("^ardia$", { workspace = "special:browser-flux" })
+o.window("^chromium-flux$", { workspace = "special:browser-flux" })
 o.window("^brave-youtube\\.com__-Default$", { workspace = "special:youtube" })
 o.window("^brave-www\\.netflix\\.com__-Default$", { workspace = "special:netflix" })
 o.window("^brave-www\\.jiohotstar\\.com__-Default$", { workspace = "special:jiohotstar" })
@@ -419,13 +419,6 @@ o.window("^[Aa]ntigravity$", { workspace = "special:assistants silent" })
 o.window("^(com\\.onepassword\\.OnePassword|1[Pp]assword)$", { workspace = "special:1password" })
 o.window("^[Ss]potify$", { workspace = "special:music" })
 o.window("^([Ss]ignal|brave-web\\.whatsapp\\.com__-Default|TelegramDesktop|org\\.telegram\\.desktop)$", { workspace = "special:communication" })
-
--- Aurora glass overrides looknfeel.lua. Keep streaming last so video stays opaque.
-o.window("^(ardia|ardia-little)$", { opacity = "0.88 override 0.84 override" })
-o.window("^brave-.*__-Default$", { opacity = "0.88 override 0.84 override" })
-o.window("^(brave-youtube\\.com__-Default|brave-www\\.crunchyroll\\.com__-Default|brave-www\\.jiohotstar\\.com__-Default|brave-reanime\\.to__home-Default|brave-www\\.netflix\\.com__-Default|brave-www\\.twitch\\.tv__-Default)$",
-  { opacity = "1 override 1 override" })
-
 hl.workspace_rule({ workspace = "special:communication", layout = "scrolling" })
 hl.workspace_rule({ workspace = "special:assistants", layout = "scrolling" })
 hl.workspace_rule({ workspace = "special:stash", layout = "scrolling" })
@@ -563,8 +556,7 @@ hl.on("window.open", function(window)
   if not window or not window.address or window.pinned or not window.title or window.title == "" then
     return
   end
-  -- Little Ardia is an independent quick popup even when it shares Ardia's pid.
-  if window.class == "ardia-little" or is_special_workspace(window.workspace)
+  if is_special_workspace(window.workspace)
     or role_of(window.class) or overlay_of(window.class) or is_game_window(window) then
     return
   end
