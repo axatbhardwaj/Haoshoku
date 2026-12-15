@@ -100,6 +100,7 @@ it.each([
 
 it("refuses an unmanaged tarball before changing the keyring or config", async () => {
 	const { options, commands, warnings } = fixture({ binary: true });
+	delete options.fsImpl.lstatSync;
 	expect(await configureArdiaRepo(options)).toEqual({
 		ok: false,
 		skipped: false,
@@ -224,7 +225,7 @@ it.each([
 	[false, false, "-Syu"],
 	[false, true, "-Syu"],
 	[true, true, "-Sy"],
-])("syncs with the right upgrade policy (Omarchy %s, existing %s)", async (isOmarchy, existing, flags) => {
+])("syncs with the right upgrade policy (Omarchy %j, existing %j)", async (isOmarchy, existing, flags) => {
 	const { options, commands } = fixture({ local: trusted, synced: false });
 	if (existing) fs.writeFileSync(conf, block);
 	expect((await configureArdiaRepo({ ...options, isOmarchy })).ok).toBe(true);
@@ -266,8 +267,25 @@ it("replaces a hook symlink without writing through it", async () => {
 	fs.writeFileSync(target, "untouched");
 	fs.mkdirSync(path.dirname(destination), { recursive: true });
 	fs.symlinkSync(target, destination);
-	await configureArdiaRepo({ ...options, isOmarchy: true });
+	expect((await configureArdiaRepo({ ...options, isOmarchy: true })).ok).toBe(true);
 	expect(fs.readFileSync(target, "utf8")).toBe("untouched");
 	expect(fs.lstatSync(destination).isFile()).toBe(true);
 	expect(fs.readFileSync(destination)).toEqual(fs.readFileSync(source));
+});
+
+it("leaves a competing setup's append intact when pacman throws", async () => {
+	const { options, commands } = fixture({ local: trusted });
+	const capture = options.captureCommandImpl;
+	options.captureCommandImpl = async (cmd, opts) => {
+		if (cmd[0] === "bash") fs.appendFileSync(conf, `\n${block}`);
+		return capture(cmd, opts);
+	};
+	const run = options.runCommandImpl;
+	options.runCommandImpl = async (cmd, opts) => {
+		if (cmd === install("-Syu")) throw new Error("interrupted");
+		return run(cmd, opts);
+	};
+	expect(await configureArdiaRepo(options)).toMatchObject({ ok: false, reason: "package-install" });
+	expect(commands.some((cmd) => cmd.includes("--rollback"))).toBe(false);
+	expect(fs.readFileSync(conf, "utf8")).toBe(`[core]\n#[ardia]\n${block}`);
 });
