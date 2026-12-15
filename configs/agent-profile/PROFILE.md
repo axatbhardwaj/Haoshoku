@@ -28,11 +28,17 @@ In Haoshoku run `node tests/report_glass/check.js`.
 
 - Semantic commits, one file, ~200 lines. Header/body/footer ≤72 chars per line.
 - `--force-with-lease` OK on own feature branches.
-- Request reviews only from humans I name. Ask if needed but unnamed. No teams (`org/team`) or bulk requests.
+- Request reviews only from humans I name for the task. That authorization covers related new PRs,
+  follow-up PRs and revisions unless I narrow or revoke it. Ask only if review is needed and no
+  named human is authorized for this PR. No teams (`org/team`) or bulk requests.
   Remove unrequested CODEOWNERS reviewers.
-- Use GitHub's formal `Request review` for each authorized human. After addressing their feedback,
-  use `Re-request review` when ready for another pass. Comments, replies and mentions never substitute.
+- Use GitHub's formal `Request review` for each authorized human as soon as the PR is ready for review.
+  After addressing review comments or pushing material changes, use `Re-request review` as soon as
+  the PR is ready for another pass. For both actions, proceed without asking again or waiting for CI.
   Check GitHub before either action. Skip reviewers with pending requests. Verify each request on GitHub afterward.
+  Comments, replies and mentions never substitute.
+- Formal review requests and re-requests are separate from messages. All message approval rules and
+  merge gates still apply. See Haoshoku `tests/configure_agents.test.js`.
 - Dismiss stale `CHANGES_REQUESTED` only with a comment explaining the resolution.
   - Bot: not worth fixing, or fixed (same bot validates 0 findings on HEAD or human approves).
   - Human: fix plus another human's approval on updated HEAD.
