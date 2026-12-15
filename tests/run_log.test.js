@@ -325,3 +325,22 @@ test("redacts separate credential flag values inside serialized argv", () => {
 	expect(text).toContain("keep");
 	expect(text).toContain("[REDACTED]");
 });
+
+test("standalone --axstack-check neither creates nor prunes run logs", async () => {
+	const f = fixture();
+	const check = async () => {
+		const result = await cli(f, ["--axstack-check"]);
+		expect(result.exitCode).toBe(1);
+		expect(result.stdout).toContain("shim: missing");
+	};
+	await check();
+	expect(fs.readdirSync(f.root)).toEqual([]);
+
+	fs.mkdirSync(f.dir, { recursive: true });
+	for (let i = 10; i < 30; i++) {
+		fs.writeFileSync(path.join(f.dir, `2026-01-${i}T00-00-00.000Z.log`), "");
+	}
+	const before = fs.readdirSync(f.dir);
+	await check();
+	expect(fs.readdirSync(f.dir)).toEqual(before);
+});

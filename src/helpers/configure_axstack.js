@@ -4,6 +4,7 @@ import { homedir, tmpdir } from "node:os";
 import path from "node:path";
 import { detectOS } from "../common/cli_utils.js";
 import { recordNextStep } from "../common/run_log.js";
+import { manageVoa } from "./axstack_voa.js";
 import { deployFleetRouting } from "./configure_fleet_routing.js";
 import { prepareArchT3Cli } from "./t3_cli.js";
 import { runCommand, runCommandCapture, log } from "../common/utils.js";
@@ -54,6 +55,7 @@ function commandReason(result) {
 async function defaultRunner(executable, args, options = {}) {
 	const child = Bun.spawnSync([executable, ...args], {
 		env: options.env ?? process.env,
+		timeout: options.timeout,
 		stderr: "pipe",
 		stdout: "pipe",
 	});
@@ -189,6 +191,22 @@ export async function configureAxstack(options = {}) {
 		return failedResult(reason, "kept", installedVersion);
 	}
 	const { version: latestVersion } = latest;
+	const installVoa = async (version, env) => {
+		const result = await manageVoa({
+			home,
+			version,
+			shimPath,
+			runner,
+			env,
+			install: true,
+		});
+		log[result.ok ? "info" : "warning"](
+			`VOA ${result.action} — ${result.reason}`,
+		);
+		if (!result.ok) recordNextStep("axstack-voa", result.reason);
+		return result;
+	};
+	let harnessEnv = { ...process.env, HOME: home };
 
 	if (
 		installedVersion &&
@@ -196,16 +214,17 @@ export async function configureAxstack(options = {}) {
 	) {
 		const reason = `kept newer ${installedVersion}`;
 		log.info(`Axstack: ${reason}.`);
+		const voa = await installVoa(installedVersion, harnessEnv);
 		return {
+			voa,
 			harnesses: Object.fromEntries(
 				AXSTACK_HARNESSES.map((harness) => [harness, { ok: true, reason }]),
 			),
-			ok: true,
+			ok: voa.ok,
 			release: { action: "kept-newer", version: installedVersion },
 		};
 	}
 
-	let harnessEnv = { ...process.env, HOME: home };
 	try {
 		if ((options.detectOS ?? detectOS)() === "arch") {
 			harnessEnv = { ...harnessEnv, ...options.env, HOME: home };
@@ -378,7 +397,9 @@ export async function configureAxstack(options = {}) {
 		);
 	}
 	const harnessesOk = AXSTACK_HARNESSES.every((h) => harnesses[h].ok);
-	const ok = harnessesOk && fleetRouting.ok;
+	const version = keepInstalled ? installedVersion : latestVersion;
+	const voa = await installVoa(version, harnessEnv);
+	const ok = harnessesOk && fleetRouting.ok && voa.ok;
 	log[ok ? "success" : "warning"](
 		`Axstack ${latestVersion} ${releaseAction}; Claude ${harnesses.claude.ok ? "ok" : "failed"}; Codex ${harnesses.codex.ok ? "ok" : "failed"}; Antigravity ${harnesses.antigravity.ok ? "ok" : "failed"}.`,
 	);
@@ -396,11 +417,9 @@ export async function configureAxstack(options = {}) {
 		axnetLoad,
 		harnesses,
 		fleetRouting,
+		voa,
 		ok,
-		release: {
-			action: releaseAction,
-			version: keepInstalled ? installedVersion : latestVersion,
-		},
+		release: { action: releaseAction, version },
 	};
 }
 
@@ -499,6 +518,13 @@ export async function checkAxstack(options = {}) {
 		);
 		roles[harness] = { path: rolesPath, present: fs.existsSync(rolesPath) };
 	}
+	const voa = await manageVoa({
+		home,
+		version: resolvedRelease.status === "resolved" ? resolvedVersion : null,
+		shimPath,
+		runner,
+		env: { ...process.env, HOME: home },
+	});
 	const lines = [
 		`shim: ${shim.present ? "present" : "missing"}; version: ${shim.version ?? "unresolved"}`,
 		`axstack --version: ${version.ok ? version.reason : `failed — ${version.reason}`}`,
@@ -510,12 +536,15 @@ export async function checkAxstack(options = {}) {
 			([harness, role]) =>
 				`${harness} roles readback: ${role.present ? "present" : "missing"} — ${role.path}`,
 		),
+		`VOA ${voa.action} — ${voa.reason}`,
 	];
 	for (const line of lines) log.info(line);
 	return {
 		harnesses,
 		lines,
+		voa,
 		ok:
+			voa.ok &&
 			shim.present &&
 			Boolean(shim.version) &&
 			version.ok &&

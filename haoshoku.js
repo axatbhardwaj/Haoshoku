@@ -139,7 +139,7 @@ function parseEnabledState(value) {
 program
 	.name("haoshoku")
 	.description("Haoshoku: portable setup for Arch / Omarchy and Debian Server.")
-	.version("12.12.0")
+	.version("12.13.0")
 	.addHelpText("before", getBanner());
 
 const informational = process.argv
@@ -341,7 +341,8 @@ if (!informational && process.argv.slice(2).includes("--fleet-ssh")) {
 		process.exit(1);
 	}
 }
-const runLog = informational
+const axstackCheckOnly = optionArgs.length === 1 && optionArgs[0] === "--axstack-check";
+const runLog = informational || axstackCheckOnly
 	? null
 	: startRunLog({
 			version: program.version(),

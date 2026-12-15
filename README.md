@@ -81,6 +81,37 @@ and `roles.json` presence at `~/.claude/skills/axstack/roles.json` and
 does not affect check success.
 Claude and Codex setup skip config synchronization when their CLI installation fails.
 
+### Axstack Now on io and iobook
+
+`haoshoku --axstack` also sets up Axstack Now, the private T3 frontend, on fresh and
+retained stable Axstack releases from 2.3.0 onward. Haoshoku matches
+`~/.t3/userdata/environment-id` against the bundled `configs/fleet-routing.json`.
+Other hosts and headless setups skip this step. On io and iobook, start T3
+Desktop once to create `~/.t3/userdata/desktop-settings.json`, then rerun setup.
+
+The supported desktop is T3 0.1.16 at `~/.local/share/t3code/T3-Code.AppImage`
+with SHA-256 `a2ac3008b3335247ec097d3e09d08caf43ce7187fd40f46f930f0d4e4313c8de`.
+A different AppImage is skipped even with a compatible CLI. Keep your current
+desktop until its build is supported.
+
+- The installed shim supplies the pin through `axstack voa release --json`.
+  Status lines use `VOA`. If `axstack voa verify` accepts the current managed directory, setup keeps
+  it without downloading or rewriting settings, even without a receipt.
+- A fresh copy requires rsync, Tailscale and a trusted SSH host key for
+  `axat-vps`. Haoshoku fetches the revision's private `dist/` tree in batch
+  mode, verifies it in private staging, then renames it into
+  `~/.local/share/axstack-now/0.1.16/<full-revision>`. An existing destination
+  must pass verification. Investigate any mismatch before retrying.
+- `axstack voa install` rechecks the tree and manages the reversible
+  `customFrontend.directory` binding. It can update an owned installation.
+  If a different custom frontend blocks setup, review that selection in
+  T3 before retrying. Reopen T3 Desktop when ready. Setup never restarts it.
+
+Standalone `haoshoku --axstack-check` reports skipped prerequisites and fails
+on missing bindings or frontend drift on eligible desktops. It never fetches,
+binds, creates run logs or prunes them. After resolving a failure, run
+`haoshoku --axstack` and check again.
+
 ## Arch and Omarchy behavior
 
 [Read this section](README/arch-and-omarchy-behavior.md#arch-and-omarchy-behavior).
@@ -392,7 +423,7 @@ Some programs omit colours or progress bars when their output is captured.
 Known credential patterns and Tailscale login URLs are redacted before writing.
 The final line shows the log path; failures also show their count and names.
 If logging is unavailable, Haoshoku warns once and continues.
-`--help`, `--version`, and `--share-log` leave existing logs untouched.
+`--help`, `--version`, `--share-log` and standalone `--axstack-check` leave existing logs untouched.
 
 Normal runs upload nothing. To share the latest completed run, or a specific log:
 

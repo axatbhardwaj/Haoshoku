@@ -1,5 +1,10 @@
 # Changelog
 
+## 12.13.0 - 2026-12-15
+
+- Install and verify Axstack Now, the private T3 frontend, on supported io and iobook desktops through Axstack 2.3.0 or later. Reuse verified bindings without downloading or rewriting settings.
+- Report frontend drift with `haoshoku --axstack-check`. Standalone checks leave run logs untouched.
+
 ## 12.12.0 - 2026-12-14
 
 - Simplify the shared agent profile and update T3 routing (#273).
