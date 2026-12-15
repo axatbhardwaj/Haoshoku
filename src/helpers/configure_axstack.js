@@ -4,6 +4,7 @@ import { homedir, tmpdir } from "node:os";
 import path from "node:path";
 import { detectOS } from "../common/cli_utils.js";
 import { recordNextStep } from "../common/run_log.js";
+import { manageVoa } from "./axstack_voa.js";
 import { deployFleetRouting } from "./configure_fleet_routing.js";
 import { prepareArchT3Cli } from "./t3_cli.js";
 import { runCommand, runCommandCapture, log } from "../common/utils.js";
@@ -54,6 +55,7 @@ function commandReason(result) {
 async function defaultRunner(executable, args, options = {}) {
 	const child = Bun.spawnSync([executable, ...args], {
 		env: options.env ?? process.env,
+		timeout: options.timeout,
 		stderr: "pipe",
 		stdout: "pipe",
 	});
@@ -499,6 +501,13 @@ export async function checkAxstack(options = {}) {
 		);
 		roles[harness] = { path: rolesPath, present: fs.existsSync(rolesPath) };
 	}
+	const voa = await manageVoa({
+		home,
+		version: resolvedRelease.status === "resolved" ? resolvedVersion : null,
+		shimPath,
+		runner,
+		env: { ...process.env, HOME: home },
+	});
 	const lines = [
 		`shim: ${shim.present ? "present" : "missing"}; version: ${shim.version ?? "unresolved"}`,
 		`axstack --version: ${version.ok ? version.reason : `failed — ${version.reason}`}`,
@@ -510,12 +519,15 @@ export async function checkAxstack(options = {}) {
 			([harness, role]) =>
 				`${harness} roles readback: ${role.present ? "present" : "missing"} — ${role.path}`,
 		),
+		`VOA ${voa.action} — ${voa.reason}`,
 	];
 	for (const line of lines) log.info(line);
 	return {
 		harnesses,
 		lines,
+		voa,
 		ok:
+			voa.ok &&
 			shim.present &&
 			Boolean(shim.version) &&
 			version.ok &&
