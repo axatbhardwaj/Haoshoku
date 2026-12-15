@@ -839,7 +839,7 @@ report(obs)`);
 	);
 
 	luaIt(
-		"moves and focuses Ardia dialogs into the visible overlay of its owner and focuses it",
+		"moves and focuses Ardia dialogs into the visible overlay of its owner",
 		() => {
 			const result = run(`${fluxOwner}
 open_popup({ class = "", title = "Sign in" })
