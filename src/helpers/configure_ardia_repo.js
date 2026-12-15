@@ -21,12 +21,14 @@ export function parseGpgPrimaryFingerprints(output) {
 		const fields = line.split(":");
 		switch (fields[0]) {
 			case "pub":
+				if (["r", "e", "d", "i", "n"].includes(fields[1])) return [];
 				primary = true;
 				fingerprints.push(null);
 				break;
 			case "sub":
 				primary = false;
 				break;
+			case "rvs":
 			case "sec":
 			case "ssb":
 				return [];
@@ -48,16 +50,12 @@ function matchesPin({ exitCode, stdout }) {
 	return keys.length === 1 && keys[0] === FINGERPRINT;
 }
 
-async function ensureSigningKey(fsImpl, run, capture) {
-	// --finger alone also succeeds after an interrupted --add / --lsign-key.
-	const dir = await capture("pacman-conf GPGDir");
-	if (dir.exitCode !== 0 || !dir.stdout.trim())
-		throw new Error("Cannot locate pacman's keyring");
+async function locallyTrusted(capture, keyring) {
 	const local = await capture(
 		[
 			"gpg",
 			"--homedir",
-			dir.stdout.trim(),
+			keyring,
 			"--batch",
 			"--no-auto-check-trustdb",
 			"--with-colons",
@@ -66,7 +64,15 @@ async function ensureSigningKey(fsImpl, run, capture) {
 		],
 		{ expectFailure: true },
 	);
-	if (matchesPin(local) && /^pub:[fu]:/m.test(local.stdout)) return;
+	return matchesPin(local) && /^pub:[fu]:/m.test(local.stdout);
+}
+
+async function ensureSigningKey(fsImpl, run, capture) {
+	const dir = await capture("pacman-conf GPGDir");
+	if (dir.exitCode !== 0 || !dir.stdout.trim())
+		throw new Error("Cannot locate pacman's keyring");
+	const keyring = dir.stdout.trim();
+	if (await locallyTrusted(capture, keyring)) return;
 
 	const stage = fsImpl.mkdtempSync(path.join(tmpdir(), "haoshoku-ardia-"));
 	const file = path.join(stage, "ardia.asc");
@@ -87,7 +93,7 @@ async function ensureSigningKey(fsImpl, run, capture) {
 		)
 			throw new Error("Cannot download signing key");
 		const inspected = await capture(
-			["gpg", "--show-keys", "--with-colons", "--fingerprint", file],
+			["gpg", "--batch", "--show-keys", "--with-colons", "--fingerprint", "--", file],
 			{ env: { ...process.env, GNUPGHOME: stage } },
 		);
 		if (!matchesPin(inspected))
@@ -98,8 +104,21 @@ async function ensureSigningKey(fsImpl, run, capture) {
 			throw new Error("Cannot import signing key");
 		if (!(await run(`sudo -n pacman-key --lsign-key ${FINGERPRINT}`)))
 			throw new Error("Cannot locally sign key");
+		if (!(await locallyTrusted(capture, keyring)))
+			throw new Error("Pacman's keyring still does not trust the signing key");
 	} finally {
 		fsImpl.rmSync(stage, { recursive: true, force: true });
+	}
+}
+
+function binaryExists(fsImpl, binaryPath) {
+	if (!fsImpl.lstatSync) return fsImpl.existsSync(binaryPath);
+	try {
+		fsImpl.lstatSync(binaryPath);
+		return true;
+	} catch (error) {
+		if (error.code === "ENOENT") return false;
+		throw error;
 	}
 }
 
@@ -122,7 +141,7 @@ export async function configureArdiaRepo({
 
 	let reason = "ownership-check";
 	try {
-		if (fsImpl.existsSync("/usr/bin/ardia")) {
+		if (binaryExists(fsImpl, "/usr/bin/ardia")) {
 			const owner = await captureCommandImpl("pacman -Qo /usr/bin/ardia", {
 				expectFailure: true,
 			});
