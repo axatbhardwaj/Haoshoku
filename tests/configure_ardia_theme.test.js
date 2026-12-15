@@ -121,6 +121,54 @@ for (const file of ["theme", "config"]) {
 	});
 }
 
+it("refuses a config directory symlink without writing through it", () => {
+	const dir = path.dirname(configPath);
+	const external = path.join(home, "external");
+	const target = path.join(external, "config.json");
+	seed(target, '{"theme":"nord"}');
+	fs.mkdirSync(path.dirname(dir), { recursive: true });
+	fs.symlinkSync(external, dir);
+
+	expect(deploy()).toEqual({ ok: false, reason: "unsafe-target" });
+	expect(read(target)).toBe('{"theme":"nord"}');
+	expect(fs.readdirSync(external)).toEqual(["config.json"]);
+	expect(warnings[0]).toContain(dir);
+});
+
+it("refuses a dangling themes symlink before creating directories", () => {
+	const themes = path.dirname(themePath);
+	const missing = path.join(home, "missing");
+	fs.mkdirSync(path.dirname(themes), { recursive: true });
+	fs.symlinkSync(missing, themes);
+
+	expect(deploy()).toEqual({ ok: false, reason: "unsafe-target" });
+	expect(fs.readlinkSync(themes)).toBe(missing);
+	expect(fs.existsSync(missing)).toBe(false);
+	expect(fs.existsSync(configPath)).toBe(false);
+	expect(warnings[0]).toContain(themes);
+});
+
+it("leaves a regular file at the Ardia directory path untouched", () => {
+	const ardia = path.join(home, ".config/ardia");
+	seed(ardia, "keep");
+	expect(deploy()).toEqual({ ok: false, reason: "unsafe-target" });
+	expect(read(ardia)).toBe("keep");
+	expect(warnings[0]).toContain(ardia);
+});
+
+it("reports the original write error even when cleanup fails", () => {
+	const fsImpl = {
+		...fs,
+		renameSync() {
+			throw new Error("rename failed");
+		},
+		rmSync() {
+			throw new Error("cleanup failed");
+		},
+	};
+	expect(() => deploy({ fsImpl })).toThrow("rename failed");
+});
+
 it("keeps the original config and cleans up on failed atomic replacement", () => {
 	seed(configPath, "{}");
 	const fsImpl = {
@@ -140,10 +188,8 @@ it("keeps the original config and cleans up on failed atomic replacement", () =>
 
 it("selects Aurora only on Omarchy desktops and continues after file errors", async () => {
 	const noop = async () => true;
-	const previous = process.env.XDG_CONFIG_HOME;
-	process.env.XDG_CONFIG_HOME = path.join(home, ".config");
-	let workspaces = 0;
-	function setup(isOmarchy, deviceType) {
+	const calls = [];
+	function setup(isOmarchy, deviceType, configureArdiaThemeImpl = deploy) {
 		return runCachyOSSetup({
 			promptDeviceTypeImpl: noop,
 			readDeviceTypeImpl: () => deviceType,
@@ -160,7 +206,8 @@ it("selects Aurora only on Omarchy desktops and continues after file errors", as
 			configureTailscaleT3Impl: noop,
 			configureBraveManagedPoliciesImpl: noop,
 			configureBraveOriginFlagsImpl: noop,
-			configureOmarchyWorkspacesImpl: () => workspaces++,
+			configureArdiaThemeImpl,
+			configureOmarchyWorkspacesImpl: () => calls.push("workspaces"),
 			configureOmarchyPluginsImpl: noop,
 			configureOmarchyDictationImpl: noop,
 			configureKdeConnectCommandsImpl: noop,
@@ -169,20 +216,18 @@ it("selects Aurora only on Omarchy desktops and continues after file errors", as
 			configureOmarchyAppearanceImpl: noop,
 		});
 	}
-	try {
-		await setup(false, "pc");
-		await setup(true, "iobox");
-		await setup(true, "iosatellite");
-		expect(fs.existsSync(configPath)).toBe(false);
-		expect(await setup(true, "pc")).toBe(true);
-		expect(fs.existsSync(configPath)).toBe(true);
-		expect(read(themePath)).toBe(read(template));
-		fs.rmSync(path.dirname(configPath), { recursive: true });
-		seed(path.dirname(configPath), "blocked");
-		expect(await setup(true, "pc")).toBe(true);
-		expect(workspaces).toBe(2);
-	} finally {
-		if (previous === undefined) delete process.env.XDG_CONFIG_HOME;
-		else process.env.XDG_CONFIG_HOME = previous;
-	}
+	await setup(false, "pc");
+	await setup(true, "iobox");
+	await setup(true, "iosatellite");
+	expect(fs.existsSync(configPath)).toBe(false);
+	expect(await setup(true, "pc")).toBe(true);
+	expect(JSON.parse(read(configPath)).theme).toBe("aurora");
+	expect(read(themePath)).toBe(read(template));
+
+	const fail = async () => {
+		calls.push("ardia");
+		throw new Error("theme write failed");
+	};
+	expect(await setup(true, "pc", fail)).toBe(true);
+	expect(calls).toEqual(["workspaces", "ardia", "workspaces"]);
 });
