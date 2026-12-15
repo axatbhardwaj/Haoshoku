@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- Open default links and the Omarchy `Super+B` overlay in Ardia. Keep Brave Origin for `--app=` web apps and as the link fallback when Ardia is unavailable.
+- Provide `ardia-bin` through the `[ardia]` repository, preserve it with an Omarchy `pre-refresh-pacman.d` hook and install Ardia's native Aurora theme at `~/.config/ardia/config/themes/aurora.json`.
+- Apply **0.88/0.84** active/inactive glass to Ardia, Little Ardia and Brave web apps. Keep streaming web apps opaque at **1.0**.
+
 ## 12.13.0 - 2026-12-15
 
 - Install and verify Axstack Now, the private T3 frontend, on supported io and iobook desktops through Axstack 2.3.0 or later. Reuse verified bindings without downloading or rewriting settings.
