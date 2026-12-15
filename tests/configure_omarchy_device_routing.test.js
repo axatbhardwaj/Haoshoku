@@ -69,7 +69,6 @@ describe("Omarchy deviceType routing", () => {
 				}),
 			configureBraveOriginFlagsImpl: async () => {},
 			configureBraveManagedPoliciesImpl: async () => true,
-			configureArdiaThemeImpl: async () => {},
 			configureOmarchyWorkspacesImpl: () =>
 				configureOmarchyWorkspaces({ home, ...v4Dependencies }),
 			configureOmarchyBarImpl: async () => {},
