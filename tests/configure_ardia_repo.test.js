@@ -259,3 +259,15 @@ it("preserves concurrent edits and reports a rollback conflict", async () => {
 	expect(warnings.join(" ")).toContain("rollback");
 	expect(fs.existsSync(destination)).toBe(false);
 });
+
+it("replaces a hook symlink without writing through it", async () => {
+	const { options } = fixture({ local: trusted });
+	const target = path.join(home, "other-file");
+	fs.writeFileSync(target, "untouched");
+	fs.mkdirSync(path.dirname(destination), { recursive: true });
+	fs.symlinkSync(target, destination);
+	await configureArdiaRepo({ ...options, isOmarchy: true });
+	expect(fs.readFileSync(target, "utf8")).toBe("untouched");
+	expect(fs.lstatSync(destination).isFile()).toBe(true);
+	expect(fs.readFileSync(destination)).toEqual(fs.readFileSync(source));
+});
