@@ -9,8 +9,8 @@ binary acts as a PATH-shadow wrapper for that binary.
 
 | File | What | When to read |
 | ---- | ---- | ------------ |
-| `haoshoku-browser` | Opens links in Ardia, falling back to Brave Origin on Flux when `ardia` is missing from PATH. | Changing browser dispatch, signature recovery or window focus |
-| `haoshoku-chromium-flux` | Runs Brave Origin `--app=` web apps on Flux and preserves the profile through Omarchy launch parsing. | Changing the Flux profile, wrapper name, or paired desktop entry |
+| `haoshoku-browser` | Routes URLs to the single managed Flux browser profile by launching Brave Origin directly on it. | Changing browser dispatch or focused-profile selection |
+| `haoshoku-chromium-flux` | Launches Brave Origin on the isolated Flux profile and preserves that profile through Omarchy web-app launch parsing. | Changing the Flux profile, wrapper name, or paired desktop entry |
 | `haoshoku-chromium-profiles` | Validates saved registries and exposes only Flux with a fixed class/default, retaining its valid monitor. Other entries remain on disk but cannot launch. | Changing registry validation, defaults, or profile lookup |
 | `haoshoku-claude-local` | Resumes the `claudeSessionName` from `~/.haoshoku.json` (validated) or falls back to a fresh `claude`; its Haki Ghostty/tmux caller was retired in OM-4. | Changing the Haki Claude launch or session-name validation |
 | `haoshoku-default-browser` | Login-time repair that re-points `xdg-settings` and the http/https/html MIME handlers at `haoshoku-browser.desktop`. | Changing default-browser ownership or the repaired MIME set |
@@ -40,15 +40,15 @@ binary acts as a PATH-shadow wrapper for that binary.
   pure Lua. They are deliberately NOT in `RETIRED_LOCAL_BIN_ENTRIES`: only
   `haoshoku --workspaces` removes deployed copies, after backing them up, once
   no caller remains and a running Hyprland reloads cleanly.
-- Under Hyprland, the router reveals `special:browser-flux` on the focused
-  monitor and focuses the most recent window of the chosen browser. The
-  registry retains `.monitor` for compatibility. `Super+B` gathers only
-  `ardia`. Little Ardia (`ardia-little`) stays independent.
+- A managed browser profile `.monitor` remains required for registry schema stability,
+  but browser workspaces normally follow the focused monitor instead of that
+  value. It is used only as a fallback when Hyprland transiently reports no
+  focused monitor.
 - The runtime fixes Flux `.class` to `chromium-flux`, even if the saved registry
   contains a custom class. Every command that can start the Flux profile's
   Brave Origin singleton owner must pass `--class=chromium-flux`; otherwise the
-  owner stamps the default class onto later plain windows and the fallback
-  router misses them.
+  owner stamps the default class onto later plain windows, the workspace class
+  probe misses them, and each `Super+B` press opens another window.
   `tests/flux_integration.test.js` derives the literal Flux-profile launch
   sites from source and enforces this invariant. From this directory, inspect
   the sites with:

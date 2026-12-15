@@ -4,7 +4,7 @@ set -euo pipefail
 if [[ -z "${HYPRLAND_INSTANCE_SIGNATURE:-}" ]]; then
 	# xdg-open callers spawned outside the compositor session (portals, systemd
 	# units, remote shells) lack the signature, which silently breaks hyprctl
-	# and leaves links hidden behind the active workspace.
+	# and demotes every URL to the default profile instead of the focused one.
 	runtime_dir="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
 	HYPRLAND_INSTANCE_SIGNATURE="$(ls -t -- "$runtime_dir/hypr" 2>/dev/null | head -n 1 || true)"
 	if [[ -n "$HYPRLAND_INSTANCE_SIGNATURE" ]]; then
@@ -12,49 +12,74 @@ if [[ -z "${HYPRLAND_INSTANCE_SIGNATURE:-}" ]]; then
 	fi
 fi
 
-if command -v ardia >/dev/null 2>&1; then
-	class=ardia
-	browser=(ardia)
-elif [[ -z "${HYPRLAND_INSTANCE_SIGNATURE:-}" ]]; then
+# KDE and other sessions use the same Flux profile without Hyprland dispatch.
+if [[ -z "${HYPRLAND_INSTANCE_SIGNATURE:-}" ]]; then
 	exec haoshoku-chromium-flux "$@"
-else
-	profiles_helper="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)/haoshoku-chromium-profiles"
-	[[ -x "$profiles_helper" ]] || { echo "missing haoshoku-chromium-profiles helper" >&2; exit 1; }
-
-	# The profile helper exposes only Flux, even with a legacy registry.
-	profile_json="$("$profiles_helper" get flux)"
-	profile="$(jq -r '.id' <<<"$profile_json")"
-	class="$(jq -r '.class' <<<"$profile_json")"
-	browser=(brave-origin "--user-data-dir=$HOME/.config/brave-haoshoku/$profile" "--class=$class")
 fi
 
-# Reveal and focus before handing off URLs so the running browser opens
-# a tab in its existing window, even when the overlay was hidden.
-if [[ -n "${HYPRLAND_INSTANCE_SIGNATURE:-}" ]]; then
-	clients_json="$(hyprctl clients -j 2>/dev/null || true)"
-	monitors_json="$(hyprctl monitors -j 2>/dev/null || true)"
-	if [[ -n "$monitors_json" ]]; then
-		already_shown="$(jq -r --arg ws "special:browser-flux" '
-			any(.[]?; type == "object" and .focused == true and .specialWorkspace?.name? == $ws)
-		' <<<"$monitors_json" 2>/dev/null || true)"
-		if [[ "$already_shown" != "true" ]]; then
-			hyprctl dispatch 'hl.dsp.workspace.toggle_special("browser-flux")' >/dev/null 2>&1 || true
-		fi
+profiles_helper="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)/haoshoku-chromium-profiles"
+[[ -x "$profiles_helper" ]] || { echo "missing haoshoku-chromium-profiles helper" >&2; exit 1; }
+
+profiles="$("$profiles_helper" list)"
+clients_json="$(hyprctl clients -j 2>/dev/null || true)"
+profile_id=""
+if [[ -n "$clients_json" ]] && ! profile_id="$(
+	jq -r '
+		[
+			.[]? as $client
+			| select($client | type == "object")
+			| select(($client.focusHistoryID | type) == "number")
+			| select($client.focusHistoryID >= 0)
+			| $profiles[]
+			| select(.class == $client.class)
+			| { id, focusHistoryID: $client.focusHistoryID }
+		]
+		| sort_by(.focusHistoryID)
+		| .[0].id // empty
+	' --argjson profiles "$profiles" <<<"$clients_json" 2>/dev/null
+)"; then
+	profile_id=""
+fi
+
+if [[ -z "$profile_id" ]]; then
+	profile_id="$("$profiles_helper" default)"
+fi
+
+# Launch Brave Origin directly on the chosen profile: with a running profile it
+# opens the URLs in that browser's window, otherwise it starts the profile. The
+# fixed class keeps every window of the profile under one Wayland class.
+profile_json="$("$profiles_helper" get "$profile_id")"
+profile="$(jq -r '.id' <<<"$profile_json")"
+class="$(jq -r '.class' <<<"$profile_json")"
+special_name="browser-$profile"
+special_ws="special:$special_name"
+
+# Reveal the browser overlay on the focused monitor and focus its existing
+# window BEFORE handing URLs to Brave Origin. Otherwise Chromium sees a hidden
+# window on an inactive special workspace and spawns a second window instead of
+# opening a new tab in the existing one, leaving the link hidden until Meta+B.
+monitors_json="$(hyprctl monitors -j 2>/dev/null || true)"
+if [[ -n "$monitors_json" ]]; then
+	already_shown="$(jq -r --arg ws "$special_ws" '
+		any(.[]?; type == "object" and .focused == true and .specialWorkspace?.name? == $ws)
+	' <<<"$monitors_json" 2>/dev/null || true)"
+	if [[ "$already_shown" != "true" ]]; then
+		hyprctl dispatch "hl.dsp.workspace.toggle_special(\"$special_name\")" >/dev/null 2>&1 || true
 	fi
-	if [[ -n "$clients_json" ]]; then
-		existing_addr="$(jq -r --arg class "$class" '
-			[
-				.[]?
-				| select(type == "object" and .class == $class and (.address | type) == "string")
-				| select((.focusHistoryID | type) == "number" and .focusHistoryID >= 0)
-			]
-			| sort_by(.focusHistoryID)
-			| .[0].address // empty
-		' <<<"$clients_json" 2>/dev/null || true)"
-		if [[ -n "$existing_addr" ]]; then
-			hyprctl dispatch "hl.dsp.focus({ window = \"address:$existing_addr\" })" >/dev/null 2>&1 || true
-		fi
+fi
+if [[ -n "$clients_json" ]]; then
+	existing_addr="$(jq -r --arg class "$class" '
+		[
+			.[]?
+			| select(type == "object" and .class == $class and (.address | type) == "string")
+			| select((.focusHistoryID | type) == "number" and .focusHistoryID >= 0)
+		]
+		| sort_by(.focusHistoryID)
+		| .[0].address // empty
+	' <<<"$clients_json" 2>/dev/null || true)"
+	if [[ -n "$existing_addr" ]]; then
+		hyprctl dispatch "hl.dsp.focus({ window = \"address:$existing_addr\" })" >/dev/null 2>&1 || true
 	fi
 fi
 
-exec "${browser[@]}" "$@"
+exec brave-origin "--user-data-dir=$HOME/.config/brave-haoshoku/$profile" "--class=$class" "$@"

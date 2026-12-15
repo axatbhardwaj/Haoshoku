@@ -11,17 +11,13 @@ const browserRouter = path.join(
 	"haoshoku-browser",
 );
 
-describe("haoshoku-browser Ardia routing and Brave Origin fallback", () => {
+describe("haoshoku-browser direct Brave Origin routing", () => {
 	let directory;
 	let call;
 
 	beforeEach(() => {
 		directory = fs.mkdtempSync(path.join(os.tmpdir(), "haoshoku-chromium-"));
 		call = path.join(directory, "special-workspace-call");
-		// Never discover a real browser, even on a host with Ardia installed.
-		for (const tool of ["bash", "dirname", "head", "id", "jq", "ls", "touch"]) {
-			fs.symlinkSync(Bun.which(tool), path.join(directory, tool));
-		}
 		const hyprctl = path.join(directory, "hyprctl");
 		const specialWorkspace = path.join(directory, "haoshoku-special-workspace");
 
@@ -84,7 +80,7 @@ printf '%s\\0' flux-wrapper "$@" > "$ROUTER_CALL"
 			HOME: directory,
 			HYPR_CLIENTS: clients,
 			HYPRLAND_INSTANCE_SIGNATURE: "fixture",
-			PATH: directory,
+			PATH: `${directory}:${process.env.PATH}`,
 			ROUTER_CALL: call,
 			...extraEnv,
 		};
@@ -111,96 +107,6 @@ printf '%s\\0' flux-wrapper "$@" > "$ROUTER_CALL"
 		`--user-data-dir=${directory}/.config/brave-haoshoku/flux`,
 		"--class=chromium-flux",
 	];
-
-	describe("with Ardia on PATH", () => {
-		let log;
-		const urls = ["https://example.test/a b", "https://example.test/?q=$HOME"];
-		beforeEach(() => {
-			log = path.join(directory, "dispatch.log");
-			fs.writeFileSync(
-				path.join(directory, "ardia"),
-				`#!/usr/bin/env bash
-printf '%s\\n' "ardia \${HYPRLAND_INSTANCE_SIGNATURE:-none}" >> "$HYPR_DISPATCH_LOG"
-printf '%s\\0' ardia "$@" > "$ROUTER_CALL"
-`,
-				{ mode: 0o755 },
-			);
-		});
-
-		it("reveals the focused monitor's overlay and focuses the most recent Ardia before launch", async () => {
-			const result = await run(
-				JSON.stringify([
-					{ class: "ardia-little", address: "0x1", focusHistoryID: 0 },
-					{ class: "chromium-flux", address: "0x2", focusHistoryID: 1 },
-					{ class: "ardia", address: "0x3", focusHistoryID: -1 },
-					{ class: "ardia", address: "0x4", focusHistoryID: 5 },
-					{ class: "ardia", address: "0x5", focusHistoryID: 2 },
-				]),
-				urls,
-				{
-					env: {
-						HYPR_DISPATCH_LOG: log,
-						HYPR_MONITORS: JSON.stringify([
-							{
-								focused: false,
-								specialWorkspace: { name: "special:browser-flux" },
-							},
-							{ focused: true, specialWorkspace: { name: "" } },
-						]),
-					},
-				},
-			);
-			expect(result.exitCode).toBe(0);
-			expect(forwardedArguments()).toEqual(["ardia", ...urls]);
-			expect(fs.readFileSync(log, "utf8").trim().split("\n")).toEqual([
-				'hl.dsp.workspace.toggle_special("browser-flux")',
-				'hl.dsp.focus({ window = "address:0x5" })',
-				"ardia fixture",
-			]);
-		});
-
-		it("recovers the portal session and leaves a visible overlay open", async () => {
-			fs.mkdirSync(path.join(directory, "hypr", "abc123"), { recursive: true });
-			const result = await run(
-				JSON.stringify([{ class: "ardia", address: "0x6", focusHistoryID: 0 }]),
-				urls,
-				{
-					dropEnv: ["HYPRLAND_INSTANCE_SIGNATURE"],
-					env: {
-						XDG_RUNTIME_DIR: directory,
-						HYPR_REQUIRE_SIGNATURE: "1",
-						HYPR_DISPATCH_LOG: log,
-						HYPR_MONITORS: JSON.stringify([
-							{
-								focused: true,
-								specialWorkspace: { name: "special:browser-flux" },
-							},
-						]),
-					},
-				},
-			);
-			expect(result.exitCode).toBe(0);
-			expect(forwardedArguments()).toEqual(["ardia", ...urls]);
-			expect(fs.readFileSync(log, "utf8").trim().split("\n")).toEqual([
-				'hl.dsp.focus({ window = "address:0x6" })',
-				"ardia abc123",
-			]);
-		});
-
-		it("launches Ardia directly outside Hyprland", async () => {
-			const result = await run("[]", urls, {
-				dropEnv: ["HYPRLAND_INSTANCE_SIGNATURE"],
-				env: {
-					XDG_RUNTIME_DIR: directory,
-					HYPR_DISPATCH_LOG: log,
-					HYPR_MONITORS: "[]",
-				},
-			});
-			expect(result.exitCode).toBe(0);
-			expect(forwardedArguments()).toEqual(["ardia", ...urls]);
-			expect(fs.readFileSync(log, "utf8").trim()).toBe("ardia none");
-		});
-	});
 
 	// A focused legacy custom profile must not divert URLs away from Flux.
 	it("routes multiple URLs to Flux despite a more recently focused custom profile", async () => {

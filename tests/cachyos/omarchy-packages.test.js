@@ -5,13 +5,8 @@ const RETIRED_ON_OMARCHY = ["nautilus", "yaru-icon-theme"];
 
 async function requestedPackages(isOmarchy, deviceType) {
 	const batches = [];
-	const ardia = [];
 	await installSystemPackages("paru", isOmarchy, {
 		deviceType,
-		configureArdiaRepoImpl: async (options) => {
-			ardia.push(options);
-			return { ok: true };
-		},
 		installArchPackageBatchImpl: async (packages) => {
 			batches.push(packages);
 			return { failed: [], missing: [], invalid: [] };
@@ -20,7 +15,6 @@ async function requestedPackages(isOmarchy, deviceType) {
 		runCommandImpl: async () => true,
 		promptUserImpl: async () => false,
 	});
-	expect(ardia).toEqual([{ deviceType, isOmarchy }]);
 	expect(batches).toHaveLength(1);
 	return batches[0];
 }
