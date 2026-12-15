@@ -42,6 +42,7 @@ describe("iobox full setup", () => {
 			configureFleetSshImpl: record("fleet-ssh", true),
 			configureBraveOriginFlagsImpl: async () => {},
 			configureBraveManagedPoliciesImpl: record("brave-policies"),
+			configureArdiaThemeImpl: record("ardia"),
 			configureOmarchyWorkspacesImpl: record("workspaces"),
 			configureOmarchyPluginsImpl: record("plugins"),
 			configureOmarchyDictationImpl: async (options) => calls.push(["dictation", options]),
@@ -172,6 +173,7 @@ it.each([
 		mock.module(${JSON.stringify(setup)}, () => ({
 			...arch,
 			runCachyOSSetup: () => runSetup({
+				configureArdiaThemeImpl: async () => {},
 				promptDeviceTypeImpl: async () => {},
 				readDeviceTypeImpl: () => ${JSON.stringify(deviceType)},
 				startSudoSessionImpl: async () => () => console.log("SUDO_STOPPED"),
@@ -243,6 +245,7 @@ it.each([
 				},
 				configureBraveOriginFlagsImpl: async () => {},
 				configureBraveManagedPoliciesImpl: async () => {},
+				configureArdiaThemeImpl: async () => {},
 				configureOmarchyWorkspacesImpl: async () => {},
 				configureOmarchyPluginsImpl: async () => {},
 				configureOmarchyDictationImpl: async () => {},
