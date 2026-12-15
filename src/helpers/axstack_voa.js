@@ -15,10 +15,10 @@ const failed = (reason) => ({
 
 // Check parents too, including a dangling redirect above an absent release.
 function inspect(file) {
-	const stat = fs.lstatSync(file, { throwIfNoEntry: false });
-	if (stat?.isSymbolicLink()) throw new Error("redirected path");
 	const parent = path.dirname(file);
 	if (parent !== file) inspect(parent);
+	const stat = fs.lstatSync(file, { throwIfNoEntry: false });
+	if (stat?.isSymbolicLink()) throw new Error("redirected path");
 	return stat;
 }
 
@@ -53,7 +53,57 @@ function parseRelease(stdout) {
 	return release;
 }
 
-export async function manageVoa({ home, version, shimPath, runner, env }) {
+async function prepareTree({ root, revision, target, voa, runner, env }) {
+	const existing = inspect(target);
+	if (existing) {
+		if (
+			!existing.isDirectory() ||
+			(await voa("verify", "--frontend", target)).exitCode !== 0
+		)
+			return failed(
+				"Inspect the existing VOA release. It failed verification and was left untouched",
+			);
+		return;
+	}
+
+	fs.mkdirSync(root, { recursive: true, mode: 0o700 });
+	const staging = fs.mkdtempSync(path.join(root, ".staging-"));
+	try {
+		const copy = await runner(
+			"rsync",
+			[
+				"--recursive",
+				"--links",
+				"--timeout=30",
+				"-e",
+				"ssh -l root -o HostName=axat-vps.tail140c22.ts.net -o BatchMode=yes -o StrictHostKeyChecking=yes -o UpdateHostKeys=no -o ConnectTimeout=10",
+				"--",
+				`axat-vps:/root/.local/share/axstack/now-releases/${revision}/dist/`,
+				staging,
+			],
+			{ env, timeout: 120000 },
+		);
+		if (copy.exitCode !== 0)
+			return failed(
+				"Check rsync, Tailscale, the trusted axat-vps SSH host key and the private release",
+			);
+		if ((await voa("verify", "--frontend", staging)).exitCode !== 0)
+			return failed("Private VOA release failed verification");
+		if (inspect(target)) return failed("VOA destination already exists");
+		fs.renameSync(staging, target);
+	} finally {
+		fs.rmSync(staging, { recursive: true, force: true });
+	}
+}
+
+export async function manageVoa({
+	home,
+	version,
+	shimPath,
+	runner,
+	env,
+	install = false,
+}) {
 	if (!version || !Bun.semver.satisfies(version, ">=2.3.0"))
 		return skipped(
 			"Requires stable Axstack >= 2.3.0. Update with haoshoku --axstack.",
@@ -96,19 +146,51 @@ export async function manageVoa({ home, version, shimPath, runner, env }) {
 		step = "Cannot validate axstack voa release metadata";
 		const result = await voa("release", "--json");
 		if (result.exitCode !== 0) return failed(step);
-		const { desktopVersion } = parseRelease(result.stdout);
+		const { desktopVersion, revision } = parseRelease(result.stdout);
 		const root = path.join(home, ".local/share/axstack-now", desktopVersion);
+		const target = path.join(root, revision);
 		step = "Inspect the VOA frontend binding and directory";
-		if (!managedDirectory(binding, root)) return failed(step);
-		const { directory } = binding;
-		if (!inspect(directory)?.isDirectory()) return failed(step);
-		const verified = await voa("verify", "--frontend", directory);
-		if (verified.exitCode !== 0)
-			return failed("VOA frontend verification failed");
+		if (managedDirectory(binding, root)) {
+			const { directory } = binding;
+			if (inspect(directory)?.isDirectory()) {
+				const verified = await voa("verify", "--frontend", directory);
+				if (verified.exitCode === 0)
+					return {
+						ok: true,
+						action: "verified",
+						reason: "Current desktop frontend matches the release.",
+					};
+				if (directory === target)
+					return failed("VOA frontend verification failed");
+			}
+		}
+		if (!install) return failed(step);
+		step = "Check rsync, the private release and the local VOA directory";
+		const failure = await prepareTree({
+			root,
+			revision,
+			target,
+			voa,
+			runner,
+			env,
+		});
+		if (failure) return failure;
+
+		// Only Axstack may establish ownership or update a prior receipt.
+		step = "Inspect the custom frontend and Axstack ownership receipt";
+		const installed = await voa(
+			"install",
+			"--frontend",
+			target,
+			"--settings",
+			settings,
+		);
+		if (installed.exitCode !== 0 || readBinding(settings)?.directory !== target)
+			return failed(step);
 		return {
 			ok: true,
-			action: "verified",
-			reason: "Current desktop frontend matches the release.",
+			action: "installed",
+			reason: "Reopen T3 Desktop to load the frontend.",
 		};
 	} catch {
 		// Avoid echoing personal settings, subprocess output or raw JSON errors.
