@@ -191,6 +191,22 @@ export async function configureAxstack(options = {}) {
 		return failedResult(reason, "kept", installedVersion);
 	}
 	const { version: latestVersion } = latest;
+	const installVoa = async (version, env) => {
+		const result = await manageVoa({
+			home,
+			version,
+			shimPath,
+			runner,
+			env,
+			install: true,
+		});
+		log[result.ok ? "info" : "warning"](
+			`VOA ${result.action} — ${result.reason}`,
+		);
+		if (!result.ok) recordNextStep("axstack-voa", result.reason);
+		return result;
+	};
+	let harnessEnv = { ...process.env, HOME: home };
 
 	if (
 		installedVersion &&
@@ -198,16 +214,17 @@ export async function configureAxstack(options = {}) {
 	) {
 		const reason = `kept newer ${installedVersion}`;
 		log.info(`Axstack: ${reason}.`);
+		const voa = await installVoa(installedVersion, harnessEnv);
 		return {
+			voa,
 			harnesses: Object.fromEntries(
 				AXSTACK_HARNESSES.map((harness) => [harness, { ok: true, reason }]),
 			),
-			ok: true,
+			ok: voa.ok,
 			release: { action: "kept-newer", version: installedVersion },
 		};
 	}
 
-	let harnessEnv = { ...process.env, HOME: home };
 	try {
 		if ((options.detectOS ?? detectOS)() === "arch") {
 			harnessEnv = { ...harnessEnv, ...options.env, HOME: home };
@@ -380,7 +397,9 @@ export async function configureAxstack(options = {}) {
 		);
 	}
 	const harnessesOk = AXSTACK_HARNESSES.every((h) => harnesses[h].ok);
-	const ok = harnessesOk && fleetRouting.ok;
+	const version = keepInstalled ? installedVersion : latestVersion;
+	const voa = await installVoa(version, harnessEnv);
+	const ok = harnessesOk && fleetRouting.ok && voa.ok;
 	log[ok ? "success" : "warning"](
 		`Axstack ${latestVersion} ${releaseAction}; Claude ${harnesses.claude.ok ? "ok" : "failed"}; Codex ${harnesses.codex.ok ? "ok" : "failed"}; Antigravity ${harnesses.antigravity.ok ? "ok" : "failed"}.`,
 	);
@@ -398,11 +417,9 @@ export async function configureAxstack(options = {}) {
 		axnetLoad,
 		harnesses,
 		fleetRouting,
+		voa,
 		ok,
-		release: {
-			action: releaseAction,
-			version: keepInstalled ? installedVersion : latestVersion,
-		},
+		release: { action: releaseAction, version },
 	};
 }
 
