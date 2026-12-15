@@ -80,6 +80,7 @@ describe("iobox packages", () => {
 		let requested;
 		const options = {
 			deviceType,
+			configureArdiaRepoImpl: async () => ({ ok: true, skipped: true }),
 			getInstalledPackagesImpl: async () => installed,
 			readFileImpl: (file, encoding) => {
 				files.push(path.basename(file));

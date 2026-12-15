@@ -354,6 +354,7 @@ describe("system package installation orchestration", () => {
 	])("keeps an existing JetBrains Nerd Font package (%s)", async (installedFont) => {
 		const commands = [];
 		await installSystemPackages("yay", true, {
+			configureArdiaRepoImpl: async () => ({ ok: true }),
 			readFileImpl: () => "",
 			installArchPackageBatchImpl: async () => ({
 				failed: [],
@@ -381,6 +382,7 @@ describe("system package installation orchestration", () => {
 		const events = [];
 
 		await installSystemPackages("yay", false, {
+			configureArdiaRepoImpl: async () => ({ ok: true }),
 			getInstalledPackagesImpl: async () => new Set(),
 			readFileImpl: () =>
 				"# Applications\n chromium \n\nvisual-studio-code-bin\n",
@@ -418,6 +420,7 @@ describe("system package installation orchestration", () => {
 	it("does not perform a second interactive sudo authentication", async () => {
 		const commands = [];
 		await installSystemPackages("paru", false, {
+			configureArdiaRepoImpl: async () => ({ ok: true }),
 			getInstalledPackagesImpl: async () => new Set(),
 			readFileImpl: () => "chromium\n",
 			installArchPackageBatchImpl: async () => ({
@@ -444,6 +447,7 @@ describe("system package installation orchestration", () => {
 		for (const enabled of [true, false]) {
 			const calls = [];
 			await installSystemPackages("paru", false, {
+				configureArdiaRepoImpl: async () => ({ ok: true }),
 				getInstalledPackagesImpl: async () => new Set(),
 				readFileImpl: () => "chromium\n",
 				installArchPackageBatchImpl: async () => ({
