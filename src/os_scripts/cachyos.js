@@ -461,6 +461,7 @@ export async function runCachyOSSetup({
 	readDeviceTypeImpl = readDeviceType,
 	configureBraveManagedPoliciesImpl = configureBraveManagedPolicies,
 	configureBraveOriginFlagsImpl = configureBraveOriginFlags,
+	configureArdiaThemeImpl = configureArdiaTheme,
 	configureOmarchyWorkspacesImpl = configureOmarchyWorkspaces,
 	configureOmarchyPluginsImpl = configureOmarchyPlugins,
 	configureOmarchyDictationImpl = configureOmarchyDictation,
@@ -472,6 +473,7 @@ export async function runCachyOSSetup({
 } = {}) {
 	const configureBraveManagedPolicies = configureBraveManagedPoliciesImpl;
 	const configureBraveOriginFlags = configureBraveOriginFlagsImpl;
+	const configureArdiaTheme = configureArdiaThemeImpl;
 	const configureOmarchyWorkspaces = configureOmarchyWorkspacesImpl;
 	const configureOmarchyPlugins = configureOmarchyPluginsImpl;
 	const configureOmarchyDictation = configureOmarchyDictationImpl;
@@ -567,7 +569,7 @@ export async function runCachyOSSetup({
 				);
 			}
 			try {
-				configureArdiaTheme();
+				await configureArdiaTheme();
 			} catch (err) {
 				log.warning(
 					`Ardia theme configuration failed (${err?.message ?? err}) — continuing with remaining Omarchy setup.`,
