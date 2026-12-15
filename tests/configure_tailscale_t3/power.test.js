@@ -261,6 +261,7 @@ describe("Arch full setup always-on failures", () => {
 				installFlatpakAppsImpl: async () => {},
 				configureBraveOriginFlagsImpl: async () => {},
 				configureBraveManagedPoliciesImpl: async () => {},
+				configureArdiaThemeImpl: async () => {},
 				configureOmarchyWorkspacesImpl: async () => {},
 				configureOmarchyPluginsImpl: async () => {},
 				configureOmarchyDictationImpl: async () => {},

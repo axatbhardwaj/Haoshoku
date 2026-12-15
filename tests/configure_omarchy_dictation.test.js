@@ -319,6 +319,7 @@ it("reports a retirement failure once while completing worker setup", async () =
 			configureFleetSshImpl: async () => true,
 			configureBraveOriginFlagsImpl: async () => {},
 			configureBraveManagedPoliciesImpl: noop,
+			configureArdiaThemeImpl: noop,
 			configureOmarchyWorkspacesImpl: noop,
 			configureOmarchyPluginsImpl: noop,
 			configureOmarchyDictationImpl: ({ deviceType }) =>

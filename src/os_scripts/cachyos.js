@@ -17,6 +17,7 @@ import {
 import { syncWorktreeCleanup } from "../helpers/configure_worktree_cleanup.js";
 import { syncAgentsConfig } from "../helpers/configure_agents.js";
 import { configureArdiaRepo } from "../helpers/configure_ardia_repo.js";
+import { configureArdiaTheme } from "../helpers/configure_ardia_theme.js";
 import { configureAudio } from "../helpers/configure_audio.js";
 import { configureAxstack } from "../helpers/configure_axstack.js";
 import { configureBash } from "../helpers/configure_bash.js";
@@ -460,6 +461,7 @@ export async function runCachyOSSetup({
 	readDeviceTypeImpl = readDeviceType,
 	configureBraveManagedPoliciesImpl = configureBraveManagedPolicies,
 	configureBraveOriginFlagsImpl = configureBraveOriginFlags,
+	configureArdiaThemeImpl = configureArdiaTheme,
 	configureOmarchyWorkspacesImpl = configureOmarchyWorkspaces,
 	configureOmarchyPluginsImpl = configureOmarchyPlugins,
 	configureOmarchyDictationImpl = configureOmarchyDictation,
@@ -471,6 +473,7 @@ export async function runCachyOSSetup({
 } = {}) {
 	const configureBraveManagedPolicies = configureBraveManagedPoliciesImpl;
 	const configureBraveOriginFlags = configureBraveOriginFlagsImpl;
+	const configureArdiaTheme = configureArdiaThemeImpl;
 	const configureOmarchyWorkspaces = configureOmarchyWorkspacesImpl;
 	const configureOmarchyPlugins = configureOmarchyPluginsImpl;
 	const configureOmarchyDictation = configureOmarchyDictationImpl;
@@ -563,6 +566,13 @@ export async function runCachyOSSetup({
 			} catch (err) {
 				log.warning(
 					`Brave Origin flags configuration failed (${err?.message ?? err}) — continuing with remaining Omarchy setup.`,
+				);
+			}
+			try {
+				await configureArdiaTheme();
+			} catch (err) {
+				log.warning(
+					`Ardia theme configuration failed (${err?.message ?? err}) — continuing with remaining Omarchy setup.`,
 				);
 			}
 			try {

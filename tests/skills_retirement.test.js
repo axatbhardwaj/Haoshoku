@@ -294,6 +294,7 @@ describe("selected integration retirement", () => {
 						configureTailscaleT3Impl: record("t3"),
 						configureBraveOriginFlagsImpl: async () => {},
 						configureBraveManagedPoliciesImpl: noop,
+						configureArdiaThemeImpl: noop,
 						configureOmarchyWorkspacesImpl: noop, configureOmarchyPluginsImpl: noop,
 						configureOmarchyDictationImpl: noop, configureKdeConnectCommandsImpl: noop,
 						configureOmarchyBarImpl: noop, configureOmazedImpl: noop, configureOmarchyAppearanceImpl: noop,

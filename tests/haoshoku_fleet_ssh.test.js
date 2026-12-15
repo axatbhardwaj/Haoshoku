@@ -45,6 +45,7 @@ function run(
 			const arch = await import(archPath);
 			const setup = arch.runCachyOSSetup;
 			mock.module(archPath, () => ({ ...arch, runCachyOSSetup: () => setup({
+				configureArdiaThemeImpl: async () => {},
 				readDeviceTypeImpl: () => "iobox", promptDeviceTypeImpl: async () => {},
 				startSudoSessionImpl: async () => () => console.log("SUDO_STOPPED"),
 				commandExistsImpl: async () => false, prepareArchPackageManagerImpl: async () => true,
