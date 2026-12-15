@@ -1,0 +1,28 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+conf=${PACMAN_CONF:-/etc/pacman.conf}
+# Serialize setup and refresh without replacing the file or changing its mode.
+exec 9<"$conf"
+flock -x 9
+if grep -Eq '^[[:space:]]*\[ardia(-nightly)?\][[:space:]]*$' <&9; then
+  exit 0
+else
+  # Only "no match" is safe to append to.
+  [[ $? == 1 ]] || exit 1
+fi
+
+append_repo() {
+  if (( EUID == 0 )); then
+    cat >>"$conf"
+  else
+    sudo -n tee -a -- "$conf" >/dev/null
+  fi
+}
+
+append_repo <<'REPO'
+
+[ardia]
+SigLevel = Required TrustedOnly
+Server = https://ardia.dev/arch/stable/$arch
+REPO
