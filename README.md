@@ -337,19 +337,28 @@ focused-monitor navigation. See
 [workspace policy and migration](README/omarchy-workspaces.md) for the 1- and
 2-monitor layouts, overlays, legacy-file retirement and the io check.
 
-All managed browser and web-app launches, including WhatsApp and
-legacy KDE browser shortcuts, share `~/.config/brave-haoshoku/flux`. The default
-`haoshoku-browser.desktop` dispatcher launches Brave Origin directly on Flux.
-Valid custom registries in `~/.haoshoku.json` are preserved, but secondary
-profile IDs cannot launch; Flux keeps its valid monitor setting with a fixed
-`chromium-flux` class and default. Existing profile directories, cookies and
-credentials are left untouched; nothing is imported. Use Brave Containers
-inside Flux for multiple accounts.
+**Ardia** opens default browser links through `haoshoku-browser.desktop`.
+On Omarchy, `Super+B` opens Ardia in `special:browser-flux`. Little Ardia
+stays separate. The `[ardia]` pacman repository supplies `ardia-bin`, and an
+Omarchy `pre-refresh-pacman.d` hook keeps the repo across refreshes. Ardia's
+native Aurora theme lives at `~/.config/ardia/config/themes/aurora.json`.
 
-On first launch, choose **Proceed with Origin for free on Linux** if prompted,
-enable **Widevine** in `brave://settings/extensions` in Flux for DRM sites.
-Login and DRM setup are manual; Haoshoku does not copy cookies or credentials,
-change browser acceleration preferences, or verify playback.
+**Brave Origin** still runs `--app=` web apps and handles default links when
+`ardia` is missing from PATH. WhatsApp, most web apps and legacy KDE browser
+shortcuts share `~/.config/brave-haoshoku/flux`. Netflix uses its own profile.
+Haoshoku preserves custom registries in `~/.haoshoku.json` but only launches
+the managed Flux entry with class `chromium-flux`. Use Brave Containers in
+Flux for multiple accounts.
+
+Omarchy applies Aurora glass at **0.88/0.84** opacity (active/inactive) to
+Ardia, Little Ardia and Brave web apps. YouTube, Crunchyroll, JioHotstar,
+Re:ANIME, Netflix and Twitch stay opaque at **1.0**.
+
+On first Brave launch, choose **Proceed with Origin for free on Linux** if
+prompted. Enable **Widevine** in `brave://settings/extensions` in the profile
+used for DRM sites. Login and DRM setup are manual. Haoshoku does not copy
+cookies or credentials, change browser acceleration preferences or verify
+playback.
 
 Use `haoshoku --device-type pc`, `laptop`, `iobox` or `iosatellite` to override automatic detection.
 Explicit overrides and stored choices precede fleet hostname detection, which
