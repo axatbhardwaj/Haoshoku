@@ -89,7 +89,7 @@ export function configureArdiaTheme({
 		!themeStat || fsImpl.readFileSync(themePath, "utf8") !== theme;
 	const configChanged = config.theme !== "aurora";
 	if (themeChanged) {
-		fsImpl.mkdirSync(themes, { recursive: true });
+		fsImpl.mkdirSync(themes, { recursive: true, mode: 0o700 });
 		writeAtomically(fsImpl, themePath, theme, themeStat);
 	}
 	if (configChanged) {
