@@ -76,20 +76,6 @@ describe("bundled shared agent profile", () => {
 			);
 		});
 
-		it("requires formal GitHub review requests and re-requests", () => {
-			expect(profile).not.toContain("bulk or repeat requests");
-			expectRules(
-				"Request reviews only from humans I name. Ask if needed but unnamed",
-				"No teams (`org/team`) or bulk requests",
-				"Remove unrequested CODEOWNERS reviewers",
-				"Use GitHub's formal `Request review` for each authorized human",
-				"After addressing their feedback, use `Re-request review` when ready for another pass",
-				"Comments, replies and mentions never substitute",
-				"Check GitHub before either action. Skip reviewers with pending requests",
-				"Verify each request on GitHub afterward",
-			);
-		});
-
 		it("gates automatic merge on approval and verified impact", () => {
 			expect(profile).not.toMatch(
 				/Auto-merge my PRs on green CI|No approval waits/,
@@ -297,6 +283,34 @@ describe("shared agent profile round trip", () => {
 			).toBe("SHARED");
 		}
 	});
+
+	for (const { destDir, dest } of AGENT_TARGETS) {
+		const target = path.join(destDir, dest);
+		it(`deploys task-scoped GitHub reviewer authorization to ${target}`, async () => {
+			await syncAgentsConfig({ home });
+			const deployed = fs
+				.readFileSync(path.join(home, target), "utf8")
+				.replace(/\s+/g, " ");
+			for (const rule of [
+				"Request reviews only from humans I name for the task",
+				"That authorization covers related new PRs, follow-up PRs and revisions unless I narrow or revoke it",
+				"Ask only if review is needed and no named human is authorized for this PR",
+				"No teams (`org/team`) or bulk requests",
+				"Remove unrequested CODEOWNERS reviewers",
+				"Use GitHub's formal `Request review` for each authorized human as soon as the PR is ready for review",
+				"After addressing review comments or pushing material changes, use `Re-request review` as soon as the PR is ready for another pass",
+				"For both actions, proceed without asking again or waiting for CI",
+				"Check GitHub before either action. Skip reviewers with pending requests",
+				"Verify each request on GitHub afterward",
+				"Comments, replies and mentions never substitute",
+				"Formal review requests and re-requests are separate from messages. All message approval rules and merge gates still apply",
+			]) {
+				expect(deployed).toContain(rule);
+			}
+			expect(deployed).not.toContain("bulk or repeat requests");
+			expect(deployed).not.toContain("Ask if needed but unnamed");
+		});
+	}
 
 	it("deploys the bundled Executor tailnet URL to Claude and Codex", async () => {
 		await syncAgentsConfig({ home });
