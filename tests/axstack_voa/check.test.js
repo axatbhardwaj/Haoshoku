@@ -101,7 +101,7 @@ test.each([
 			fs.symlinkSync(f.legacy, f.target);
 		},
 	],
-	["noncanonical", (f) => f.bind(f.legacy + "/../1090929fba0c")],
+	["noncanonical", (f) => f.bind(`${f.legacy}/../1090929fba0c`)],
 	[
 		"broken release",
 		(f) => {
@@ -121,4 +121,20 @@ test.each([
 	).toBe(true);
 	expect(fs.readFileSync(f.settings)).toEqual(before);
 	expect(fs.readdirSync(f.home, { recursive: true })).toEqual(paths);
+});
+
+test("a server and directory together are not a managed directory", async () => {
+	const f = desktop();
+	f.tree(f.target);
+	write(
+		f.settings,
+		JSON.stringify({
+			customFrontend: {
+				directory: f.target,
+				server: "https://example.invalid",
+			},
+		}),
+	);
+	expect((await checkAxstack(f.options)).ok).toBe(false);
+	expect(f.actions()).not.toContain("verify");
 });
