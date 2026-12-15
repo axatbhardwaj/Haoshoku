@@ -11,7 +11,8 @@ const hook = "omarchy/hooks/pre-refresh-pacman.d/haoshoku-ardia-repo";
 const projectRoot = path.resolve(import.meta.dir, "..");
 const source = path.join(projectRoot, "configs", hook);
 const block = "[ardia]\nSigLevel = Required TrustedOnly\nServer = https://ardia.dev/arch/stable/$arch\n";
-const install = "sudo -n pacman -Sy --needed --noconfirm ardia-bin";
+const install = (flags) => `sudo -n pacman ${flags} --needed --noconfirm ardia-bin`;
+const trusted = `pub:f::::::::\n${fpr}`;
 let home, conf, destination;
 
 beforeEach(() => {
@@ -21,7 +22,7 @@ beforeEach(() => {
 	fs.writeFileSync(conf, "[core]\n#[ardia]");
 	fs.writeFileSync(
 		path.join(home, "sudo"),
-		'#!/bin/sh\n[ "$1" = -n ] && [ "$2" = tee ] || exit 1\nshift\nexec "$@"\n',
+		'#!/bin/sh\n[ "$1" = -n ] && { [ "$2" = tee ] || [ "$2" = truncate ]; } || exit 1\nshift\nexec "$@"\n',
 		{ mode: 0o755 },
 	);
 });
@@ -29,10 +30,16 @@ afterEach(() => fs.rmSync(home, { recursive: true, force: true }));
 
 function runHook(argv, env) {
 	expect(env.PACMAN_CONF).toBe(conf);
-	return Bun.spawnSync(argv, { env: { ...env, PATH: `${home}:/usr/bin:/bin` } }).exitCode === 0;
+	const { exitCode, stdout } = Bun.spawnSync(argv, { env: { ...env, PATH: `${home}:/usr/bin:/bin` } });
+	return { exitCode, stdout: stdout.toString() };
 }
 
-function fixture({ binary = false, owned = false, local = "", downloaded = key, fail } = {}) {
+function fixture({
+	binary = false, owned = false, local = "", downloaded = key, afterSign = trusted, synced = true, fail,
+} = {}) {
+	const binaryPath = path.join(home, "ardia");
+	if (binary) fs.writeFileSync(binaryPath, "");
+	const redirect = (file) => file === "/usr/bin/ardia" ? binaryPath : file;
 	const commands = [],
 		warnings = [];
 	let keyPath;
@@ -42,15 +49,21 @@ function fixture({ binary = false, owned = false, local = "", downloaded = key, 
 		pacmanConfPath: conf,
 		arch: "x64",
 		deviceType: "pc",
-		fsImpl: { ...fs, existsSync: (file) => (file === "/usr/bin/ardia" ? binary : fs.existsSync(file)) },
+		fsImpl: {
+			...fs,
+			existsSync: (file) => fs.existsSync(redirect(file)),
+			lstatSync: (file) => fs.lstatSync(redirect(file)),
+		},
 		logImpl: { warning: (message) => warnings.push(message) },
-		captureCommandImpl: async (cmd) => {
+		captureCommandImpl: async (cmd, opts) => {
 			const command = Array.isArray(cmd) ? cmd.join(" ") : cmd;
 			commands.push(command);
+			if (cmd[0] === "bash") return fail === "bash" ? { exitCode: 1 } : runHook(cmd, opts.env);
+			if (command === "pacman -Si ardia-bin") return { exitCode: synced ? 0 : 1 };
 			if (command === "pacman -Qo /usr/bin/ardia") return { exitCode: owned ? 0 : 1 };
 			if (command === "pacman-conf GPGDir") return { exitCode: 0, stdout: "/fixture/keyring\n" };
 			if (command.includes("--list-keys")) return { exitCode: local ? 0 : 2, stdout: local };
-			if (command.startsWith("gpg --show-keys --with-colons --fingerprint ")) {
+			if (command.includes("--show-keys")) {
 				return { exitCode: fail && command.includes(fail) ? 1 : 0, stdout: downloaded };
 			}
 			throw new Error(command);
@@ -63,7 +76,8 @@ function fixture({ binary = false, owned = false, local = "", downloaded = key, 
 				keyPath = cmd[cmd.indexOf("-o") + 1];
 				fs.writeFileSync(keyPath, "fixture");
 			}
-			if (cmd[0] === "bash") return runHook(cmd, opts.env);
+			if (command.includes("--lsign-key")) local = afterSign;
+			if (cmd[0] === "bash") return runHook(cmd, opts.env).exitCode === 0;
 			return true;
 		},
 	};
@@ -95,7 +109,29 @@ it("refuses an unmanaged tarball before changing the keyring or config", async (
 	expect(warnings[0]).toContain("/usr/bin/ardia");
 });
 
+it("checks ownership of a dangling symlink before changing anything", async () => {
+	const { options, commands } = fixture();
+	fs.symlinkSync("missing-target", path.join(home, "ardia"));
+	expect(await configureArdiaRepo(options)).toMatchObject({ ok: false, reason: "unowned-binary" });
+	expect(commands).toEqual(["pacman -Qo /usr/bin/ardia"]);
+});
+
+it("stops when local signing succeeds but the key remains untrusted", async () => {
+	const { options, commands, keyPath } = fixture({ afterSign: key });
+	expect(await configureArdiaRepo(options)).toMatchObject({ ok: false, reason: "signing-key" });
+	expect(commands.at(-2)).toContain("--lsign-key");
+	expect(commands.at(-1)).toContain("--list-keys");
+	expect(fs.existsSync(path.dirname(keyPath()))).toBe(false);
+	expect(fs.readFileSync(conf, "utf8")).toBe("[core]\n#[ardia]");
+});
+
 it.each([
+	["revoked", key.replace("pub:-", "pub:r")],
+	["expired", key.replace("pub:-", "pub:e")],
+	["disabled", key.replace("pub:-", "pub:d")],
+	["invalid", key.replace("pub:-", "pub:i")],
+	["never trusted", key.replace("pub:-", "pub:n")],
+	["standalone revocation alongside the key", `${key}rvs:::::::::\n`],
 	["mismatched", key.replace(fingerprint, "WRONG")],
 	["orphan fingerprint before primary", `${fpr}${key}`],
 	["two primary keys", key + key],
@@ -117,12 +153,13 @@ it("verifies and locally signs the pinned key before configuring Omarchy and ins
 	expect(commands[2]).toContain("--homedir /fixture/keyring");
 	expect(commands[2]).toContain(`--list-keys ${fingerprint}`);
 	expect(commands.find((cmd) => cmd.startsWith("curl "))).toContain("https://ardia.dev/arch/ardia.asc");
-	expect(commands.slice(-5)).toEqual([
-		`gpg --show-keys --with-colons --fingerprint ${keyPath()}`,
+	expect(commands.slice(-6)).toEqual([
+		`gpg --batch --show-keys --with-colons --fingerprint -- ${keyPath()}`,
 		`sudo -n pacman-key --add ${keyPath()}`,
 		`sudo -n pacman-key --lsign-key ${fingerprint}`,
-		`bash ${source}`,
-		install,
+		commands[2],
+		`bash ${source} --setup`,
+		install("-Sy"),
 	]);
 	expect(fs.existsSync(path.dirname(keyPath()))).toBe(false);
 	expect(fs.readFileSync(conf, "utf8")).toBe(`[core]\n#[ardia]\n${block}`);
@@ -134,13 +171,13 @@ it.each([
 	"ardia",
 	"ardia-nightly",
 ])("keeps existing [%s] and skips trusted key import", async (section) => {
-	const { options, commands } = fixture({ local: `pub:f::::::::\n${fpr}` });
+	const { options, commands } = fixture({ local: trusted });
 	const original = `[core]\n  [${section}]  \nServer = custom\n`;
 	fs.writeFileSync(conf, original);
 	for (let i = 0; i < 2; i++) expect((await configureArdiaRepo(options)).ok).toBe(true);
 	expect(
 		commands.filter((cmd) => !cmd.startsWith("pacman-conf") && !cmd.includes("--list-keys")),
-	).toEqual([install, install]);
+	).toEqual(["pacman -Si ardia-bin", install("-S"), "pacman -Si ardia-bin", install("-S")]);
 	expect(fs.readFileSync(conf, "utf8")).toBe(original);
 	expect(fs.existsSync(destination)).toBe(false);
 });
@@ -151,7 +188,6 @@ it.each([
 	"--add",
 	"--lsign-key",
 	"bash",
-	"pacman -Sy",
 ])("reports %s failure and stops", async (fail) => {
 	const { options, commands, warnings, keyPath } = fixture({ fail, local: key });
 	expect(await configureArdiaRepo(options)).toMatchObject({ ok: false, reason: expect.any(String) });
@@ -161,7 +197,7 @@ it.each([
 });
 
 it("runs the executable hook twice and respects an existing nightly section", () => {
-	const run = () => runHook([source], { PACMAN_CONF: conf });
+	const run = () => runHook([source], { PACMAN_CONF: conf }).exitCode === 0;
 	expect(run()).toBe(true);
 	expect(run()).toBe(true);
 	expect(fs.readFileSync(conf, "utf8")).toBe(`[core]\n#[ardia]\n${block}`);
@@ -178,6 +214,48 @@ it("stops if an Omarchy hook cannot be installed", async () => {
 		ok: false,
 		reason: "omarchy-hook",
 	});
-	expect(commands).not.toContain(install);
+	expect(commands.at(-1)).toBe(install("-Sy"));
+	expect(fs.readFileSync(conf, "utf8")).toEndWith(block);
+	expect(warnings[0]).toContain("installed");
 	expect(warnings).toHaveLength(1);
+});
+
+it.each([
+	[false, false, "-Syu"],
+	[false, true, "-Syu"],
+	[true, true, "-Sy"],
+])("syncs with the right upgrade policy (Omarchy %s, existing %s)", async (isOmarchy, existing, flags) => {
+	const { options, commands } = fixture({ local: trusted, synced: false });
+	if (existing) fs.writeFileSync(conf, block);
+	expect((await configureArdiaRepo({ ...options, isOmarchy })).ok).toBe(true);
+	expect(commands.includes("pacman -Si ardia-bin")).toBe(existing);
+	expect(commands.at(-1)).toBe(install(flags));
+});
+
+it.each(["", "[core]\n# café", "[core]\n\n", block, "[ardia-nightly]\nServer = custom\n"])(
+	"restores the original config after a failed install with %j",
+	async (original) => {
+		const { options, warnings } = fixture({ local: trusted, fail: "pacman -S", synced: false });
+		fs.writeFileSync(conf, original);
+		expect(await configureArdiaRepo({ ...options, isOmarchy: true })).toMatchObject({
+			ok: false, reason: "package-install",
+		});
+		expect(fs.readFileSync(conf, "utf8")).toBe(original);
+		expect(fs.existsSync(destination)).toBe(false);
+		expect(warnings).toHaveLength(1);
+	},
+);
+
+it("preserves concurrent edits and reports a rollback conflict", async () => {
+	const { options, warnings } = fixture({ local: trusted });
+	const run = options.runCommandImpl;
+	options.runCommandImpl = async (cmd, opts) => {
+		if (cmd !== install("-Sy")) return run(cmd, opts);
+		fs.appendFileSync(conf, "# unrelated edit\n");
+		return false;
+	};
+	expect((await configureArdiaRepo({ ...options, isOmarchy: true })).ok).toBe(false);
+	expect(fs.readFileSync(conf, "utf8")).toBe(`[core]\n#[ardia]\n${block}# unrelated edit\n`);
+	expect(warnings.join(" ")).toContain("rollback");
+	expect(fs.existsSync(destination)).toBe(false);
 });
