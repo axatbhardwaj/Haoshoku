@@ -23,7 +23,13 @@ function writeAtomically(fsImpl, file, contents, existing) {
 		if (existing) fsImpl.chmodSync(temporary, existing.mode & 0o777);
 		fsImpl.renameSync(temporary, file);
 	} catch (error) {
-		if (error.code !== "EEXIST") fsImpl.rmSync(temporary, { force: true });
+		if (error.code !== "EEXIST") {
+			try {
+				fsImpl.rmSync(temporary, { force: true });
+			} catch {
+				// Preserve the original write error.
+			}
+		}
 		throw error;
 	}
 }
@@ -38,9 +44,21 @@ export function configureArdiaTheme({
 	const root = path.isAbsolute(env.XDG_CONFIG_HOME ?? "")
 		? env.XDG_CONFIG_HOME
 		: path.join(home, ".config");
-	const dir = path.join(root, "ardia", "config");
+	const ardia = path.join(root, "ardia");
+	const dir = path.join(ardia, "config");
+	const themes = path.join(dir, "themes");
+	for (const ancestor of [ardia, dir, themes]) {
+		const stat = fsImpl.lstatSync(ancestor, { throwIfNoEntry: false });
+		if (stat && !stat.isDirectory()) {
+			logImpl.warning(
+				`Skipping Ardia theme because ${ancestor} is a symlink or not a directory.`,
+			);
+			return { ok: false, reason: "unsafe-target" };
+		}
+	}
+
 	const configPath = path.join(dir, "config.json");
-	const themePath = path.join(dir, "themes", "aurora.json");
+	const themePath = path.join(themes, "aurora.json");
 	const configStat = fsImpl.lstatSync(configPath, { throwIfNoEntry: false });
 	const themeStat = fsImpl.lstatSync(themePath, { throwIfNoEntry: false });
 	for (const [file, stat] of [
@@ -71,7 +89,7 @@ export function configureArdiaTheme({
 		!themeStat || fsImpl.readFileSync(themePath, "utf8") !== theme;
 	const configChanged = config.theme !== "aurora";
 	if (themeChanged) {
-		fsImpl.mkdirSync(path.dirname(themePath), { recursive: true });
+		fsImpl.mkdirSync(themes, { recursive: true });
 		writeAtomically(fsImpl, themePath, theme, themeStat);
 	}
 	if (configChanged) {
