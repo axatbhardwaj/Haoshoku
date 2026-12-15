@@ -213,6 +213,33 @@ function defaultRunContract() {
 	};
 }
 
+it("resolves CachyOS Impl defaults to imports or module declarations", () => {
+	const source = fs.readFileSync(
+		path.join(import.meta.dir, "../src/os_scripts/cachyos.js"),
+		"utf8",
+	);
+	const bindings = new Set();
+	for (const [, specifiers] of source.matchAll(
+		/^import\s+([^;]+?)\s+from\s+["']/gm,
+	)) {
+		for (const specifier of specifiers.replace(/[{}]/g, "").split(",")) {
+			bindings.add(specifier.trim().split(/\s+as\s+/).at(-1));
+		}
+	}
+	// Only column-zero declarations count. Setup-local aliases cannot
+	// supply a default parameter in the enclosing function signature.
+	for (const [, name] of source.matchAll(
+		/^(?:export )?(?:async )?(?:function|const|let|var|class) ([\w$]+)/gm,
+	)) {
+		bindings.add(name);
+	}
+	const defaults = [...source.matchAll(/\b([\w$]+Impl)\s*=\s*([\w$]+)/g)];
+	expect(defaults.length).toBeGreaterThan(0);
+	for (const [, option, name] of defaults) {
+		expect(bindings.has(name), `${option} has no binding for ${name}`).toBe(true);
+	}
+});
+
 it("keeps the default Omarchy run behind explicit injectable side-effect seams", async () => {
 	expect(defaultRunContract()).toEqual({
 		options: EXPECTED_OPTIONS,
