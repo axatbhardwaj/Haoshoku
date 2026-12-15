@@ -875,7 +875,8 @@ describe("checkAxstack", () => {
 				present: false,
 			},
 		});
-		expect(report.lines).toHaveLength(8);
+		expect(report.lines).toHaveLength(9);
+		expect(report.lines[8]).toContain("VOA skipped");
 		expect(report.lines[5]).toContain(report.roles.claude.path);
 		expect(report.lines[6]).toContain(report.roles.codex.path);
 		expect(report.lines[7]).toContain(report.roles.antigravity.path);
