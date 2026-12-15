@@ -141,7 +141,7 @@ test.each([
 
 test.each([
 	{ revision: "x".repeat(40) },
-	{ revision: release.revision + ";echo x" },
+	{ revision: `${release.revision};echo x` },
 	{ revision: [release.revision] },
 	{ desktopVersion: "../elsewhere" },
 	{ sha256: null },
@@ -168,8 +168,8 @@ test.each([
 	[
 		"redirected settings",
 		(f) => {
-			fs.renameSync(f.settings, f.settings + ".old");
-			fs.symlinkSync(f.settings + ".old", f.settings);
+			fs.renameSync(f.settings, `${f.settings}.old`);
+			fs.symlinkSync(`${f.settings}.old`, f.settings);
 		},
 	],
 	["broken settings", (f) => write(f.settings, "{")],
@@ -190,4 +190,32 @@ test("does not replace a destination created during transfer", async () => {
 	expect(fs.readdirSync(f.target)).toEqual([]);
 	expect(fs.readdirSync(f.root)).toEqual([release.revision]);
 	expect(f.actions()).not.toContain("install");
+});
+
+test("leaves an unrelated custom frontend in place when Axstack refuses ownership", async () => {
+	const f = desktop();
+	f.bind("/custom");
+	const before = fs.readFileSync(f.settings);
+	f.fake.failure = "install";
+	expect((await configureAxstack(f.options)).ok).toBe(false);
+	expect(fs.readFileSync(f.settings)).toEqual(before);
+});
+
+test.each([
+	"file",
+	"symlink",
+])("refuses a settings %s changed during transfer", async (kind) => {
+	const f = desktop();
+	f.fake.onCopy = () => {
+		f.bind("/custom");
+		if (kind === "symlink") {
+			fs.renameSync(f.settings, `${f.settings}.old`);
+			fs.symlinkSync(`${f.settings}.old`, f.settings);
+		}
+	};
+	expect((await configureAxstack(f.options)).ok).toBe(false);
+	expect(f.actions()).not.toContain("install");
+	expect(JSON.parse(fs.readFileSync(f.settings)).customFrontend.directory).toBe(
+		"/custom",
+	);
 });
