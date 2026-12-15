@@ -1,0 +1,11 @@
+{
+	"$schema": "../theme.schema.json",
+	"dark": {
+		"accent": "#62e2a4",
+		"panel": "#070c0a",
+		"textPrimary": "#fdfffd",
+		"textSecondary": "#6f9a82",
+		"ntpBarSolid": "#0a100d",
+		"commandBarHover": "#12221a"
+	}
+}
