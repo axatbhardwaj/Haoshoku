@@ -3,8 +3,12 @@ import fs from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 
+import { configureArdiaRepo } from "../src/helpers/configure_ardia_repo.js";
 import { configureArdiaTheme } from "../src/helpers/configure_ardia_theme.js";
-import { runCachyOSSetup } from "../src/os_scripts/cachyos.js";
+import {
+	installSystemPackages,
+	runCachyOSSetup,
+} from "../src/os_scripts/cachyos.js";
 
 const template = path.resolve(
 	import.meta.dir,
@@ -55,6 +59,14 @@ it("installs the theme and a new two-space config, then skips both writes", () =
 	expect(deploy()).toEqual({ ok: true, configPath, themePath, changed: true });
 	expect(read(themePath)).toBe(read(template));
 	expect(read(configPath)).toBe('{\n  "theme": "aurora"\n}\n');
+	for (const dir of ["ardia", "ardia/config", "ardia/config/themes"]) {
+		expect(fs.statSync(path.join(home, ".config", dir)).mode & 0o777).toBe(
+			0o700,
+		);
+	}
+	for (const file of [configPath, themePath]) {
+		expect(fs.statSync(file).mode & 0o777).toBe(0o600);
+	}
 	const inodes = () => [configPath, themePath].map((p) => fs.statSync(p).ino);
 	const before = inodes();
 	expect(deploy().changed).toBe(false);
@@ -186,48 +198,135 @@ it("keeps the original config and cleans up on failed atomic replacement", () =>
 	]);
 });
 
-it("selects Aurora only on Omarchy desktops and continues after file errors", async () => {
+async function setup({
+	deviceType = "pc",
+	isOmarchy = true,
+	configureArdiaRepoImpl,
+	configureArdiaThemeImpl = deploy,
+}) {
 	const noop = async () => true;
 	const calls = [];
-	function setup(isOmarchy, deviceType, configureArdiaThemeImpl = deploy) {
-		return runCachyOSSetup({
-			promptDeviceTypeImpl: noop,
-			readDeviceTypeImpl: () => deviceType,
-			startSudoSessionImpl: async () => noop,
-			commandExistsImpl: async () => isOmarchy,
-			prepareArchPackageManagerImpl: noop,
-			ensureRustToolchainImpl: noop,
-			ensureAurHelperImpl: noop,
-			installDevToolsImpl: noop,
-			installSystemPackagesImpl: noop,
-			installFlatpakAppsImpl: noop,
-			configureUserAppsImpl: noop,
-			configureFleetSshImpl: noop,
-			configureTailscaleT3Impl: noop,
-			configureBraveManagedPoliciesImpl: noop,
-			configureBraveOriginFlagsImpl: noop,
-			configureArdiaThemeImpl,
-			configureOmarchyWorkspacesImpl: () => calls.push("workspaces"),
-			configureOmarchyPluginsImpl: noop,
-			configureOmarchyDictationImpl: noop,
-			configureKdeConnectCommandsImpl: noop,
-			configureOmarchyBarImpl: noop,
-			configureOmazedImpl: noop,
-			configureOmarchyAppearanceImpl: noop,
-		});
-	}
-	await setup(false, "pc");
-	await setup(true, "iobox");
-	await setup(true, "iosatellite");
-	expect(fs.existsSync(configPath)).toBe(false);
-	expect(await setup(true, "pc")).toBe(true);
+	const result = await runCachyOSSetup({
+		promptDeviceTypeImpl: noop,
+		readDeviceTypeImpl: () => deviceType,
+		startSudoSessionImpl: async () => noop,
+		commandExistsImpl: async () => isOmarchy,
+		prepareArchPackageManagerImpl: noop,
+		ensureRustToolchainImpl: noop,
+		ensureAurHelperImpl: async () => "paru",
+		installDevToolsImpl: noop,
+		installSystemPackagesImpl: (helper, omarchy, options) =>
+			installSystemPackages(helper, omarchy, {
+				...options,
+				configureArdiaRepoImpl: (context) => {
+					calls.push(["repo", context]);
+					return configureArdiaRepoImpl(context);
+				},
+				installArchPackageBatchImpl: async () => ({
+					failed: [],
+					missing: [],
+					invalid: [],
+				}),
+				getInstalledPackagesImpl: async () =>
+					new Set(["ttf-jetbrains-mono-nerd"]),
+				runCommandImpl: noop,
+				promptUserImpl: async () => false,
+				installGamingPackagesImpl: noop,
+				configureSplitLockSudoersImpl: noop,
+			}),
+		installFlatpakAppsImpl: noop,
+		configureUserAppsImpl: noop,
+		configureFleetSshImpl: noop,
+		configureTailscaleT3Impl: noop,
+		configureBraveManagedPoliciesImpl: noop,
+		configureBraveOriginFlagsImpl: noop,
+		configureArdiaThemeImpl: () => {
+			calls.push("theme");
+			return configureArdiaThemeImpl();
+		},
+		configureOmarchyWorkspacesImpl: () => calls.push("workspaces"),
+		configureOmarchyPluginsImpl: noop,
+		configureOmarchyDictationImpl: noop,
+		configureKdeConnectCommandsImpl: noop,
+		configureOmarchyBarImpl: noop,
+		configureOmazedImpl: noop,
+		configureOmarchyAppearanceImpl: noop,
+	});
+	return { result, calls };
+}
+
+it("deploys Aurora on an Omarchy desktop even after Ardia installation fails", async () => {
+	const { result, calls } = await setup({
+		configureArdiaRepoImpl: async () => ({
+			ok: false,
+			skipped: false,
+			reason: "package-install",
+		}),
+	});
+	expect(result).toBe(true);
+	expect(calls).toEqual([
+		["repo", { deviceType: "pc", isOmarchy: true }],
+		"theme",
+		"workspaces",
+	]);
 	expect(JSON.parse(read(configPath)).theme).toBe("aurora");
 	expect(read(themePath)).toBe(read(template));
+});
 
-	const fail = async () => {
-		calls.push("ardia");
-		throw new Error("theme write failed");
+it.each([
+	"iobox",
+	"iosatellite",
+])("skips Ardia commands and configuration on Omarchy %s", async (deviceType) => {
+	const commands = [];
+	const unexpected = (command) => {
+		commands.push(command);
+		throw new Error("Unexpected Ardia command");
 	};
-	expect(await setup(true, "pc", fail)).toBe(true);
-	expect(calls).toEqual(["workspaces", "ardia", "workspaces"]);
+	let repoResult;
+	const { result, calls } = await setup({
+		deviceType,
+		configureArdiaRepoImpl: async (context) => {
+			repoResult = await configureArdiaRepo({
+				...context,
+				home,
+				runCommandImpl: unexpected,
+				captureCommandImpl: unexpected,
+			});
+			return repoResult;
+		},
+	});
+	expect(result).toBe(true);
+	expect(calls).toEqual([["repo", { deviceType, isOmarchy: true }]]);
+	expect(repoResult).toEqual({
+		ok: true,
+		skipped: true,
+		reason: "engineering-worker",
+	});
+	expect(commands).toEqual([]);
+	expect(fs.existsSync(path.join(home, ".config/ardia"))).toBe(false);
+});
+
+it("runs Ardia package setup without a theme on plain Arch desktops", async () => {
+	const { result, calls } = await setup({
+		isOmarchy: false,
+		configureArdiaRepoImpl: async () => ({ ok: true, skipped: false }),
+	});
+	expect(result).toBe(true);
+	expect(calls).toEqual([["repo", { deviceType: "pc", isOmarchy: false }]]);
+	expect(fs.existsSync(path.join(home, ".config/ardia"))).toBe(false);
+});
+
+it("continues Omarchy desktop setup after theme file errors", async () => {
+	const { result, calls } = await setup({
+		configureArdiaRepoImpl: async () => ({ ok: true, skipped: false }),
+		configureArdiaThemeImpl: async () => {
+			throw new Error("theme write failed");
+		},
+	});
+	expect(result).toBe(true);
+	expect(calls).toEqual([
+		["repo", { deviceType: "pc", isOmarchy: true }],
+		"theme",
+		"workspaces",
+	]);
 });
