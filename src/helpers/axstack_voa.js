@@ -1,5 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
+import { isDeepStrictEqual } from "node:util";
 import fleet from "../../configs/fleet-routing.json";
 
 const DESKTOP = "0.1.16";
@@ -176,6 +177,13 @@ export async function manageVoa({
 		});
 		if (failure) return failure;
 
+		if (
+			!inspect(settings)?.isFile() ||
+			!isDeepStrictEqual(binding, readBinding(settings))
+		)
+			return failed(
+				"The T3 frontend changed during setup. Inspect desktop-settings.json",
+			);
 		// Only Axstack may establish ownership or update a prior receipt.
 		step = "Inspect the custom frontend and Axstack ownership receipt";
 		const installed = await voa(
