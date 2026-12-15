@@ -81,9 +81,9 @@ and `roles.json` presence at `~/.claude/skills/axstack/roles.json` and
 does not affect check success.
 Claude and Codex setup skip config synchronization when their CLI installation fails.
 
-### VOA desktop on io and iobook
+### Axstack Now on io and iobook
 
-`haoshoku --axstack` also sets up the private VOA frontend on fresh and
+`haoshoku --axstack` also sets up Axstack Now, the private T3 frontend, on fresh and
 retained stable Axstack releases from 2.3.0 onward. Haoshoku matches
 `~/.t3/userdata/environment-id` against the bundled `configs/fleet-routing.json`.
 Other hosts and headless setups skip this step. On io and iobook, start T3
@@ -95,7 +95,7 @@ A different AppImage is skipped even with a compatible CLI. Keep your current
 desktop until its build is supported.
 
 - The installed shim supplies the pin through `axstack voa release --json`.
-  If `axstack voa verify` accepts the current managed directory, setup keeps
+  Status lines use `VOA`. If `axstack voa verify` accepts the current managed directory, setup keeps
   it without downloading or rewriting settings, even without a receipt.
 - A fresh copy requires rsync, Tailscale and a trusted SSH host key for
   `axat-vps`. Haoshoku fetches the revision's private `dist/` tree in batch
