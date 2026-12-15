@@ -17,6 +17,7 @@ import {
 import { syncWorktreeCleanup } from "../helpers/configure_worktree_cleanup.js";
 import { syncAgentsConfig } from "../helpers/configure_agents.js";
 import { configureArdiaRepo } from "../helpers/configure_ardia_repo.js";
+import { configureArdiaTheme } from "../helpers/configure_ardia_theme.js";
 import { configureAudio } from "../helpers/configure_audio.js";
 import { configureAxstack } from "../helpers/configure_axstack.js";
 import { configureBash } from "../helpers/configure_bash.js";
@@ -563,6 +564,13 @@ export async function runCachyOSSetup({
 			} catch (err) {
 				log.warning(
 					`Brave Origin flags configuration failed (${err?.message ?? err}) — continuing with remaining Omarchy setup.`,
+				);
+			}
+			try {
+				configureArdiaTheme();
+			} catch (err) {
+				log.warning(
+					`Ardia theme configuration failed (${err?.message ?? err}) — continuing with remaining Omarchy setup.`,
 				);
 			}
 			try {
