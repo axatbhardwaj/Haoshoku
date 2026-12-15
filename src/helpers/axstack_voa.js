@@ -1,7 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
 import { isDeepStrictEqual } from "node:util";
-import fleet from "../../configs/fleet-routing.json";
 
 const DESKTOP = "0.1.16";
 const APP_IMAGE_SHA256 =
@@ -120,6 +119,7 @@ export async function manageVoa({
 			"Start T3 Desktop once on io or iobook, then rerun haoshoku --axstack.";
 		if (!inspect(identity)?.isFile()) return skipped(initialize);
 		const id = fs.readFileSync(identity, "utf8").trim();
+		const { default: fleet } = await import("../../configs/fleet-routing.json");
 		const host = fleet.hosts.find(
 			(candidate) => candidate.environmentId === id,
 		);
