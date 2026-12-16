@@ -8,6 +8,80 @@ import {
 	syncAgentsConfig,
 } from "../src/helpers/configure_agents.js";
 
+function markdownSections(content) {
+	const sections = new Map();
+	const matches = [...content.matchAll(/^## (.+)$/gm)];
+	for (let i = 0; i < matches.length; i += 1) {
+		const heading = matches[i][1].trim();
+		const bodyStart = matches[i].index + matches[i][0].length;
+		const bodyEnd =
+			i + 1 < matches.length ? matches[i + 1].index : content.length;
+		sections.set(heading, content.slice(bodyStart, bodyEnd).trim());
+	}
+	return sections;
+}
+
+function sectionBullets(sectionText) {
+	return sectionText
+		.split(/\n(?=- )/)
+		.map((entry) => entry.replace(/^- /, "").replace(/\s+/g, " ").trim())
+		.filter(Boolean);
+}
+
+function expectSendingMessagesPolicy(content) {
+	const sections = markdownSections(content);
+	const headings = [...sections.keys()];
+	const workingIdx = headings.indexOf("Working with me");
+	expect(workingIdx).toBeGreaterThanOrEqual(0);
+	expect(headings[workingIdx + 1]).toBe("Sending messages");
+
+	const workingWithMe = (sections.get("Working with me") ?? "").replace(
+		/\s+/g,
+		" ",
+	);
+	expect(workingWithMe).not.toMatch(/explicit approval per message/i);
+	expect(workingWithMe).not.toMatch(/I preauthorize only/i);
+	expect(workingWithMe).not.toMatch(/Keep messages short/i);
+	expect(workingWithMe).not.toMatch(/No AI footer/i);
+	expect(workingWithMe).not.toMatch(/chat Markdown/i);
+	expect(workingWithMe).not.toMatch(/Brief stand-up bullets/i);
+
+	const sendingSection = sections.get("Sending messages") ?? "";
+	const bullets = sectionBullets(sendingSection);
+	const approvalBullet =
+		bullets.find((bullet) => /explicit approval per message/i.test(bullet)) ??
+		"";
+	const approvalMatch = approvalBullet.match(
+		/^Get my explicit approval per message to people, including chat, DMs, Teams, Slack, Telegram and email\.\s+I preauthorize only factual GitHub PR review replies on my own PRs and factual Linear ticket comments on my own tickets\.(.*)$/,
+	);
+	expect(approvalMatch).not.toBeNull();
+	expect(approvalMatch?.[1].trim()).toBe("");
+	expect(sendingSection).not.toMatch(/applies to teams/i);
+	expect(sendingSection).not.toMatch(/preauthorize[^.]*teams/i);
+
+	const sendingText = sendingSection.replace(/\s+/g, " ");
+	expect(sendingText).toMatch(/short and plain/i);
+	expect(sendingText).toMatch(/ready-to-paste/i);
+	expect(sendingText).toMatch(/raw chat Markdown/i);
+	expect(sendingText).toMatch(/link dumps/i);
+	expect(sendingText).toMatch(/No AI footer, sign-off or model names/i);
+	expect(sendingText).toMatch(/Label questions by owner/i);
+
+	const teamsBullet =
+		bullets.find((bullet) => /Teams Tech updates/i.test(bullet)) ?? "";
+	expect(teamsBullet).toMatch(/native rich bold area label/i);
+	expect(teamsBullet).toMatch(/outcome first/i);
+	expect(teamsBullet).toMatch(/inline short source link/i);
+	expect(teamsBullet).toMatch(/validation limits/i);
+	expect(teamsBullet).toMatch(/direct named ask/i);
+	expect(teamsBullet).toMatch(/explicit scope\/safety limits/i);
+
+	const standupBullet =
+		bullets.find((bullet) => /stand-ups/i.test(bullet)) ?? "";
+	expect(standupBullet).toMatch(/`Done`\/`Next`\/`Blockers`/);
+	expect(standupBullet).toMatch(/brief owner bullets/i);
+}
+
 describe("AGENT_TARGETS manifest", () => {
 	it("covers claude, codex, opencode and antigravity without harness drift", () => {
 		expect(AGENT_TARGETS).toEqual([
@@ -57,12 +131,11 @@ describe("bundled shared agent profile", () => {
 	});
 
 	describe("messaging, merge and review policy", () => {
-		const profile = fs
-			.readFileSync(
-				path.join(import.meta.dir, "..", "configs/agent-profile/PROFILE.md"),
-				"utf8",
-			)
-			.replace(/\s+/g, " ");
+		const rawProfile = fs.readFileSync(
+			path.join(import.meta.dir, "..", "configs/agent-profile/PROFILE.md"),
+			"utf8",
+		);
+		const profile = rawProfile.replace(/\s+/g, " ");
 
 		function expectRules(...rules) {
 			for (const rule of rules) expect(profile).toContain(rule);
@@ -70,10 +143,14 @@ describe("bundled shared agent profile", () => {
 
 		it("requires per-message consent outside two factual updates on own work", () => {
 			expectRules(
-				"Get my explicit approval per message to people, including chat, DMs, Slack, Telegram and email",
+				"Get my explicit approval per message to people, including chat, DMs, Teams, Slack, Telegram and email",
 				"I preauthorize only factual GitHub PR review replies on my own PRs and factual Linear ticket comments on my own tickets.",
 				"Keep messages short and plain. No AI footer, sign-off or model names.",
 			);
+		});
+
+		it("defines dedicated Sending messages rules directly after Working with me", () => {
+			expectSendingMessagesPolicy(rawProfile);
 		});
 
 		it("gates automatic merge on approval and verified impact", () => {
@@ -286,6 +363,12 @@ describe("shared agent profile round trip", () => {
 
 	for (const { destDir, dest } of AGENT_TARGETS) {
 		const target = path.join(destDir, dest);
+		it(`deploys Sending messages rules to ${target}`, async () => {
+			await syncAgentsConfig({ home });
+			const deployed = fs.readFileSync(path.join(home, target), "utf8");
+			expectSendingMessagesPolicy(deployed);
+		});
+
 		it(`deploys task-scoped GitHub reviewer authorization to ${target}`, async () => {
 			await syncAgentsConfig({ home });
 			const deployed = fs

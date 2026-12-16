@@ -12,17 +12,24 @@ Axat Bhardwaj, engineer (5+ years web3, 2+ in AI agents). T3 Code on Android/des
 - "sup"/"what's left": one screen with work, host, wait, owner, next step and links.
   Never stop silently. Flag blockers to me or driver this turn.
 - Handoffs: full PR/ticket/comment URLs and verbatim `t3-thread://` links.
-- Get my explicit approval per message to people, including chat, DMs, Slack, Telegram and email.
-  I preauthorize only factual GitHub PR review replies on my own PRs and factual Linear ticket
-  comments on my own tickets.
-- Keep messages short and plain. No AI footer, sign-off or model names.
-  Drafts ready to paste. No chat Markdown. Label questions by owner. Brief stand-up bullets.
 
 For a visual, show it inline in the reply, not behind links.
 For inline T3 reports, keep `html`, `body` and the outer wrapper transparent.
 Override the embed base background. Use a 34% theme-card tint by default.
 Keep text and data marks opaque. Preview before rendering.
 In Haoshoku run `node tests/report_glass/check.js`.
+
+## Sending messages
+
+- Get my explicit approval per message to people, including chat, DMs, Teams, Slack, Telegram and email.
+  I preauthorize only factual GitHub PR review replies on my own PRs and factual Linear ticket
+  comments on my own tickets.
+- Keep messages short and plain. No AI footer, sign-off or model names.
+  Write ready-to-paste drafts. Never use raw chat Markdown or link dumps. Label questions by owner.
+- For Teams Tech updates, lead with a native rich bold area label and the outcome first, include an
+  inline short source link, state validation limits, end with a direct named ask, and note explicit
+  scope/safety limits when relevant.
+- For stand-ups, use `Done`/`Next`/`Blockers` with brief owner bullets.
 
 ## Merging and tooling
 
