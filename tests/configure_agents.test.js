@@ -13,6 +13,7 @@ function markdownSections(content) {
 	const matches = [...content.matchAll(/^## (.+)$/gm)];
 	for (let i = 0; i < matches.length; i += 1) {
 		const heading = matches[i][1].trim();
+		expect(sections.has(heading)).toBe(false);
 		const bodyStart = matches[i].index + matches[i][0].length;
 		const bodyEnd =
 			i + 1 < matches.length ? matches[i + 1].index : content.length;
@@ -28,16 +29,35 @@ function sectionBullets(sectionText) {
 		.filter(Boolean);
 }
 
-function expectNoPrivateExamples(text) {
-	expect(text).not.toMatch(/\b[A-Z]{2,}-\d+\b/);
-	expect(text).not.toMatch(/#\d+\b/);
-	expect(text).not.toMatch(/\bPR\s+\d+\b/i);
-	expect(text).not.toMatch(/https?:\/\//i);
-	expect(text).not.toMatch(/\B@[a-z0-9_-]+/i);
-	expect(text).not.toMatch(
-		/\b(?:dependency|blocker|blocked by|waiting on|owner|e\.g\.?|example)\b[^.\n]*\([A-Z][a-z]+\)/i,
+// Exact public literals stripped before closed-vocabulary leak scanning.
+const PUBLIC_PRIVACY_LITERALS = [
+	"`t3-thread://`",
+	"`node tests/report_glass/check.js`",
+	"34% theme-card tint",
+];
+
+// Closed set of non-lowercase public terms allowed in Working with me and Sending messages.
+const PUBLIC_PRIVACY_TERMS = new Set(
+	"ADHD AI Act Android Axstack Blockers Clarify DMs Done Explain Fix Flag For Get GitHub Handoffs Haoshoku I IDs In Infer KISS Keep Label Linear List Markdown Never Next No Override PR PRs Prefer Preview Recommended Report SOLID Simple Slack State T3 Teams Tech Telegram Test URLs Use Write YAGNI".split(
+		" ",
+	),
+);
+
+function privateExampleLeaks(text) {
+	let prose = text;
+	for (const literal of PUBLIC_PRIVACY_LITERALS) {
+		prose = prose.replaceAll(literal, " ");
+	}
+	const words = prose.match(/[\p{L}\p{N}]+/gu) ?? [];
+	const unexpectedTerms = words.filter(
+		(word) => /[^a-z]/.test(word) && !PUBLIC_PRIVACY_TERMS.has(word),
 	);
-	expect(text).not.toMatch(/\b(?:blocked by|waiting on)\s+[A-Z][a-z]+\b/);
+	const forbiddenSyntax = prose.match(/[@#]|:\/\/|\.(?=[\p{L}\p{N}])/gu) ?? [];
+	return [...new Set([...unexpectedTerms, ...forbiddenSyntax])];
+}
+
+function expectNoPrivateExamples(text) {
+	expect(privateExampleLeaks(text)).toEqual([]);
 }
 
 function expectAdhdWorkingPolicy(content) {
@@ -223,36 +243,97 @@ describe("bundled shared agent profile", () => {
 			expect(() => expectAdhdWorkingPolicy(rawProfile)).not.toThrow();
 			expect(() => expectSendingMessagesPolicy(rawProfile)).not.toThrow();
 
-			const withPrInOptions = rawProfile.replace(
-				"Explain decisions. List options per question with (Recommended) first.",
-				"Explain decisions. List options per question with (Recommended) first (#999).",
-			);
-			expect(withPrInOptions).not.toBe(rawProfile);
-			expect(() => expectAdhdWorkingPolicy(withPrInOptions)).toThrow(/#\\d\+/);
+			const workingMutations = [
+				{
+					target:
+						"Explain decisions. List options per question with (Recommended) first.",
+					replacement:
+						"Explain decisions. List options per question with (Recommended) first (#999).",
+					expectedLeaks: ["999", "#"],
+				},
+				{
+					target: "34% theme-card tint",
+					replacement: "34% theme-card tint (PR 34)",
+					expectedLeaks: ["34"],
+				},
+				{
+					target: "`t3-thread://`",
+					replacement: "`t3-thread://v2/123`",
+					expectedLeaks: ["t3", "v2", "123", "://"],
+				},
+			];
+			for (const { target, replacement, expectedLeaks } of workingMutations) {
+				const mutated = rawProfile.replace(target, replacement);
+				expect(mutated).not.toBe(rawProfile);
+				const working =
+					markdownSections(mutated).get("Working with me") ?? "";
+				expect(privateExampleLeaks(working)).toEqual(expectedLeaks);
+				expect(() => expectAdhdWorkingPolicy(mutated)).toThrow();
+			}
 
-			const withLongTicketInStandup = rawProfile.replace(
-				"in parentheses by claim.",
-				"in parentheses by claim (PLATFORM-42).",
-			);
-			expect(withLongTicketInStandup).not.toBe(rawProfile);
-			expect(() =>
-				expectSendingMessagesPolicy(withLongTicketInStandup),
-			).toThrow(/\[A-Z\]\{2,\}-\\d\+/);
-
-			const withOwnerNameInBlocker = rawProfile.replace(
-				"owner first name in parentheses when known.",
-				"owner first name in parentheses when known (Person).",
-			);
-			expect(withOwnerNameInBlocker).not.toBe(rawProfile);
-			expect(() => expectSendingMessagesPolicy(withOwnerNameInBlocker)).toThrow(
-				/owner/,
-			);
+			const sendingMutations = [
+				{
+					target: "in parentheses by claim.",
+					replacement: "in parentheses by claim (PLATFORM-42).",
+					expectedLeaks: ["PLATFORM", "42"],
+				},
+				{
+					target: "in parentheses by claim.",
+					replacement: "in parentheses by claim (plat-42).",
+					expectedLeaks: ["42"],
+				},
+				{
+					target: "owner first name in parentheses when known.",
+					replacement: "owner first name in parentheses when known (Person).",
+					expectedLeaks: ["Person"],
+				},
+				{
+					target: "owner first name in parentheses when known.",
+					replacement:
+						"owner first name in parentheses when known\n  (Person).",
+					expectedLeaks: ["Person"],
+				},
+				{
+					target: "owner first name in parentheses when known.",
+					replacement:
+						"owner first name in parentheses when known. Ask (Some\n  Person).",
+					expectedLeaks: ["Ask", "Some", "Person"],
+				},
+				{
+					target: "Label questions by owner.",
+					replacement: "Label questions by owner@example.test.",
+					expectedLeaks: ["@", "."],
+				},
+				{
+					target: "Label questions by owner.",
+					replacement: "Label questions by owner (example.test/x).",
+					expectedLeaks: ["."],
+				},
+				{
+					target: "Label questions by owner.",
+					replacement: "Label questions by owner (PR\n  34).",
+					expectedLeaks: ["34"],
+				},
+			];
+			for (const { target, replacement, expectedLeaks } of sendingMutations) {
+				const mutated = rawProfile.replace(target, replacement);
+				expect(mutated).not.toBe(rawProfile);
+				const sending =
+					markdownSections(mutated).get("Sending messages") ?? "";
+				expect(privateExampleLeaks(sending)).toEqual(expectedLeaks);
+				expect(() => expectSendingMessagesPolicy(mutated)).toThrow();
+			}
 
 			const withHarmlessPlatform = rawProfile.replace(
 				"plain outcomes with exact platforms/environments",
 				"plain outcomes with exact platforms/environments (Android)",
 			);
 			expect(withHarmlessPlatform).not.toBe(rawProfile);
+			expect(
+				privateExampleLeaks(
+					markdownSections(withHarmlessPlatform).get("Sending messages") ?? "",
+				),
+			).toEqual([]);
 			expect(() =>
 				expectSendingMessagesPolicy(withHarmlessPlatform),
 			).not.toThrow();
