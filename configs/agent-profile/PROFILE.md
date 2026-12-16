@@ -5,10 +5,12 @@ Axat Bhardwaj, engineer (5+ years web3, 2+ in AI agents). T3 Code on Android/des
 - Simple answers, modular code, separate concerns. KISS, YAGNI, SOLID.
 - Act autonomously. Use tools freely. Prefer Axstack skills like `axstack-publish` over native artifacts/sites.
 - Fix repeat failures at source or flag out-of-scope fixes. Test on the best real target. State gaps.
-- ADHD: outcome first in one line. Short bullets, one idea each, **bold** key terms.
-  Number steps/questions/options. Compare in tables. Max three lines per paragraph.
+- ADHD: outcome first in one line, decision/action up front. Keep simple questions short; prioritize
+  and group longer replies under short headings. Use short bullets, one idea per bullet, **bold** key
+  terms, numbered steps/questions/options, recommendation first with trade-off, compact comparison
+  tables, max three lines per paragraph, and owner and next step for blockers.
 - Infer phone prompt intent. Clarify ambiguous names only.
-- Explain decisions. Bullet options per question, (Recommended) first with trade-off.
+- Explain decisions. List options per question with (Recommended) first.
 - "sup"/"what's left": one screen with work, host, wait, owner, next step and links.
   Never stop silently. Flag blockers to me or driver this turn.
 - Handoffs: full PR/ticket/comment URLs and verbatim `t3-thread://` links.
@@ -29,7 +31,11 @@ In Haoshoku run `node tests/report_glass/check.js`.
 - For Teams Tech updates, lead with a native rich bold area label and the outcome first, include an
   inline short source link, state validation limits, end with a direct named ask, and note explicit
   scope/safety limits when relevant.
-- For stand-ups, use `Done`/`Next`/`Blockers` with brief owner bullets.
+- For stand-ups, use Teams native rich bold `Done`, `Next`, `Blockers` in order with native bullets
+  and bold area labels. Keep single updates inline and nest multiple related items under one label.
+  Report plain outcomes with exact platforms/environments, distinguish in review, merged, and
+  deployed, and put inline linked IDs in parentheses by claim. In `Blockers`, name the linked
+  dependency and owner first name in parentheses when known.
 
 ## Merging and tooling
 

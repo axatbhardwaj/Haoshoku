@@ -13,6 +13,7 @@ function markdownSections(content) {
 	const matches = [...content.matchAll(/^## (.+)$/gm)];
 	for (let i = 0; i < matches.length; i += 1) {
 		const heading = matches[i][1].trim();
+		expect(sections.has(heading)).toBe(false);
 		const bodyStart = matches[i].index + matches[i][0].length;
 		const bodyEnd =
 			i + 1 < matches.length ? matches[i + 1].index : content.length;
@@ -28,12 +29,89 @@ function sectionBullets(sectionText) {
 		.filter(Boolean);
 }
 
+// Independent reviewed fixtures for the two communication sections.
+const APPROVED_WORKING_WITH_ME = [
+	"- Simple answers, modular code, separate concerns. KISS, YAGNI, SOLID.",
+	"- Act autonomously. Use tools freely. Prefer Axstack skills like `axstack-publish` over native artifacts/sites.",
+	"- Fix repeat failures at source or flag out-of-scope fixes. Test on the best real target. State gaps.",
+	"- ADHD: outcome first in one line, decision/action up front. Keep simple questions short; prioritize and group longer replies under short headings. Use short bullets, one idea per bullet, **bold** key terms, numbered steps/questions/options, recommendation first with trade-off, compact comparison tables, max three lines per paragraph, and owner and next step for blockers.",
+	"- Infer phone prompt intent. Clarify ambiguous names only.",
+	"- Explain decisions. List options per question with (Recommended) first.",
+	'- "sup"/"what\'s left": one screen with work, host, wait, owner, next step and links. Never stop silently. Flag blockers to me or driver this turn.',
+	"- Handoffs: full PR/ticket/comment URLs and verbatim `t3-thread://` links.",
+	"",
+	"For a visual, show it inline in the reply, not behind links. For inline T3 reports, keep `html`, `body` and the outer wrapper transparent. Override the embed base background. Use a 34% theme-card tint by default. Keep text and data marks opaque. Preview before rendering. In Haoshoku run `node tests/report_glass/check.js`.",
+].join("\n");
+
+const APPROVED_SENDING_MESSAGES = [
+	"- Get my explicit approval per message to people, including chat, DMs, Teams, Slack, Telegram and email. I preauthorize only factual GitHub PR review replies on my own PRs and factual Linear ticket comments on my own tickets.",
+	"- Keep messages short and plain. No AI footer, sign-off or model names. Write ready-to-paste drafts. Never use raw chat Markdown or link dumps. Label questions by owner.",
+	"- For Teams Tech updates, lead with a native rich bold area label and the outcome first, include an inline short source link, state validation limits, end with a direct named ask, and note explicit scope/safety limits when relevant.",
+	"- For stand-ups, use Teams native rich bold `Done`, `Next`, `Blockers` in order with native bullets and bold area labels. Keep single updates inline and nest multiple related items under one label. Report plain outcomes with exact platforms/environments, distinguish in review, merged, and deployed, and put inline linked IDs in parentheses by claim. In `Blockers`, name the linked dependency and owner first name in parentheses when known.",
+].join("\n");
+
+function normalizeSection(sectionText) {
+	return sectionText
+		.replace(/\r\n/g, "\n")
+		.split(/\n\s*\n+/)
+		.flatMap((paragraph) =>
+			paragraph
+				.split(/\n(?=- )/)
+				.map((entry) => entry.replace(/\s+/g, " ").trim())
+				.filter(Boolean),
+		);
+}
+
+function expectApprovedSection(actual, approved) {
+	expect(normalizeSection(actual)).toEqual(normalizeSection(approved));
+}
+
+function expectAdhdWorkingPolicy(content) {
+	const sections = markdownSections(content);
+	const workingSection = sections.get("Working with me") ?? "";
+	const workingText = workingSection.replace(/\s+/g, " ");
+	const bullets = sectionBullets(workingSection);
+	const adhdBullet = bullets.find((bullet) => /^ADHD:/i.test(bullet)) ?? "";
+
+	expect(adhdBullet).toMatch(/outcome first in one line/i);
+	expect(adhdBullet).toMatch(/decision\/action up front/i);
+	expect(adhdBullet).toMatch(/simple questions short/i);
+	expect(adhdBullet).toMatch(
+		/prioritize and group longer replies under short headings/i,
+	);
+	expect(adhdBullet).toMatch(/short bullets/i);
+	expect(adhdBullet).toMatch(/one idea per bullet/i);
+	expect(adhdBullet).toMatch(/\*\*bold\*\* key terms/);
+	expect(adhdBullet).toMatch(/numbered steps\/questions\/options/i);
+	expect(adhdBullet).toMatch(/recommendation first with trade-?off/i);
+	expect(adhdBullet).toMatch(/compact comparison tables/i);
+	expect(adhdBullet).toMatch(/max three lines per paragraph/i);
+	expect(adhdBullet).toMatch(/owner and next step for blockers/i);
+
+	expect(workingText).toMatch(
+		/Simple answers, modular code, separate concerns\. KISS, YAGNI, SOLID\./,
+	);
+	expect(workingText).toMatch(/Act autonomously\./);
+	expect(workingText).toMatch(/Fix repeat failures at source/);
+	expect(workingText).toMatch(/Infer phone prompt intent\./);
+	expect(workingText).toMatch(/Explain decisions\./);
+	expect(workingText).toMatch(/\(Recommended\)/);
+	expect(workingText).toMatch(/"sup"\/"what's left":/);
+	expect(workingText).toMatch(
+		/Never stop silently\. Flag blockers to me or driver this turn\./,
+	);
+	expect(workingText).toMatch(/Handoffs: full PR\/ticket\/comment URLs/);
+
+	expectApprovedSection(workingSection, APPROVED_WORKING_WITH_ME);
+}
+
 function expectSendingMessagesPolicy(content) {
 	const sections = markdownSections(content);
 	const headings = [...sections.keys()];
 	const workingIdx = headings.indexOf("Working with me");
 	expect(workingIdx).toBeGreaterThanOrEqual(0);
 	expect(headings[workingIdx + 1]).toBe("Sending messages");
+	expect(headings[workingIdx + 2]).toBe("Merging and tooling");
 
 	const workingWithMe = (sections.get("Working with me") ?? "").replace(
 		/\s+/g,
@@ -78,8 +156,22 @@ function expectSendingMessagesPolicy(content) {
 
 	const standupBullet =
 		bullets.find((bullet) => /stand-ups/i.test(bullet)) ?? "";
-	expect(standupBullet).toMatch(/`Done`\/`Next`\/`Blockers`/);
-	expect(standupBullet).toMatch(/brief owner bullets/i);
+	expect(standupBullet).toMatch(
+		/Teams native rich bold `Done`, `Next`, `Blockers` in order/,
+	);
+	expect(standupBullet).toMatch(/native bullets and bold area labels/i);
+	expect(standupBullet).toMatch(/single updates inline/i);
+	expect(standupBullet).toMatch(/nest multiple related items under one label/i);
+	expect(standupBullet).toMatch(/plain outcomes/i);
+	expect(standupBullet).toMatch(/exact platforms\/environments/i);
+	expect(standupBullet).toMatch(/distinguish in review, merged, and deployed/i);
+	expect(standupBullet).toMatch(/inline linked IDs in parentheses by claim/i);
+	expect(standupBullet).toMatch(
+		/linked dependency and owner first name in parentheses when known/i,
+	);
+	expect(standupBullet).not.toMatch(/brief owner bullets/i);
+
+	expectApprovedSection(sendingSection, APPROVED_SENDING_MESSAGES);
 }
 
 describe("AGENT_TARGETS manifest", () => {
@@ -147,6 +239,98 @@ describe("bundled shared agent profile", () => {
 				"I preauthorize only factual GitHub PR review replies on my own PRs and factual Linear ticket comments on my own tickets.",
 				"Keep messages short and plain. No AI footer, sign-off or model names.",
 			);
+		});
+
+		it("defines strengthened ADHD guidance inside Working with me", () => {
+			expectAdhdWorkingPolicy(rawProfile);
+		});
+
+		it("rejects unapproved private examples while allowing ordinary wrapping", () => {
+			const syntheticProfile = [
+				"## Working with me",
+				"",
+				APPROVED_WORKING_WITH_ME,
+				"",
+				"## Sending messages",
+				"",
+				APPROVED_SENDING_MESSAGES,
+				"",
+				"## Merging and tooling",
+				"",
+			].join("\n");
+
+			expect(() => expectAdhdWorkingPolicy(syntheticProfile)).not.toThrow();
+			expect(() => expectSendingMessagesPolicy(syntheticProfile)).not.toThrow();
+
+			const workingMutations = [
+				{
+					target:
+						"Explain decisions. List options per question with (Recommended) first.",
+					replacement:
+						"Explain decisions. List options per question with (Recommended) first (#999).",
+				},
+				{
+					target: "owner and next step for blockers.",
+					replacement: "owner and next step for blockers (someperson).",
+				},
+				{
+					target: "owner and next step for blockers.",
+					replacement: "owner and next step for blockers\n  (someperson).",
+				},
+			];
+			for (const { target, replacement } of workingMutations) {
+				const mutated = syntheticProfile.replace(target, replacement);
+				expect(mutated).not.toBe(syntheticProfile);
+				expect(() => expectAdhdWorkingPolicy(mutated)).toThrow();
+			}
+
+			const sendingMutations = [
+				{
+					target: "in parentheses by claim.",
+					replacement: "in parentheses by claim (PLATFORM-42).",
+				},
+				{
+					target: "owner first name in parentheses when known.",
+					replacement:
+						"owner first name in parentheses when known\n  (Person).",
+				},
+				{
+					target: "Label questions by owner.",
+					replacement: "Label questions by owner (someperson).",
+				},
+				{
+					target: "Label questions by owner.",
+					replacement: "Label questions by owner\n  (someperson).",
+				},
+			];
+			for (const { target, replacement } of sendingMutations) {
+				const mutated = syntheticProfile.replace(target, replacement);
+				expect(mutated).not.toBe(syntheticProfile);
+				expect(() => expectSendingMessagesPolicy(mutated)).toThrow();
+			}
+
+			const duplicateHeading = `${syntheticProfile}\n## Sending messages\n\n- extra\n`;
+			expect(() => expectSendingMessagesPolicy(duplicateHeading)).toThrow();
+
+			const rewrappedSynthetic = syntheticProfile
+				.replace(
+					"List options per question with (Recommended) first.",
+					"List options per question\n  with (Recommended) first.",
+				)
+				.replace(
+					"owner first name in parentheses when known.",
+					"owner first name\n  in parentheses when known.",
+				)
+				.replace(/\n/g, "\r\n");
+			expect(rewrappedSynthetic).not.toBe(syntheticProfile);
+			expect(() => expectAdhdWorkingPolicy(rewrappedSynthetic)).not.toThrow();
+			expect(() =>
+				expectSendingMessagesPolicy(rewrappedSynthetic),
+			).not.toThrow();
+
+			const crlfProfile = rawProfile.replace(/\r?\n/g, "\r\n");
+			expect(() => expectAdhdWorkingPolicy(crlfProfile)).not.toThrow();
+			expect(() => expectSendingMessagesPolicy(crlfProfile)).not.toThrow();
 		});
 
 		it("defines dedicated Sending messages rules directly after Working with me", () => {
@@ -363,9 +547,10 @@ describe("shared agent profile round trip", () => {
 
 	for (const { destDir, dest } of AGENT_TARGETS) {
 		const target = path.join(destDir, dest);
-		it(`deploys Sending messages rules to ${target}`, async () => {
+		it(`deploys strengthened ADHD and Sending messages rules to ${target}`, async () => {
 			await syncAgentsConfig({ home });
 			const deployed = fs.readFileSync(path.join(home, target), "utf8");
+			expectAdhdWorkingPolicy(deployed);
 			expectSendingMessagesPolicy(deployed);
 		});
 
