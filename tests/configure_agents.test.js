@@ -45,6 +45,7 @@ const APPROVED_WORKING_WITH_ME = [
 
 const APPROVED_SENDING_MESSAGES = [
 	"- Get my explicit approval per message to people, including chat, DMs, Teams, Slack, Telegram and email. I preauthorize only factual GitHub PR review replies on my own PRs and factual Linear ticket comments on my own tickets.",
+	"- Only VOA (`axat-vps` thread `bb239085-f3d0-4fef-810a-7bb408852333`) posts, replies, or DMs on Microsoft Teams. Every other agent or thread drafts the exact text, gets my per-message approval as above, then hands it to VOA via `t3_thread_send`; never send on Teams from another agent's browser session. Reading Teams stays allowed for any agent; sending does not. See Haoshoku `tests/configure_agents.test.js`.",
 	"- Keep messages short and plain. No AI footer, sign-off or model names. Write ready-to-paste drafts. Never use raw chat Markdown or link dumps. Label questions by owner.",
 	"- For Teams Tech updates, lead with a native rich bold area label and the outcome first, include an inline short source link, state validation limits, end with a direct named ask, and note explicit scope/safety limits when relevant.",
 	"- For stand-ups, use Teams native rich bold `Done`, `Next`, `Blockers` in order with native bullets and bold area labels. Keep single updates inline and nest multiple related items under one label. Report plain outcomes with exact platforms/environments, distinguish in review, merged, and deployed, and put inline linked IDs in parentheses by claim. In `Blockers`, name the linked dependency and owner first name in parentheses when known.",
@@ -119,6 +120,9 @@ function expectSendingMessagesPolicy(content) {
 	);
 	expect(workingWithMe).not.toMatch(/explicit approval per message/i);
 	expect(workingWithMe).not.toMatch(/I preauthorize only/i);
+	expect(workingWithMe).not.toMatch(/Only VOA/i);
+	expect(workingWithMe).not.toMatch(/Microsoft Teams/i);
+	expect(workingWithMe).not.toMatch(/t3_thread_send/i);
 	expect(workingWithMe).not.toMatch(/Keep messages short/i);
 	expect(workingWithMe).not.toMatch(/No AI footer/i);
 	expect(workingWithMe).not.toMatch(/chat Markdown/i);
@@ -136,6 +140,29 @@ function expectSendingMessagesPolicy(content) {
 	expect(approvalMatch?.[1].trim()).toBe("");
 	expect(sendingSection).not.toMatch(/applies to teams/i);
 	expect(sendingSection).not.toMatch(/preauthorize[^.]*teams/i);
+
+	const teamsSenderBullet =
+		bullets.find((bullet) => /Only VOA\b/i.test(bullet)) ?? "";
+	expect(teamsSenderBullet).not.toBe("");
+	expect(teamsSenderBullet).not.toBe(approvalBullet);
+	expect(bullets.indexOf(teamsSenderBullet)).toBe(
+		bullets.indexOf(approvalBullet) + 1,
+	);
+	expect(teamsSenderBullet).toMatch(
+		/Only VOA \(`axat-vps` thread `bb239085-f3d0-4fef-810a-7bb408852333`\) posts, replies, or DMs on Microsoft Teams\./,
+	);
+	expect(teamsSenderBullet).toMatch(
+		/Every other agent or thread drafts the exact text, gets my per-message approval as above, then hands it to VOA via `t3_thread_send`/,
+	);
+	expect(teamsSenderBullet).toMatch(
+		/never send on Teams from another agent's browser session\./i,
+	);
+	expect(teamsSenderBullet).toMatch(
+		/Reading Teams stays allowed for any agent; sending does not\./i,
+	);
+	expect(teamsSenderBullet).toMatch(
+		/See Haoshoku `tests\/configure_agents\.test\.js`\./,
+	);
 
 	const sendingText = sendingSection.replace(/\s+/g, " ");
 	expect(sendingText).toMatch(/short and plain/i);
@@ -343,6 +370,22 @@ describe("bundled shared agent profile", () => {
 					target: "Label questions by owner.",
 					replacement: "Label questions by owner\n  (someperson).",
 				},
+				{
+					target:
+						"Reading Teams stays allowed for any agent; sending does not.",
+					replacement:
+						"Reading Teams stays allowed for any agent; sending is allowed for urgent replies.",
+				},
+				{
+					target: "See Haoshoku `tests/configure_agents.test.js`.",
+					replacement:
+						"See Haoshoku `tests/configure_agents.test.js` (e.g. DM to Person).",
+				},
+				{
+					target: "See Haoshoku `tests/configure_agents.test.js`.",
+					replacement:
+						"See Haoshoku `tests/configure_agents.test.js`\n  (e.g. thread 12345).",
+				},
 			];
 			for (const { target, replacement } of sendingMutations) {
 				const mutated = syntheticProfile.replace(target, replacement);
@@ -361,6 +404,10 @@ describe("bundled shared agent profile", () => {
 				.replace(
 					"owner first name in parentheses when known.",
 					"owner first name\n  in parentheses when known.",
+				)
+				.replace(
+					"Reading Teams stays allowed for any agent; sending does not.",
+					"Reading Teams stays allowed for any agent;\n  sending does not.",
 				)
 				.replace(/\n/g, "\r\n");
 			expect(rewrappedSynthetic).not.toBe(syntheticProfile);
