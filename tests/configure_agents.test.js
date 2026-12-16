@@ -29,35 +29,41 @@ function sectionBullets(sectionText) {
 		.filter(Boolean);
 }
 
-// Exact public literals stripped before closed-vocabulary leak scanning.
-const PUBLIC_PRIVACY_LITERALS = [
-	"`t3-thread://`",
-	"`node tests/report_glass/check.js`",
-	"34% theme-card tint",
-];
+// Independent reviewed fixtures for the two communication sections.
+const APPROVED_WORKING_WITH_ME = [
+	"- Simple answers, modular code, separate concerns. KISS, YAGNI, SOLID.",
+	"- Act autonomously. Use tools freely. Prefer Axstack skills like `axstack-publish` over native artifacts/sites.",
+	"- Fix repeat failures at source or flag out-of-scope fixes. Test on the best real target. State gaps.",
+	"- ADHD: outcome first in one line, decision/action up front. Keep simple questions short; prioritize and group longer replies under short headings. Use short bullets, one idea per bullet, **bold** key terms, numbered steps/questions/options, recommendation first with trade-off, compact comparison tables, max three lines per paragraph, and owner and next step for blockers.",
+	"- Infer phone prompt intent. Clarify ambiguous names only.",
+	"- Explain decisions. List options per question with (Recommended) first.",
+	'- "sup"/"what\'s left": one screen with work, host, wait, owner, next step and links. Never stop silently. Flag blockers to me or driver this turn.',
+	"- Handoffs: full PR/ticket/comment URLs and verbatim `t3-thread://` links.",
+	"",
+	"For a visual, show it inline in the reply, not behind links. For inline T3 reports, keep `html`, `body` and the outer wrapper transparent. Override the embed base background. Use a 34% theme-card tint by default. Keep text and data marks opaque. Preview before rendering. In Haoshoku run `node tests/report_glass/check.js`.",
+].join("\n");
 
-// Closed set of non-lowercase public terms allowed in Working with me and Sending messages.
-const PUBLIC_PRIVACY_TERMS = new Set(
-	"ADHD AI Act Android Axstack Blockers Clarify DMs Done Explain Fix Flag For Get GitHub Handoffs Haoshoku I IDs In Infer KISS Keep Label Linear List Markdown Never Next No Override PR PRs Prefer Preview Recommended Report SOLID Simple Slack State T3 Teams Tech Telegram Test URLs Use Write YAGNI".split(
-		" ",
-	),
-);
+const APPROVED_SENDING_MESSAGES = [
+	"- Get my explicit approval per message to people, including chat, DMs, Teams, Slack, Telegram and email. I preauthorize only factual GitHub PR review replies on my own PRs and factual Linear ticket comments on my own tickets.",
+	"- Keep messages short and plain. No AI footer, sign-off or model names. Write ready-to-paste drafts. Never use raw chat Markdown or link dumps. Label questions by owner.",
+	"- For Teams Tech updates, lead with a native rich bold area label and the outcome first, include an inline short source link, state validation limits, end with a direct named ask, and note explicit scope/safety limits when relevant.",
+	"- For stand-ups, use Teams native rich bold `Done`, `Next`, `Blockers` in order with native bullets and bold area labels. Keep single updates inline and nest multiple related items under one label. Report plain outcomes with exact platforms/environments, distinguish in review, merged, and deployed, and put inline linked IDs in parentheses by claim. In `Blockers`, name the linked dependency and owner first name in parentheses when known.",
+].join("\n");
 
-function privateExampleLeaks(text) {
-	let prose = text;
-	for (const literal of PUBLIC_PRIVACY_LITERALS) {
-		prose = prose.replaceAll(literal, " ");
-	}
-	const words = prose.match(/[\p{L}\p{N}]+/gu) ?? [];
-	const unexpectedTerms = words.filter(
-		(word) => /[^a-z]/.test(word) && !PUBLIC_PRIVACY_TERMS.has(word),
-	);
-	const forbiddenSyntax = prose.match(/[@#]|:\/\/|\.(?=[\p{L}\p{N}])/gu) ?? [];
-	return [...new Set([...unexpectedTerms, ...forbiddenSyntax])];
+function normalizeSection(sectionText) {
+	return sectionText
+		.replace(/\r\n/g, "\n")
+		.split(/\n\s*\n+/)
+		.flatMap((paragraph) =>
+			paragraph
+				.split(/\n(?=- )/)
+				.map((entry) => entry.replace(/\s+/g, " ").trim())
+				.filter(Boolean),
+		);
 }
 
-function expectNoPrivateExamples(text) {
-	expect(privateExampleLeaks(text)).toEqual([]);
+function expectApprovedSection(actual, approved) {
+	expect(normalizeSection(actual)).toEqual(normalizeSection(approved));
 }
 
 function expectAdhdWorkingPolicy(content) {
@@ -96,7 +102,7 @@ function expectAdhdWorkingPolicy(content) {
 	);
 	expect(workingText).toMatch(/Handoffs: full PR\/ticket\/comment URLs/);
 
-	expectNoPrivateExamples(workingSection);
+	expectApprovedSection(workingSection, APPROVED_WORKING_WITH_ME);
 }
 
 function expectSendingMessagesPolicy(content) {
@@ -165,7 +171,7 @@ function expectSendingMessagesPolicy(content) {
 	);
 	expect(standupBullet).not.toMatch(/brief owner bullets/i);
 
-	expectNoPrivateExamples(sendingSection);
+	expectApprovedSection(sendingSection, APPROVED_SENDING_MESSAGES);
 }
 
 describe("AGENT_TARGETS manifest", () => {
@@ -239,7 +245,7 @@ describe("bundled shared agent profile", () => {
 			expectAdhdWorkingPolicy(rawProfile);
 		});
 
-		it("catches synthetic privacy regressions without rejecting harmless terms", () => {
+		it("rejects unapproved private examples while allowing ordinary wrapping", () => {
 			expect(() => expectAdhdWorkingPolicy(rawProfile)).not.toThrow();
 			expect(() => expectSendingMessagesPolicy(rawProfile)).not.toThrow();
 
@@ -249,25 +255,19 @@ describe("bundled shared agent profile", () => {
 						"Explain decisions. List options per question with (Recommended) first.",
 					replacement:
 						"Explain decisions. List options per question with (Recommended) first (#999).",
-					expectedLeaks: ["999", "#"],
 				},
 				{
-					target: "34% theme-card tint",
-					replacement: "34% theme-card tint (PR 34)",
-					expectedLeaks: ["34"],
+					target: "owner and next step for blockers.",
+					replacement: "owner and next step for blockers (someperson).",
 				},
 				{
-					target: "`t3-thread://`",
-					replacement: "`t3-thread://v2/123`",
-					expectedLeaks: ["t3", "v2", "123", "://"],
+					target: "owner and next step for blockers.",
+					replacement: "owner and next step for blockers\n  (someperson).",
 				},
 			];
-			for (const { target, replacement, expectedLeaks } of workingMutations) {
+			for (const { target, replacement } of workingMutations) {
 				const mutated = rawProfile.replace(target, replacement);
 				expect(mutated).not.toBe(rawProfile);
-				const working =
-					markdownSections(mutated).get("Working with me") ?? "";
-				expect(privateExampleLeaks(working)).toEqual(expectedLeaks);
 				expect(() => expectAdhdWorkingPolicy(mutated)).toThrow();
 			}
 
@@ -275,68 +275,43 @@ describe("bundled shared agent profile", () => {
 				{
 					target: "in parentheses by claim.",
 					replacement: "in parentheses by claim (PLATFORM-42).",
-					expectedLeaks: ["PLATFORM", "42"],
-				},
-				{
-					target: "in parentheses by claim.",
-					replacement: "in parentheses by claim (plat-42).",
-					expectedLeaks: ["42"],
-				},
-				{
-					target: "owner first name in parentheses when known.",
-					replacement: "owner first name in parentheses when known (Person).",
-					expectedLeaks: ["Person"],
 				},
 				{
 					target: "owner first name in parentheses when known.",
 					replacement:
 						"owner first name in parentheses when known\n  (Person).",
-					expectedLeaks: ["Person"],
-				},
-				{
-					target: "owner first name in parentheses when known.",
-					replacement:
-						"owner first name in parentheses when known. Ask (Some\n  Person).",
-					expectedLeaks: ["Ask", "Some", "Person"],
 				},
 				{
 					target: "Label questions by owner.",
-					replacement: "Label questions by owner@example.test.",
-					expectedLeaks: ["@", "."],
+					replacement: "Label questions by owner (someperson).",
 				},
 				{
 					target: "Label questions by owner.",
-					replacement: "Label questions by owner (example.test/x).",
-					expectedLeaks: ["."],
-				},
-				{
-					target: "Label questions by owner.",
-					replacement: "Label questions by owner (PR\n  34).",
-					expectedLeaks: ["34"],
+					replacement: "Label questions by owner\n  (someperson).",
 				},
 			];
-			for (const { target, replacement, expectedLeaks } of sendingMutations) {
+			for (const { target, replacement } of sendingMutations) {
 				const mutated = rawProfile.replace(target, replacement);
 				expect(mutated).not.toBe(rawProfile);
-				const sending =
-					markdownSections(mutated).get("Sending messages") ?? "";
-				expect(privateExampleLeaks(sending)).toEqual(expectedLeaks);
 				expect(() => expectSendingMessagesPolicy(mutated)).toThrow();
 			}
 
-			const withHarmlessPlatform = rawProfile.replace(
-				"plain outcomes with exact platforms/environments",
-				"plain outcomes with exact platforms/environments (Android)",
-			);
-			expect(withHarmlessPlatform).not.toBe(rawProfile);
-			expect(
-				privateExampleLeaks(
-					markdownSections(withHarmlessPlatform).get("Sending messages") ?? "",
-				),
-			).toEqual([]);
-			expect(() =>
-				expectSendingMessagesPolicy(withHarmlessPlatform),
-			).not.toThrow();
+			const duplicateHeading = `${rawProfile}\n## Sending messages\n\n- extra\n`;
+			expect(() => expectSendingMessagesPolicy(duplicateHeading)).toThrow();
+
+			const rewrapped = rawProfile
+				.replace(
+					"List options per question with (Recommended) first.",
+					"List options per question\n  with (Recommended) first.",
+				)
+				.replace(
+					"owner first name in parentheses when known.",
+					"owner first name\n  in parentheses when known.",
+				)
+				.replace(/\n/g, "\r\n");
+			expect(rewrapped).not.toBe(rawProfile);
+			expect(() => expectAdhdWorkingPolicy(rewrapped)).not.toThrow();
+			expect(() => expectSendingMessagesPolicy(rewrapped)).not.toThrow();
 		});
 
 		it("defines dedicated Sending messages rules directly after Working with me", () => {
