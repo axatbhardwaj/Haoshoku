@@ -836,15 +836,15 @@ describe("shared agent profile round trip", () => {
 				/Astra for authored review/,
 			])
 				expect(flat, relativePath).toMatch(preference);
-			expect(flat, relativePath).not.toMatch(
-				/Opus for implementation and planning/,
-			);
+			expect(flat, relativePath).not.toMatch(/\bOpus\b[^.]*\bplanning\b/i);
 			expect(flat, relativePath).toMatch(
 				/Substantive planning defaults to Fast Council via `axstack dispatch --council`/,
 			);
-			expect(flat, relativePath).toMatch(
-				/planning[^.]*: 3 blind high seats, owner synthesizes, `--judge` only on request, hold an incomplete panel\./,
-			);
+			for (const councilRule of [
+				/planning[^.]*: 3 blind high seats, owner synthesizes,/,
+				/owner synthesizes, `--judge` only on request, hold an incomplete panel\./,
+			])
+				expect(flat, relativePath).toMatch(councilRule);
 			expect(flat, relativePath).toContain(
 				"- Reviews: high, exclude Sol and every author lab.",
 			);
@@ -852,7 +852,9 @@ describe("shared agent profile round trip", () => {
 				/`--purpose performance\|investigation` for drivers\/authors/,
 			);
 			expect(deployed, relativePath).not.toContain("--purpose planning");
-			expect(deployed, relativePath).not.toMatch(/--purpose [a-z|]*planning\|/);
+			expect(deployed, relativePath).not.toMatch(
+				/--purpose[\s=][^\s`]*\bplanning\b/,
+			);
 			expect(flat, relativePath).toMatch(/`--purpose peer` for peer reviewers/);
 			expect(deployed, relativePath).not.toContain("Opus emergencies only");
 			expect(deployed, relativePath).not.toContain("Astra wins ties");
