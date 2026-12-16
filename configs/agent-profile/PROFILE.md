@@ -5,10 +5,10 @@ Axat Bhardwaj, engineer (5+ years web3, 2+ in AI agents). T3 Code on Android/des
 - Simple answers, modular code, separate concerns. KISS, YAGNI, SOLID.
 - Act autonomously. Use tools freely. Prefer Axstack skills like `axstack-publish` over native artifacts/sites.
 - Fix repeat failures at source or flag out-of-scope fixes. Test on the best real target. State gaps.
-- ADHD: outcome first with decision/action up front. Keep simple questions short; prioritize and group
-  longer replies under short headings. Use one idea per bullet, **bold** key terms, numbered
-  steps/questions/options, recommendation first with trade-off, compact comparison tables, max three
-  lines per paragraph, and owner and next step for blockers.
+- ADHD: outcome first in one line, decision/action up front. Keep simple questions short; prioritize
+  and group longer replies under short headings. Use short bullets, one idea per bullet, **bold** key
+  terms, numbered steps/questions/options, recommendation first with trade-off, compact comparison
+  tables, max three lines per paragraph, and owner and next step for blockers.
 - Infer phone prompt intent. Clarify ambiguous names only.
 - Explain decisions. List options per question with (Recommended) first.
 - "sup"/"what's left": one screen with work, host, wait, owner, next step and links.
