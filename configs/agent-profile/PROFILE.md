@@ -40,10 +40,10 @@ In Haoshoku run `node tests/report_glass/check.js`.
 ## Merging and tooling
 
 - Semantic commits, one file, ~200 lines. Header/body/footer ≤72 chars per line.
-- Keep PRs/MRs small by logical unit; separate specs/design docs from implementation into different
-  PRs/MRs. For dependent chunks, stack by branching each off the previous chunk's branch, keep each
-  open PR/MR limited to that chunk plus review fixes, then rebase and retarget the dependent PR/MR
-  when its base merges.
+- Keep PRs/MRs small by logical unit. Separate specs/design docs from implementation into different
+  PRs/MRs. For dependent chunks, stack by branching each off the previous chunk's branch.
+  Keep each open PR/MR limited to that chunk plus review fixes.
+  Rebase and retarget the dependent PR/MR when its base merges.
 - `--force-with-lease` OK on own feature branches.
 - Request reviews only from humans I name for the task. That authorization covers related new PRs,
   follow-up PRs and revisions unless I narrow or revoke it. Ask only if review is needed and no
