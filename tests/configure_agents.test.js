@@ -246,8 +246,21 @@ describe("bundled shared agent profile", () => {
 		});
 
 		it("rejects unapproved private examples while allowing ordinary wrapping", () => {
-			expect(() => expectAdhdWorkingPolicy(rawProfile)).not.toThrow();
-			expect(() => expectSendingMessagesPolicy(rawProfile)).not.toThrow();
+			const syntheticProfile = [
+				"## Working with me",
+				"",
+				APPROVED_WORKING_WITH_ME,
+				"",
+				"## Sending messages",
+				"",
+				APPROVED_SENDING_MESSAGES,
+				"",
+				"## Merging and tooling",
+				"",
+			].join("\n");
+
+			expect(() => expectAdhdWorkingPolicy(syntheticProfile)).not.toThrow();
+			expect(() => expectSendingMessagesPolicy(syntheticProfile)).not.toThrow();
 
 			const workingMutations = [
 				{
@@ -266,8 +279,8 @@ describe("bundled shared agent profile", () => {
 				},
 			];
 			for (const { target, replacement } of workingMutations) {
-				const mutated = rawProfile.replace(target, replacement);
-				expect(mutated).not.toBe(rawProfile);
+				const mutated = syntheticProfile.replace(target, replacement);
+				expect(mutated).not.toBe(syntheticProfile);
 				expect(() => expectAdhdWorkingPolicy(mutated)).toThrow();
 			}
 
@@ -291,15 +304,15 @@ describe("bundled shared agent profile", () => {
 				},
 			];
 			for (const { target, replacement } of sendingMutations) {
-				const mutated = rawProfile.replace(target, replacement);
-				expect(mutated).not.toBe(rawProfile);
+				const mutated = syntheticProfile.replace(target, replacement);
+				expect(mutated).not.toBe(syntheticProfile);
 				expect(() => expectSendingMessagesPolicy(mutated)).toThrow();
 			}
 
-			const duplicateHeading = `${rawProfile}\n## Sending messages\n\n- extra\n`;
+			const duplicateHeading = `${syntheticProfile}\n## Sending messages\n\n- extra\n`;
 			expect(() => expectSendingMessagesPolicy(duplicateHeading)).toThrow();
 
-			const rewrapped = rawProfile
+			const rewrappedSynthetic = syntheticProfile
 				.replace(
 					"List options per question with (Recommended) first.",
 					"List options per question\n  with (Recommended) first.",
@@ -309,9 +322,15 @@ describe("bundled shared agent profile", () => {
 					"owner first name\n  in parentheses when known.",
 				)
 				.replace(/\n/g, "\r\n");
-			expect(rewrapped).not.toBe(rawProfile);
-			expect(() => expectAdhdWorkingPolicy(rewrapped)).not.toThrow();
-			expect(() => expectSendingMessagesPolicy(rewrapped)).not.toThrow();
+			expect(rewrappedSynthetic).not.toBe(syntheticProfile);
+			expect(() => expectAdhdWorkingPolicy(rewrappedSynthetic)).not.toThrow();
+			expect(() =>
+				expectSendingMessagesPolicy(rewrappedSynthetic),
+			).not.toThrow();
+
+			const crlfProfile = rawProfile.replace(/\r?\n/g, "\r\n");
+			expect(() => expectAdhdWorkingPolicy(crlfProfile)).not.toThrow();
+			expect(() => expectSendingMessagesPolicy(crlfProfile)).not.toThrow();
 		});
 
 		it("defines dedicated Sending messages rules directly after Working with me", () => {
