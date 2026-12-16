@@ -28,12 +28,59 @@ function sectionBullets(sectionText) {
 		.filter(Boolean);
 }
 
+function expectNoPrivateExamples(text) {
+	expect(text).not.toMatch(/\b[A-Z]{2,5}-\d+\b/);
+	expect(text).not.toMatch(/#\d+\b/);
+	expect(text).not.toMatch(/\([A-Z][a-z]+\)/);
+	expect(text).not.toMatch(/https?:\/\//i);
+	expect(text).not.toMatch(/\B@[a-z0-9_-]+/i);
+}
+
+function expectAdhdWorkingPolicy(content) {
+	const sections = markdownSections(content);
+	const workingSection = sections.get("Working with me") ?? "";
+	const workingText = workingSection.replace(/\s+/g, " ");
+	const bullets = sectionBullets(workingSection);
+	const adhdBullet = bullets.find((bullet) => /^ADHD:/i.test(bullet)) ?? "";
+
+	expect(adhdBullet).toMatch(/outcome first/i);
+	expect(adhdBullet).toMatch(/decision\/action up front/i);
+	expect(adhdBullet).toMatch(/simple questions short/i);
+	expect(adhdBullet).toMatch(
+		/prioritize and group longer replies under short headings/i,
+	);
+	expect(adhdBullet).toMatch(/one idea per bullet/i);
+	expect(adhdBullet).toMatch(/\*\*bold\*\* key terms/);
+	expect(adhdBullet).toMatch(/numbered steps\/questions\/options/i);
+	expect(adhdBullet).toMatch(/recommendation first with trade-?off/i);
+	expect(adhdBullet).toMatch(/compact comparison tables/i);
+	expect(adhdBullet).toMatch(/max three lines per paragraph/i);
+	expect(adhdBullet).toMatch(/owner and next step for blockers/i);
+
+	expect(workingText).toMatch(
+		/Simple answers, modular code, separate concerns\. KISS, YAGNI, SOLID\./,
+	);
+	expect(workingText).toMatch(/Act autonomously\./);
+	expect(workingText).toMatch(/Fix repeat failures at source/);
+	expect(workingText).toMatch(/Infer phone prompt intent\./);
+	expect(workingText).toMatch(/Explain decisions\./);
+	expect(workingText).toMatch(/\(Recommended\)/);
+	expect(workingText).toMatch(/"sup"\/"what's left":/);
+	expect(workingText).toMatch(
+		/Never stop silently\. Flag blockers to me or driver this turn\./,
+	);
+	expect(workingText).toMatch(/Handoffs: full PR\/ticket\/comment URLs/);
+
+	expectNoPrivateExamples(adhdBullet);
+}
+
 function expectSendingMessagesPolicy(content) {
 	const sections = markdownSections(content);
 	const headings = [...sections.keys()];
 	const workingIdx = headings.indexOf("Working with me");
 	expect(workingIdx).toBeGreaterThanOrEqual(0);
 	expect(headings[workingIdx + 1]).toBe("Sending messages");
+	expect(headings[workingIdx + 2]).toBe("Merging and tooling");
 
 	const workingWithMe = (sections.get("Working with me") ?? "").replace(
 		/\s+/g,
@@ -78,8 +125,22 @@ function expectSendingMessagesPolicy(content) {
 
 	const standupBullet =
 		bullets.find((bullet) => /stand-ups/i.test(bullet)) ?? "";
-	expect(standupBullet).toMatch(/`Done`\/`Next`\/`Blockers`/);
-	expect(standupBullet).toMatch(/brief owner bullets/i);
+	expect(standupBullet).toMatch(
+		/Teams native rich bold `Done`, `Next`, `Blockers` in order/,
+	);
+	expect(standupBullet).toMatch(/native bullets and bold area labels/i);
+	expect(standupBullet).toMatch(/single updates inline/i);
+	expect(standupBullet).toMatch(/nest multiple related items under one label/i);
+	expect(standupBullet).toMatch(/plain outcomes/i);
+	expect(standupBullet).toMatch(/exact platforms\/environments/i);
+	expect(standupBullet).toMatch(/distinguish in review, merged, and deployed/i);
+	expect(standupBullet).toMatch(/inline linked IDs in parentheses by claim/i);
+	expect(standupBullet).toMatch(
+		/linked dependency and owner first name in parentheses when known/i,
+	);
+	expect(standupBullet).not.toMatch(/brief owner bullets/i);
+
+	expectNoPrivateExamples(sendingSection);
 }
 
 describe("AGENT_TARGETS manifest", () => {
@@ -147,6 +208,10 @@ describe("bundled shared agent profile", () => {
 				"I preauthorize only factual GitHub PR review replies on my own PRs and factual Linear ticket comments on my own tickets.",
 				"Keep messages short and plain. No AI footer, sign-off or model names.",
 			);
+		});
+
+		it("defines strengthened ADHD guidance inside Working with me", () => {
+			expectAdhdWorkingPolicy(rawProfile);
 		});
 
 		it("defines dedicated Sending messages rules directly after Working with me", () => {
@@ -363,9 +428,10 @@ describe("shared agent profile round trip", () => {
 
 	for (const { destDir, dest } of AGENT_TARGETS) {
 		const target = path.join(destDir, dest);
-		it(`deploys Sending messages rules to ${target}`, async () => {
+		it(`deploys strengthened ADHD and Sending messages rules to ${target}`, async () => {
 			await syncAgentsConfig({ home });
 			const deployed = fs.readFileSync(path.join(home, target), "utf8");
+			expectAdhdWorkingPolicy(deployed);
 			expectSendingMessagesPolicy(deployed);
 		});
 
