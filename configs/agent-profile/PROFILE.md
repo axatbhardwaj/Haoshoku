@@ -28,7 +28,7 @@ In Haoshoku run `node tests/report_glass/check.js`.
   comments on my own tickets.
 - Only VOA (`axat-vps` thread `bb239085-f3d0-4fef-810a-7bb408852333`) posts, replies, or DMs on
   Microsoft Teams. Every other agent or thread drafts the exact text, gets my per-message approval
-  as above, then hands it to VOA via `t3_thread_send`; never send on Teams from another agent's
+  as above, then hands it to VOA via `t3_thread_send`. No agent sends on Teams from its own
   browser session. Reading Teams stays allowed for any agent; sending does not.
   See Haoshoku `tests/configure_agents.test.js`.
 - Keep messages short and plain. No AI footer, sign-off or model names.
