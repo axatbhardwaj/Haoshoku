@@ -121,9 +121,17 @@ Frontier: `high`, except Astra 6.3 `medium` for scouts, UI testing
 (browser/Playwright/UI/Android/iOS) and Teams delivery.
 Haiku ≤80k and sweeps: `medium`. No low, xhigh, max, Ultrafast or Sonnet defaults.
 
-- Owners/`defaultModelSelection`: `gemini-4-neon` or `gpt-6.3-astra`. Opus emergencies only.
-- Drivers/authors: Astra 6.3, `claude-opus-5-5` or Neon by quota. Astra wins ties.
-- Reviews: high, exclude Sol and every author lab.
+- Owners/`defaultModelSelection`, drivers and authors: `gpt-6.3-astra`, `gemini-4-neon` or
+  `claude-opus-5-5`, all regular `high`. Keep an eligible incumbent until another leads
+  by 10 points. Rank by session and weekly reset pace, limits and independent lab review.
+- Within a 3-point band prefer Astra for owners and drivers, Opus for implementation,
+  Neon for performance and hard investigations.
+- Substantive planning defaults to Fast Council via `axstack dispatch --council`: 3 blind high
+  seats, owner synthesizes, `--judge` only on request, hold an incomplete panel.
+- Reviews: high, exclude Sol and every author lab. In the band prefer Neon for peer review
+  and Astra for authored review.
+- Dispatch `--purpose performance|investigation` for drivers/authors and `--purpose peer`
+  for peer reviewers.
 - `axstack-council`: Fast Council, 3 blind high seats (Fable 5.2, Neon, Astra 6.3). Optional `--judge`.
 - VOA collectors, triage/status, PR auto-merger: `gemini-4-neon` medium.
 

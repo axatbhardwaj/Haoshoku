@@ -800,6 +800,73 @@ describe("shared agent profile round trip", () => {
 		}
 	});
 
+	it("deploys quota-aware owner, driver, author and review routing", async () => {
+		await syncAgentsConfig({ home });
+		for (const relativePath of [".claude/CLAUDE.md", ".codex/AGENTS.md"]) {
+			const deployed = fs.readFileSync(path.join(home, relativePath), "utf8");
+			const quota = deployed.split("\n## Quota\n")[1]?.split("\n## ")[0] ?? "";
+			const flat = quota.replace(/\s+/g, " ");
+			const owners =
+				quota
+					.split(/\n- /)
+					.map((bullet) => bullet.replace(/\s+/g, " "))
+					.find((bullet) =>
+						bullet.startsWith("Owners/`defaultModelSelection`"),
+					) ?? "";
+			expect(owners, relativePath).toMatch(/drivers and authors/);
+			for (const model of [
+				"`gpt-6.3-astra`",
+				"`gemini-4-neon`",
+				"`claude-opus-5-5`",
+			])
+				expect(owners, relativePath).toContain(model);
+			expect(owners, relativePath).toMatch(/all regular `high`/);
+			expect(flat, relativePath).toMatch(
+				/eligible incumbent until another (model )?leads by 10 points/,
+			);
+			expect(flat, relativePath).toMatch(/session and weekly reset pace/);
+			expect(flat, relativePath).toMatch(/limits/);
+			expect(flat, relativePath).toMatch(/independent lab review/);
+			expect(flat, relativePath).toMatch(/3-point band/);
+			for (const preference of [
+				/Astra for owners and drivers/,
+				/Opus for implementation[,.]/,
+				/Neon for performance and hard investigations/,
+				/Neon for peer review/,
+				/Astra for authored review/,
+			])
+				expect(flat, relativePath).toMatch(preference);
+			expect(flat, relativePath).not.toMatch(/\bOpus\b[^.]*\bplanning\b/i);
+			expect(flat, relativePath).toMatch(
+				/Substantive planning defaults to Fast Council via `axstack dispatch --council`/,
+			);
+			for (const councilRule of [
+				/planning[^.]*: 3 blind high seats, owner synthesizes,/,
+				/owner synthesizes, `--judge` only on request, hold an incomplete panel\./,
+			])
+				expect(flat, relativePath).toMatch(councilRule);
+			expect(flat, relativePath).toContain(
+				"- Reviews: high, exclude Sol and every author lab.",
+			);
+			expect(flat, relativePath).toMatch(
+				/`--purpose performance\|investigation` for drivers\/authors/,
+			);
+			expect(deployed, relativePath).not.toContain("--purpose planning");
+			expect(deployed, relativePath).not.toMatch(
+				/--purpose[\s=][^\s`]*\bplanning\b/,
+			);
+			expect(flat, relativePath).toMatch(/`--purpose peer` for peer reviewers/);
+			expect(deployed, relativePath).not.toContain("Opus emergencies only");
+			expect(deployed, relativePath).not.toContain("Astra wins ties");
+			expect(deployed, relativePath).toContain(
+				"- `axstack-council`: Fast Council, 3 blind high seats (Fable 5.2, Neon, Astra 6.3).",
+			);
+			expect(deployed, relativePath).toContain(
+				"- VOA collectors, triage/status, PR auto-merger: `gemini-4-neon` medium.",
+			);
+		}
+	});
+
 	it("deploys the bundled T3 provider settings guidance to Claude and Codex", async () => {
 		await syncAgentsConfig({ home });
 		for (const relativePath of [".claude/CLAUDE.md", ".codex/AGENTS.md"]) {
