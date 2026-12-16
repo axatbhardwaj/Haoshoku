@@ -44,11 +44,9 @@ const APPROVED_WORKING_WITH_ME = [
 ].join("\n");
 
 const APPROVED_SENDING_MESSAGES = [
+	"- Before drafting or sending any message to people on my behalf, use the `voa-send` skill; if `voa-send` is missing or unavailable, fail closed and do not send. Approval rules still apply.",
 	"- Get my explicit approval per message to people, including chat, DMs, Teams, Slack, Telegram and email. I preauthorize only factual GitHub PR review replies on my own PRs and factual Linear ticket comments on my own tickets.",
-	"- Only VOA (`axat-vps` thread `bb239085-f3d0-4fef-810a-7bb408852333`) posts, replies, or DMs on Microsoft Teams. Every other agent or thread drafts the exact text, gets my per-message approval as above, then hands it to VOA via `t3_thread_send`. No agent sends on Teams from its own browser session. Reading Teams stays allowed for any agent; sending does not. See Haoshoku `tests/configure_agents.test.js`.",
-	"- Keep messages short and plain. No AI footer, sign-off or model names. Write ready-to-paste drafts. Never use raw chat Markdown or link dumps. Label questions by owner.",
-	"- For Teams Tech updates, lead with a native rich bold area label and the outcome first, include an inline short source link, state validation limits, end with a direct named ask, and note explicit scope/safety limits when relevant.",
-	"- For stand-ups, use Teams native rich bold `Done`, `Next`, `Blockers` in order with native bullets and bold area labels. Keep single updates inline and nest multiple related items under one label. Report plain outcomes with exact platforms/environments, distinguish in review, merged, and deployed, and put inline linked IDs in parentheses by claim. In `Blockers`, name the linked dependency and owner first name in parentheses when known.",
+	"- Only VOA (`axat-vps` thread `bb239085-f3d0-4fef-810a-7bb408852333`) posts, replies, or DMs on Microsoft Teams; other agents draft, get approval, and hand off via `t3_thread_send`. No agent sends on Teams from its own browser session. Reading Teams stays allowed for any agent; sending does not. See Haoshoku `tests/configure_agents.test.js`.",
 ].join("\n");
 
 function normalizeSection(sectionText) {
@@ -118,6 +116,7 @@ function expectSendingMessagesPolicy(content) {
 		/\s+/g,
 		" ",
 	);
+	expect(workingWithMe).not.toMatch(/voa-send/i);
 	expect(workingWithMe).not.toMatch(/explicit approval per message/i);
 	expect(workingWithMe).not.toMatch(/I preauthorize only/i);
 	expect(workingWithMe).not.toMatch(/Only VOA/i);
@@ -127,12 +126,29 @@ function expectSendingMessagesPolicy(content) {
 	expect(workingWithMe).not.toMatch(/No AI footer/i);
 	expect(workingWithMe).not.toMatch(/chat Markdown/i);
 	expect(workingWithMe).not.toMatch(/Brief stand-up bullets/i);
+	expect(workingWithMe).not.toMatch(/Teams Tech updates/i);
+	expect(workingWithMe).not.toMatch(/stand-ups/i);
 
 	const sendingSection = sections.get("Sending messages") ?? "";
 	const bullets = sectionBullets(sendingSection);
+	expect(bullets).toHaveLength(3);
+
+	const voaSendBullet =
+		bullets.find((bullet) => /`voa-send`/i.test(bullet)) ?? "";
+	expect(voaSendBullet).not.toBe("");
+	expect(bullets.indexOf(voaSendBullet)).toBe(0);
+	expect(voaSendBullet).toMatch(
+		/Before drafting or sending any message to people on my behalf, use the `voa-send` skill;/i,
+	);
+	expect(voaSendBullet).toMatch(
+		/if `voa-send` is missing or unavailable, fail closed and do not send\./i,
+	);
+	expect(voaSendBullet).toMatch(/Approval rules still apply\./i);
+
 	const approvalBullet =
 		bullets.find((bullet) => /explicit approval per message/i.test(bullet)) ??
 		"";
+	expect(bullets.indexOf(approvalBullet)).toBe(1);
 	const approvalMatch = approvalBullet.match(
 		/^Get my explicit approval per message to people, including chat, DMs, Teams, Slack, Telegram and email\.\s+I preauthorize only factual GitHub PR review replies on my own PRs and factual Linear ticket comments on my own tickets\.(.*)$/,
 	);
@@ -145,14 +161,9 @@ function expectSendingMessagesPolicy(content) {
 		bullets.find((bullet) => /Only VOA\b/i.test(bullet)) ?? "";
 	expect(teamsSenderBullet).not.toBe("");
 	expect(teamsSenderBullet).not.toBe(approvalBullet);
-	expect(bullets.indexOf(teamsSenderBullet)).toBe(
-		bullets.indexOf(approvalBullet) + 1,
-	);
+	expect(bullets.indexOf(teamsSenderBullet)).toBe(2);
 	expect(teamsSenderBullet).toMatch(
-		/Only VOA \(`axat-vps` thread `bb239085-f3d0-4fef-810a-7bb408852333`\) posts, replies, or DMs on Microsoft Teams\./,
-	);
-	expect(teamsSenderBullet).toMatch(
-		/Every other agent or thread drafts the exact text, gets my per-message approval as above, then hands it to VOA via `t3_thread_send`/,
+		/Only VOA \(`axat-vps` thread `bb239085-f3d0-4fef-810a-7bb408852333`\) posts, replies, or DMs on Microsoft Teams; other agents draft, get approval, and hand off via `t3_thread_send`\./,
 	);
 	expect(teamsSenderBullet).toMatch(
 		/No agent sends on Teams from its own browser session\./i,
@@ -165,38 +176,11 @@ function expectSendingMessagesPolicy(content) {
 	);
 
 	const sendingText = sendingSection.replace(/\s+/g, " ");
-	expect(sendingText).toMatch(/short and plain/i);
-	expect(sendingText).toMatch(/ready-to-paste/i);
-	expect(sendingText).toMatch(/raw chat Markdown/i);
-	expect(sendingText).toMatch(/link dumps/i);
-	expect(sendingText).toMatch(/No AI footer, sign-off or model names/i);
-	expect(sendingText).toMatch(/Label questions by owner/i);
-
-	const teamsBullet =
-		bullets.find((bullet) => /Teams Tech updates/i.test(bullet)) ?? "";
-	expect(teamsBullet).toMatch(/native rich bold area label/i);
-	expect(teamsBullet).toMatch(/outcome first/i);
-	expect(teamsBullet).toMatch(/inline short source link/i);
-	expect(teamsBullet).toMatch(/validation limits/i);
-	expect(teamsBullet).toMatch(/direct named ask/i);
-	expect(teamsBullet).toMatch(/explicit scope\/safety limits/i);
-
-	const standupBullet =
-		bullets.find((bullet) => /stand-ups/i.test(bullet)) ?? "";
-	expect(standupBullet).toMatch(
-		/Teams native rich bold `Done`, `Next`, `Blockers` in order/,
-	);
-	expect(standupBullet).toMatch(/native bullets and bold area labels/i);
-	expect(standupBullet).toMatch(/single updates inline/i);
-	expect(standupBullet).toMatch(/nest multiple related items under one label/i);
-	expect(standupBullet).toMatch(/plain outcomes/i);
-	expect(standupBullet).toMatch(/exact platforms\/environments/i);
-	expect(standupBullet).toMatch(/distinguish in review, merged, and deployed/i);
-	expect(standupBullet).toMatch(/inline linked IDs in parentheses by claim/i);
-	expect(standupBullet).toMatch(
-		/linked dependency and owner first name in parentheses when known/i,
-	);
-	expect(standupBullet).not.toMatch(/brief owner bullets/i);
+	expect(sendingText).not.toMatch(/Teams Tech updates/i);
+	expect(sendingText).not.toMatch(/stand-ups/i);
+	expect(sendingText).not.toMatch(/ready-to-paste/i);
+	expect(sendingText).not.toMatch(/link dumps/i);
+	expect(sendingText).not.toMatch(/No AI footer/i);
 
 	expectApprovedSection(sendingSection, APPROVED_SENDING_MESSAGES);
 }
@@ -303,8 +287,11 @@ describe("bundled shared agent profile", () => {
 
 		it("requires per-message consent outside two factual updates on own work", () => {
 			expectRules(
-				"Get my explicit approval per message to people, including chat, DMs, Teams, Slack, Telegram and email",
+				"Before drafting or sending any message to people on my behalf, use the `voa-send` skill; if `voa-send` is missing or unavailable, fail closed and do not send. Approval rules still apply.",
+				"Get my explicit approval per message to people, including chat, DMs, Teams, Slack, Telegram and email.",
 				"I preauthorize only factual GitHub PR review replies on my own PRs and factual Linear ticket comments on my own tickets.",
+			);
+			expect(profile).not.toContain(
 				"Keep messages short and plain. No AI footer, sign-off or model names.",
 			);
 		});
@@ -354,21 +341,36 @@ describe("bundled shared agent profile", () => {
 
 			const sendingMutations = [
 				{
-					target: "in parentheses by claim.",
-					replacement: "in parentheses by claim (PLATFORM-42).",
+					target:
+						"- Before drafting or sending any message to people on my behalf, use the `voa-send` skill; if `voa-send` is missing or unavailable, fail closed and do not send. Approval rules still apply.\n",
+					replacement: "",
 				},
 				{
-					target: "owner first name in parentheses when known.",
+					target: "use the `voa-send` skill;",
+					replacement: "prefer the `voa-send` skill when convenient;",
+				},
+				{
+					target:
+						"if `voa-send` is missing or unavailable, fail closed and do not send.",
 					replacement:
-						"owner first name in parentheses when known\n  (Person).",
+						"if `voa-send` is missing or unavailable, send plain text directly.",
 				},
 				{
-					target: "Label questions by owner.",
-					replacement: "Label questions by owner (someperson).",
+					target: "Approval rules still apply.",
+					replacement: "Approval is implied once drafted.",
 				},
 				{
-					target: "Label questions by owner.",
-					replacement: "Label questions by owner\n  (someperson).",
+					target: "Approval rules still apply.",
+					replacement: "Approval rules still apply (someperson).",
+				},
+				{
+					target: "Approval rules still apply.",
+					replacement: "Approval rules still apply\n  (someperson).",
+				},
+				{
+					target: "comments on my own tickets.",
+					replacement:
+						"comments on my own tickets. Also preauthorize routine Teams replies.",
 				},
 				{
 					target: "No agent sends on Teams from its own browser session.",
@@ -391,6 +393,11 @@ describe("bundled shared agent profile", () => {
 					replacement:
 						"See Haoshoku `tests/configure_agents.test.js`\n  (e.g. thread 12345).",
 				},
+				{
+					target: "Infer phone prompt intent. Clarify ambiguous names only.",
+					replacement:
+						"Infer phone prompt intent. Use `voa-send` for messaging.",
+				},
 			];
 			for (const { target, replacement } of sendingMutations) {
 				const mutated = syntheticProfile.replace(target, replacement);
@@ -407,8 +414,8 @@ describe("bundled shared agent profile", () => {
 					"List options per question\n  with (Recommended) first.",
 				)
 				.replace(
-					"owner first name in parentheses when known.",
-					"owner first name\n  in parentheses when known.",
+					"use the `voa-send` skill; if `voa-send` is missing or unavailable,",
+					"use the `voa-send` skill;\n  if `voa-send` is missing or unavailable,",
 				)
 				.replace(
 					"Reading Teams stays allowed for any agent; sending does not.",
