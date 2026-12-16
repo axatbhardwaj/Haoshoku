@@ -4,10 +4,10 @@ Multi-distro Linux setup and configuration toolkit (JavaScript/Bun).
 
 ## Planning and issue tracking
 
-Use Linear only for repositories in the `defi-com` GitHub organization.
-Keep specs for other repositories on GitHub. If the right GitHub location
-(issue, PR, or repo file) is unclear, ask me before creating a planning
-artifact. Do not create or update Linear items for those repositories.
+For defi.com work (`defi-com` GitHub org), track only in Linear via the configured `executor` MCP;
+never create GitHub issues there for tracking, sign-offs, releases or specs. For personal projects
+(`axatbhardwaj/*`, etc.) and other non-`defi-com` repos, use GitHub issues, PRs or repo files,
+never Linear. If the right GitHub location is unclear, ask me before creating a planning artifact.
 
 ## Files
 
