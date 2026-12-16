@@ -740,12 +740,24 @@ describe("shared agent profile round trip", () => {
 		}
 	});
 
-	it("deploys current fleet roles and Sol high automation guidance", async () => {
+	it("deploys current fleet roles and Astra medium automation guidance", async () => {
 		await syncAgentsConfig({ home });
 		for (const relativePath of [".claude/CLAUDE.md", ".codex/AGENTS.md"]) {
 			const deployed = fs.readFileSync(path.join(home, relativePath), "utf8");
-			expect(deployed, relativePath).toContain("gpt-6.2-sol");
-			expect(deployed, relativePath).toContain("`reasoningEffort: high`");
+			expect(deployed, relativePath).toContain(
+				"bind `gpt-6.3-astra` with `reasoningEffort: medium` via `delegate_task`",
+			);
+			expect(deployed, relativePath).not.toContain("gpt-6.2-sol");
+			expect(deployed, relativePath).not.toContain("bind `gpt-6.2-sol`");
+			expect(deployed, relativePath).toContain(
+				"Video verification stays Astra 6.3 `high`.",
+			);
+			expect(deployed, relativePath).toContain(
+				"Frontier: `high`, except Astra 6.3 `medium` for scouts, UI testing",
+			);
+			expect(deployed, relativePath).toContain(
+				"(browser/Playwright/UI/Android/iOS) and Teams delivery.",
+			);
 			expect(deployed, relativePath).not.toContain("gpt-6.1-terra");
 			expect(deployed).toContain("device_open");
 			expect(deployed).toContain(
@@ -765,6 +777,25 @@ describe("shared agent profile round trip", () => {
 				expect(deployed).toContain(host);
 			expect(deployed).not.toMatch(
 				/after iosatellite is provisioned, include/i,
+			);
+		}
+	});
+
+	it("keeps reviewer Sol exclusion and VOA-only Teams sending", async () => {
+		await syncAgentsConfig({ home });
+		for (const relativePath of [".claude/CLAUDE.md", ".codex/AGENTS.md"]) {
+			const deployed = fs.readFileSync(path.join(home, relativePath), "utf8");
+			expect(deployed, relativePath).toContain(
+				"- Reviews: high, exclude Sol and every author lab.",
+			);
+			expect(deployed, relativePath).toContain(
+				"Only VOA (`axat-vps` thread `bb239085-f3d0-4fef-810a-7bb408852333`) posts",
+			);
+			expect(deployed, relativePath).toContain(
+				"No agent\n  sends on Teams from its own browser session.",
+			);
+			expect(deployed, relativePath).toContain(
+				"Reading Teams stays allowed for any agent; sending\n  does not.",
 			);
 		}
 	});
