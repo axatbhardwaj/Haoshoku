@@ -29,11 +29,15 @@ function sectionBullets(sectionText) {
 }
 
 function expectNoPrivateExamples(text) {
-	expect(text).not.toMatch(/\b[A-Z]{2,5}-\d+\b/);
+	expect(text).not.toMatch(/\b[A-Z]{2,}-\d+\b/);
 	expect(text).not.toMatch(/#\d+\b/);
-	expect(text).not.toMatch(/\([A-Z][a-z]+\)/);
+	expect(text).not.toMatch(/\bPR\s+\d+\b/i);
 	expect(text).not.toMatch(/https?:\/\//i);
 	expect(text).not.toMatch(/\B@[a-z0-9_-]+/i);
+	expect(text).not.toMatch(
+		/\b(?:dependency|blocker|blocked by|waiting on|owner|e\.g\.?|example)\b[^.\n]*\([A-Z][a-z]+\)/i,
+	);
+	expect(text).not.toMatch(/\b(?:blocked by|waiting on)\s+[A-Z][a-z]+\b/);
 }
 
 function expectAdhdWorkingPolicy(content) {
@@ -43,12 +47,13 @@ function expectAdhdWorkingPolicy(content) {
 	const bullets = sectionBullets(workingSection);
 	const adhdBullet = bullets.find((bullet) => /^ADHD:/i.test(bullet)) ?? "";
 
-	expect(adhdBullet).toMatch(/outcome first/i);
+	expect(adhdBullet).toMatch(/outcome first in one line/i);
 	expect(adhdBullet).toMatch(/decision\/action up front/i);
 	expect(adhdBullet).toMatch(/simple questions short/i);
 	expect(adhdBullet).toMatch(
 		/prioritize and group longer replies under short headings/i,
 	);
+	expect(adhdBullet).toMatch(/short bullets/i);
 	expect(adhdBullet).toMatch(/one idea per bullet/i);
 	expect(adhdBullet).toMatch(/\*\*bold\*\* key terms/);
 	expect(adhdBullet).toMatch(/numbered steps\/questions\/options/i);
@@ -71,7 +76,7 @@ function expectAdhdWorkingPolicy(content) {
 	);
 	expect(workingText).toMatch(/Handoffs: full PR\/ticket\/comment URLs/);
 
-	expectNoPrivateExamples(adhdBullet);
+	expectNoPrivateExamples(workingSection);
 }
 
 function expectSendingMessagesPolicy(content) {
@@ -212,6 +217,45 @@ describe("bundled shared agent profile", () => {
 
 		it("defines strengthened ADHD guidance inside Working with me", () => {
 			expectAdhdWorkingPolicy(rawProfile);
+		});
+
+		it("catches synthetic privacy regressions without rejecting harmless terms", () => {
+			expect(() => expectAdhdWorkingPolicy(rawProfile)).not.toThrow();
+			expect(() => expectSendingMessagesPolicy(rawProfile)).not.toThrow();
+
+			const withPrInOptions = rawProfile.replace(
+				"Explain decisions. List options per question with (Recommended) first.",
+				"Explain decisions. List options per question with (Recommended) first (#999).",
+			);
+			expect(withPrInOptions).not.toBe(rawProfile);
+			expect(() => expectAdhdWorkingPolicy(withPrInOptions)).toThrow(/#\\d\+/);
+
+			const withLongTicketInStandup = rawProfile.replace(
+				"in parentheses by claim.",
+				"in parentheses by claim (PLATFORM-42).",
+			);
+			expect(withLongTicketInStandup).not.toBe(rawProfile);
+			expect(() =>
+				expectSendingMessagesPolicy(withLongTicketInStandup),
+			).toThrow(/\[A-Z\]\{2,\}-\\d\+/);
+
+			const withOwnerNameInBlocker = rawProfile.replace(
+				"owner first name in parentheses when known.",
+				"owner first name in parentheses when known (Person).",
+			);
+			expect(withOwnerNameInBlocker).not.toBe(rawProfile);
+			expect(() => expectSendingMessagesPolicy(withOwnerNameInBlocker)).toThrow(
+				/owner/,
+			);
+
+			const withHarmlessPlatform = rawProfile.replace(
+				"plain outcomes with exact platforms/environments",
+				"plain outcomes with exact platforms/environments (Android)",
+			);
+			expect(withHarmlessPlatform).not.toBe(rawProfile);
+			expect(() =>
+				expectSendingMessagesPolicy(withHarmlessPlatform),
+			).not.toThrow();
 		});
 
 		it("defines dedicated Sending messages rules directly after Working with me", () => {
