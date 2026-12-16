@@ -116,7 +116,9 @@ In Haoshoku run `node tests/report_glass/check.js`.
 
 ## Quota
 
-`axstack-quota` (`pick`, `default`, `rebalance`). Frontier: `high` only.
+`axstack-quota` (`pick`, `default`, `rebalance`).
+Frontier: `high`, except Astra 6.3 `medium` for scouts, UI testing
+(browser/Playwright/UI/Android/iOS) and Teams delivery.
 Haiku ≤80k and sweeps: `medium`. No low, xhigh, max, Ultrafast or Sonnet defaults.
 
 - Owners/`defaultModelSelection`: `gemini-4-neon` or `gpt-6.3-astra`. Opus emergencies only.
@@ -128,8 +130,9 @@ Haiku ≤80k and sweeps: `medium`. No low, xhigh, max, Ultrafast or Sonnet defau
 ## UI testing
 
 - Browser/Playwright, UI simulation, Android/iOS automation only: check destination catalog,
-  bind `gpt-6.2-sol` with `reasoningEffort: high` via `delegate_task`. Report missing models/platforms.
-  No silent swaps. Browser tests cannot prove native behavior.
+  bind `gpt-6.3-astra` with `reasoningEffort: medium` via `delegate_task`.
+  Report missing models/platforms. No silent swaps. Browser tests cannot prove native behavior.
+  Video verification stays Astra 6.3 `high`.
 - T3 `preview_*` (fallback Playwright MCP). `device_list` → `device_open` → returned
   `agent-device` and `device_screenshot`. Same worker through credential tests. Keep consent, budget,
   privacy and cleanup guards. No extra accounts, signatures, spend or recovery by default.
