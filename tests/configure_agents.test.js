@@ -45,7 +45,7 @@ const APPROVED_WORKING_WITH_ME = [
 
 const APPROVED_SENDING_MESSAGES = [
 	"- Get my explicit approval per message to people, including chat, DMs, Teams, Slack, Telegram and email. I preauthorize only factual GitHub PR review replies on my own PRs and factual Linear ticket comments on my own tickets.",
-	"- Only VOA (`axat-vps` thread `bb239085-f3d0-4fef-810a-7bb408852333`) posts, replies, or DMs on Microsoft Teams. Every other agent or thread drafts the exact text, gets my per-message approval as above, then hands it to VOA via `t3_thread_send`; never send on Teams from another agent's browser session. Reading Teams stays allowed for any agent; sending does not. See Haoshoku `tests/configure_agents.test.js`.",
+	"- Only VOA (`axat-vps` thread `bb239085-f3d0-4fef-810a-7bb408852333`) posts, replies, or DMs on Microsoft Teams. Every other agent or thread drafts the exact text, gets my per-message approval as above, then hands it to VOA via `t3_thread_send`. No agent sends on Teams from its own browser session. Reading Teams stays allowed for any agent; sending does not. See Haoshoku `tests/configure_agents.test.js`.",
 	"- Keep messages short and plain. No AI footer, sign-off or model names. Write ready-to-paste drafts. Never use raw chat Markdown or link dumps. Label questions by owner.",
 	"- For Teams Tech updates, lead with a native rich bold area label and the outcome first, include an inline short source link, state validation limits, end with a direct named ask, and note explicit scope/safety limits when relevant.",
 	"- For stand-ups, use Teams native rich bold `Done`, `Next`, `Blockers` in order with native bullets and bold area labels. Keep single updates inline and nest multiple related items under one label. Report plain outcomes with exact platforms/environments, distinguish in review, merged, and deployed, and put inline linked IDs in parentheses by claim. In `Blockers`, name the linked dependency and owner first name in parentheses when known.",
@@ -155,7 +155,7 @@ function expectSendingMessagesPolicy(content) {
 		/Every other agent or thread drafts the exact text, gets my per-message approval as above, then hands it to VOA via `t3_thread_send`/,
 	);
 	expect(teamsSenderBullet).toMatch(
-		/never send on Teams from another agent's browser session\./i,
+		/No agent sends on Teams from its own browser session\./i,
 	);
 	expect(teamsSenderBullet).toMatch(
 		/Reading Teams stays allowed for any agent; sending does not\./i,
@@ -369,6 +369,11 @@ describe("bundled shared agent profile", () => {
 				{
 					target: "Label questions by owner.",
 					replacement: "Label questions by owner\n  (someperson).",
+				},
+				{
+					target: "No agent sends on Teams from its own browser session.",
+					replacement:
+						"never send on Teams from another agent's browser session.",
 				},
 				{
 					target:
