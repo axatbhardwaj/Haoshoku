@@ -155,10 +155,11 @@ Use the configured `executor` MCP for Notion and Linear access, including both
 Notion accounts. https://axat-vps.tail140c22.ts.net/mcp (tailnet, API key). No need to ask.
 Separate work `notoindefi` from personal `41cc8d38bc0b814495d7ec751ce6c0d6`.
 
-Use Linear only for repositories in the `defi-com` GitHub organization.
-Executor only. Check project lead/start date before queueing. Backtick GitHub handles.
-`In Progress` → `In Review` → `Done` with merge SHA.
-Keep specs for other repositories on GitHub. Ask if issue, PR or file is unclear.
+For defi.com work (`defi-com` GitHub org), track only in Linear via the configured `executor` MCP;
+never create GitHub issues there for tracking, sign-offs, releases or specs. Check project
+lead/start date before queueing. Backtick GitHub handles. `In Progress` → `In Review` → `Done`
+with merge SHA. For personal projects (`axatbhardwaj/*`, etc.) and other non-`defi-com` repos,
+use GitHub issues, PRs or repo files, never Linear. Ask if issue, PR or file placement is unclear.
 
 ## Axstack workflows
 
