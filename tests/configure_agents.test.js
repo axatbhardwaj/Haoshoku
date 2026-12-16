@@ -196,6 +196,25 @@ function expectStackedPrPolicy(content) {
 	);
 }
 
+function expectProjectTrackingPolicy(
+	content,
+	sectionName = "MCP and tracking",
+) {
+	const sections = markdownSections(content);
+	const trackingText = (sections.get(sectionName) ?? "").replace(/\s+/g, " ");
+
+	expect(trackingText).toMatch(
+		/For defi\.com work \(`defi-com` GitHub org\), track only in Linear via the configured `executor` MCP/i,
+	);
+	expect(trackingText).toMatch(
+		/never create GitHub issues there for tracking, sign-offs, releases or specs/i,
+	);
+	expect(trackingText).toMatch(
+		/For personal projects \(`axatbhardwaj\/\*`, etc\.\) and other non-`defi-com` repos, use GitHub issues, PRs or repo files, never Linear/i,
+	);
+	expect(trackingText).toMatch(/unclear.*ask|ask.*unclear/i);
+}
+
 describe("AGENT_TARGETS manifest", () => {
 	it("covers claude, codex, opencode and antigravity without harness drift", () => {
 		expect(AGENT_TARGETS).toEqual([
@@ -456,15 +475,34 @@ describe("bundled shared agent profile", () => {
 			path.join(import.meta.dir, "..", "configs/agent-profile/PROFILE.md"),
 			"utf8",
 		);
+		const normalized = profile.replace(/\s+/g, " ");
 		expect(profile).toContain(
 			"Use the configured `executor` MCP for Notion and Linear access",
 		);
 		expect(profile).toContain("including both\nNotion accounts.");
-		expect(profile).toContain(
-			"Use Linear only for repositories in the `defi-com` GitHub organization.",
+		expectProjectTrackingPolicy(profile);
+		expect(normalized).toContain(
+			"Check project lead/start date before queueing.",
 		);
-		expect(profile).toContain("Keep specs for other repositories on GitHub");
+		expect(normalized).toContain("Backtick GitHub handles.");
+		expect(normalized).toContain(
+			"`In Progress` → `In Review` → `Done` with merge SHA.",
+		);
+		expect(normalized).toContain(
+			"Ask if issue, PR or file placement is unclear.",
+		);
 		expect(profile).not.toMatch(/orca-linear|`orca linear/i);
+	});
+
+	it("keeps repo AGENTS.md and CLAUDE.md mirrored with the project tracking policy", () => {
+		const rootDir = path.join(import.meta.dir, "..");
+		const agentsMd = fs.readFileSync(path.join(rootDir, "AGENTS.md"), "utf8");
+		const claudeMd = fs.readFileSync(path.join(rootDir, "CLAUDE.md"), "utf8");
+		expect(claudeMd).toBe(agentsMd);
+		expectProjectTrackingPolicy(agentsMd, "Planning and issue tracking");
+		expect(agentsMd.replace(/\s+/g, " ")).toContain(
+			"ask me before creating a planning artifact.",
+		);
 	});
 
 	it("ships the glass inline-report rule and its re-runnable check", () => {
@@ -584,6 +622,12 @@ describe("shared agent profile round trip", () => {
 			await syncAgentsConfig({ home });
 			const deployed = fs.readFileSync(path.join(home, target), "utf8");
 			expectStackedPrPolicy(deployed);
+		});
+
+		it(`deploys defi.com Linear and personal GitHub tracking rules to ${target}`, async () => {
+			await syncAgentsConfig({ home });
+			const deployed = fs.readFileSync(path.join(home, target), "utf8");
+			expectProjectTrackingPolicy(deployed);
 		});
 
 		it(`deploys task-scoped GitHub reviewer authorization to ${target}`, async () => {
