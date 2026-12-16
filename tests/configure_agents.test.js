@@ -174,6 +174,28 @@ function expectSendingMessagesPolicy(content) {
 	expectApprovedSection(sendingSection, APPROVED_SENDING_MESSAGES);
 }
 
+function expectStackedPrPolicy(content) {
+	const sections = markdownSections(content);
+	const mergingSection = sections.get("Merging and tooling") ?? "";
+	const bullets = sectionBullets(mergingSection);
+	const prBullet =
+		bullets.find((bullet) => /small by logical unit/i.test(bullet)) ?? "";
+
+	expect(prBullet).toMatch(/Keep PRs\/MRs small by logical unit/i);
+	expect(prBullet).toMatch(
+		/separate specs\/design docs from implementation into different PRs\/MRs/i,
+	);
+	expect(prBullet).toMatch(
+		/For dependent chunks, stack by branching each off the previous chunk's branch/i,
+	);
+	expect(prBullet).toMatch(
+		/keep each open PR\/MR limited to that chunk plus review fixes/i,
+	);
+	expect(prBullet).toMatch(
+		/rebase and retarget the dependent PR\/MR when its base merges/i,
+	);
+}
+
 describe("AGENT_TARGETS manifest", () => {
 	it("covers claude, codex, opencode and antigravity without harness drift", () => {
 		expect(AGENT_TARGETS).toEqual([
@@ -335,6 +357,10 @@ describe("bundled shared agent profile", () => {
 
 		it("defines dedicated Sending messages rules directly after Working with me", () => {
 			expectSendingMessagesPolicy(rawProfile);
+		});
+
+		it("defines small logical PR/MR and stacked-branch rules inside Merging and tooling", () => {
+			expectStackedPrPolicy(rawProfile);
 		});
 
 		it("gates automatic merge on approval and verified impact", () => {
@@ -552,6 +578,12 @@ describe("shared agent profile round trip", () => {
 			const deployed = fs.readFileSync(path.join(home, target), "utf8");
 			expectAdhdWorkingPolicy(deployed);
 			expectSendingMessagesPolicy(deployed);
+		});
+
+		it(`deploys small logical PR/MR and stacked-branch rules to ${target}`, async () => {
+			await syncAgentsConfig({ home });
+			const deployed = fs.readFileSync(path.join(home, target), "utf8");
+			expectStackedPrPolicy(deployed);
 		});
 
 		it(`deploys task-scoped GitHub reviewer authorization to ${target}`, async () => {
