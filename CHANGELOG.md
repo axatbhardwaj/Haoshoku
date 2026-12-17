@@ -1,5 +1,17 @@
 # Changelog
 
+## 13.0.0 - 2026-12-17
+
+- **Breaking** — Remove these options from automation. They now exit with code 2, as do the plan, deploy and rollback modes of `scripts/agent-rule-patch.js`.
+  - Replace `--agents` and `--agents-backup` with Axstack context for shared instructions.
+  - Manage Claude and Codex settings in Axstack. Retired options include `--claude`, `--claude-update`, `--claude-backup`, `--codex` and `--codex-backup`.
+  - Replace `--executor-clients` and `--executor-targets` with `t3_mcp_server_update` for T3 Code or native MCP registration for Claude Code, Codex and Hermes.
+- `--axstack` now installs or updates only the Axstack package. Use `--axstack-check` for a read-only check of the shim, package binding and version. Manage skills and Axstack Now separately.
+- Move worker routing to `~/.config/axstack/fleet-routing.json`. Axstack can still read the old Haoshoku file. Use Axstack quota selection for the collector model and T3 Code’s scheduler for recurrence.
+- Manage existing desktop preferences in T3 Code. If a detected desktop lacks preferences, service setup pauses. At the default location, preview with `axstack desktop install` and add `--apply` to create them.
+- Setup leaves existing instructions, settings, backups, registrations and schedule opt-ins in place. OS setup retains Claude and Codex CLIs, Git, gh, gh-stack, T3, Tailscale SSH and pairing, Debian Hermes and the opt-in Executor server.
+- Fix Omarchy autostart and both T3 Code shortcuts by launching `t3code.desktop` even when `t3code` is missing from PATH.
+
 ## 12.13.0 - 2026-12-15
 
 - Install and verify Axstack Now, the private T3 frontend, on supported io and iobook desktops through Axstack 2.3.0 or later. Reuse verified bindings without downloading or rewriting settings.
