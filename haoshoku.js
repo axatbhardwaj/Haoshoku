@@ -341,8 +341,9 @@ if (!informational && process.argv.slice(2).includes("--fleet-ssh")) {
 		process.exit(1);
 	}
 }
-const axstackCheckOnly = optionArgs.length === 1 && optionArgs[0] === "--axstack-check";
-const runLog = informational || axstackCheckOnly
+const standaloneAxstack =
+	optionArgs.length === 1 && ["--axstack", "--axstack-check"].includes(optionArgs[0]);
+const runLog = informational || standaloneAxstack
 	? null
 	: startRunLog({
 			version: program.version(),
