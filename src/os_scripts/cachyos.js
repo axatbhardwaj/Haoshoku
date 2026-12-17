@@ -15,7 +15,6 @@ import {
 	startSudoSession,
 } from "../common/utils.js";
 import { syncWorktreeCleanup } from "../helpers/configure_worktree_cleanup.js";
-import { syncAgentsConfig } from "../helpers/configure_agents.js";
 import { configureAudio } from "../helpers/configure_audio.js";
 import { configureAxstack } from "../helpers/configure_axstack.js";
 import { configureBash } from "../helpers/configure_bash.js";
@@ -354,7 +353,6 @@ export async function configureUserApps({
 	configureClaudeImpl = configureClaude,
 	installGhStackImpl = installGhStack,
 	configureCodexImpl = configureCodex,
-	syncAgentsConfigImpl = syncAgentsConfig,
 	configureAxstackImpl = configureAxstack,
 } = {}) {
 	if (!isOmarchy && (await promptUserImpl("Configure git?", true))) {
@@ -419,13 +417,6 @@ export async function configureUserApps({
 	if (codexResult?.ok === false) {
 		log.warning(
 			`Codex CLI installation failed: ${codexResult.reason} — continuing with remaining setup.`,
-		);
-	}
-	try {
-		await syncAgentsConfigImpl();
-	} catch (error) {
-		log.warning(
-			`Shared agent profile sync failed (${error?.message ?? error}).`,
 		);
 	}
 	let axstackResult = { ok: false };
