@@ -619,8 +619,12 @@ describe("seeded configs/mimeapps/ (in-tree static config)", () => {
 		);
 
 		expect(handler).toContain(
-			"Comment=Open links in the shared Haoshoku Flux profile",
+			"Comment=Open links in Ardia (with Brave Origin Flux fallback)",
 		);
+		expect(handler).toContain("Icon=ardia");
+		// A StartupWMClass lets omarchy-launch-browser race the router's
+		// focused-monitor overlay reveal with omarchy-hyprland-focus-app.
+		expect(handler).not.toContain("StartupWMClass");
 		expect(handler).not.toContain("Chromium");
 		expect(handler).toContain("Exec=haoshoku-browser %U");
 		expect(handler).toContain(
@@ -636,6 +640,88 @@ describe("seeded configs/mimeapps/ (in-tree static config)", () => {
 			expect(deployedMimeapps).toContain(association);
 		}
 	});
+
+	// Mutation caught: omarchy-launch-webapp falls back to google-chrome.desktop
+	// before chromium.desktop for haoshoku-browser, so without a user-level
+	// shadow /usr/share/applications/google-chrome.desktop opens real Chrome.
+	it("shadows google-chrome.desktop so Omarchy web apps open Brave Origin", async () => {
+		await mimeapps.syncMimeappsConfig({
+			home: tmpHome,
+			projectRoot: PROJECT_ROOT,
+		});
+
+		const shadow = fs
+			.readFileSync(
+				path.join(
+					tmpHome,
+					".local",
+					"share",
+					"applications",
+					"google-chrome.desktop",
+				),
+				"utf8",
+			)
+			.split("\n");
+
+		expect(shadow).toContain("Exec=haoshoku-chromium-flux %U");
+		expect(shadow).toContain("NoDisplay=true");
+		expect(shadow).toContain("Name=Brave Origin");
+		expect(shadow).toContain("Icon=brave-origin");
+		expect(shadow.filter((line) => line.startsWith("Exec="))).toEqual([
+			"Exec=haoshoku-chromium-flux %U",
+		]);
+	});
+
+	const omarchyLaunchWebapp = "/usr/share/omarchy/bin/omarchy-launch-webapp";
+	it.skipIf(!fs.existsSync(omarchyLaunchWebapp))(
+		"makes omarchy-launch-webapp pick Brave Origin over system Chrome",
+		async () => {
+			await mimeapps.syncMimeappsConfig({
+				home: tmpHome,
+				projectRoot: PROJECT_ROOT,
+			});
+			const systemData = path.join(tmpHome, "system-share");
+			fs.mkdirSync(path.join(systemData, "applications"), {
+				recursive: true,
+			});
+			fs.writeFileSync(
+				path.join(systemData, "applications", "google-chrome.desktop"),
+				"[Desktop Entry]\nExec=/usr/bin/google-chrome-stable %U\n",
+			);
+			const bin = path.join(tmpHome, "bin");
+			const handoff = path.join(tmpHome, "handoff.log");
+			fs.mkdirSync(bin);
+			fs.symlinkSync(Bun.which("bash"), path.join(bin, "bash"));
+			fs.writeFileSync(
+				path.join(bin, "omarchy-cmd-default-browser"),
+				"#!/usr/bin/env bash\necho haoshoku-browser.desktop\n",
+				{ mode: 0o755 },
+			);
+			fs.writeFileSync(
+				path.join(bin, "omarchy-cmd-browser-handoff"),
+				`#!/usr/bin/env bash\nprintf '%s\\n' "$@" > ${JSON.stringify(handoff)}\n`,
+				{ mode: 0o755 },
+			);
+
+			const proc = Bun.spawnSync(
+				["bash", omarchyLaunchWebapp, "https://app.example.test/"],
+				{
+					env: {
+						HOME: tmpHome,
+						PATH: bin,
+						XDG_DATA_HOME: path.join(tmpHome, ".local", "share"),
+						XDG_DATA_DIRS: systemData,
+					},
+				},
+			);
+
+			expect(proc.exitCode).toBe(0);
+			expect(fs.readFileSync(handoff, "utf8").trim().split("\n")).toEqual([
+				"haoshoku-chromium-flux",
+				"--app=https://app.example.test/",
+			]);
+		},
+	);
 
 	it("sets Omarchy's Files app as the XDG default for directories", () => {
 		const content = fs.readFileSync(
