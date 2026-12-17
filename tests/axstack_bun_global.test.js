@@ -90,7 +90,7 @@ function fixture(overrides = {}) {
 				env: {
 					HOME: home,
 					TMPDIR: root,
-					PATH: path.dirname(process.execPath) + ":/usr/bin:/bin",
+					PATH: `${path.dirname(process.execPath)}:/usr/bin:/bin`,
 					BUN_RUNTIME_TRANSPILER_CACHE_PATH: "0",
 					BUN_INSTALL_CACHE_DIR: path.join(root, "cache"),
 					REPORT: report,
@@ -121,7 +121,7 @@ test.each([
 		const held = flag === setup && ["2.9.9", "3.0.0-rc.1"].includes(version);
 		const { calls, output } = run(flag, held ? 1 : 0);
 		expect(calls.filter((s) => s.startsWith("exec "))).toEqual([
-			"exec " + shim + " --version",
+			`exec ${shim} --version`,
 		]);
 		expect(calls.filter((s) => s.startsWith("fetch "))).toEqual(
 			flag === setup ? ["fetch https://registry.npmjs.org/axstack/latest"] : [],
@@ -144,7 +144,7 @@ test("rejects a working global executable reporting a different version", () => 
 	const { run, shim } = fixture();
 	for (const flag of [check, setup]) {
 		const { calls, output } = run(flag, 1, "3.0.01");
-		expect(calls).toContain("exec " + shim + " --version");
+		expect(calls).toContain(`exec ${shim} --version`);
 		expect(output).toContain("expected Axstack package version");
 	}
 });
