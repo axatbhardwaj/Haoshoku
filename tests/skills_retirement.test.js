@@ -102,6 +102,9 @@ function fixture(withLegacy = true) {
 	for (const [file, content] of [
 		[".claude/CLAUDE.md", "personal Claude instructions\n"],
 		[".codex/AGENTS.md", "personal Codex instructions\n"],
+		[".codex/AGENTS.override.md", "override\n"],
+		[".gemini/GEMINI.md", "fixture\n"],
+		[".config/opencode/AGENTS.md", "fixture\n"],
 		[".claude/skills/user-directory/SKILL.md", "independent real directory\n"],
 	]) {
 		fs.mkdirSync(path.dirname(path.join(home, file)), { recursive: true });
@@ -124,6 +127,7 @@ function snapshot(home) {
 				const entry = [
 					path.relative(home, file),
 					stat.mode,
+					...(name.endsWith(".md") ? [fs.lstatSync(file, { bigint: true }).ctimeNs.toString()] : []),
 					stat.isSymbolicLink()
 						? fs.readlinkSync(file)
 						: stat.isFile()
@@ -238,6 +242,8 @@ describe("selected integration retirement", () => {
 					".agents",
 					".claude",
 					".codex",
+					".gemini",
+					".config/opencode",
 					".config/haoshoku",
 					".config/systemd",
 					".config/editor",
@@ -267,7 +273,6 @@ describe("selected integration retirement", () => {
 				const helpers = {
 					configure_claude: ["configureClaude", "claude", { ok: true }],
 					configure_codex: ["configureCodex", "codex", { ok: true }],
-					configure_agents: ["syncAgentsConfig", "agents", true],
 					configure_axstack: ["configureAxstack", "axstack", { ok: true }],
 					configure_gh_stack: ["installGhStack", "gh-stack", true],
 					configure_pr_watch: ["configurePrWatch", "pr-watch", true],
@@ -304,7 +309,7 @@ describe("selected integration retirement", () => {
 							runCommandImpl: testUtils.runCommand,
 							configureClaudeImpl: record("claude", { ok: true }), configureCodexImpl: record("codex", { ok: true }),
 							installGhStackImpl: record("gh-stack"), configurePrWatchImpl: record("pr-watch"),
-							syncAgentsConfigImpl: record("agents"), configureAxstackImpl: record("axstack", { ok: true }),
+							configureAxstackImpl: record("axstack", { ok: true }),
 							configureFastfetchImpl: noop, configureGhosttyImpl: noop, enableServicesImpl: noop,
 						}),
 					}) : await runDebianServerSetup();
@@ -321,7 +326,6 @@ describe("selected integration retirement", () => {
 				for (const name of [
 					"claude",
 					"codex",
-					"agents",
 					"axstack",
 					"gh-stack",
 					"t3",
