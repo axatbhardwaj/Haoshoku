@@ -299,8 +299,10 @@ the managed Flux entry with class `chromium-flux`. Use Brave Containers in
 Flux for multiple accounts.
 
 Hyprland applies glass at **0.88/0.84** opacity (active/inactive) to
-Ardia, Little Ardia and Brave web apps. YouTube, Crunchyroll, JioHotstar,
-Re:ANIME, Netflix and Twitch stay opaque at **1.0**.
+Brave web apps. YouTube, Crunchyroll, JioHotstar, Re:ANIME, Netflix and
+Twitch stay opaque at **1.0**. Ardia and Little Ardia also stay opaque at
+**1.0**, because lower opacity leaves a translucent strip when the Ardia
+sidebar collapses.
 
 On first Brave launch, choose **Proceed with Origin for free on Linux** if
 prompted. Enable **Widevine** in `brave://settings/extensions` in the profile
