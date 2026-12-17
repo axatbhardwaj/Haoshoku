@@ -39,10 +39,6 @@ function deployModeFeaturesFromCli() {
 		"--share-log",
 		// Server provisioning requires an explicit public origin and is opt-in.
 		"--server-executor",
-		// Client registration requires explicit endpoint/auth; covered by the opt-in keeper.
-		"--executor-clients",
-		"--executor-targets",
-		"--claude-update",
 		// Full Omarchy setup sets icons through --omarchy-appearance; this flag
 		// takes an explicit theme override outside the default setup path.
 		"--icon-theme",
@@ -167,7 +163,6 @@ function runArchDefaultPath({ isOmarchy = true, gitAnswer = true } = {}) {
 			import { mock } from "bun:test";
 			const calls = [];
 			mock.module(${JSON.stringify(path.resolve(import.meta.dir, "..", "src/helpers/configure_executor_server.js"))}, () => ({ configureExecutorServer: async () => { calls.push("serverExecutor"); return true; } }));
-			mock.module(${JSON.stringify(path.resolve(import.meta.dir, "..", "src/helpers/configure_executor_clients.js"))}, () => ({ configureExecutorClients: () => { calls.push("executorClients"); return true; } }));
 			const prompts = [];
 			const record = (feature, result) => async () => {
 				calls.push(feature);
@@ -265,7 +260,6 @@ function runDebianDefaultPath() {
 			import { mock } from "bun:test";
 				const calls = [];
 			mock.module(${JSON.stringify(path.resolve(import.meta.dir, "..", "src/helpers/configure_executor_server.js"))}, () => ({ configureExecutorServer: async () => { calls.push("serverExecutor"); return true; } }));
-			mock.module(${JSON.stringify(path.resolve(import.meta.dir, "..", "src/helpers/configure_executor_clients.js"))}, () => ({ configureExecutorClients: () => { calls.push("executorClients"); return true; } }));
 			const record = (feature, result) => async () => {
 				calls.push(feature);
 				return result;
@@ -398,8 +392,9 @@ describe("default-run reachability", () => {
 	it.each([
 		"arch",
 		"debian-server",
-	])("keeps Executor client registration opt-in on %s", (pathName) => {
-		expect(defaultCallsByPath.get(pathName).has("executorClients")).toBe(false);
+	])("installs both developer CLIs on %s", (pathName) => {
+		for (const name of ["claude", "codex"])
+			expect(defaultCallsByPath.get(pathName).has(name)).toBe(true);
 	});
 
 	it("leaves git configuration to Omarchy without a prompt or helper call", () => {
