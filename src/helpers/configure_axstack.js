@@ -2,22 +2,10 @@ import { createHash } from "node:crypto";
 import fs from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import path from "node:path";
-import { detectOS } from "../common/cli_utils.js";
 import { recordNextStep } from "../common/run_log.js";
-import { manageVoa } from "./axstack_voa.js";
-import { deployFleetRouting } from "./configure_fleet_routing.js";
-import { prepareArchT3Cli } from "./t3_cli.js";
-import { runCommand, runCommandCapture, log } from "../common/utils.js";
-
-import { latestT3Stable, meetsT3Floor } from "./t3_tailscale.js";
+import { log } from "../common/utils.js";
 
 const VERSION_PATTERN = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z][0-9A-Za-z.-]*)?$/;
-export const AXSTACK_HARNESSES = ["claude", "codex", "antigravity"];
-const AXSTACK_ROLE_DIRS = [
-	["claude", ".claude"],
-	["codex", ".agents"],
-	["antigravity", ".gemini/config"],
-];
 
 async function latestRelease(fetcher) {
 	const response = await fetcher("https://registry.npmjs.org/axstack/latest");
@@ -27,6 +15,7 @@ async function latestRelease(fetcher) {
 	const { version, dist } = metadata ?? {};
 	const integrity = dist?.integrity;
 	if (
+		metadata?.name !== "axstack" ||
 		typeof version !== "string" ||
 		!VERSION_PATTERN.test(version) ||
 		typeof dist?.tarball !== "string" ||
@@ -78,36 +67,78 @@ async function defaultExtractor(archivePath, destination) {
 	}
 }
 
+// Accept literal paths from our shellQuote writer and simple custom shims.
+// Reject expansions, extra commands and paths found only in comments.
+const SHIM_PATH = /'(\/(?:[^'\n]|'"'"')+)'|"(\/[^"$`\n]+)"|(\/[\w./+-]+)/;
+const SHIM_COMMAND = new RegExp(
+	String.raw`^(?:#!/bin/sh\n)?exec (?:bun|${SHIM_PATH.source}) (?:${SHIM_PATH.source}) "\$@"$`,
+);
+
 function releaseFromShim(shimPath) {
-	if (!fs.existsSync(shimPath)) {
-		return { cliPath: null, status: "missing", version: null };
-	}
 	try {
-		const content = fs.readFileSync(shimPath, "utf8");
-		const cliPath = content.match(
-			/["']?(\/[^"'\n]*\/package\/bin\/axstack\.js)["']?/,
-		)?.[1];
-		if (!cliPath) {
-			return { cliPath: null, status: "unparsable", version: null };
-		}
-		const pathVersion = cliPath.match(
+		if (!fs.lstatSync(shimPath, { throwIfNoEntry: false }))
+			return { status: "missing", version: null };
+		const content = fs.readFileSync(shimPath, "utf8").trim();
+		const match = content.match(SHIM_COMMAND);
+		if (!match) throw Error();
+		const runtime = match[1] ?? match[2] ?? match[3] ?? "bun";
+		const cliPath = match[4]?.replaceAll(`'"'"'`, "'") ?? match[5] ?? match[6];
+		if (
+			path.basename(runtime) !== "bun" ||
+			!cliPath.endsWith("/package/bin/axstack.js")
+		)
+			throw Error();
+		const release = path.dirname(path.dirname(cliPath));
+		const candidate = cliPath.match(
 			/\/releases\/([^/]+)\/package\/bin\/axstack\.js$/,
 		)?.[1];
-		if (VERSION_PATTERN.test(pathVersion ?? "")) {
-			return { cliPath, status: "resolved", version: pathVersion };
-		}
-		const packageJson = path.join(
-			path.dirname(path.dirname(cliPath)),
-			"package.json",
-		);
-		const version = JSON.parse(fs.readFileSync(packageJson, "utf8")).version;
-		if (!VERSION_PATTERN.test(version ?? "")) {
-			return { cliPath, status: "unparsable", version: version ?? null };
-		}
-		return { cliPath, status: "resolved", version };
+		const version = VERSION_PATTERN.test(candidate ?? "")
+			? candidate
+			: JSON.parse(fs.readFileSync(path.join(release, "package.json"), "utf8"))
+					.version;
+		if (typeof version === "string" && VERSION_PATTERN.test(version))
+			return { status: "resolved", version, cliPath };
 	} catch {
-		return { cliPath: null, status: "unparsable", version: null };
+		/* Unknown shims must remain untouched. */
 	}
+	return { status: "unparsable", version: null };
+}
+
+function validateBinding({ cliPath, version }) {
+	const root = path.dirname(path.dirname(cliPath));
+	const manifest = path.join(root, "package.json");
+	if (
+		!fs.lstatSync(root).isDirectory() ||
+		!fs.lstatSync(path.dirname(cliPath)).isDirectory() ||
+		!fs.lstatSync(manifest).isFile() ||
+		!fs.lstatSync(cliPath).isFile()
+	)
+		throw Error("invalid Axstack package files");
+	const pkg = JSON.parse(fs.readFileSync(manifest, "utf8"));
+	const bin = typeof pkg.bin === "string" ? pkg.bin : pkg.bin?.axstack;
+	if (
+		pkg.name !== "axstack" ||
+		pkg.version !== version ||
+		!["bin/axstack.js", "./bin/axstack.js"].includes(bin)
+	)
+		throw Error("Axstack package name, version or bin mismatch");
+}
+
+async function verifyPackage(release, { runner, home, bunPath }) {
+	validateBinding(release);
+	const { cliPath, version, shimPath } = release;
+	const args = shimPath ? ["--version"] : [cliPath, "--version"];
+	const result = await runner(shimPath ?? bunPath, args, {
+		env: { ...process.env, HOME: home },
+		timeout: 15000,
+	});
+	if (result.exitCode !== 0) throw Error(commandReason(result));
+	const output = result.stdout?.trim() ?? "";
+	if (output.replace(/^(?:axstack )?v?/i, "") !== version)
+		throw Error(
+			`expected Axstack package version ${version}, got ${output || "no output"}`,
+		);
+	return output;
 }
 
 function compareVersions(left, right) {
@@ -147,15 +178,64 @@ function atomicWriteShim(shimPath, content) {
 function failedResult(reason, action = "kept", version = null) {
 	recordNextStep(
 		"axstack",
-		`Axstack setup incomplete: ${reason}. Resolve this prerequisite, then run haoshoku --axstack.`,
+		`Axstack package setup incomplete: ${reason}. Resolve this prerequisite, then run haoshoku --axstack.`,
 	);
 	return {
-		harnesses: Object.fromEntries(
-			AXSTACK_HARNESSES.map((harness) => [harness, { ok: false, reason }]),
-		),
+		reason,
 		ok: false,
 		release: { action, version },
 	};
+}
+
+async function installRelease({
+	latest,
+	releaseRoot,
+	fetcher,
+	extractor,
+	verifyCandidate,
+	tempDir,
+}) {
+	const downloadDir = fs.mkdtempSync(path.join(tempDir, "haoshoku-axstack-"));
+	try {
+		const response = await fetcher(latest.tarball);
+		if (!response?.ok) {
+			throw new Error(`download failed (${response?.status ?? "no response"})`);
+		}
+		const archive = Buffer.from(await response.arrayBuffer());
+		const actual = `sha512-${createHash("sha512").update(archive).digest("base64")}`;
+		if (actual !== latest.integrity) {
+			throw new Error(
+				`integrity mismatch: expected ${latest.integrity}, got ${actual}`,
+			);
+		}
+
+		const archivePath = path.join(downloadDir, "axstack.tgz");
+		fs.writeFileSync(archivePath, archive);
+		const releasesDir = path.dirname(releaseRoot);
+		const stagingPrefix = `.${latest.version}-`;
+		fs.mkdirSync(releasesDir, { recursive: true });
+		for (const entry of fs.readdirSync(releasesDir, {
+			withFileTypes: true,
+		})) {
+			if (entry.isDirectory() && entry.name.startsWith(stagingPrefix)) {
+				fs.rmSync(path.join(releasesDir, entry.name), {
+					force: true,
+					recursive: true,
+				});
+			}
+		}
+		const staging = fs.mkdtempSync(path.join(releasesDir, stagingPrefix));
+		try {
+			await extractor(archivePath, staging);
+			await verifyCandidate(staging);
+			fs.renameSync(staging, releaseRoot);
+			fs.chmodSync(releaseRoot, 0o755);
+		} finally {
+			fs.rmSync(staging, { force: true, recursive: true });
+		}
+	} finally {
+		fs.rmSync(downloadDir, { force: true, recursive: true });
+	}
 }
 
 export async function configureAxstack(options = {}) {
@@ -172,13 +252,13 @@ export async function configureAxstack(options = {}) {
 	if (!bunPath) {
 		const reason =
 			"Bun required for Axstack (>= 1.3.14); install Bun and add it to PATH";
-		log.error(`Axstack setup failed: ${reason}`);
+		log.error(`Axstack package setup failed: ${reason}`);
 		return failedResult(reason, "kept", installedVersion);
 	}
 
 	if (installed.status === "unparsable") {
 		const reason = "existing Axstack shim or version is unparsable";
-		log.warning(`Axstack: ${reason}; keeping it unchanged.`);
+		log.warning(`Axstack package: ${reason}; keeping it unchanged.`);
 		return failedResult(reason, "kept", installedVersion ?? "unresolved");
 	}
 
@@ -187,370 +267,97 @@ export async function configureAxstack(options = {}) {
 		latest = await latestRelease(fetcher);
 	} catch (error) {
 		const reason = error?.message ?? String(error);
-		log.error(`Axstack setup failed: ${reason}`);
+		log.error(`Axstack package setup failed: ${reason}`);
 		return failedResult(reason, "kept", installedVersion);
 	}
 	const { version: latestVersion } = latest;
-	const installVoa = async (version, env) => {
-		const result = await manageVoa({
-			home,
-			version,
-			shimPath,
-			runner,
-			env,
-			install: true,
-		});
-		log[result.ok ? "info" : "warning"](
-			`VOA ${result.action} — ${result.reason}`,
-		);
-		if (!result.ok) recordNextStep("axstack-voa", result.reason);
-		return result;
-	};
-	let harnessEnv = { ...process.env, HOME: home };
-
-	if (
-		installedVersion &&
-		compareVersions(installedVersion, latestVersion) > 0
-	) {
-		const reason = `kept newer ${installedVersion}`;
-		log.info(`Axstack: ${reason}.`);
-		const voa = await installVoa(installedVersion, harnessEnv);
-		return {
-			voa,
-			harnesses: Object.fromEntries(
-				AXSTACK_HARNESSES.map((harness) => [harness, { ok: true, reason }]),
-			),
-			ok: voa.ok,
-			release: { action: "kept-newer", version: installedVersion },
-		};
+	const comparison = installedVersion
+		? compareVersions(installedVersion, latestVersion)
+		: -1;
+	if (comparison >= 0) {
+		const report = await checkAxstack({ home, binDir, runner });
+		if (!report.ok)
+			return failedResult(report.version.reason, "kept", installedVersion);
+		const action =
+			comparison > 0
+				? "kept-newer"
+				: installedVersion.includes("-")
+					? "kept-user-managed"
+					: "kept";
+		log.success(`Axstack package ${installedVersion} ${action}.`);
+		return { ok: true, release: { action, version: installedVersion } };
 	}
-
-	try {
-		if ((options.detectOS ?? detectOS)() === "arch") {
-			harnessEnv = { ...harnessEnv, ...options.env, HOME: home };
-			const capture = options.captureCommandImpl ?? runCommandCapture;
-			const probe = async (command, extra = {}) => {
-				try {
-					const result = await capture(command, {
-						env: harnessEnv, expectFailure: true, ...extra,
-					});
-					return result.exitCode === 0 ? result.stdout.trim() : null;
-				} catch {
-					return null;
-				}
-			};
-			const resolved = await probe("command -v t3", { shell: true });
-			const version = resolved ? await probe("t3 --version") : null;
-			let ownedNightly = false;
-			try {
-				ownedNightly = resolved === path.join(home, ".local/bin/t3") &&
-					(options.fsImpl ?? fs).readlinkSync(resolved) === "/usr/bin/t3-nightly";
-			} catch { /* A runnable custom CLI needs no ownership for read-only reuse. */ }
-			// Harness reuse only needs a runnable stable CLI; mutation retains the stricter policy.
-			if (!meetsT3Floor(version) || ownedNightly) {
-				const prepared = await prepareArchT3Cli({
-					home, env: options.env, fsImpl: options.fsImpl ?? fs, logger: log,
-					captureCommandImpl: capture,
-					runCommandImpl: options.runCommandImpl ?? runCommand,
-					latestStableImpl: options.latestStableImpl ?? latestT3Stable,
-				});
-				harnessEnv = { ...prepared.env, HOME: home };
-			}
-		}
-	} catch (error) {
-		return failedResult(`T3 alias failed: ${error?.message ?? error}`, "kept", latestVersion);
-	}
-
 	const releaseRoot = path.join(dataDir, "releases", latestVersion);
+	const cliPath = path.join(releaseRoot, "package/bin/axstack.js");
+	const verifyCandidate = (root) =>
+		verifyPackage(
+			{
+				cliPath: path.join(root, "package/bin/axstack.js"),
+				version: latestVersion,
+			},
+			{ runner, home, bunPath },
+		);
 	let releaseAction = "kept";
-	let cliPath = path.join(releaseRoot, "package", "bin", "axstack.js");
-	let releasePackage = path.join(releaseRoot, "package");
-	const keepInstalled =
-		installedVersion && compareVersions(installedVersion, latestVersion) === 0;
-	if (keepInstalled) {
-		releaseAction = installedVersion.includes("-")
-			? "kept-user-managed"
-			: "kept";
-		cliPath = installed.cliPath;
-		releasePackage = path.dirname(path.dirname(cliPath));
-		log.info(`Axstack: kept ${installedVersion}.`);
-	} else if (!fs.existsSync(releasePackage)) {
-		const downloadDir = fs.mkdtempSync(
-			path.join(options.tempDir ?? tmpdir(), "haoshoku-axstack-"),
-		);
-		try {
-			const response = await fetcher(latest.tarball);
-			if (!response?.ok) {
-				throw new Error(
-					`download failed (${response?.status ?? "no response"})`,
-				);
-			}
-			const archive = Buffer.from(await response.arrayBuffer());
-			const actual = `sha512-${createHash("sha512").update(archive).digest("base64")}`;
-			if (actual !== latest.integrity) {
-				throw new Error(
-					`integrity mismatch: expected ${latest.integrity}, got ${actual}`,
-				);
-			}
-
-			const archivePath = path.join(downloadDir, "axstack.tgz");
-			fs.writeFileSync(archivePath, archive);
-			const releasesDir = path.dirname(releaseRoot);
-			const stagingPrefix = `.${latestVersion}-`;
-			fs.mkdirSync(releasesDir, { recursive: true });
-			for (const entry of fs.readdirSync(releasesDir, {
-				withFileTypes: true,
-			})) {
-				if (entry.isDirectory() && entry.name.startsWith(stagingPrefix)) {
-					fs.rmSync(path.join(releasesDir, entry.name), {
-						force: true,
-						recursive: true,
-					});
-				}
-			}
-			const staging = fs.mkdtempSync(path.join(releasesDir, stagingPrefix));
-			try {
-				await extractor(archivePath, staging);
-				if (
-					!fs.existsSync(path.join(staging, "package", "bin", "axstack.js"))
-				) {
-					throw new Error("archive is missing package/bin/axstack.js");
-				}
-				fs.renameSync(staging, releaseRoot);
-				fs.chmodSync(releaseRoot, 0o755);
-				releaseAction = "installed";
-			} finally {
-				fs.rmSync(staging, { force: true, recursive: true });
-			}
-		} catch (error) {
-			const reason = error?.message ?? String(error);
-			log.error(`Axstack setup failed: ${reason}`);
-			return failedResult(reason, "kept", latestVersion);
-		} finally {
-			fs.rmSync(downloadDir, { force: true, recursive: true });
-		}
-	}
-
-	if (!keepInstalled) {
-		try {
-			atomicWriteShim(
-				shimPath,
-				`#!/bin/sh\nexec ${shellQuote(bunPath)} ${shellQuote(cliPath)} "$@"\n`,
-			);
-		} catch (error) {
-			const reason = `shim installation failed: ${error?.message ?? error}`;
-			log.error(`Axstack setup failed: ${reason}`);
-			return failedResult(reason, releaseAction, latestVersion);
-		}
-	}
-	const axnetLoad = await installAxnetLoad({
-		bunPath,
-		releasePackage,
-		binDir,
-		runner,
-		env: harnessEnv,
-	});
-	if (!axnetLoad.ok) {
-		log.warning(`axnet-load build failed: ${axnetLoad.reason}`);
-	}
-	const harnesses = {};
-	for (const harness of AXSTACK_HARNESSES) {
-		const args = [
-			cliPath,
-			"install",
-			"--preset",
-			"mixed",
-			"--bundle",
-			releasePackage,
-			"--harness",
-			harness,
-			"--yes",
-		];
-		let result;
-		try {
-			result = await runner(bunPath, args, {
-				env: harnessEnv,
+	try {
+		// A stale directory label must never authorize a downgrade.
+		if (installedVersion && fs.existsSync(installed.cliPath))
+			validateBinding(installed);
+		if (fs.existsSync(releaseRoot)) {
+			await verifyCandidate(releaseRoot);
+		} else {
+			await installRelease({
+				latest,
+				releaseRoot,
+				fetcher,
+				extractor,
+				verifyCandidate,
+				tempDir: options.tempDir ?? tmpdir(),
 			});
-		} catch (error) {
-			result = {
-				exitCode: 1,
-				stderr: error?.message ?? String(error),
-				stdout: "",
-			};
+			releaseAction = "installed";
 		}
-		harnesses[harness] = {
-			ok: result.exitCode === 0,
-			reason:
-				result.exitCode === 0
-					? result.stdout?.trim() || "installed"
-					: commandReason(result),
-		};
-	}
-	let fleetRouting;
-	try {
-		fleetRouting = deployFleetRouting({ ...options.fleetRouting, home });
+		atomicWriteShim(
+			shimPath,
+			`#!/bin/sh\nexec ${shellQuote(bunPath)} ${shellQuote(cliPath)} "$@"\n`,
+		);
 	} catch (error) {
-		fleetRouting = { ok: false, reason: error.message };
-		recordNextStep(
-			"fleet-routing",
-			`Fleet policy setup incomplete: ${error.message}. Resolve the policy conflict, then run haoshoku --axstack.`,
-		);
+		const reason = error?.message ?? String(error);
+		log.error(`Axstack package setup failed: ${reason}`);
+		return failedResult(reason, "kept", latestVersion);
 	}
-	const harnessesOk = AXSTACK_HARNESSES.every((h) => harnesses[h].ok);
-	const version = keepInstalled ? installedVersion : latestVersion;
-	const voa = await installVoa(version, harnessEnv);
-	const ok = harnessesOk && fleetRouting.ok && voa.ok;
-	log[ok ? "success" : "warning"](
-		`Axstack ${latestVersion} ${releaseAction}; Claude ${harnesses.claude.ok ? "ok" : "failed"}; Codex ${harnesses.codex.ok ? "ok" : "failed"}; Antigravity ${harnesses.antigravity.ok ? "ok" : "failed"}.`,
-	);
-	if (!harnessesOk) {
-		const failures = Object.entries(harnesses)
-			.filter(([, result]) => !result.ok)
-			.map(([harness, result]) => `${harness}: ${result.reason}`)
-			.join("; ");
-		recordNextStep(
-			"axstack",
-			`Axstack setup incomplete (${failures}). Resolve these setup errors and complete any required harness logins, then run haoshoku --axstack.`,
-		);
-	}
+	log.success(`Axstack package ${latestVersion} ${releaseAction}.`);
 	return {
-		axnetLoad,
-		harnesses,
-		fleetRouting,
-		voa,
-		ok,
-		release: { action: releaseAction, version },
+		ok: true,
+		release: { action: releaseAction, version: latestVersion },
 	};
-}
-
-
-async function installAxnetLoad({ bunPath, releasePackage, binDir, runner, env }) {
-	const entry = path.join(releasePackage, "tools", "axnet-load", "axnet-load.js");
-	const dest = path.join(binDir, "axnet-load");
-	if (!fs.existsSync(entry)) {
-		return { ok: true, action: "skipped", path: dest, reason: "not in release" };
-	}
-	fs.mkdirSync(binDir, { recursive: true });
-	const staging = path.join(binDir, `.axnet-load.tmp-${process.pid}-${Date.now()}`);
-	try {
-		const result = await runner(
-			bunPath,
-			[
-				"build",
-				"--compile",
-				"--bytecode",
-				"--target=bun-linux-x64",
-				entry,
-				"--outfile",
-				staging,
-			],
-			{ env },
-		);
-		if (result.exitCode !== 0) {
-			return { ok: false, action: "failed", path: dest, reason: commandReason(result) };
-		}
-		if (fs.existsSync(staging)) {
-			fs.chmodSync(staging, 0o755);
-			fs.renameSync(staging, dest);
-		}
-		return { ok: true, action: "installed", path: dest, reason: "compiled" };
-	} catch (error) {
-		return { ok: false, action: "failed", path: dest, reason: error?.message ?? String(error) };
-	} finally {
-		if (fs.existsSync(staging)) fs.rmSync(staging, { force: true });
-	}
 }
 
 export async function checkAxstack(options = {}) {
 	const home = options.home ?? homedir();
-	const binDir = options.binDir ?? path.join(home, ".local/bin");
-	const runner = options.runner ?? defaultRunner;
-	const shimPath = path.join(binDir, "axstack");
-	const resolvedRelease = releaseFromShim(shimPath);
-	const resolvedVersion = resolvedRelease.version;
-	const releasePackage = resolvedRelease.cliPath
-		? path.dirname(path.dirname(resolvedRelease.cliPath))
-		: null;
+	const shimPath = path.join(
+		options.binDir ?? path.join(home, ".local/bin"),
+		"axstack",
+	);
+	const release = releaseFromShim(shimPath);
 	const shim = {
 		path: shimPath,
-		present: resolvedRelease.status !== "missing",
-		version: resolvedVersion,
+		present: release.status !== "missing",
+		version: release.version,
 	};
-	const run = async (args) => {
-		if (resolvedRelease.status !== "resolved") {
-			return { ok: false, reason: `shim ${resolvedRelease.status}` };
-		}
-		let result;
-		try {
-			result = await runner(shimPath, args, {
-				env: { ...process.env, HOME: home },
-			});
-		} catch (error) {
-			return { ok: false, reason: error?.message ?? String(error) };
-		}
-		return {
-			ok: result.exitCode === 0,
-			reason:
-				result.exitCode === 0
-					? result.stdout?.trim() || "ok"
-					: commandReason(result),
-		};
-	};
-	const version = await run(["--version"]);
-	const harnesses = {};
-	for (const harness of AXSTACK_HARNESSES) {
-		harnesses[harness] = await run([
-			"check",
-			"--bundle",
-			releasePackage,
-			"--harness",
-			harness,
-		]);
-	}
-	const roles = {};
-	for (const [harness, directory] of AXSTACK_ROLE_DIRS) {
-		const rolesPath = path.join(
-			home,
-			directory,
-			"skills",
-			"axstack",
-			"roles.json",
+	let version;
+	try {
+		if (release.status !== "resolved") throw Error(`shim ${release.status}`);
+		const reason = await verifyPackage(
+			{ ...release, shimPath },
+			{ runner: options.runner ?? defaultRunner, home },
 		);
-		roles[harness] = { path: rolesPath, present: fs.existsSync(rolesPath) };
+		version = { ok: true, reason };
+	} catch (error) {
+		version = { ok: false, reason: error?.message ?? String(error) };
 	}
-	const voa = await manageVoa({
-		home,
-		version: resolvedRelease.status === "resolved" ? resolvedVersion : null,
-		shimPath,
-		runner,
-		env: { ...process.env, HOME: home },
-	});
 	const lines = [
-		`shim: ${shim.present ? "present" : "missing"}; version: ${shim.version ?? "unresolved"}`,
+		`Axstack package shim: ${shim.present ? "present" : "missing"}; version: ${shim.version ?? "unresolved"}`,
 		`axstack --version: ${version.ok ? version.reason : `failed — ${version.reason}`}`,
-		...AXSTACK_HARNESSES.map(
-			(harness) =>
-				`${harness} check: ${harnesses[harness].ok ? "ok" : "failed"} — ${harnesses[harness].reason}`,
-		),
-		...Object.entries(roles).map(
-			([harness, role]) =>
-				`${harness} roles readback: ${role.present ? "present" : "missing"} — ${role.path}`,
-		),
-		`VOA ${voa.action} — ${voa.reason}`,
 	];
 	for (const line of lines) log.info(line);
-	return {
-		harnesses,
-		lines,
-		voa,
-		ok:
-			voa.ok &&
-			shim.present &&
-			Boolean(shim.version) &&
-			version.ok &&
-			AXSTACK_HARNESSES.every((harness) => harnesses[harness].ok),
-		roles,
-		shim,
-		version,
-	};
+	return { ok: version.ok, shim, version, lines };
 }
