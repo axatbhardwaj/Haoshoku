@@ -6,7 +6,7 @@ import path from "node:path";
 
 const cli = path.resolve(import.meta.dir, "../haoshoku.js");
 
-test("public flags only install and verify the Axstack package", () => {
+function verifyPackageFlags(state) {
 	const root = fs.mkdtempSync(path.join(os.tmpdir(), "package cli-"));
 	try {
 		const home = path.join(root, "home");
@@ -14,6 +14,17 @@ test("public flags only install and verify the Axstack package", () => {
 			fs.mkdirSync(path.dirname(file), { recursive: true });
 			fs.writeFileSync(file, contents);
 		};
+		const xdg =
+			state === "explicit" ? { XDG_STATE_HOME: path.join(root, "state") } : {};
+		const logs = path.join(
+			xdg.XDG_STATE_HOME ?? path.join(home, ".local/state"),
+			"haoshoku/logs",
+		);
+		// Fill the retention window so even a single new run would prune a log.
+		for (let day = 10; day < 30; day++)
+			write(path.join(logs, `2025-01-${day}T00-00-00.000Z.log`), `keep ${day}`);
+		const logNames = () => fs.readdirSync(logs).sort();
+		const logChanges = [];
 		const assets = [
 			".claude/settings.json",
 			".codex/config.toml",
@@ -80,6 +91,7 @@ test("public flags only install and verify the Axstack package", () => {
 		);
 		const trace = path.join(root, "calls");
 		const run = (flag, reported = "3.0.0", status = 0) => {
+			const prior = logNames();
 			const child = Bun.spawnSync(
 				[process.execPath, "--preload", preload, cli, flag],
 				{
@@ -89,7 +101,7 @@ test("public flags only install and verify the Axstack package", () => {
 						TMPDIR: root,
 						BUN_RUNTIME_TRANSPILER_CACHE_PATH: "0",
 						BUN_INSTALL_CACHE_DIR: path.join(root, "cache"),
-						XDG_STATE_HOME: path.join(root, "logs"),
+						...xdg,
 						TRACE: trace,
 						REPORTED: reported,
 					},
@@ -97,10 +109,24 @@ test("public flags only install and verify the Axstack package", () => {
 			);
 			const output = child.stdout.toString() + child.stderr.toString();
 			expect(child.exitCode, output).toBe(status);
+			const current = logNames();
+			logChanges.push({
+				flag,
+				created: current.filter((name) => !prior.includes(name)),
+				pruned: prior.filter((name) => !current.includes(name)),
+			});
 			return output;
 		};
 		expect(run("--axstack")).toContain("Axstack package");
 		const installed = snapshot();
+		expect(run("--axstack-check")).toContain("Axstack package");
+		run("--axstack-check", "3.0.01", 1);
+		run("--axstack");
+		expect(
+			logChanges.filter(
+				({ created, pruned }) => created.length || pruned.length,
+			),
+		).toEqual([]);
 		expect(
 			installed.filter(
 				([file]) =>
@@ -115,15 +141,17 @@ test("public flags only install and verify the Axstack package", () => {
 		).toEqual(
 			before.filter(([file]) => ![".local/bin", ".local/share"].includes(file)),
 		);
-		expect(run("--axstack-check")).toContain("Axstack package");
-		run("--axstack-check", "3.0.01", 1);
-		run("--axstack");
 		expect(snapshot()).toEqual(installed);
 		expect(fs.readFileSync(trace, "utf8")).toBe('["--version"]\n'.repeat(4));
 	} finally {
 		fs.rmSync(root, { recursive: true, force: true });
 	}
-});
+}
+
+test.each(["default", "explicit"])(
+	"package install, checks and rerun preserve %s state logs and unrelated files",
+	verifyPackageFlags,
+);
 
 test("help limits both Axstack flags to the package", () => {
 	const help = Bun.spawnSync([process.execPath, cli, "--help"])
