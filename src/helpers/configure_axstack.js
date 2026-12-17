@@ -98,18 +98,46 @@ function bunGlobalRelease(home, shimPath) {
 }
 
 function releaseFromShim(shimPath, home) {
+	let shim;
 	try {
 		if (shimPath === path.join(home, ".local/bin/axstack")) {
 			for (const dir of [".local", ".local/bin"]) {
 				const stat = fs.lstatSync(path.join(home, dir), {
 					throwIfNoEntry: false,
 				});
-				if (stat && !stat.isDirectory()) throw Error("invalid shim directory");
+				// Stop at the first redirect. Even checking existence below it
+				// would follow the link and inspect an untrusted location.
+				if (stat && !stat.isDirectory())
+					return {
+						status: "unknown",
+						version: null,
+						reason: `~/${dir} is a symlink or file. Use a real directory there and retry, or manage Axstack separately`,
+					};
 			}
 		}
-		const shim = fs.lstatSync(shimPath, { throwIfNoEntry: false });
-		if (!shim) return { status: "missing", version: null };
-		if (shim.isSymbolicLink()) return bunGlobalRelease(home, shimPath);
+		shim = fs.lstatSync(shimPath, { throwIfNoEntry: false });
+	} catch {
+		return {
+			status: "unknown",
+			version: null,
+			reason:
+				"Cannot inspect the Axstack shim path. Check directory permissions and retry",
+		};
+	}
+	if (!shim) return { status: "missing", version: null };
+	if (shim.isSymbolicLink()) {
+		try {
+			return bunGlobalRelease(home, shimPath);
+		} catch {
+			return {
+				status: "unverified",
+				version: null,
+				reason:
+					"Cannot verify the Axstack link. Check the absolute link to ~/.bun/bin/axstack and the Bun global package layout",
+			};
+		}
+	}
+	try {
 		if (!shim.isFile()) throw Error("invalid shim");
 		const content = fs.readFileSync(shimPath, "utf8").trim();
 		const match = content.match(SHIM_COMMAND);
@@ -281,10 +309,15 @@ export async function configureAxstack(options = {}) {
 	const fetcher = options.fetcher ?? fetch;
 	const extractor = options.extractor ?? defaultExtractor;
 	const runner = options.runner ?? defaultRunner;
-	const bunPath = options.bunPath ?? (options.which ?? Bun.which)("bun");
 	const shimPath = path.join(binDir, "axstack");
 	const installed = releaseFromShim(shimPath, home);
 	const installedVersion = installed.version;
+	if (installed.reason) {
+		const reason = `Axstack package shim: ${installed.status}. ${installed.reason}`;
+		log.warning(`${reason}.`);
+		return failedResult(reason);
+	}
+	const bunPath = options.bunPath ?? (options.which ?? Bun.which)("bun");
 	if (!bunPath) {
 		const reason =
 			"Bun required for Axstack (>= 1.3.14); install Bun and add it to PATH";
@@ -390,12 +423,13 @@ export async function checkAxstack(options = {}) {
 	const release = releaseFromShim(shimPath, home);
 	const shim = {
 		path: shimPath,
-		present: release.status !== "missing",
+		present: release.status === "unknown" ? null : release.status !== "missing",
 		version: release.version,
 	};
 	let version;
 	try {
-		if (release.status !== "resolved") throw Error(`shim ${release.status}`);
+		if (release.status !== "resolved")
+			throw Error(release.reason ?? `shim ${release.status}`);
 		const reason = await verifyPackage(
 			{ ...release, shimPath },
 			{ runner: options.runner ?? defaultRunner, home },
@@ -404,9 +438,13 @@ export async function checkAxstack(options = {}) {
 	} catch (error) {
 		version = { ok: false, reason: error?.message ?? String(error) };
 	}
+	const presence =
+		shim.present === null ? "unknown" : shim.present ? "present" : "missing";
 	const lines = [
-		`Axstack package shim: ${shim.present ? "present" : "missing"}; version: ${shim.version ?? "unresolved"}`,
-		`axstack --version: ${version.ok ? version.reason : `failed — ${version.reason}`}`,
+		`Axstack package shim: ${presence}; version: ${shim.version ?? "unresolved"}`,
+		release.reason
+			? `Skipped axstack --version. ${release.reason}.`
+			: `axstack --version: ${version.ok ? version.reason : `failed — ${version.reason}`}`,
 	];
 	for (const line of lines) log.info(line);
 	return { ok: version.ok, shim, version, lines };
