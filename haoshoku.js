@@ -9,6 +9,7 @@ import { detectOS, findActiveModeFlags } from "./src/common/cli_utils.js";
 import { isEngineeringWorker, promptDeviceType } from "./src/common/device_type.js";
 import { getBanner, showBanner } from "./src/common/ui.js";
 import {
+	commandExists,
 	DEVICE_TYPES,
 	log,
 	promptUser,
@@ -23,6 +24,7 @@ import {
 	checkAxstack,
 	configureAxstack,
 } from "./src/helpers/configure_axstack.js";
+import { configureArdiaRepo } from "./src/helpers/configure_ardia_repo.js";
 import { configureArdiaSettings } from "./src/helpers/configure_ardia_settings.js";
 import { configureBraveManagedPolicies } from "./src/helpers/configure_brave_managed_policies.js";
 import { configureSplitLockSudoers } from "./src/helpers/configure_split_lock_sudoers.js";
@@ -190,6 +192,10 @@ program
 	.option(
 		"--mimeapps-backup",
 		"Backup mimeapps.list from ~/.config/ to configs/mimeapps/",
+	)
+	.option(
+		"--ardia",
+		"Install ardia-bin from Ardia's signed [ardia] repo (Arch x64) and apply Ardia's main-window link setting",
 	)
 	.option(
 		"--worktree-cleanup",
@@ -447,6 +453,18 @@ async function runAction(options) {
 	if (options.mimeapps) {
 		await syncMimeappsConfig();
 		await configureArdiaSettings();
+		return;
+	}
+
+	if (options.ardia) {
+		const isOmarchy = await commandExists("omarchy");
+		const repoResult = await configureArdiaRepo({
+			deviceType: options.deviceType,
+			isOmarchy,
+		});
+		await configureArdiaSettings();
+		// A failed install or an unmanaged /usr/bin/ardia must not exit 0.
+		if (!repoResult.ok && !repoResult.skipped) process.exitCode = 1;
 		return;
 	}
 
