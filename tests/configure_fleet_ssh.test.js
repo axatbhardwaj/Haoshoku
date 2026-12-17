@@ -429,3 +429,46 @@ it.each([
 		).rejects.toThrow("Tailscale SSH");
 	expect(fs.readdirSync(home)).toEqual([]);
 });
+
+it("keeps OS fleet setup separate from worker routing on reruns", async () => {
+	const config = path.join(home, ".config");
+	const legacy = path.join(config, "haoshoku/fleet-routing.json");
+	expect(await configureFleetSsh(options)).toBe(true);
+	expect(fs.existsSync(legacy)).toBe(false);
+	const files = [
+		legacy,
+		`${legacy}.before-test`,
+		path.join(config, "axstack/fleet-routing.json"),
+	];
+	for (const file of files) {
+		fs.mkdirSync(path.dirname(file), { recursive: true });
+		fs.writeFileSync(file, "custom");
+		fs.utimesSync(file, 1, 1);
+	}
+	const snapshot = () =>
+		files.map((file) => {
+			const stat = fs.statSync(file, { bigint: true });
+			return [
+				stat.ino,
+				stat.ctimeNs,
+				stat.mtimeNs,
+				stat.mode,
+				fs.readFileSync(file, "utf8"),
+			];
+		});
+	const before = snapshot();
+	expect(await configureFleetSsh(options)).toBe(true);
+	expect(snapshot()).toEqual(before);
+	expect(fs.readdirSync(path.dirname(legacy)).sort()).toEqual([
+		"fleet-routing.json",
+		"fleet-routing.json.before-test",
+	]);
+	for (const retired of [
+		"configs/fleet-routing.json",
+		"src/helpers/configure_fleet_routing.js",
+		"src/helpers/fleet_routing_policy.js",
+	])
+		expect(fs.existsSync(path.resolve(import.meta.dir, "..", retired))).toBe(
+			false,
+		);
+});

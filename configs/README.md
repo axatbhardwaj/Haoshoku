@@ -7,7 +7,7 @@ This directory contains template configuration files that are deployed to the us
 Haoshoku uses a hybrid approach for configuration management:
 
 - **Regular configs** (fish, warp, alacritty, zed): Copied to destination. Ensures the system remains functional even if the source repository is moved or deleted, though changes to the local repo won't be reflected until setup runs again.
-- **Claude bundled config** (`CLAUDE.md`, `statusline-command.sh`, `gitignore.template`): Exactly these three files are copied by `--claude` and captured by `--claude-backup`; the template is mapped to `~/.claude/.gitignore`.
+- **Axstack** manages shared instructions and harness settings.
 - **Claude runtime state** (`settings.json`, credentials, plugins, agents, sessions): Machine-owned and never imported into the public bundle.
 - **Claude and Codex skills**: User-owned and managed separately; Haoshoku no longer installs Matt Pocock skills or visual-explainer.
 

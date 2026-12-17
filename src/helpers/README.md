@@ -1,25 +1,10 @@
 # src/helpers/
 
-## Claude and Codex config
+## Claude and Codex installation
 
-Haoshoku manages an explicit, portable policy surface:
-
-- `configs/agent-profile/PROFILE.md` (single shared agent instructions source deployed via `--agents` to `~/.claude/CLAUDE.md`, `~/.codex/AGENTS.md`, `~/.config/opencode/AGENTS.md`, and `~/.gemini/GEMINI.md`)
-- `configs/claude/{statusline-command.sh,gitignore.template}`
-- `configs/codex/status-line.toml`
-
-The Codex status-line file contains only `tui.status_line`. `--codex` merges
-that value into `~/.codex/config.toml`, preserving other settings and keeping a
-private rollback copy before a change. `--codex-backup` exports only that value,
-not the full live config. Invalid or ambiguous TOML stops the merge.
-
-The backup commands capture only those files. Runtime state, credentials,
-`settings.json`, agents, plugins, and skill directories stay machine-owned.
-Deploys never walk either engine's home directory, and a Git-tracked file in
-`~/.claude/` wins over the portable baseline.
-
-Use `--claude-backup` and `--codex-backup` after changing the live policy; use
-`--claude` and `--codex` to restore it.
+Arch and Debian install both CLIs and report failures. Axstack manages
+harness settings and shared instructions. Haoshoku leaves status lines,
+Claude gitignore files and existing instructions untouched.
 
 ## Skills
 
@@ -35,7 +20,7 @@ links, and theme preferences. Workflow skills are managed through Axstack.
 | --- | --- |
 | `configure_t3_code_server.js` | Debian runtime, CLI installation, Connect disablement and user service |
 | `configure_tailscale_t3.js` | Arch package, daemon, browser login, operator and user-service setup |
-| `t3_desktop_preflight.js` | Shared desktop/backend guard; initializes missing desktop settings with Local off |
+| `t3_desktop_preflight.js` | Read-only backend guard that holds service setup when a detected desktop lacks preferences |
 | `t3_tailscale.js` | Shared CLI floor, drop-in, tailnet HTTPS readiness and pairing guidance |
 
 `configure_tailscale_t3.js` runs after Arch installs T3 and configures the

@@ -6,12 +6,6 @@ import path from "node:path";
 const decoder = new TextDecoder();
 const PROJECT_ROOT = path.resolve(import.meta.dir, "..");
 const CLI_PATH = path.join(PROJECT_ROOT, "haoshoku.js");
-const CLAUDE_HELPER_PATH = path.join(
-	PROJECT_ROOT,
-	"src",
-	"helpers",
-	"configure_claude.js",
-);
 const CLI_UTILS_PATH = path.join(PROJECT_ROOT, "src", "common", "cli_utils.js");
 const ARCH_SETUP_PATH = path.join(
 	PROJECT_ROOT,
@@ -20,10 +14,9 @@ const ARCH_SETUP_PATH = path.join(
 	"cachyos.js",
 );
 
-function runCli(args, { defaultSetup = false } = {}) {
+function runDefaultSetup() {
 	const home = fs.mkdtempSync(path.join(os.tmpdir(), "haoshoku-native-cli-"));
-	const setupMocks = defaultSetup
-		? `
+	const setupMocks = `
 			mock.module("prompts", () => ({ default: async () => ({ value: true }) }));
 			mock.module(${JSON.stringify(CLI_UTILS_PATH)}, () => ({
 				detectOS: () => "arch",
@@ -36,26 +29,20 @@ function runCli(args, { defaultSetup = false } = {}) {
 				},
 			}));
 			Object.defineProperty(process.stdin, "isTTY", { value: true });
-		`
-		: "";
+		`;
 	const script = `
 		import { mock } from "bun:test";
 		const calls = [];
 		${setupMocks}
-		mock.module(${JSON.stringify(CLAUDE_HELPER_PATH)}, () => ({
-			backupClaudeConfig: async () => {},
-			configureClaude: async () => {},
-			syncClaudeConfig: async () => calls.push("claude"),
-		}));
-		process.argv = [process.execPath, ${JSON.stringify(CLI_PATH)}, ...${JSON.stringify(args)}];
+		process.argv = [process.execPath, ${JSON.stringify(CLI_PATH)}];
 		await import(${JSON.stringify(CLI_PATH)});
-		const expected = ${JSON.stringify(defaultSetup ? "setup" : "claude")};
+		const expected = "setup";
 		const deadline = Date.now() + 3000;
 		while (!calls.includes(expected)) {
 			if (Date.now() >= deadline) throw new Error("timed out waiting for " + expected);
 			await Bun.sleep(10);
 		}
-		await Bun.sleep(${defaultSetup ? 450 : 50});
+		await Bun.sleep(450);
 		console.log("NATIVE_CALLS=" + JSON.stringify(calls));
 	`;
 
@@ -79,22 +66,6 @@ function runCli(args, { defaultSetup = false } = {}) {
 	}
 }
 
-it("keeps --claude on the portable baseline even when the skill cache is absent", () => {
-	expect(runCli(["--claude"])).toEqual(["claude"]);
-});
-
-it("keeps --claude-update on the portable baseline", () => {
-	expect(runCli(["--claude-update"])).toEqual(["claude"]);
-});
-
 it("does not add external skills implicitly after a full setup", () => {
-	expect(runCli([], { defaultSetup: true })).toEqual(["setup"]);
-});
-
-it("keeps the retained statusline free of the retired cross-engine rescue agent", () => {
-	const statusline = fs.readFileSync(
-		path.join(PROJECT_ROOT, "configs", "claude", "statusline-command.sh"),
-		"utf8",
-	);
-	expect(statusline).not.toContain(["codex", "rescue"].join("-"));
+	expect(runDefaultSetup()).toEqual(["setup"]);
 });

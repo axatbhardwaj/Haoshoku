@@ -39,7 +39,6 @@ describe("Debian default path", () => {
 			"gh-stack",
 			"worktree-cleanup",
 			"codex",
-			"agents",
 			"axstack",
 			"hermes-relay",
 			"t3-code-server",
@@ -94,12 +93,11 @@ describe("Debian default path", () => {
 		});
 	});
 
-	it("continues server setup when Codex rejects ambiguous config", () => {
+	it("continues server setup when the Codex installer throws", () => {
 		const { events, result } = runDefaultSetupWithSafeDoubles({
-			codexError: "Ambiguous multiline TOML",
+			codexError: "Codex installer unavailable",
 		});
 		expect(result).toBe(true);
-		expect(events).toContainEqual({ type: "helper", name: "agents" });
 		expect(events).toContainEqual({ type: "helper", name: "axstack" });
 		expect(events).not.toContainEqual({
 			type: "helper",
@@ -107,7 +105,7 @@ describe("Debian default path", () => {
 		});
 		expect(events).toContainEqual({
 			type: "warning",
-			message: expect.stringContaining("Ambiguous multiline TOML"),
+			message: expect.stringContaining("Codex installer unavailable"),
 		});
 	});
 

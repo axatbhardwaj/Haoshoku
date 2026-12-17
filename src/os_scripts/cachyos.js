@@ -15,7 +15,6 @@ import {
 	startSudoSession,
 } from "../common/utils.js";
 import { syncWorktreeCleanup } from "../helpers/configure_worktree_cleanup.js";
-import { syncAgentsConfig } from "../helpers/configure_agents.js";
 import { configureAudio } from "../helpers/configure_audio.js";
 import { configureAxstack } from "../helpers/configure_axstack.js";
 import { configureBash } from "../helpers/configure_bash.js";
@@ -354,7 +353,6 @@ export async function configureUserApps({
 	configureClaudeImpl = configureClaude,
 	installGhStackImpl = installGhStack,
 	configureCodexImpl = configureCodex,
-	syncAgentsConfigImpl = syncAgentsConfig,
 	configureAxstackImpl = configureAxstack,
 } = {}) {
 	if (!isOmarchy && (await promptUserImpl("Configure git?", true))) {
@@ -391,7 +389,7 @@ export async function configureUserApps({
 	const claudeResult = await configureClaudeImpl();
 	if (claudeResult?.ok === false) {
 		log.warning(
-			`Claude CLI installation failed: ${claudeResult.reason} — continuing without syncing Claude config.`,
+			`Claude CLI installation failed: ${claudeResult.reason} — continuing with remaining setup.`,
 		);
 	}
 	try {
@@ -413,19 +411,12 @@ export async function configureUserApps({
 		codexResult = await configureCodexImpl();
 	} catch (err) {
 		log.warning(
-			`Codex config sync failed (${err?.message ?? err}) — continuing with remaining app setup.`,
+			`Codex CLI installation failed (${err?.message ?? err}) — continuing with remaining app setup.`,
 		);
 	}
 	if (codexResult?.ok === false) {
 		log.warning(
-			`Codex CLI installation failed: ${codexResult.reason} — continuing without syncing Codex config.`,
-		);
-	}
-	try {
-		await syncAgentsConfigImpl();
-	} catch (error) {
-		log.warning(
-			`Shared agent profile sync failed (${error?.message ?? error}).`,
+			`Codex CLI installation failed: ${codexResult.reason} — continuing with remaining setup.`,
 		);
 	}
 	let axstackResult = { ok: false };

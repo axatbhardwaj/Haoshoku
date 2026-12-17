@@ -7,9 +7,8 @@ Template configuration files copied to user's `~/.config/` during setup.
 | File                  | What                          | When to read                              |
 | --------------------- | ----------------------------- | ----------------------------------------- |
 | `kde_shortcuts.kksrc` | KDE keyboard shortcuts        | Modifying KDE shortcuts                   |
-| `fleet-routing.json` | Reviewed Axstack worker-placement policy; no live facts or secrets | Changing fleet routing policy/deployment |
 | `fleet.json`         | axnet fleet manifest (hosts, tailnet, roles) | Changing fleet hosts or SSH setup |
-| `README.md`           | Copy-vs-symlink rationale and Claude bundle boundary | Understanding the deployment model |
+| `README.md`           | Copy-vs-symlink rationale and shared profile boundary | Understanding the deployment model |
 
 ## Subdirectories
 
@@ -23,10 +22,7 @@ Template configuration files copied to user's `~/.config/` during setup.
 | `warp/`         | Retained dormant Warp tab configs and shipped Elysian theme | Reviewing the former Warp setup |
 | `vencord/`      | Vencord Discord theme               | Modifying Discord appearance              |
 | `discord/`      | Discord theme manifest deploying the Omarchy theme's Vencord CSS into Vesktop/Vencord | Modifying which theme CSS or enabled themes Discord clients receive |
-| `claude/`       | Claude Code compact personal policy (copied) | Modifying policy backup/restore       |
-| `codex/`        | Codex compact personal policy | Modifying deployed Codex agent guidance   |
 | `t3/`          | Importable T3 Aurora theme snapshot (not deployed by setup) | Editing the T3 theme |
-| `agent-profile/` | Shared T3 Code profile (PROFILE.md) deployed verbatim to Claude, Codex, Opencode and Antigravity | Modifying the single configurable agent identity |
 | `hermes-relay/` | Immutable Hermes runtime bootstrap pin | Updating the Hermes runtime pin |
 | `kde/`          | KDE Ocean theme bundle (5 components)   | Modifying KDE theme deployment            |
 | `kwin/`         | KWin script placing KDE Activity windows on outputs by connector name | Modifying activity-window output placement |

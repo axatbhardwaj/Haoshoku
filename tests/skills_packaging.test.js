@@ -3,7 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
-it("packs retained agent tools without the any selected retired payload or helpers", () => {
+it("packs retained agent tools without retired payloads or helpers", () => {
 	const cache = fs.mkdtempSync(path.join(os.tmpdir(), "skills-pack-cache-"));
 	try {
 		const packed = Bun.spawnSync(["npm", "pack", "--dry-run", "--json"], {
@@ -21,8 +21,17 @@ it("packs retained agent tools without the any selected retired payload or helpe
 		expect(
 			files.filter(
 				(file) =>
+					file.startsWith("configs/agent-profile/") ||
+					file === "configs/fleet-routing.json" ||
+					file === "configs/scripts/collector-model-select" ||
+					/src\/helpers\/(?:agent_instructions|agent_targets|agent_rule_.*|configure_agents|axstack_voa|configure_fleet_routing|fleet_routing_policy)\.js$/.test(
+						file,
+					) ||
 					file.startsWith("configs/upstream-skills/") ||
-					/^configs\/(?:claude-remote-control|claude-stay-awake|pr-watch)\//.test(
+					/^configs\/(?:claude|codex|claude-remote-control|claude-stay-awake|pr-watch)\//.test(
+						file,
+					) ||
+					/src\/helpers\/(?:codex_status_line|configure_executor_clients|executor_client_.*)\.js$/.test(
 						file,
 					) ||
 					/src\/helpers\/configure_(?:skills|agent_skills|visual_explainer|claude_remote_control|claude_stay_awake|pr_watch)\.js$/.test(
@@ -32,12 +41,13 @@ it("packs retained agent tools without the any selected retired payload or helpe
 		).toEqual([]);
 		for (const file of [
 			"haoshoku.js",
+			"configs/fleet.json",
+			"configs/scripts/haoshoku-browser",
 			"src/helpers/configure_axstack.js",
 			"src/helpers/configure_hermes_relay.js",
 			"src/helpers/configure_t3_code_server.js",
-			"configs/claude/statusline-command.sh",
-			"configs/codex/status-line.toml",
-			"configs/agent-profile/PROFILE.md",
+			"src/helpers/configure_claude.js",
+			"src/helpers/configure_codex.js",
 		])
 			expect(files).toContain(file);
 	} finally {

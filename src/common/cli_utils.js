@@ -9,13 +9,6 @@ import fs from "node:fs";
  * exactly one may be passed per invocation.
  */
 export const MODE_FLAGS = [
-	"claude",
-	"claudeBackup",
-	"claudeUpdate",
-	"codex",
-	"codexBackup",
-	"agents",
-	"agentsBackup",
 	"axstack",
 	"axstackCheck",
 	"fleetSsh",
@@ -23,7 +16,6 @@ export const MODE_FLAGS = [
 	"tailscaleT3",
 	"serverHermesRelay",
 	"serverExecutor",
-	"executorClients",
 	"ghStack",
 	"audio",
 	"audioBackup",

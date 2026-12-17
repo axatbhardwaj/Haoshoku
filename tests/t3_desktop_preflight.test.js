@@ -367,14 +367,13 @@ for (const [name, entrypoint] of [
 			expect(f.messages.join(" ")).not.toContain("fixture-pairing-secret");
 		});
 
-		it("initializes missing settings when an empty transient scope signals desktop presence", async () => {
+		it("holds missing settings when an empty transient scope signals desktop presence", async () => {
 			const f = fixture(entrypoint);
 			runningDesktopScope(f);
 			f.overrides.set("ps -eo pid=,comm=,args=", { exitCode: 0, stdout: "" });
-			expect(await f.run()).toBe(true);
-			expect(JSON.parse(fs.readFileSync(f.settings, "utf8"))).toEqual({
-				localEnvironmentEnabled: false,
-			});
+			expect(await f.run()).toBe(false);
+			expect(f.effects).toEqual([]);
+			expect(fs.existsSync(f.settings)).toBe(false);
 			expect(f.probes).toContain(scopeShow);
 			expect(f.reads).toContain(f.settings);
 			expect(f.reads).not.toContain(f.token);
@@ -439,6 +438,8 @@ for (const [name, entrypoint] of [
 			expect(f.reads).not.toContain(f.token);
 			expect(fs.readFileSync(f.token, "utf8")).toBe("fixture-pairing-secret");
 			expect(f.messages.join(" ")).toContain("disable Local environment");
+			expect(f.messages.join(" ")).toContain("Stable");
+			expect(f.messages.join(" ")).not.toContain("--apply");
 			expect(f.messages.join(" ")).toContain(
 				"pair the desktop to the existing service",
 			);
@@ -452,7 +453,7 @@ for (const [name, entrypoint] of [
 			"installation",
 			"unit",
 			"process",
-		])("initializes missing settings with desktop %s before service setup", async (signal) => {
+		])("holds missing settings with desktop %s before service setup", async (signal) => {
 			const f = fixture(entrypoint);
 			if (signal === "installation")
 				f.overrides.set("command -v t3code t3code-nightly", {
@@ -472,13 +473,12 @@ for (const [name, entrypoint] of [
 			if (signal === "process")
 				f.overrides.set("/proc/123/environ", "HOME=fixture\0");
 			f.overrides.set("ss -Hltn 'sport = :3773'", { exitCode: 0, stdout: "" });
-			expect(await f.run(), JSON.stringify(f.messages)).toBe(true);
-			expect(JSON.parse(fs.readFileSync(f.settings, "utf8"))).toEqual({
-				localEnvironmentEnabled: false,
-			});
-			expect(f.effects.indexOf(`write ${f.settings}`)).toBeLessThan(
-				f.effects.findIndex((effect) => effect.includes("service install")),
-			);
+			expect(await f.run()).toBe(false);
+			expect(f.effects).toEqual([]);
+			expect(fs.existsSync(f.settings)).toBe(false);
+			expect(f.messages.join(" ")).toContain("axstack desktop install --apply");
+			expect(await f.run()).toBe(false);
+			expect(f.effects).toEqual([]);
 			expect(fs.readFileSync(f.token, "utf8")).toBe("fixture-pairing-secret");
 			expect(f.reads).not.toContain(f.token);
 		});
@@ -490,16 +490,40 @@ for (const [name, entrypoint] of [
 				stdout: "/usr/bin/t3code-nightly",
 			});
 			const value = '{"localEnvironmentEnabled":true,"other":"keep"}';
-			const write = f.options.fsImpl.writeFileSync;
-			f.options.fsImpl.writeFileSync = (file, ...args) => {
-				if (file === f.settings) f.write(file, value);
-				return write(file, ...args);
+			const read = f.options.fsImpl.readFileSync;
+			f.options.fsImpl.readFileSync = (file, ...args) => {
+				try {
+					return read(file, ...args);
+				} catch (error) {
+					if (file === f.settings) f.write(file, value);
+					throw error;
+				}
 			};
 			expect(await f.run()).toBe(false);
 			expect(fs.readFileSync(f.settings, "utf8")).toBe(value);
-			expect(
-				f.effects.some((effect) => effect.includes("service install")),
-			).toBe(false);
+			expect(f.effects).toEqual([]);
+		});
+
+		if (entrypoint === configureTailscaleT3) {
+			it("keeps the default preference instructions on worker failures", async () => {
+				const f = fixture(entrypoint);
+				f.options.deviceType = "iobox";
+				runningDesktopScope(f);
+				await expect(f.run()).rejects.toThrow("axstack desktop install --apply");
+				expect(f.effects).toEqual([]);
+			});
+		}
+
+		it("directs a missing custom desktop to the UI only", async () => {
+			const f = fixture(entrypoint);
+			const base = path.join(f.home, "custom-t3");
+			f.options.env.T3CODE_HOME = base;
+			runningDesktopScope(f, base);
+			expect(await f.run()).toBe(false);
+			expect(f.effects).toEqual([]);
+			expect(f.messages.join(" ")).toContain("disable Local environment");
+			expect(f.messages.join(" ")).toContain("Stable");
+			expect(f.messages.join(" ")).not.toContain("--apply");
 		});
 
 		it("refuses unreadable settings without exposing their contents", async () => {
@@ -543,6 +567,7 @@ for (const [name, entrypoint] of [
 			expect(
 				f.effects.some((command) => command.includes("service install")),
 			).toBe(true);
+			expect(f.effects).not.toContain(`write ${f.settings}`);
 			expect(fs.readFileSync(f.settings, "utf8")).toBe(value);
 			expect(f.reads).not.toContain(f.token);
 			expect(f.messages.join(" ")).not.toContain("fixture-pairing-secret");
@@ -678,13 +703,12 @@ for (const [name, entrypoint] of [
 			expect(f.effects).toEqual([]);
 		});
 
-		it("initializes settings with an installed bundle even when its launcher is off PATH", async () => {
+		it("holds missing settings with an installed bundle even when its launcher is off PATH", async () => {
 			const f = fixture(entrypoint);
 			f.overrides.set("/usr/lib/t3code-nightly/resources/app.asar", true);
-			expect(await f.run(), JSON.stringify(f.messages)).toBe(true);
-			expect(JSON.parse(fs.readFileSync(f.settings, "utf8"))).toEqual({
-				localEnvironmentEnabled: false,
-			});
+			expect(await f.run()).toBe(false);
+			expect(f.effects).toEqual([]);
+			expect(fs.existsSync(f.settings)).toBe(false);
 		});
 
 		it("accepts a quoted custom service directory with spaces", async () => {

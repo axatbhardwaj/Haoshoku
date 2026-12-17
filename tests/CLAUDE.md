@@ -10,13 +10,13 @@
 | `skills_packaging.test.js` | npm payload excludes all five retired families of helpers and assets while retaining agent tools | Changing package contents |
 | `cli_removed_flags.test.js` | Explicit pre-parse retirement refusal for all eleven CLI forms before logging, setup or host effects | Changing retired command refusals |
 | `cli_hyprmoncfg_retirement.test.js` | `--monitors`/`--hyprmoncfg-backup` exit 2 with native-monitor guidance before logging, plus a static guard against any `configure_hyprmoncfg` import or manifest entry | Changing monitor retirement |
-| `executor_clients.test.js` | Real CLI/filesystem fixtures for Claude/Codex env auth, preservation, conflicts, reruns and write faults | Changing client setup and credential safety |
+| `harness_retirement.test.js` | Retired settings and client flags, CLI installation and failure handling | Changing harness ownership |
 | `cli_server_executor_flag.test.js` | Explicit HTTPS origin, opt-in route, host/mode refusals and safe run logs | Changing Executor CLI behavior |
 | `configure_executor_server.test.js` | Disposable data/command/probe fixtures for fresh, rerun, conflict and incomplete Executor setup | Changing Executor provisioning, preservation or readiness |
 | `cli_server_hermes_relay_flag.test.js` | Debian-only Hermes relay CLI routing and failure propagation | Changing `--server-hermes-relay` |
 | `configure_hermes_relay.test.js` | Hermes bootstrap, plugin-free readiness, preservation, and failure behavior | Changing the Hermes relay helper |
-| `configure_axstack.test.js` | Axstack tarball verification, release layout, shim, no-downgrade, and harness install | Changing the Axstack pin or installer |
-| `cli_axstack_flags.test.js` | `--axstack` / `--axstack-check` routing and reporting | Changing the Axstack CLI surface |
+| `configure_axstack.test.js` | Axstack tarball verification, release layout, shim, no-downgrade and exact version checks | Changing the Axstack pin or installer |
+| `cli_axstack_flags.test.js`, `axstack_package_cli.test.js` | `--axstack` / `--axstack-check` routing and reporting | Changing the Axstack CLI surface |
 | `configure_split_lock_sudoers.test.js` | Split-lock sudoers rule contents, visudo gate, and staging cleanup | Changing `--gaming-split-lock` |
 | `configure_gaming.test.js`, `cli_gaming.test.js` | Gaming autostart policy defaults, flags, and overlay reconciliation (including the legacy slot-2 line) | Changing `--gaming*` |
 | `omarchy_workspace_runtime.test.js`, `workspaces_lua_harness.js` | Executes `workspaces.lua` against a scripted Hyprland/Omarchy 4.6 API: 3/2/1-monitor placement, overlays, portrait rules and deferred unplug (needs `lua5.4`/`lua`, else skipped) | Changing `workspaces.lua` |

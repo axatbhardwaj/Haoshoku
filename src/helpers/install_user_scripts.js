@@ -72,7 +72,12 @@ export async function installUserScripts(opts = {}) {
 	const entries = fs
 		.readdirSync(scriptsSrc, { withFileTypes: true })
 		.filter(
-			(e) => e.isFile() && !e.name.startsWith(".") && !e.name.endsWith(".md"),
+			(e) =>
+				e.isFile() &&
+				!e.name.startsWith(".") &&
+				!e.name.endsWith(".md") &&
+				// Older source trees may still contain this user-owned selector.
+				e.name !== "collector-model-select",
 		);
 
 	if (entries.length === 0) {

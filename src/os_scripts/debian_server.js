@@ -10,7 +10,6 @@ import {
 	runCommand,
 	safeCopyFile,
 } from "../common/utils.js";
-import { syncAgentsConfig } from "../helpers/configure_agents.js";
 import { configureAxstack } from "../helpers/configure_axstack.js";
 import { configureClaude } from "../helpers/configure_claude.js";
 import { configureCodex } from "../helpers/configure_codex.js";
@@ -261,7 +260,6 @@ export async function runDebianServerSetup({
 	configureAxstackImpl = configureAxstack,
 	configureClaudeImpl = configureClaude,
 	configureCodexImpl = configureCodex,
-	syncAgentsConfigImpl = syncAgentsConfig,
 } = {}) {
 	// SUDO PREFLIGHT: nearly every step shells out via `sudo`. Without a valid
 	// sudo session each one fails individually yet the run still reports
@@ -289,7 +287,7 @@ export async function runDebianServerSetup({
 	const claudeResult = await configureClaudeImpl();
 	if (claudeResult?.ok === false) {
 		log.warning(
-			`Claude CLI installation failed: ${claudeResult.reason} — continuing without syncing Claude config.`,
+			`Claude CLI installation failed: ${claudeResult.reason} — continuing with remaining setup.`,
 		);
 	}
 	try {
@@ -318,19 +316,12 @@ export async function runDebianServerSetup({
 		codexResult = await configureCodexImpl();
 	} catch (err) {
 		log.warning(
-			`Codex config sync failed (${err?.message ?? err}) — continuing with remaining server setup.`,
+			`Codex CLI installation failed (${err?.message ?? err}) — continuing with remaining server setup.`,
 		);
 	}
 	if (codexResult?.ok === false) {
 		log.warning(
-			`Codex CLI installation failed: ${codexResult.reason} — continuing without syncing Codex config.`,
-		);
-	}
-	try {
-		await syncAgentsConfigImpl();
-	} catch (error) {
-		log.warning(
-			`Shared agent profile sync failed (${error?.message ?? error}).`,
+			`Codex CLI installation failed: ${codexResult.reason} — continuing with remaining setup.`,
 		);
 	}
 	let axstackConfigured = false;

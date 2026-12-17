@@ -21,7 +21,6 @@ function userAppDoubles(overrides = {}) {
 		configureClaudeImpl: async () => {},
 		installGhStackImpl: async () => {},
 		configureCodexImpl: async () => {},
-		syncAgentsConfigImpl: async () => {},
 		configureAxstackImpl: async () => ({ ok: true }),
 		...overrides,
 	};
@@ -72,7 +71,7 @@ describe("device-aware user apps", () => {
 		"iosatellite",
 		"pc",
 		"laptop",
-	])("keeps agents and scripts while routing desktop work for %s", async (deviceType) => {
+	])("keeps harnesses and scripts while routing desktop work for %s", async (deviceType) => {
 		const calls = [];
 		const record = (name, result) => async () => {
 			calls.push(name);
@@ -105,7 +104,6 @@ describe("device-aware user apps", () => {
 			configureClaudeImpl: record("claude", { ok: true }),
 			installGhStackImpl: record("gh-stack"),
 			configureCodexImpl: record("codex", { ok: true }),
-			syncAgentsConfigImpl: record("agents"),
 			configureAxstackImpl: record("axstack", { ok: true }),
 		});
 		expect(result).toEqual({ claude: { ok: true }, codex: { ok: true } });
@@ -122,7 +120,6 @@ describe("device-aware user apps", () => {
 			"claude",
 			"gh-stack",
 			"codex",
-			"agents",
 			"axstack",
 		]);
 	});

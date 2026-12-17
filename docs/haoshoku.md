@@ -48,47 +48,49 @@ The project is built using modern JavaScript (ES Modules) and runs on Bun.
 
 T3 Code owns agent orchestration. Debian server setup requires stable T3 Code
 0.1.0 or newer over Tailscale and Hermes Telegram transport. Its
-[tailnet SSH firewall](../README.md#debian-tailnet-ssh-firewall) checks readiness
+[tailnet SSH firewall](../README/debian-server.md#debian-tailnet-ssh-firewall) checks readiness
 before UFW mutation and reports incomplete hardening through the overall setup
 result, including existing public rules and inactive-UFW enable refusal. Omarchy binds `Super+T`
 to launch or focus T3 Code stable (`t3code.desktop`). Both T3 setup helpers enforce the
-[single-backend preflight](../README.md#t3-single-backend-preflight), including reruns. See the [migration note](../README.md#existing-host-migration)
+[single-backend preflight](../README/debian-server.md#t3-single-backend-preflight), including reruns. See the [migration note](../README.md#existing-host-migration)
 for existing host artifacts that require manual retirement.
 
-See the [retired skill commands](../README.md#retired-skill-commands) and
+### Axstack and shared instructions
+
+`haoshoku --axstack` installs or updates the Axstack package only.
+`haoshoku --axstack-check` verifies the local shim, package binding and
+version. Neither command installs skills. See the [package guide](../README.md#axstack-package)
+for Bun global installations and upgrades.
+
+Axstack owns shared instructions and harness settings. Arch and Debian
+setup install the Claude and Codex CLIs and preserve existing instructions,
+status lines and Claude ignore rules. See the [orchestration policy](../README.md#agent-and-orchestration-policy),
+[retired skill commands](../README.md#retired-skill-commands) and
 [retired service and watcher commands](../README.md#retired-service-and-watcher-commands)
-for refusal guidance and existing-installation preservation. Axstack continues
-to supply workflow skills through `--axstack`.
+for migration guidance.
 
-Executor server provisioning is a separate, opt-in Debian command:
-`haoshoku --server-executor <https-origin>`. It requires root, Docker Compose v2,
-`ss`, and independently provisioned public DNS/TLS/nginx. It preserves unmanaged
-or conflicting deployments and verifies an identical managed rerun without
-updating it. The focused helpers separate process/filesystem preflight from
-bounded application and origin probes. See [Executor server prerequisites and
-preservation](../README.md#opt-in-executor-server) for the image, data ownership,
-verification limits and manual owner/authentication steps.
+### Executor
 
-Executor client registration is a separate, explicit user command:
-`haoshoku --executor-clients <https-endpoint>`. The CLI validates the standalone
-endpoint/auth inputs before logging or writes, then calls focused config and
-filesystem helpers. Both Claude/Codex configs are preflighted together; JSON key
-insertion and TOML append preserve unrelated bytes, and caught write failures
-restore original contents from memory without backup artifacts. Matching entries
-perform no config writes. No server provisioning or authenticated discovery runs.
-See [Executor client prerequisites and session inheritance](../README.md#opt-in-executor-clients)
-for auth syntax, effective user/config homes, conservative unsupported shapes,
-T3 environment inheritance, and the crash/verification limits.
+`haoshoku --server-executor <https-origin>` provisions the optional Debian
+server. It requires root, Docker Compose v2, `ss` and an operator-managed
+HTTPS origin. The default route uses Tailscale Serve. Haoshoku preserves
+unmanaged or conflicting deployments and checks matching managed deployments
+without updating them. [Server readiness checks](../README/opt-in-executor-server.md#opt-in-executor-server)
+make at most five attempts. Verify authentication and tool access separately.
+
+[Client registration](../README/opt-in-executor-clients.md#opt-in-executor-clients)
+is opt-in. Check existing registrations first. Use `t3_mcp_server_update`
+for T3 Code and the client's native MCP registration for Claude Code, Codex
+or Hermes. Clients use the endpoint ending in `/mcp`. The retired
+`--executor-clients` and `--executor-targets` flags exit 2 before logging
+or processing endpoints and credentials. Existing opt-ins stay unchanged.
+
+### Migration and verification
 
 The [current reconciliation notice](../README.md#current-reconciliation-and-authority)
 records the later driver merge/release authorization without rewriting historical
 specifications or plans. The [migration runbook](runbooks/axstack-migration.md)
-separates unmerged source candidates, release-byte verification and deferred host
-work. It retains the selected npm identity through actual SHA-512 tarball checks.
-Runtime/CLI prerequisites may precede T3's service guard. Service readiness is not
-pairing proof; firewall fixtures are not live Debian compatibility proof.
-
-Executor's server readiness makes at most five attempts, not five retries.
-Native offline Claude 2.1.292 and Codex 0.160.1 readback proves local client config
-selection and auth references. It does not prove live authentication, tools or
-future T3 inheritance; other clients need their own supported contract.
+covers release verification and separately authorized host work. It records
+the selected npm package and checks the tarball against its SHA-512 digest.
+Runtime and CLI installation may precede T3's service guard. Verify pairing
+and Debian firewall behavior separately on the intended host.

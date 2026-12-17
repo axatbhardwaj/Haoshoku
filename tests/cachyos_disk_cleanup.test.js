@@ -42,7 +42,6 @@ describe("Arch daily disk cleanup", () => {
 						configureClaudeImpl: noop,
 						installGhStackImpl: noop,
 						configureCodexImpl: noop,
-						syncAgentsConfigImpl: noop,
 						configureAxstackImpl: async () => ({ ok: true }),
 						syncWorktreeCleanupImpl: async () => events.push("cleanup"),
 					});

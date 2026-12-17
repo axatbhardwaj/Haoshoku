@@ -76,7 +76,6 @@ const TEST_CALLER_CONTRACTS = new Map([
 			"configureClaudeImpl",
 			"installGhStackImpl",
 			"configureCodexImpl",
-			"syncAgentsConfigImpl",
 			"configureAxstackImpl",
 		],
 	],

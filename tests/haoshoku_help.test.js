@@ -68,16 +68,16 @@ describe("haoshoku CLI help", () => {
 	});
 
 	it("retains portable one-shot configuration modes", () => {
-		const source = fs.readFileSync(CLI, "utf8");
+		const help = output(["--help"]);
+		expect(help).not.toContain("--agents");
 		for (const flag of [
-			"--claude",
-			"--codex",
+			"--scripts",
 			"--audio",
 			"--mimeapps",
 			"--omarchy-appearance",
 			"--discord-theme",
 		]) {
-			expect(source).toContain(`"${flag}"`);
+			expect(help).toContain(flag);
 		}
 	});
 

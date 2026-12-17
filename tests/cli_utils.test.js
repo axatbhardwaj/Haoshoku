@@ -16,7 +16,7 @@ function registeredModeFlags(source) {
 		),
 	]
 		.map((match) => match[2].match(/--[a-z0-9-]+/)[0])
-		.filter((flag) => flag !== "--os" && flag !== "--executor-targets")
+		.filter((flag) => flag !== "--os")
 		.map((flag) =>
 			flag
 				.slice(2)
@@ -95,7 +95,7 @@ describe("findActiveModeFlags", () => {
 	});
 
 	it("returns the single set flag when exactly one is set", () => {
-		expect(findActiveModeFlags({ claude: true })).toEqual(["claude"]);
+		expect(findActiveModeFlags({ scripts: true })).toEqual(["scripts"]);
 	});
 
 	it("treats the T3 Code server installer as a one-shot mode", () => {
@@ -108,6 +108,22 @@ describe("findActiveModeFlags", () => {
 		expect(
 			findActiveModeFlags({ serverT3Code: true, serverPaseo: true }),
 		).toEqual(["serverT3Code"]);
+	});
+
+	it("ignores retired instruction, settings and MCP registration modes", () => {
+		expect(
+			findActiveModeFlags({
+				agents: true,
+				agentsBackup: true,
+				claude: true,
+				claudeUpdate: true,
+				claudeBackup: true,
+				codex: true,
+				codexBackup: true,
+				executorClients: "https://example.invalid",
+				executorTargets: "t3",
+			}),
+		).toEqual([]);
 	});
 
 	it("ignores retired skill modes", () => {
@@ -134,7 +150,7 @@ describe("findActiveModeFlags", () => {
 	});
 
 	it("ignores falsy flag values", () => {
-		expect(findActiveModeFlags({ claude: false, skills: undefined })).toEqual(
+		expect(findActiveModeFlags({ scripts: false, audio: undefined })).toEqual(
 			[],
 		);
 	});
@@ -154,9 +170,9 @@ describe("findActiveModeFlags", () => {
 	});
 
 	it("returns both names when two mode flags are set", () => {
-		const result = findActiveModeFlags({ claude: true, audio: true });
+		const result = findActiveModeFlags({ scripts: true, audio: true });
 		expect(result.length).toBe(2);
-		expect(result).toContain("claude");
+		expect(result).toContain("scripts");
 		expect(result).toContain("audio");
 	});
 

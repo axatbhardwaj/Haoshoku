@@ -51,6 +51,20 @@ function fixture(withLegacy = true) {
 						".config/haoshoku/claude-remote-control/haki.env",
 						"personal remote environment\n",
 					],
+					[".claude/statusline-command.sh", "# keep\n"],
+					[".claude/.gitignore", "local\n"],
+					[
+						".claude/settings.json",
+						'{"statusLine":{"type":"command","command":"custom"}}',
+					],
+					[".codex/config.toml", "[mcp_servers.executor]\nenabled = true\n"],
+					[
+						".t3/userdata/settings.json",
+						'{"mcpServers":{"executor":{"enabled":true}}}',
+					],
+					[".hermes/config.yaml", "mcp_servers: {executor: {enabled: true}}\n"],
+					[".local/bin/collector-model-select", "keep\n"],
+					[".config/collector-model-select.json", '{"enabled":true}'],
 					[".local/state/pr-watch/repo-1.json", '{"personal":"watch state"}\n'],
 					[
 						".claude.json",
@@ -102,6 +116,9 @@ function fixture(withLegacy = true) {
 	for (const [file, content] of [
 		[".claude/CLAUDE.md", "personal Claude instructions\n"],
 		[".codex/AGENTS.md", "personal Codex instructions\n"],
+		[".codex/AGENTS.override.md", "override\n"],
+		[".gemini/GEMINI.md", "fixture\n"],
+		[".config/opencode/AGENTS.md", "fixture\n"],
 		[".claude/skills/user-directory/SKILL.md", "independent real directory\n"],
 	]) {
 		fs.mkdirSync(path.dirname(path.join(home, file)), { recursive: true });
@@ -124,6 +141,9 @@ function snapshot(home) {
 				const entry = [
 					path.relative(home, file),
 					stat.mode,
+					stat.isDirectory()
+						? null
+						: fs.lstatSync(file, { bigint: true }).ctimeNs.toString(),
 					stat.isSymbolicLink()
 						? fs.readlinkSync(file)
 						: stat.isFile()
@@ -164,8 +184,7 @@ describe("selected integration retirement", () => {
 		expect(result.code, result.output).toBe(0);
 		for (const flag of retiredFlags) expect(result.output).not.toContain(flag);
 		for (const flag of [
-			"--claude",
-			"--codex",
+			"--scripts",
 			"--axstack",
 			"--gh-stack",
 			"--server-t3-code",
@@ -186,7 +205,7 @@ describe("selected integration retirement", () => {
 			[`${flag}=malformed`],
 			["--unknown", flag],
 			[flag, "--pr-watch", "--skills"],
-			[flag, "--claude"],
+			[flag, "--scripts"],
 			["--os", "arch", flag],
 			["--os=debian-server", flag],
 			["--help", flag],
@@ -225,6 +244,7 @@ describe("selected integration retirement", () => {
 					? "Manage existing services and watchers separately"
 					: "Manage independent skills separately",
 			);
+			expect(result.output).not.toContain("--axstack for Axstack workflows");
 			expect(result.output).not.toContain("SIDE_EFFECT=");
 			expect(snapshot(home)).toEqual(before);
 		});
@@ -239,6 +259,11 @@ describe("selected integration retirement", () => {
 					".agents",
 					".claude",
 					".codex",
+					".gemini",
+					".t3",
+					".hermes",
+					".config/collector-model-select.json",
+					".config/opencode",
 					".config/haoshoku",
 					".config/systemd",
 					".config/editor",
@@ -265,10 +290,23 @@ describe("selected integration retirement", () => {
 				}));
 				for (const name of ["spawn", "spawnSync", "exec", "execSync", "execFile", "execFileSync"]) spyOn(childProcess, name).mockImplementation(() => { throw new Error("unstubbed process: " + name); });
 				for (const name of ["spawn", "spawnSync"]) spyOn(Bun, name).mockImplementation(() => { throw new Error("unstubbed process: " + name); });
+				const installs = [];
+				const installOptions = {
+					commandExists: (name) => { calls.push(name); return installs.includes(name); },
+					run: async (command) => {
+						if (command === "curl -fsSL https://claude.ai/install.sh | bash") installs.push("claude");
+						else if (command === "bun install -g @openai/codex") installs.push("codex");
+						else throw new Error("unexpected installer");
+						return true;
+					},
+				};
+				const installers = {
+					configureClaudeImpl: () => configureClaude({ installOptions }),
+					configureCodexImpl: () => configureCodex({ installOptions }),
+				};
+				const { configureClaude } = await import(${JSON.stringify(path.join(root, "src/helpers/configure_claude.js"))});
+				const { configureCodex } = await import(${JSON.stringify(path.join(root, "src/helpers/configure_codex.js"))});
 				const helpers = {
-					configure_claude: ["configureClaude", "claude", { ok: true }],
-					configure_codex: ["configureCodex", "codex", { ok: true }],
-					configure_agents: ["syncAgentsConfig", "agents", true],
 					configure_axstack: ["configureAxstack", "axstack", { ok: true }],
 					configure_gh_stack: ["installGhStack", "gh-stack", true],
 					configure_pr_watch: ["configurePrWatch", "pr-watch", true],
@@ -298,39 +336,34 @@ describe("selected integration retirement", () => {
 						configureOmarchyDictationImpl: noop, configureKdeConnectCommandsImpl: noop,
 						configureOmarchyBarImpl: noop, configureOmazedImpl: noop, configureOmarchyAppearanceImpl: noop,
 						configureUserAppsImpl: (options) => configureUserApps({
-        syncWorktreeCleanupImpl: async () => {}, ...options,
+							...options, syncWorktreeCleanupImpl: async () => {},
 							commandExistsImpl: async () => false,
 							promptUserImpl: testUtils.promptUser, configureGitImpl: noop,
 							configureBrowserIntegrationImpl: noop, configureAudioImpl: noop, configureBashImpl: noop,
 							runCommandImpl: testUtils.runCommand,
-							configureClaudeImpl: record("claude", { ok: true }), configureCodexImpl: record("codex", { ok: true }),
+							configureClaudeImpl: installers.configureClaudeImpl,
+							configureCodexImpl: installers.configureCodexImpl,
 							installGhStackImpl: record("gh-stack"), configurePrWatchImpl: record("pr-watch"),
-							syncAgentsConfigImpl: record("agents"), configureAxstackImpl: record("axstack", { ok: true }),
+							configureAxstackImpl: record("axstack", { ok: true }),
 							configureFastfetchImpl: noop, configureGhosttyImpl: noop, enableServicesImpl: noop,
 						}),
-					}) : await runDebianServerSetup();
+					}) : await runDebianServerSetup(installers);
 					if (!ok) throw new Error("setup incomplete");
 					preserved.push(snapshot(process.env.HOME).filter(([name]) => protectedRoots.some((directory) => name === directory || name.startsWith(directory + "/"))));
 				}
-				console.log("RESULT=" + JSON.stringify({ calls, commands, prompts, preserved }));
+				console.log("RESULT=" + JSON.stringify({ calls, commands, prompts, preserved, installs }));
 			`;
 				const result = run(home, script);
 				expect(result.code, result.output).toBe(0);
 				const recorded = JSON.parse(
 					result.output.match(/RESULT=(.*)/)?.[1] ?? "null",
 				);
-				for (const name of [
-					"claude",
-					"codex",
-					"agents",
-					"axstack",
-					"gh-stack",
-					"t3",
-				]) {
+				for (const name of ["claude", "codex", "axstack", "gh-stack", "t3"]) {
 					expect(recorded.calls.filter((call) => call === name)).toHaveLength(
 						2,
 					);
 				}
+				expect(recorded.installs).toEqual(["claude", "codex"]);
 				if (target === "debian-server")
 					expect(
 						recorded.calls.filter((call) => call === "hermes"),

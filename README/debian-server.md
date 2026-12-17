@@ -5,8 +5,8 @@ haoshoku --os debian-server
 ```
 
 The Debian path remains deliberately headless. In addition to server hardening,
-it installs the portable Claude/Codex policy, Axstack, and Hermes
-Telegram transport.
+it installs the Claude and Codex CLIs, the Axstack package and Hermes
+Telegram transport. Existing harness settings and status lines stay in place.
 T3 Code is required and runs without a prompt; an incomplete T3 setup fails
 Debian setup. `haoshoku --server-t3-code` runs the same step on its own.
 
@@ -26,9 +26,12 @@ Haoshoku reads `desktop-settings.json` under the effective T3 base directory's
 process evidence. Only an explicit JSON `localEnvironmentEnabled: false` proves
 Local environment is disabled. A missing key means enabled. When desktop
 settings are missing and a desktop installation, unit or process is detected,
-Haoshoku creates them with Local environment off after checking the directories.
-You do not need to open the desktop first. Creation is exclusive: an existing
-settings file is never overwritten. Headless setups can proceed without settings;
+Haoshoku holds service setup without creating preferences. For absent
+preferences at the default base only, preview with `axstack desktop install`
+and explicitly run `axstack desktop install --apply` to create them. Haoshoku
+never runs either command. For existing settings or a custom base, use T3 Code
+desktop to disable **Local environment** and choose the **Stable** update
+channel, then retry. Headless setups can proceed without settings, but
 an unused listening port does not prove a headless setup.
 
 Enabled, malformed, unreadable or conflicting directory/settings evidence, and

@@ -40,7 +40,7 @@ test("release bundle runs help and deploys a real config without Bun or the chec
 		}
 		const options = {
 			cwd: home,
-			env: { ...process.env, HOME: home, PATH: tools },
+			env: { HOME: home, PATH: tools, TMPDIR: scratch },
 			encoding: "utf8",
 		};
 		expect(
@@ -70,22 +70,66 @@ test("release bundle runs help and deploys a real config without Bun or the chec
 		const help = spawnSync(binary, ["--help"], options);
 		expect(help.status).toBe(0);
 		expect(help.stdout).toContain("Usage: haoshoku");
-		const packagedConfig = path.join(installed, "configs/agent-profile/PROFILE.md");
-		expect(fs.existsSync(packagedConfig)).toBe(true);
-		// Distinguish the shipped asset from the still-readable build checkout.
-		const expected = `${fs.readFileSync(packagedConfig, "utf8")}\nPackaged asset probe\n`;
-		fs.writeFileSync(packagedConfig, expected);
-		const deploy = spawnSync(binary, ["--agents"], options);
-		expect(deploy.status).toBe(0);
-		expect(fs.existsSync(path.join(home, ".codex/AGENTS.md"))).toBe(true);
-		expect(fs.readFileSync(path.join(home, ".codex/AGENTS.md"), "utf8")).toBe(
-			expected,
+		expect(help.stdout).toContain("--scripts");
+		expect(fs.existsSync(path.join(installed, "configs/fleet.json"))).toBe(
+			true,
 		);
-		expect(fs.readFileSync(path.join(home, ".gemini/GEMINI.md"), "utf8")).toBe(
-			expected,
+		for (const item of [
+			"agent-profile",
+			"claude",
+			"codex",
+			"fleet-routing.json",
+			"scripts/collector-model-select",
+		])
+			expect(fs.existsSync(path.join(installed, "configs", item))).toBe(false);
+
+		// Stale assets and mixed flags must not revive a retired writer.
+		const profile = path.join(installed, "configs/agent-profile/PROFILE.md");
+		fs.mkdirSync(path.dirname(profile), { recursive: true });
+		fs.writeFileSync(profile, "stale");
+		const before = fs.statSync(profile, { bigint: true });
+		for (const flag of [
+			"--agents",
+			"--agents-backup",
+			"--claude",
+			"--claude-update",
+			"--claude-backup",
+			"--codex",
+			"--codex-backup",
+			"--executor-clients",
+			"--executor-targets",
+		]) {
+			expect(help.stdout).not.toContain(flag);
+			for (const args of [[flag], ["--scripts", `${flag}=private-value`]]) {
+				const result = spawnSync(binary, args, options);
+				expect(result.status, result.stderr).toBe(2);
+				expect(result.stderr).toContain(flag);
+				expect(result.stderr).toContain(
+					flag.startsWith("--executor-") ? "t3_mcp_server_update" : "Axstack",
+				);
+				expect(result.stderr + result.stdout).not.toContain("private-value");
+			}
+		}
+		expect(fs.readFileSync(profile, "utf8")).toBe("stale");
+		expect(fs.statSync(profile, { bigint: true }).ctimeNs).toBe(before.ctimeNs);
+		expect(fs.readdirSync(home)).toEqual([".local"]);
+		expect(fs.readdirSync(path.join(home, ".local/bin"))).toEqual(["haoshoku"]);
+
+		// A changed packaged asset distinguishes the bundle from the checkout.
+		const asset = "haoshoku-browser";
+		const packaged = path.join(installed, "configs/scripts", asset);
+		fs.appendFileSync(packaged, "\n# Packaged asset probe\n");
+		const deploy = spawnSync(binary, ["--scripts"], options);
+		expect(deploy.status, deploy.stderr).toBe(0);
+		expect(fs.readFileSync(path.join(home, ".local/bin", asset))).toEqual(
+			fs.readFileSync(packaged),
 		);
+		const logs = path.join(home, ".local/state/haoshoku/logs");
+		const logNames = fs.readdirSync(logs);
+		expect(logNames).toHaveLength(1);
 		const axstack = spawnSync(binary, ["--axstack"], options);
 		expect(axstack.status).toBe(1);
+		expect(fs.readdirSync(logs)).toEqual(logNames);
 		expect(axstack.stderr).toContain("Bun required for Axstack");
 		expect(fs.existsSync(path.join(home, ".local/bin/axstack"))).toBe(false);
 		expect(fs.existsSync(path.join(home, ".local/share/axstack"))).toBe(false);

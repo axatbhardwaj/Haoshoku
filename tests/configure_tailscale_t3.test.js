@@ -24,9 +24,13 @@ describe("Arch T3 over Tailscale", () => {
 		["iobook", "laptop", ["io", "axat-vps"]],
 		["iobox", "iobox", ["io", "iobook", "axat-vps"]],
 		["iosatellite", "iosatellite", ["io", "iobook", "axat-vps"]],
-	])("provisions fresh %s without opening desktop and mints other client links", async (hostname, deviceType, clients) => {
+	])("provisions fresh %s with safe desktop preferences and mints other client links", async (hostname, deviceType, clients) => {
 		const f = fixture({ fresh: true, loggedOut: false });
 		Object.assign(f.options, { hostname, deviceType });
+		f.files.set(
+			"/home/test/.t3/userdata/desktop-settings.json",
+			'{"localEnvironmentEnabled":false}',
+		);
 		f.overrides.set("command -v t3code t3code-nightly", {
 			exitCode: 0,
 			stdout: "/usr/bin/t3code-nightly",

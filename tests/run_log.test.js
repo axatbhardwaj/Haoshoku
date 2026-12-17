@@ -167,7 +167,7 @@ test("redacts credentials in the on-disk header without damaging safe argv", asy
 
 test("end summary reports named failed steps and the log path even on explicit exit", async () => {
 	const f = fixture();
-	const result = await cli(f, ["--claude", "--audio"]);
+	const result = await cli(f, ["--scripts", "--audio"]);
 	const { file } = readLog(f);
 	expect(result.exitCode).toBe(2);
 	expect(result.stdout).toContain("1 failed command/step:");
@@ -211,7 +211,7 @@ test("--share-log accepts an explicit path with spaces and handles missing logs"
 
 test("--share-log is mutually exclusive with setup flags", async () => {
 	const f = fixture();
-	const result = await cli(f, ["--share-log", "--claude"]);
+	const result = await cli(f, ["--share-log", "--scripts"]);
 	expect(result.exitCode).toBe(2);
 	expect(result.stderr).toContain("mutually exclusive");
 });
@@ -343,4 +343,11 @@ test("standalone --axstack-check neither creates nor prunes run logs", async () 
 	const before = fs.readdirSync(f.dir);
 	await check();
 	expect(fs.readdirSync(f.dir)).toEqual(before);
+});
+
+test("conflicting Axstack modes still record the CLI error", async () => {
+	const f = fixture();
+	const result = await cli(f, ["--axstack", "--axstack-check"]);
+	expect(result.exitCode).toBe(2);
+	expect(readLog(f).text).toContain("mutually exclusive");
 });

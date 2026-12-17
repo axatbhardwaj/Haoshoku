@@ -13,7 +13,7 @@ fleet host and act there. Accepted risk: one compromised agent reaches every hos
 `--device-type iobox` or `--device-type iosatellite` stores the worker profile; a later full setup uses
 [`common/paru_applist_iobox.txt`](../common/paru_applist_iobox.txt), including T3,
 Tailscale, Claude/Codex dependencies, Git/gh and 1Password desktop plus `op` CLI.
-It keeps Axstack, gh-stack, shared agent instructions, user scripts and Omarchy
+It keeps Axstack, gh-stack, user scripts and Omarchy
 appearance. It skips Flatpaks, gaming/Steam, uosc/MPV, the Bluetooth prompt,
 Brave/Chromium profiles, KDE Connect, desktop speech installation, bar/plugins, workspaces,
 and audio. Standalone `--workspaces`, `--audio` and `--audio-backup` refuse
@@ -98,13 +98,10 @@ containing that feature until it is released; see its separate bring-up checklis
    [Subscriptions via CLIProxyAPI hub](#subscriptions-via-cliproxyapi-hub); no
    per-host Claude or Codex subscription logins are needed.
 7. Rerun `bun haoshoku.js --axstack` if the first setup reported incomplete
-   Axstack harness setup.
-8. Supply `EXECUTOR_AUTHORIZATION` securely as described in
-   [Executor clients](../README.md#opt-in-executor-clients), then register once:
-
-   ```bash
-   bun haoshoku.js --executor-clients https://axat-vps.tail140c22.ts.net/mcp
-   ```
+   Axstack package setup. Verify with `bun haoshoku.js --axstack-check`.
+8. If you need [Executor clients](opt-in-executor-clients.md), check existing
+   registrations first. Use `t3_mcp_server_update` for T3 or the standalone
+   client's native MCP registration with `https://axat-vps.tail140c22.ts.net/mcp`.
 9. Run `gh auth login` and set your Git name/email; Omarchy skips Git identity setup.
    Then rerun `bun haoshoku.js --gh-stack` if the first setup skipped gh-stack.
    The end-of-run **Next steps** block lists incomplete gh-stack and Axstack
