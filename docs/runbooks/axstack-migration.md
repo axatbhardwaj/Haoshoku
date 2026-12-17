@@ -121,9 +121,10 @@ that path does not re-download and re-verify its installed bytes. It is not a
 pinned continuation of this recipe. If it is used in a separate authorized run,
 capture that invocation's actual selection and installed-byte evidence afresh.
 For migration tied to this record, use the retained archive and the absolute
-CLI/bundle paths of that exact verified package for subsequent `--help`,
-`--version`, `check` and approved `install --harness claude|codex` commands.
-Do not use an unverified PATH shim or run another latest install between them.
+CLI path of that exact verified package. Confirm its `--version` and use
+its `--help` to identify supported commands before any separately approved
+harness setup. Do not use an unverified PATH shim or run another latest
+install between these steps.
 
 ## Private evidence and recovery bundle
 
@@ -158,13 +159,19 @@ The preparation snapshot found IO's Claude Remote Control and stay-awake unit by
 
 ## Install and verify replacement
 
-After separate host authorization, use the selected verified Axstack package
-with explicit Claude and Codex targets as described above. Preserve
-user-managed/newer installations and existing model choices; do not force
-adoption or downgrade. Keep the package name, version, tarball URL and SHA-512
-record bound to all execution and installed-byte evidence.
+For routine setup, `haoshoku --axstack` installs or updates the Axstack
+package only. `haoshoku --axstack-check` verifies the local package and shim.
+Neither command installs skills or migrates instructions. See the
+[package guide](../../README.md#axstack-package) for Bun global installations.
 
-Verify the installed release identity and package bytes. Run `axstack check` for prerequisites, then separately prove skill discovery from the selected harnesses. Verify that each instruction pointer resolves to the installed Axstack entry and that the model/profile choices have not been replaced by stale defaults.
+For an authorized migration, use the exact verified archive selected above.
+Keep its package name, version, tarball URL and SHA-512 bound to the installed
+bytes. Preserve user-managed and newer installations and existing model choices.
+
+Axstack owns shared instructions and harness settings. After separate host
+authorization, follow the verified release's supported setup for Claude and
+Codex. Check prerequisites, skill discovery and instruction pointers in each
+harness. Verify that model and profile choices remain unchanged.
 
 Axstack must preserve text outside its owned instruction block. Existing unmarked routing prose remains unowned: archive and replace only a verified legacy section as an explicit migration action. Personal preferences stay byte-identical. Duplicate/malformed markers or edited/unknown blocks hold conversion; never use force as a generic migration fix.
 
@@ -179,32 +186,44 @@ Only proceed after replacement checks pass for the affected capability.
 - **Schedules:** verify exact object identity, legacy purpose and lack of current dependencies. Save a private restorable definition, pause the schedule, verify it is paused, then retire it only when restoration and consumer checks are complete. Preserve unmapped/custom schedules. Do not use a name match or delete/recreate unrelated objects.
 - **Desktop/editor integration:** apply narrow approved entry removal, preserving general files and bindings. Load the installed `omarchy` skill instructions before live desktop customization; if unavailable, hold that desktop step. Recheck affected behavior; no desktop restart merely to simplify evidence collection.
 
-Hermes stays on Debian for Telegram transport through `hermes send`, as specified in [the approved T3 migration](https://github.com/axatbhardwaj/Haoshoku/issues/104). Haoshoku checks its existing private Telegram configuration and running gateway without deploying a relay plugin or changing existing plugin data and relay markers. T3 Code is the retained orchestration runtime. Follow the [single-backend preflight](../../README.md#t3-single-backend-preflight) before its service setup. Verify its service, Tailscale HTTPS route, and desktop/phone pairing before retiring legacy access. Unknown system Claude services remain intact until positive provenance establishes that they are in scope.
+Hermes stays on Debian for Telegram transport through `hermes send`, as specified in [the approved T3 migration](https://github.com/axatbhardwaj/Haoshoku/issues/104). Haoshoku checks its existing private Telegram configuration and running gateway without deploying a relay plugin or changing existing plugin data and relay markers. T3 Code is the retained orchestration runtime. Follow the [single-backend preflight](../../README/debian-server.md#t3-single-backend-preflight) before its service setup. Verify its service, Tailscale HTTPS route, and desktop/phone pairing before retiring legacy access. Unknown system Claude services remain intact until positive provenance establishes that they are in scope.
 
-The current retirement selection is Matt Pocock skills, visual-explainer, Claude
-Remote Control, stay-awake and PR watch. Their future installer routes are
-retired; reruns do not remove live copies. The broader September removal list
-is superseded: retain Claude/Codex, Axstack, Git/gh/gh-stack, shared instructions
-and unrelated desktop/editor setup, as well as T3 and Hermes. Do not use the old
-list to expand a host migration.
+The [current policy](../../README.md#agent-and-orchestration-policy)
+supersedes the 12.3.0 guidance on Haoshoku-managed shared instructions.
+Haoshoku retains the Claude and Codex CLIs, Axstack package, Git, gh,
+gh-stack, T3, Hermes and unrelated desktop and editor setup. Reruns leave
+existing skills, instructions, status lines, Claude ignore rules and client
+registrations in place.
 
-For [tailnet-only SSH](../../README.md#debian-tailnet-ssh-firewall), verify running
+Matt Pocock skills, visual-explainer, Claude Remote Control, stay-awake and
+PR watch remain retired from future setup. Preserve existing copies. The
+superseded September removal list grants no additional migration scope.
+
+For [tailnet-only SSH](../../README/debian-server.md#debian-tailnet-ssh-firewall), verify running
 Tailscale, reported addresses and `tailscale0` before firewall changes. Existing
 public SSH rules remain intact and make hardening incomplete until a separately
 authorized operator migration. Repository fixtures prove ordering and failure
 propagation, not live Debian compatibility or a safe public-SSH cutover.
 
-[Executor server setup](../../README.md#opt-in-executor-server) is opt-in and
-separate from [Claude/Codex client registration](../../README.md#opt-in-executor-clients).
-Provision Docker/Compose and external DNS/TLS/nginx first. The server preserves
-manual/conflicting deployments and checks matching managed reruns read-only.
-Its loopback/public health and OAuth metadata verification has at most five
-attempts (four retries), not authenticated integration proof. Owner, account,
-API-key, policy, integration and OAuth onboarding stay manual. Client setup
-writes only auth environment references in the intended ordinary user's effective
-homes; future T3 processes must inherit those homes and the complete Bearer value.
-Offline native readback is proven for Claude 2.1.292 and Codex 0.160.1; live
-authentication, tool discovery and T3 inheritance still require separate proof.
+[Executor server setup](../../README/opt-in-executor-server.md#opt-in-executor-server)
+is a separate Debian opt-in. `haoshoku --server-executor <https-origin>`
+requires root, Docker Compose v2, `ss` and an operator-managed HTTPS origin.
+The default route uses Tailscale Serve. Preserve manual or conflicting
+deployments. Matching managed reruns verify readiness without updates.
+Health and OAuth metadata checks make at most five attempts. Owner, account,
+API-key, policy, integration and OAuth onboarding remain manual.
+
+For [opt-in clients](../../README/opt-in-executor-clients.md#opt-in-executor-clients),
+check existing registrations before making any authorized change. Use
+`t3_mcp_server_update` for T3 Code and native MCP registration for Claude
+Code, Codex or Hermes. Use the client endpoint ending in `/mcp` and the
+client's supported authentication mechanism. Haoshoku leaves existing
+opt-ins untouched. Verify authentication and tool discovery in each intended
+client session separately.
+
+**Historical verification.** The earlier offline checks with Claude 2.1.292
+and Codex 0.160.1 covered local configuration selection and authentication
+references only. They provide no evidence of current client access.
 
 ## Failure and recovery
 
