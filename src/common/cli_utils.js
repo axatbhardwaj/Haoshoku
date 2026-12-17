@@ -9,8 +9,6 @@ import fs from "node:fs";
  * exactly one may be passed per invocation.
  */
 export const MODE_FLAGS = [
-	"agents",
-	"agentsBackup",
 	"axstack",
 	"axstackCheck",
 	"fleetSsh",
