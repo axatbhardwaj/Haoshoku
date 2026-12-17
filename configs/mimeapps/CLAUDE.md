@@ -15,5 +15,7 @@ XDG default-applications config (`mimeapps.list`). Fully portable — no device 
 - The file is **fully portable**: it records application names (`.desktop` file IDs) rather than paths, so the same file is valid on any machine as long as the referenced applications are installed.
 - There is no device routing — unlike audio or Caelestia configs there is no `pc`/`laptop` split. One file covers all machines.
 - One Omarchy-scoped exception: `inode/directory=folio.desktop` deploys only on Omarchy. Other desktops keep their live folder handler on `--mimeapps`, and `--mimeapps-backup` from them keeps the repo line.
-- Run `haoshoku --mimeapps` to deploy `configs/mimeapps/mimeapps.list` → `~/.config/mimeapps.list`.
+- `haoshoku-browser.desktop` is the web default. It has `Icon=ardia` and deliberately no `StartupWMClass`, which would let `omarchy-launch-browser` race the router's focused-monitor `special:browser-flux` reveal.
+- `google-chrome.desktop` is a hidden (`NoDisplay=true`) shadow that runs `haoshoku-chromium-flux`. `omarchy-launch-webapp` tries `google-chrome.desktop` before `chromium.desktop` when the default is `haoshoku-browser.desktop`, so without it a system Chrome install would open web apps. Real Chrome stays reachable as `com.google.Chrome.desktop`.
+- Run `haoshoku --mimeapps` to deploy `configs/mimeapps/mimeapps.list` → `~/.config/mimeapps.list`. It also sets Ardia's `openLinksInLittleArdia` to `false` so links open in main Ardia.
 - Run `haoshoku --mimeapps-backup` to snapshot `~/.config/mimeapps.list` back into the repo.

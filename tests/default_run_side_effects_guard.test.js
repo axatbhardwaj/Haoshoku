@@ -85,6 +85,7 @@ const TEST_CALLER_CONTRACTS = new Map([
 			"configureChromiumProfilesImpl",
 			"configureMimeappsImpl",
 			"installUserScriptsImpl",
+			"configureArdiaSettingsImpl",
 		],
 	],
 ]);

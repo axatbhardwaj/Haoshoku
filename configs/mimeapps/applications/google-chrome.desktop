@@ -1,0 +1,13 @@
+[Desktop Entry]
+Version=1.0
+Name=Brave Origin
+GenericName=Web Browser
+Comment=Route Omarchy web apps to Brave Origin in the shared Flux profile
+Exec=haoshoku-chromium-flux %U
+StartupNotify=true
+Terminal=false
+NoDisplay=true
+Icon=brave-origin
+Type=Application
+Categories=Network;WebBrowser;
+MimeType=text/html;text/xml;application/xhtml+xml;x-scheme-handler/http;x-scheme-handler/https;

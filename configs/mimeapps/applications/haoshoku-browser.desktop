@@ -1,7 +1,8 @@
 [Desktop Entry]
 Name=Haoshoku Browser
-Comment=Open links in the shared Haoshoku Flux profile
+Comment=Open links in Ardia (with Brave Origin Flux fallback)
 Exec=haoshoku-browser %U
+Icon=ardia
 Type=Application
 Terminal=false
 Categories=Network;WebBrowser;

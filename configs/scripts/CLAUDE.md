@@ -9,7 +9,7 @@ binary acts as a PATH-shadow wrapper for that binary.
 
 | File | What | When to read |
 | ---- | ---- | ------------ |
-| `haoshoku-browser` | Opens links in Ardia, falling back to Brave Origin on Flux when `ardia` is missing from PATH. | Changing browser dispatch, signature recovery or window focus |
+| `haoshoku-browser` | Opens links in Ardia, falling back to Brave Origin on Flux when `ardia` is missing from PATH. Under Hyprland it moves the most recent browser window into `special:browser-flux`, reveals that overlay on the focused monitor, then focuses the window. | Changing browser dispatch, signature recovery or window focus |
 | `haoshoku-chromium-flux` | Runs Brave Origin `--app=` web apps on Flux and preserves the profile through Omarchy launch parsing. | Changing the Flux profile, wrapper name, or paired desktop entry |
 | `haoshoku-chromium-profiles` | Validates saved registries and exposes only Flux with a fixed class/default, retaining its valid monitor. Other entries remain on disk but cannot launch. | Changing registry validation, defaults, or profile lookup |
 | `haoshoku-claude-local` | Resumes the `claudeSessionName` from `~/.haoshoku.json` (validated) or falls back to a fresh `claude`; its Haki Ghostty/tmux caller was retired in OM-4. | Changing the Haki Claude launch or session-name validation |

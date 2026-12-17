@@ -134,7 +134,12 @@ printf '%s\\0' ardia "$@" > "$ROUTER_CALL"
 					{ class: "chromium-flux", address: "0x2", focusHistoryID: 1 },
 					{ class: "ardia", address: "0x3", focusHistoryID: -1 },
 					{ class: "ardia", address: "0x4", focusHistoryID: 5 },
-					{ class: "ardia", address: "0x5", focusHistoryID: 2 },
+					{
+						class: "ardia",
+						address: "0x5",
+						focusHistoryID: 2,
+						workspace: { name: "special:browser-flux" },
+					},
 				]),
 				urls,
 				{
@@ -162,7 +167,14 @@ printf '%s\\0' ardia "$@" > "$ROUTER_CALL"
 		it("recovers the portal session and leaves a visible overlay open", async () => {
 			fs.mkdirSync(path.join(directory, "hypr", "abc123"), { recursive: true });
 			const result = await run(
-				JSON.stringify([{ class: "ardia", address: "0x6", focusHistoryID: 0 }]),
+				JSON.stringify([
+					{
+						class: "ardia",
+						address: "0x6",
+						focusHistoryID: 0,
+						workspace: { name: "special:browser-flux" },
+					},
+				]),
 				urls,
 				{
 					dropEnv: ["HYPRLAND_INSTANCE_SIGNATURE"],
@@ -185,6 +197,71 @@ printf '%s\\0' ardia "$@" > "$ROUTER_CALL"
 				'hl.dsp.focus({ window = "address:0x6" })',
 				"ardia abc123",
 			]);
+		});
+
+		// Mutation caught: toggling the overlay without first moving an Ardia
+		// window parked on a regular workspace reveals an empty overlay and the
+		// focus dispatch then jumps away to that workspace.
+		it("moves Ardia from a regular workspace into the overlay before reveal and focus", async () => {
+			const result = await run(
+				JSON.stringify([
+					{
+						class: "ardia",
+						address: "0x7",
+						focusHistoryID: 0,
+						workspace: { name: "23" },
+					},
+				]),
+				urls,
+				{
+					env: {
+						HYPR_DISPATCH_LOG: log,
+						HYPR_MONITORS: JSON.stringify([
+							{ focused: true, specialWorkspace: { name: "" } },
+						]),
+					},
+				},
+			);
+			expect(result.exitCode).toBe(0);
+			expect(forwardedArguments()).toEqual(["ardia", ...urls]);
+			expect(fs.readFileSync(log, "utf8").trim().split("\n")).toEqual([
+				'hl.dsp.window.move({ workspace = "special:browser-flux", window = "address:0x7", follow = false })',
+				'hl.dsp.workspace.toggle_special("browser-flux")',
+				'hl.dsp.focus({ window = "address:0x7" })',
+				"ardia fixture",
+			]);
+		});
+
+		it("does not move Ardia that already lives in the overlay", async () => {
+			const result = await run(
+				JSON.stringify([
+					{
+						class: "ardia",
+						address: "0x8",
+						focusHistoryID: 0,
+						workspace: { name: "special:browser-flux" },
+					},
+				]),
+				urls,
+				{
+					env: {
+						HYPR_DISPATCH_LOG: log,
+						HYPR_MONITORS: JSON.stringify([
+							{ focused: true, specialWorkspace: { name: "" } },
+						]),
+					},
+				},
+			);
+			expect(result.exitCode).toBe(0);
+			const dispatches = fs.readFileSync(log, "utf8").trim().split("\n");
+			expect(dispatches).toEqual([
+				'hl.dsp.workspace.toggle_special("browser-flux")',
+				'hl.dsp.focus({ window = "address:0x8" })',
+				"ardia fixture",
+			]);
+			expect(dispatches.some((line) => line.includes("window.move"))).toBe(
+				false,
+			);
 		});
 
 		it("launches Ardia directly outside Hyprland", async () => {
@@ -504,7 +581,12 @@ printf '%s\\0' ardia "$@" > "$ROUTER_CALL"
 		const result = await run(
 			JSON.stringify([
 				{ class: "chromium-flux", address: "0xold", focusHistoryID: 5 },
-				{ class: "chromium-flux", address: "0xrecent", focusHistoryID: 2 },
+				{
+					class: "chromium-flux",
+					address: "0xrecent",
+					focusHistoryID: 2,
+					workspace: { name: "special:browser-flux" },
+				},
 			]),
 			["https://example.test/from-link"],
 			{
@@ -532,7 +614,12 @@ printf '%s\\0' ardia "$@" > "$ROUTER_CALL"
 		const dispatchLog = path.join(directory, "dispatch.log");
 		const result = await run(
 			JSON.stringify([
-				{ class: "chromium-flux", address: "0xrecent", focusHistoryID: 1 },
+				{
+					class: "chromium-flux",
+					address: "0xrecent",
+					focusHistoryID: 1,
+					workspace: { name: "special:browser-flux" },
+				},
 			]),
 			["https://example.test/already-open"],
 			{

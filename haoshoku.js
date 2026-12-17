@@ -23,6 +23,7 @@ import {
 	checkAxstack,
 	configureAxstack,
 } from "./src/helpers/configure_axstack.js";
+import { configureArdiaSettings } from "./src/helpers/configure_ardia_settings.js";
 import { configureBraveManagedPolicies } from "./src/helpers/configure_brave_managed_policies.js";
 import { configureSplitLockSudoers } from "./src/helpers/configure_split_lock_sudoers.js";
 import {
@@ -184,7 +185,7 @@ program
 	)
 	.option(
 		"--mimeapps",
-		"Sync mimeapps.list from configs/mimeapps/ to ~/.config/",
+		"Sync mimeapps.list to ~/.config/ and open Ardia links in main Ardia",
 	)
 	.option(
 		"--mimeapps-backup",
@@ -445,6 +446,7 @@ async function runAction(options) {
 
 	if (options.mimeapps) {
 		await syncMimeappsConfig();
+		await configureArdiaSettings();
 		return;
 	}
 

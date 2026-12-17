@@ -207,6 +207,7 @@ function runArchDefaultPath({ isOmarchy = true, gitAnswer = true } = {}) {
 					configureBrowserIntegrationImpl: () => configureBrowserIntegration({
 						configureChromiumProfilesImpl: record("chromiumProfiles"),
 						configureMimeappsImpl: record("mimeapps"),
+						configureArdiaSettingsImpl: record("ardiaSettings"),
 						installUserScriptsImpl: record("scripts"),
 					}),
 					configureAudioImpl: record("audio"),

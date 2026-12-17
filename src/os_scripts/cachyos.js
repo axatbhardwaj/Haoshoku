@@ -16,6 +16,7 @@ import {
 } from "../common/utils.js";
 import { syncWorktreeCleanup } from "../helpers/configure_worktree_cleanup.js";
 import { configureArdiaRepo } from "../helpers/configure_ardia_repo.js";
+import { configureArdiaSettings } from "../helpers/configure_ardia_settings.js";
 import { configureAudio } from "../helpers/configure_audio.js";
 import { configureAxstack } from "../helpers/configure_axstack.js";
 import { configureBash } from "../helpers/configure_bash.js";
@@ -333,10 +334,20 @@ export async function configureBrowserIntegration({
 	configureChromiumProfilesImpl = configureChromiumProfiles,
 	configureMimeappsImpl = configureMimeapps,
 	installUserScriptsImpl = installUserScripts,
+	configureArdiaSettingsImpl = configureArdiaSettings,
 } = {}) {
 	if (!isEngineeringWorker(deviceType)) await configureChromiumProfilesImpl();
 	await installUserScriptsImpl();
-	if (!isEngineeringWorker(deviceType)) await configureMimeappsImpl();
+	if (!isEngineeringWorker(deviceType)) {
+		await configureMimeappsImpl();
+		try {
+			await configureArdiaSettingsImpl();
+		} catch (err) {
+			log.warning(
+				`Ardia link setting failed (${err?.message ?? err}). Retry: haoshoku --mimeapps`,
+			);
+		}
+	}
 }
 
 export async function configureUserApps({
