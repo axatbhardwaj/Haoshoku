@@ -21,6 +21,7 @@ it("packs retained agent tools without retired payloads or helpers", () => {
 		expect(
 			files.filter(
 				(file) =>
+					file.startsWith("configs/agent-profile/") ||
 					file.startsWith("configs/upstream-skills/") ||
 					/^configs\/(?:claude|codex|claude-remote-control|claude-stay-awake|pr-watch)\//.test(
 						file,
@@ -40,7 +41,6 @@ it("packs retained agent tools without retired payloads or helpers", () => {
 			"src/helpers/configure_t3_code_server.js",
 			"src/helpers/configure_claude.js",
 			"src/helpers/configure_codex.js",
-			"configs/agent-profile/PROFILE.md",
 		])
 			expect(files).toContain(file);
 	} finally {
