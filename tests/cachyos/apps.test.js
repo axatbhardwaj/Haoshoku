@@ -31,7 +31,6 @@ describe("user app configuration", () => {
 			configureClaudeImpl: record("claude"),
 			installGhStackImpl: record("gh-stack"),
 			configureCodexImpl: record("codex"),
-			syncAgentsConfigImpl: record("agents"),
 			configureAxstackImpl: async () => {
 				events.push("axstack");
 				return { ok: true };
@@ -50,7 +49,6 @@ describe("user app configuration", () => {
 			"claude",
 			"gh-stack",
 			"codex",
-			"agents",
 			"axstack",
 		]);
 		expect(prompts).toEqual([{ message: "Configure git?", initial: true }]);
@@ -84,7 +82,6 @@ describe("user app configuration", () => {
 					ok: false,
 					reason: "registry unavailable",
 				}),
-				syncAgentsConfigImpl: noop,
 				configureAxstackImpl: async () => ({ ok: true }),
 			});
 
@@ -127,13 +124,12 @@ describe("user app configuration", () => {
 				configureCodexImpl: async () => {
 					throw new Error("Codex installer unavailable");
 				},
-				syncAgentsConfigImpl: async () => events.push("agents"),
 				configureAxstackImpl: async () => {
 					events.push("axstack");
 					return { ok: true };
 				},
 			});
-			expect(events).toEqual(["agents", "axstack"]);
+			expect(events).toEqual(["axstack"]);
 			expect(warnings).toContainEqual(
 				expect.stringContaining("Codex installer unavailable"),
 			);
