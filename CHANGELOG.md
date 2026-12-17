@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- Make Ardia the default browser on iobox and iosatellite too. Workers install `ardia-bin` from the signed `[ardia]` repo with the Omarchy refresh hook, deploy `mimeapps.list` and turn off `openLinksInLittleArdia`. Brave Flux profiles stay desktop-only, and axat-vps stays browser-free.
+- Keep worker links out of `special:browser-flux`. Without `workspaces.lua`, `haoshoku-browser` only focuses the existing Ardia window. It also ignores clients with an empty address.
+- Add `haoshoku --ardia` to install `ardia-bin` and apply the link setting alone. It exits 1 when the install fails or finds an unmanaged `/usr/bin/ardia`.
+
 ## 13.1.0 - 2026-12-18
 
 - Open default links and the Omarchy `Super+B` overlay in Ardia. Keep Brave Origin for `--app=` web apps and as the link fallback when Ardia is unavailable.
