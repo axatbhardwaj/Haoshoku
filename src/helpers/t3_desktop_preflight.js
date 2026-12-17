@@ -59,6 +59,7 @@ export async function preflightT3Desktop({
 	stableVersion,
 	cliVersion,
 }) {
+	let missingPreferences;
 	try {
 		if (env.T3CODE_DEV_SERVER_URL || env.T3CODE_DESKTOP_DEV_SERVER_URL)
 			throw new Error("ambiguous development desktop directory");
@@ -337,12 +338,12 @@ export async function preflightT3Desktop({
 			serviceNeedsUpdate ||= runningVersion !== cliVersion;
 		}
 
-		let missingSettings;
+		let missingSettings = false;
 		for (const base of new Set([defaultBase, desktopBase, baseDir])) {
 			const settingsFile = path.join(base, "userdata/desktop-settings.json");
 			const contents = read(settingsFile);
 			if (contents === null) {
-				if (desktop && base === desktopBase) missingSettings = settingsFile;
+				if (desktop && base === desktopBase) missingSettings = true;
 				continue;
 			}
 			if (base !== baseDir)
@@ -366,15 +367,12 @@ export async function preflightT3Desktop({
 			)
 				throw new Error("desktop update channel must be stable");
 		}
-		if (missingSettings) {
-			fsImpl.mkdirSync(path.dirname(missingSettings), { recursive: true });
-			fsImpl.writeFileSync(
-				missingSettings,
-				`${JSON.stringify({ localEnvironmentEnabled: false }, null, 2)}\n`,
-				{ flag: "wx", mode: 0o600 },
-			);
-		}
-		return { baseDir, serviceNeedsUpdate };
+		if (!missingSettings) return { baseDir, serviceNeedsUpdate };
+		const guidance =
+			desktopBase === defaultBase
+				? "For missing default preferences only, preview with axstack desktop install, then explicitly run axstack desktop install --apply. Or, in T3 Code desktop, "
+				: "In T3 Code desktop, ";
+		missingPreferences = `T3 setup held: desktop settings are missing. ${guidance}disable Local environment and choose the Stable update channel, then retry.`;
 	} catch (error) {
 		fail(
 			error.message.startsWith("T3 stable migration held:")
@@ -383,8 +381,10 @@ export async function preflightT3Desktop({
 					? "T3 setup held: desktop update channel is not stable. In desktop Settings, choose the Stable update channel (stored as latest), quit/reopen the stable desktop, keep Local environment disabled, then retry. Haoshoku preserves desktop preferences."
 					: error.message === OP_ENV_FIX
 						? OP_ENV_FIX
-						: "T3 setup is incomplete: desktop Local environment or its data directory could not be confirmed safe. In T3 Code desktop, disable Local environment, then pair the desktop to the existing service. Resolve unreadable or conflicting desktop/service directory evidence, including service drop-ins, before retrying. Haoshoku leaves desktop settings and pairing tokens unchanged.",
+						: "T3 setup is incomplete: desktop Local environment or its data directory could not be confirmed safe. In T3 Code desktop, disable Local environment and choose the Stable update channel, then pair the desktop to the existing service. Resolve unreadable or conflicting desktop/service directory evidence, including service drop-ins, before retrying. Haoshoku leaves desktop settings and pairing tokens unchanged.",
 		);
 		return null;
 	}
+	fail(missingPreferences);
+	return null;
 }
