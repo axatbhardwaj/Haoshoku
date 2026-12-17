@@ -100,7 +100,7 @@ it.each([
 	expect(fs.readdirSync(home)).toEqual([]);
 });
 it("rejects combined modes before running any fleet commands", () => {
-	const result = run(["--fleet-ssh", "--claude"]);
+	const result = run(["--fleet-ssh", "--agents"]);
 	expect(result.exitCode, result.output).toBe(2);
 	expect(result.output).toContain("mutually exclusive");
 	expect(result.output).not.toContain("FLEET_PROBE:");
