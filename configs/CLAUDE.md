@@ -8,7 +8,7 @@ Template configuration files copied to user's `~/.config/` during setup.
 | --------------------- | ----------------------------- | ----------------------------------------- |
 | `kde_shortcuts.kksrc` | KDE keyboard shortcuts        | Modifying KDE shortcuts                   |
 | `fleet.json`         | axnet fleet manifest (hosts, tailnet, roles) | Changing fleet hosts or SSH setup |
-| `README.md`           | Copy-vs-symlink rationale and Claude bundle boundary | Understanding the deployment model |
+| `README.md`           | Copy-vs-symlink rationale and shared profile boundary | Understanding the deployment model |
 
 ## Subdirectories
 
@@ -22,8 +22,6 @@ Template configuration files copied to user's `~/.config/` during setup.
 | `warp/`         | Retained dormant Warp tab configs and shipped Elysian theme | Reviewing the former Warp setup |
 | `vencord/`      | Vencord Discord theme               | Modifying Discord appearance              |
 | `discord/`      | Discord theme manifest deploying the Omarchy theme's Vencord CSS into Vesktop/Vencord | Modifying which theme CSS or enabled themes Discord clients receive |
-| `claude/`       | Claude Code compact personal policy (copied) | Modifying policy backup/restore       |
-| `codex/`        | Codex compact personal policy | Modifying deployed Codex agent guidance   |
 | `t3/`          | Importable T3 Aurora theme snapshot (not deployed by setup) | Editing the T3 theme |
 | `agent-profile/` | Shared T3 Code profile (PROFILE.md) deployed verbatim to Claude, Codex, Opencode and Antigravity | Modifying the single configurable agent identity |
 | `hermes-relay/` | Immutable Hermes runtime bootstrap pin | Updating the Hermes runtime pin |
