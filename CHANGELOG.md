@@ -4,6 +4,8 @@
 
 - Open default links and the Omarchy `Super+B` overlay in Ardia. Keep Brave Origin for `--app=` web apps and as the link fallback when Ardia is unavailable.
 - Provide `ardia-bin` through Ardia's signed `[ardia]` repository and preserve it with an Omarchy `pre-refresh-pacman.d` hook.
+- Open links as main Ardia tabs in `special:browser-flux` on the focused monitor. The router moves an Ardia window parked on a regular workspace into the overlay first. Setup and `--mimeapps` turn off Ardia's `openLinksInLittleArdia`, leaving its theme and other settings untouched.
+- Keep Omarchy web apps on Brave Origin when Google Chrome is installed, through a hidden `google-chrome.desktop` shadow.
 - Apply **0.88/0.84** active/inactive Hyprland glass to Brave web apps. Keep streaming web apps, Ardia and Little Ardia opaque at **1.0**; lower Ardia opacity leaves a translucent strip when its sidebar collapses.
 
 ## 13.0.0 - 2026-12-17
