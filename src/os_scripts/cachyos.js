@@ -391,7 +391,7 @@ export async function configureUserApps({
 	const claudeResult = await configureClaudeImpl();
 	if (claudeResult?.ok === false) {
 		log.warning(
-			`Claude CLI installation failed: ${claudeResult.reason} — continuing without syncing Claude config.`,
+			`Claude CLI installation failed: ${claudeResult.reason} — continuing with remaining setup.`,
 		);
 	}
 	try {
@@ -413,12 +413,12 @@ export async function configureUserApps({
 		codexResult = await configureCodexImpl();
 	} catch (err) {
 		log.warning(
-			`Codex config sync failed (${err?.message ?? err}) — continuing with remaining app setup.`,
+			`Codex CLI installation failed (${err?.message ?? err}) — continuing with remaining app setup.`,
 		);
 	}
 	if (codexResult?.ok === false) {
 		log.warning(
-			`Codex CLI installation failed: ${codexResult.reason} — continuing without syncing Codex config.`,
+			`Codex CLI installation failed: ${codexResult.reason} — continuing with remaining setup.`,
 		);
 	}
 	try {
