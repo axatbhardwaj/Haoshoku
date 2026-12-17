@@ -25,7 +25,6 @@ function userAppDoubles(overrides = {}) {
 		configureClaudeImpl: async () => {},
 		installGhStackImpl: async () => {},
 		configureCodexImpl: async () => {},
-		syncAgentsConfigImpl: async () => {},
 		configureAxstackImpl: async () => ({ ok: true }),
 		...overrides,
 	};
@@ -139,14 +138,16 @@ describe("gh stack provisioning", () => {
 						},
 					}),
 				configureCodexImpl: async () => continued.push("codex"),
-				configureAxstackImpl: async () => ({ ok: true }),
-				syncAgentsConfigImpl: async () => continued.push("agents"),
+				configureAxstackImpl: async () => {
+					continued.push("axstack");
+					return { ok: true };
+				},
 			}),
 		);
 
 		expect(warnings.join("\n")).toContain("authentication required");
 		expect(warnings.join("\n")).toContain("continuing");
-		expect(continued).toEqual(["codex", "agents"]);
+		expect(continued).toEqual(["codex", "axstack"]);
 	});
 
 	it("returns a non-zero CLI status when standalone installation fails", () => {
