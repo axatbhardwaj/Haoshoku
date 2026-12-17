@@ -1,4 +1,6 @@
-import { describe, expect, it } from "bun:test";
+import { describe, expect, it, spyOn } from "bun:test";
+
+import { log } from "../src/common/utils.js";
 
 import {
 	configureBrowserIntegration,
@@ -37,9 +39,34 @@ describe("CachyOS browser integration", () => {
 			configureChromiumProfilesImpl: record("profiles"),
 			configureMimeappsImpl: record("mimeapps"),
 			installUserScriptsImpl: record("scripts"),
+			configureArdiaSettingsImpl: record("ardia"),
 		});
 
-		expect(calls).toEqual(["profiles", "scripts", "mimeapps"]);
+		expect(calls).toEqual(["profiles", "scripts", "mimeapps", "ardia"]);
+	});
+
+	// Mutation caught: a throwing Ardia setting must not abort app setup.
+	it("warns and continues when the Ardia link setting throws", async () => {
+		const warnings = [];
+		const warning = spyOn(log, "warning").mockImplementation((message) =>
+			warnings.push(message),
+		);
+		try {
+			await configureBrowserIntegration({
+				configureChromiumProfilesImpl: async () => {},
+				configureMimeappsImpl: async () => {},
+				installUserScriptsImpl: async () => {},
+				configureArdiaSettingsImpl: async () => {
+					throw new Error("boom");
+				},
+			});
+		} finally {
+			warning.mockRestore();
+		}
+
+		expect(warnings).toEqual([
+			"Ardia link setting failed (boom). Retry: haoshoku --mimeapps",
+		]);
 	});
 
 	it("runs browser integration from the CachyOS user-app setup", async () => {
@@ -95,6 +122,7 @@ describe("device-aware user apps", () => {
 					configureChromiumProfilesImpl: record("profiles"),
 					installUserScriptsImpl: record("scripts"),
 					configureMimeappsImpl: record("mimeapps"),
+					configureArdiaSettingsImpl: record("ardia"),
 				}),
 			configureAudioImpl: record("audio"),
 			configureBashImpl: record("bash"),
@@ -110,7 +138,7 @@ describe("device-aware user apps", () => {
 		expect(calls).toEqual([
 			...(["iobox", "iosatellite"].includes(deviceType)
 				? ["scripts"]
-				: ["profiles", "scripts", "mimeapps", "audio"]),
+				: ["profiles", "scripts", "mimeapps", "ardia", "audio"]),
 			"bash",
 			"fastfetch",
 			"ghostty",
