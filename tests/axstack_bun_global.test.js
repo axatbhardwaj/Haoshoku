@@ -47,6 +47,22 @@ function fixture(overrides = {}) {
 			if (String(p).startsWith(process.env.HOME)) record("read " + p);
 			return read(p, ...args);
 		};
+		const parent = process.env.BLOCKED_PARENT;
+		if (parent) {
+			for (const op of ["lstatSync", "statSync", "existsSync", "realpathSync", "readlinkSync", "accessSync", "readdirSync"]) {
+				const original = fs[op];
+				fs[op] = (p, ...args) => {
+					if (String(p).startsWith(parent + "/") || (p === parent && op !== "lstatSync"))
+						record(op + " " + p);
+					return original(p, ...args);
+				};
+			}
+			const which = Bun.which;
+			Bun.which = (name, ...args) => {
+				if (name === "bun") record("lookup bun");
+				return which(name, ...args);
+			};
+		}
 		const spawn = Bun.spawnSync;
 		Bun.spawnSync = (args, opts) => {
 			record("exec " + args.join(" "));
@@ -80,7 +96,7 @@ function fixture(overrides = {}) {
 				];
 			});
 
-	function run(flag, expected, report = pkg.version) {
+	function run(flag, expected, report = pkg.version, blockedParent = "") {
 		const trace = path.join(root, "trace");
 		fs.writeFileSync(trace, "");
 		const before = snapshot();
@@ -95,6 +111,7 @@ function fixture(overrides = {}) {
 					BUN_INSTALL_CACHE_DIR: path.join(root, "cache"),
 					REPORT: report,
 					TRACE: trace,
+					BLOCKED_PARENT: blockedParent,
 				},
 				timeout: 5000,
 			},
@@ -167,4 +184,56 @@ test.each([
 	fs.renameSync(target, other);
 	fs.symlinkSync(other, target);
 	for (const flag of [check, setup]) expect(f.run(flag, 1).calls).toEqual([]);
+});
+
+for (const dir of [".local", ".local/bin"]) {
+	for (const kind of ["missing", "working"]) {
+		test.each([
+			check,
+			setup,
+		])(`%s holds a ${kind} shim under redirected ~/${dir} without probing it`, (flag) => {
+			const { home, shim, file, run } = fixture();
+			fs.unlinkSync(shim);
+			if (kind === "working") {
+				const pkg = path.join(
+					home,
+					".local/share/axstack/releases/3.0.0/package",
+				);
+				fs.mkdirSync(path.dirname(pkg), { recursive: true });
+				fs.renameSync(path.dirname(path.dirname(file)), pkg);
+				fs.writeFileSync(
+					shim,
+					`#!/bin/sh\nexec '${process.execPath}' '${pkg}/bin/axstack.js' "$@"\n`,
+					{ mode: 0o755 },
+				);
+				expect(run(check, 0).calls).toContain(`exec ${shim} --version`);
+			}
+
+			// Keep the target inside the snapshot so identical rewrites fail too.
+			const parent = path.join(home, dir);
+			const target = path.join(home, "redirected");
+			fs.renameSync(parent, target);
+			fs.symlinkSync(target, parent);
+			const { output, calls } = run(flag, 1, undefined, parent);
+			expect(output).toContain("shim: unknown");
+			expect(output).toContain(`~/${dir}`);
+			expect(output).toContain("real directory");
+			expect(output).not.toMatch(/shim: (present|missing)|unparsable/);
+			expect(calls).toEqual([]);
+		});
+	}
+}
+
+test.each([
+	check,
+	setup,
+])("%s explains which shim links are supported", (flag) => {
+	const { shim, run } = fixture();
+	fs.unlinkSync(shim);
+	fs.symlinkSync("../../.bun/bin/axstack", shim);
+	const { output, calls } = run(flag, 1);
+	expect(calls).toEqual([]);
+	expect(output).toContain("Bun global");
+	expect(output).toContain("~/.bun/bin/axstack");
+	expect(output).not.toContain("unparsable");
 });
