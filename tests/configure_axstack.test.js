@@ -3,12 +3,11 @@ import { createHash } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { startRunLog } from "../src/common/run_log.js";
 import {
 	checkAxstack,
 	configureAxstack as runConfigureAxstack,
 } from "../src/helpers/configure_axstack.js";
-
-import { startRunLog } from "../src/common/run_log.js";
 
 const LATEST_VERSION = "0.24.7";
 const REGISTRY_URL = "https://registry.npmjs.org/axstack/latest";
@@ -471,6 +470,21 @@ describe("configureAxstack", () => {
 	});
 });
 describe("checkAxstack", () => {
+	it("distinguishes unverified shim presence from missing and present", async () => {
+		const home = makeHome();
+		expect((await checkAxstack({ home })).shim.present).toBe(false);
+		const { binDir } = seed(home, LATEST_VERSION);
+		const runner = async () => ({ exitCode: 0, stdout: LATEST_VERSION });
+		expect((await checkAxstack({ home, runner })).shim.present).toBe(true);
+		const target = path.join(home, "redirected");
+		fs.renameSync(binDir, target);
+		fs.symlinkSync(target, binDir);
+		const result = await checkAxstack({ home, runner });
+		expect(result.ok).toBe(false);
+		expect(result.shim.present).toBeNull();
+		expect(result.shim.version).toBeNull();
+	});
+
 	it.each([
 		"missing",
 		"unparsable",
