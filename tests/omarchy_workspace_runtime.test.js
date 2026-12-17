@@ -441,47 +441,64 @@ report(obs.window_rules)`);
 		]);
 	});
 
-	luaIt(
-		"toggles the special:browser-flux overlay on SUPER + B and routes chromium-flux",
-		() => {
-			const result = run(`${threeMonitors}
+	luaIt("launches and gathers only Ardia on SUPER + B", () => {
+		const result = run(`${threeMonitors}
 load_workspaces()
 report(obs.window_rules)
+windows = {
+  { class = "chromium-flux", address = "0xflux", workspace = { id = 31, name = "31" } },
+  { class = "ardia-little", address = "0xlittle", workspace = { id = 31, name = "31" } },
+}
 press("SUPER + B")
 report(obs)
 reset()
-windows = {
-  { class = "chromium-flux", address = "0xbr", workspace = { id = 31, name = "31" } },
-}
+table.insert(windows, { class = "ardia", address = "0xbr", workspace = { id = 31, name = "31" } })
 press("SUPER + B")
 report(obs)
 reset()
 visible_special["special:browser-flux"] = "DP-1"
 press("SUPER + B")
 report(obs)`);
-			const [windowRules, coldLaunch, gather, hide] = result.reports;
-			expect(
-				windowRules.find((rule) => rule.match === "^chromium-flux$"),
-			).toEqual({
-				match: "^chromium-flux$",
+		const [windowRules, coldLaunch, gather, hide] = result.reports;
+		expect(
+			windowRules.filter((rule) => rule.workspace === "special:browser-flux"),
+		).toEqual([{ match: "^ardia$", workspace: "special:browser-flux" }]);
+		expect(coldLaunch.moves).toEqual({});
+		expect(coldLaunch.exec).toEqual([
+			"[workspace special:browser-flux silent] uwsm-app -- ardia",
+		]);
+		expect(coldLaunch.toggles).toEqual(["browser-flux"]);
+		expect(gather.moves).toEqual([
+			{
+				follow: false,
+				window: "address:0xbr",
 				workspace: "special:browser-flux",
-			});
-			expect(coldLaunch.exec).toEqual([
-				"[workspace special:browser-flux silent] uwsm-app -- haoshoku-chromium-flux",
-			]);
-			expect(coldLaunch.toggles).toEqual(["browser-flux"]);
-			expect(gather.moves).toEqual([
+			},
+		]);
+		expect(gather.exec).toEqual({});
+		expect(gather.toggles).toEqual(["browser-flux"]);
+		expect(hide.moves).toEqual({});
+		expect(hide.exec).toEqual({});
+		expect(hide.toggles).toEqual(["browser-flux"]);
+	});
+
+	luaIt(
+		"keeps Ardia opaque and applies Brave glass before streaming",
+		() => {
+			const [rules] = run(`${threeMonitors}
+load_workspaces()
+report(obs.window_rules)`).reports;
+			const glass = "0.88 override 0.84 override";
+			const opaque = "1 override 1 override";
+			expect(rules.filter((rule) => rule.opacity)).toEqual([
+				{ match: "^(ardia|ardia-little)$", opacity: opaque },
+				{ match: "^brave-.*__-Default$", opacity: glass },
 				{
-					follow: false,
-					window: "address:0xbr",
-					workspace: "special:browser-flux",
+					match:
+						"^(brave-youtube\\.com__-Default|brave-www\\.crunchyroll\\.com__-Default|brave-www\\.jiohotstar\\.com__-Default|brave-reanime\\.to__home-Default|brave-www\\.netflix\\.com__-Default|brave-www\\.twitch\\.tv__-Default)$",
+					opacity: opaque,
 				},
 			]);
-			expect(gather.exec).toEqual({});
-			expect(gather.toggles).toEqual(["browser-flux"]);
-			expect(hide.moves).toEqual({});
-			expect(hide.exec).toEqual({});
-			expect(hide.toggles).toEqual(["browser-flux"]);
 		},
 	);
 
@@ -751,10 +768,10 @@ report(rows)`);
 });
 
 // Fake pids above Linux's pid_max, so /proc lookups never hit a real process.
-// A visible special:browser-flux owned by chromium-flux, for popup scenarios.
+// A visible special:browser-flux owned by Ardia, for popup scenarios.
 const fluxOwner = `${threeMonitors}
 load_workspaces()
-flux = { class = "chromium-flux", address = "0xflux", pid = 9000001,
+flux = { class = "ardia", address = "0xflux", pid = 9000001,
   workspace = { id = -97, name = "special:browser-flux" } }
 windows = { flux }
 visible_special["special:browser-flux"] = "DP-1"
@@ -826,11 +843,22 @@ report(obs)`);
 	);
 
 	luaIt(
-		"moves a titled child popup into the visible overlay of its owner and focuses it",
+		"leaves Little Ardia independent even when it shares the visible browser's pid",
+		() => {
+			const result = run(`${fluxOwner}
+open_popup({ class = "ardia-little", title = "Quick search" })
+report(obs)`);
+			expect(result.reports[0].moves).toEqual({});
+			expect(result.reports[0].focus).toEqual({});
+		},
+	);
+
+	luaIt(
+		"moves and focuses Ardia dialogs into the visible overlay of its owner",
 		() => {
 			const result = run(`${fluxOwner}
 open_popup({ class = "", title = "Sign in" })
-open_popup({ class = "brave-oauth-popup", title = "Steam Dialog", xwayland = true })
+open_popup({ class = "ardia-dialog", title = "Save page", xwayland = true })
 report(obs)
 reset()
 visible_special["special:browser-flux"] = nil
@@ -932,7 +960,7 @@ end`);
 		() => {
 			const result = run(`${fluxOwner}
 visible_special["special:browser-flux"] = "UNKNOWN-1"
-table.insert(windows, { class = "chromium-flux", address = "0xflux2", pid = 9000001,
+table.insert(windows, { class = "ardia", address = "0xflux2", pid = 9000001,
   workspace = { id = -97, name = "special:browser-flux" } })
 open_popup({ class = "", title = "Sign in" })
 report(obs.moves)`);
