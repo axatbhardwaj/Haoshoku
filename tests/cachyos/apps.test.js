@@ -103,7 +103,7 @@ describe("user app configuration", () => {
 		}
 	});
 
-	it("continues app setup when Codex rejects ambiguous config", async () => {
+	it("continues app setup when the Codex installer throws", async () => {
 		const events = [];
 		const warnings = [];
 		const originalWarning = log.warning;
@@ -125,7 +125,7 @@ describe("user app configuration", () => {
 				configureClaudeImpl: async () => ({ ok: true }),
 				installGhStackImpl: noop,
 				configureCodexImpl: async () => {
-					throw new Error("Ambiguous multiline TOML");
+					throw new Error("Codex installer unavailable");
 				},
 				syncAgentsConfigImpl: async () => events.push("agents"),
 				configureAxstackImpl: async () => {
@@ -135,7 +135,7 @@ describe("user app configuration", () => {
 			});
 			expect(events).toEqual(["agents", "axstack"]);
 			expect(warnings).toContainEqual(
-				expect.stringContaining("Ambiguous multiline TOML"),
+				expect.stringContaining("Codex installer unavailable"),
 			);
 		} finally {
 			log.warning = originalWarning;
