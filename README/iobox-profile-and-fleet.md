@@ -15,8 +15,9 @@ fleet host and act there. Accepted risk: one compromised agent reaches every hos
 Tailscale, Claude/Codex dependencies, Git/gh and 1Password desktop plus `op` CLI.
 It keeps Axstack, gh-stack, user scripts and Omarchy
 appearance. It installs `ardia-bin` from the signed `[ardia]` repo and makes
-Ardia the default browser through `mimeapps.list`; links focus Ardia without
-the desktop `special:browser-flux` overlay. It skips Flatpaks, gaming/Steam,
+Ardia the default browser through `mimeapps.list` once `ardia` or
+`brave-origin` is runnable; without either it keeps the existing default.
+Links focus Ardia without the desktop `special:browser-flux` overlay. It skips Flatpaks, gaming/Steam,
 uosc/MPV, the Bluetooth prompt, Brave/Chromium profiles, KDE Connect, desktop speech installation, bar/plugins, workspaces,
 and audio. Standalone `--workspaces`, `--audio` and `--audio-backup` refuse
 both worker profiles. Reruns keep
