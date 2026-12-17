@@ -335,10 +335,23 @@ export async function configureBrowserIntegration({
 	configureMimeappsImpl = configureMimeapps,
 	installUserScriptsImpl = installUserScripts,
 	configureArdiaSettingsImpl = configureArdiaSettings,
+	commandExistsImpl = commandExists,
 } = {}) {
 	// Brave Flux profiles stay desktop-only; Ardia routing runs on every host.
 	if (!isEngineeringWorker(deviceType)) await configureChromiumProfilesImpl();
 	await installUserScriptsImpl();
+	// Workers have no Flux fallback guarantee. Without a runnable browser,
+	// haoshoku-browser would exit 127, so keep the existing default instead.
+	if (
+		isEngineeringWorker(deviceType) &&
+		!(await commandExistsImpl("ardia")) &&
+		!(await commandExistsImpl("brave-origin"))
+	) {
+		log.warning(
+			"Neither ardia nor brave-origin is runnable; kept the existing browser default. Retry: haoshoku --ardia",
+		);
+		return;
+	}
 	await configureMimeappsImpl();
 	try {
 		await configureArdiaSettingsImpl();
