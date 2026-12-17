@@ -3,9 +3,8 @@
 ## Claude and Codex installation
 
 Arch and Debian install both CLIs and report failures. Axstack manages
-harness settings. Haoshoku leaves status lines and Claude gitignore files
-untouched. Shared instructions still come from `configs/agent-profile/PROFILE.md`
-via `--agents` for Claude, Codex, Opencode and Antigravity.
+harness settings and shared instructions. Haoshoku leaves status lines,
+Claude gitignore files and existing instructions untouched.
 
 ## Skills
 
