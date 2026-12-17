@@ -105,6 +105,7 @@ const DELIBERATE_OMISSIONS = {
 		],
 		["--audio", "WirePlumber routing depends on desktop device profiles."],
 		["--mimeapps", "Default-app routing is a desktop-session concern."],
+		["--ardia", "axat-vps is excluded from browser installation."],
 		["--scripts", "The managed user scripts are desktop app launchers."],
 		["--workspaces", "Hyprland workspaces do not exist on a headless server."],
 		[
@@ -183,6 +184,7 @@ function runArchDefaultPath({ isOmarchy = true, gitAnswer = true } = {}) {
 			const {
 				configureBrowserIntegration,
 				configureUserApps,
+				installSystemPackages,
 				runCachyOSSetup,
 			} = await import(${JSON.stringify(modulePath)});
 			await runCachyOSSetup({
@@ -196,7 +198,19 @@ function runArchDefaultPath({ isOmarchy = true, gitAnswer = true } = {}) {
 				ensureAurHelperImpl: record("aur", "paru"),
 				installDevToolsImpl: record("devTools"),
 				commandExistsImpl: async (command) => command === "omarchy" && ${isOmarchy},
-				installSystemPackagesImpl: record("systemPackages"),
+				// Run the real package step so its Ardia repo call is observed.
+				installSystemPackagesImpl: async (aurHelper, isOmarchy, options) => {
+					calls.push("systemPackages");
+					await installSystemPackages(aurHelper, isOmarchy, {
+						...options,
+						configureArdiaRepoImpl: record("ardia", { ok: true }),
+						readFileImpl: () => "",
+						installArchPackageBatchImpl: async () => ({ failed: [], missing: [], invalid: [] }),
+						getInstalledPackagesImpl: async () => new Set(["ttf-jetbrains-mono-nerd"]),
+						runCommandImpl: async () => true,
+						promptUserImpl: async () => false,
+					});
+				},
 				installFlatpakAppsImpl: record("flatpaks"),
 				configureUserAppsImpl: (options) => configureUserApps({
         syncWorktreeCleanupImpl: async () => {},
