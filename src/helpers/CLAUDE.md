@@ -11,8 +11,6 @@ Standalone setup scripts for specific tools.
 | `configure_brave_origin_flags.js` | `~/.config/brave-origin-flags.conf` from Omarchy stock `chrome-flags.conf` (system, then per-user, then built-in list) plus validated `braveOriginFlags` `extra`/`disable` overrides in `~/.haoshoku.json`; invalid, non-object or unreadable config (fail-closed: only a missing file means no overrides; snapshotted without throwing before device-type repair) or a symlinked destination leaves the file untouched | Changing Brave Origin launch flags or their per-host overrides |
 | `configure_chromium_profiles.js` | Validated shared browser-profile registry seeding in `~/.haoshoku.json` | Modifying managed browser profiles or session-name validation |
 | `configure_claude.js` | Claude CLI installation | Changing the installer or its result handling |
-| `configure_agents.js` | Deploys the shared `PROFILE.md` to Claude, Codex, Opencode and Antigravity | Changing global agent instruction deploy |
-| `agent_instructions.js` | Preserves the Axstack-owned block when replacing the profile | Changing profile/Axstack block handling |
 | `configure_axstack.js` | Axstack package only. Verifies registry SHA-512, package binding and exact version before switching the shim. Checks are read-only. | Changing registry resolution or install verification, or debugging `--axstack`/`--axstack-check` |
 | `configure_codex.js` | Codex CLI installation | Changing the installer or its result handling |
 | `configure_gh_stack.js` | Idempotent `github/gh-stack` extension install | Adding or debugging stacked-PR tooling setup |
