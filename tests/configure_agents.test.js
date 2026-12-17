@@ -119,17 +119,28 @@ test("detects an identical rewrite through a hard link", () => {
 	);
 });
 
-test("Claude and Codex sync and backup ignore instruction files", () => {
+test("Claude and Codex installers leave instructions alone on install and rerun", () => {
 	probe(
 		[
 			"-e",
 			`
-		import { syncClaudeConfig, backupClaudeConfig } from "./src/helpers/configure_claude.js";
-		import { syncCodexConfig, backupCodexConfig } from "./src/helpers/configure_codex.js";
-		await syncClaudeConfig();
-		await backupClaudeConfig();
-		await syncCodexConfig();
-		await backupCodexConfig();
+		import assert from "node:assert/strict";
+		import * as claude from "./src/helpers/configure_claude.js";
+		import * as codex from "./src/helpers/configure_codex.js";
+		for (const [module, name] of [[claude, "Claude"], [codex, "Codex"]]) {
+			assert.equal(module["sync" + name + "Config"], undefined);
+			assert.equal(module["backup" + name + "Config"], undefined);
+			let installs = 0;
+			const installOptions = {
+				commandExists: () => installs > 0,
+				run: async () => { installs++; return true; },
+			};
+			for (const reason of ["installed", "already installed"]) {
+				const result = await module["configure" + name]({ installOptions });
+				assert.deepEqual(result, { ok: true, reason });
+			}
+			assert.equal(installs, 1);
+		}
 	`,
 		],
 		"helpers",
