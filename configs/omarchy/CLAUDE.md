@@ -175,8 +175,11 @@ downstream artifacts that Omarchy generates.
 - Profile-identifying `border_color` rules must match an exact Haoshoku-owned
   profile class (currently only `chromium-flux`).
 - Aurora glass sets opacity to `0.88` when active and `0.84` when inactive
-  for `ardia`, `ardia-little` and Brave web apps matching `^brave-.*__-Default$`.
-  Apply the override for the six Brave streaming apps last so video stays
-  fully opaque (`1.0` in both states).
+  for Brave web apps matching `^brave-.*__-Default$`. Apply the override for
+  the six Brave streaming apps last so video stays fully opaque (`1.0` in
+  both states).
+- `ardia` and `ardia-little` stay fully opaque (`1.0` in both states).
+  Ardia's Wayland subsurface sets an opaque region that leaves a translucent
+  strip when the sidebar collapses under any opacity below `1.0`.
 
 All other opacity, blur, decoration and theme settings stay with Omarchy.
