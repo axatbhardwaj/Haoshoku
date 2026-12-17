@@ -4,7 +4,9 @@
 
 - Make Ardia the default browser on iobox and iosatellite too. Workers install `ardia-bin` from the signed `[ardia]` repo with the Omarchy refresh hook, deploy `mimeapps.list` and turn off `openLinksInLittleArdia`. Brave Flux profiles stay desktop-only, and axat-vps stays browser-free.
 - Keep worker links out of `special:browser-flux`. Without `workspaces.lua`, `haoshoku-browser` only focuses the existing Ardia window. It also ignores clients with an empty address.
-- Add `haoshoku --ardia` to install `ardia-bin` and apply the link setting alone. It exits 1 when the install fails or finds an unmanaged `/usr/bin/ardia`.
+- Add `haoshoku --ardia` to install `ardia-bin` and apply the link setting alone on Arch-family hosts; other hosts exit 2. It never syncs pacman's databases unless `--allow-db-refresh` is passed, and exits 1 without changes when a sync would be needed. It also exits 1 when the install fails, finds an unmanaged `/usr/bin/ardia` or cannot write Ardia's config, and writes that config only after a real install.
+- Keep a worker's existing browser default when neither `ardia` nor `brave-origin` is runnable.
+- Route stale browser defaults in an existing `~/.config/hyprland-mimeapps.list` to `haoshoku-browser.desktop`, keeping `omarchy-browser.desktop` and every other line.
 
 ## 13.1.0 - 2026-12-18
 
