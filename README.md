@@ -53,6 +53,14 @@ version before switching `~/.local/bin/axstack` atomically. Releases live in
 previous shim in place. Newer releases and same-version custom builds stay
 in place and must pass verification.
 
+For a Bun global installation, Haoshoku recognizes the absolute link from
+`~/.local/bin/axstack` to `~/.bun/bin/axstack` and Bun’s relative link to
+`../install/global/node_modules/axstack/bin/axstack.js`. It checks the package
+and runs the shim with `--version` without replacing either link. If the
+global version is older, `--axstack` stops. Upgrade with
+`bun add -g axstack@latest`, then run `haoshoku --axstack-check`.
+Haoshoku leaves unrecognized links untouched.
+
 Run `haoshoku --axstack-check` for a read-only check of the shim, its
 package binding and `axstack --version`. It never fetches a release or
 creates or prunes run logs. Neither flag installs skills, configures
