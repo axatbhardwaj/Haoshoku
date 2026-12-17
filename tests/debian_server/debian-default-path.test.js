@@ -94,9 +94,9 @@ describe("Debian default path", () => {
 		});
 	});
 
-	it("continues server setup when Codex rejects ambiguous config", () => {
+	it("continues server setup when the Codex installer throws", () => {
 		const { events, result } = runDefaultSetupWithSafeDoubles({
-			codexError: "Ambiguous multiline TOML",
+			codexError: "Codex installer unavailable",
 		});
 		expect(result).toBe(true);
 		expect(events).toContainEqual({ type: "helper", name: "agents" });
@@ -107,7 +107,7 @@ describe("Debian default path", () => {
 		});
 		expect(events).toContainEqual({
 			type: "warning",
-			message: expect.stringContaining("Ambiguous multiline TOML"),
+			message: expect.stringContaining("Codex installer unavailable"),
 		});
 	});
 
