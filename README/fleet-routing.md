@@ -1,9 +1,9 @@
 # Fleet routing policy
 
 Haoshoku owns [`configs/fleet-routing.json`](../configs/fleet-routing.json).
-`haoshoku --axstack` copies its exact bytes to the calling account's
-`~/.config/haoshoku/fleet-routing.json`. Both Arch and Debian setup already call
-this entrypoint. Run install/release verification on all five accounts:
+Fleet deployment to `~/.config/haoshoku/fleet-routing.json` is separate
+from package setup. Neither `haoshoku --axstack` nor `--axstack-check`
+deploys policy. Run install/release verification on all five accounts:
 `xzat@io`, `xzat@iobook`, `xzat@iobox`, `xzat@iosatellite`, `root@axat-vps`.
 Check each account's existing timer and pool drop-in; do not assume or create
 missing timers as part of policy deployment. No live rollout is proven here.
@@ -43,8 +43,7 @@ explicit setup failures; they must not be mistaken for successful routing.
 A differing local policy is preserved until inspected. The programmatic
 `deployFleetRouting({ home, source, expectedDigest, expectedPreviousDigest })`
 interface in `src/helpers/configure_fleet_routing.js` requires a SHA-256 pin of
-those existing bytes before replacement; `configureAxstack({ fleetRouting:
-{ ...pins } })` forwards these options. Keep its `fleetRouting` receipt.
+those existing bytes before replacement. Keep the returned receipt.
 Backups use a unique adjacent `.before-<uuid>` path with mode 0600. Reruns of
 identical bytes create no backup. To undo only this deployment, call
 `deployFleetRouting({ home, rollback: receipt })`: it refuses subsequent edits,
