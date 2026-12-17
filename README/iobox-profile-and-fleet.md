@@ -13,7 +13,7 @@ fleet host and act there. Accepted risk: one compromised agent reaches every hos
 `--device-type iobox` or `--device-type iosatellite` stores the worker profile; a later full setup uses
 [`common/paru_applist_iobox.txt`](../common/paru_applist_iobox.txt), including T3,
 Tailscale, Claude/Codex dependencies, Git/gh and 1Password desktop plus `op` CLI.
-It keeps Axstack, gh-stack, shared agent instructions, user scripts and Omarchy
+It keeps Axstack, gh-stack, user scripts and Omarchy
 appearance. It skips Flatpaks, gaming/Steam, uosc/MPV, the Bluetooth prompt,
 Brave/Chromium profiles, KDE Connect, desktop speech installation, bar/plugins, workspaces,
 and audio. Standalone `--workspaces`, `--audio` and `--audio-backup` refuse
