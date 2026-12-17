@@ -53,6 +53,12 @@ version before switching `~/.local/bin/axstack` atomically. Releases live in
 previous shim in place. Newer releases and same-version custom builds stay
 in place and must pass verification.
 
+Both Axstack flags require real directories at `~/.local` and `~/.local/bin`
+when those paths exist. If either is a symlink or file, both commands exit 1
+and report the shim as `unknown`. Haoshoku stops at that path without
+following the link, running the shim or contacting the registry. Use real
+directories and retry, or keep the layout and manage Axstack separately.
+
 For a Bun global installation, Haoshoku recognizes the absolute link from
 `~/.local/bin/axstack` to `~/.bun/bin/axstack` and Bun’s relative link to
 `../install/global/node_modules/axstack/bin/axstack.js`. It checks the package
