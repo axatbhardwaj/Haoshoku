@@ -27,7 +27,7 @@ flowchart LR
     W1["signed [ardia] repo + ardia-bin"]
     W2["Omarchy pre-refresh-pacman.d hook"]
     W3["haoshoku-browser<br/>no overlay move or reveal<br/>(workspaces.lua absent)"]
-    W4["mimeapps.list +<br/>haoshoku-browser.desktop"]
+    W4["mimeapps.list +<br/>haoshoku-browser.desktop<br/>(same handler set)"]
     W5["openLinksInLittleArdia: false<br/>theme untouched"]
     W6["Brave Flux profiles skipped"]
   end
@@ -54,8 +54,9 @@ flowchart LR
    `flock` setup and rollback, and the `unowned-binary` refusal. It still
    accepts `deviceType` so callers do not change.
 2. `configureBrowserIntegration` runs user scripts, `mimeapps.list` and the
-   non-fatal Ardia link setting on every Arch device type. Brave Flux
-   profiles stay desktop-only.
+   non-fatal Ardia link setting on every Arch device type. `mimeapps.list`
+   ships one handler set, so workers also get the `google-chrome.desktop`
+   shadow. Brave Flux profiles stay desktop-only.
 3. `haoshoku-browser` reads
    `${XDG_CONFIG_HOME:-$HOME/.config}/hypr/haoshoku/workspaces.lua`.
    - Present (desktops): unchanged. Park the window in
