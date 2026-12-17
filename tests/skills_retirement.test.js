@@ -164,8 +164,7 @@ describe("selected integration retirement", () => {
 		expect(result.code, result.output).toBe(0);
 		for (const flag of retiredFlags) expect(result.output).not.toContain(flag);
 		for (const flag of [
-			"--claude",
-			"--codex",
+			"--agents",
 			"--axstack",
 			"--gh-stack",
 			"--server-t3-code",
@@ -186,7 +185,7 @@ describe("selected integration retirement", () => {
 			[`${flag}=malformed`],
 			["--unknown", flag],
 			[flag, "--pr-watch", "--skills"],
-			[flag, "--claude"],
+			[flag, "--agents"],
 			["--os", "arch", flag],
 			["--os=debian-server", flag],
 			["--help", flag],
