@@ -1,9 +1,7 @@
 import { afterEach, expect, it } from "bun:test";
-import { createHash } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { configureAxstack } from "../src/helpers/configure_axstack.js";
 import { configureTailscaleT3 } from "../src/helpers/configure_tailscale_t3.js";
 
 const homes = [];
@@ -169,29 +167,6 @@ function fixture() {
 		runCommandImpl,
 		latestStableImpl: async () => "0.1.0",
 	};
-	const archive = Buffer.from("axstack fixture");
-	const axstack = {
-		...common,
-		detectOS: () => "arch",
-		bunPath: "/test/bun",
-		fetcher: async (url) =>
-			url.endsWith("/latest")
-				? Response.json({
-						version: "0.24.7",
-						dist: {
-							tarball: "https://example.com/axstack.tgz",
-							integrity: `sha512-${createHash("sha512").update(archive).digest("base64")}`,
-						},
-					})
-				: new Response(archive),
-		extractor: async (_file, dir) => {
-			write(path.join(dir, "package/bin/axstack.js"), "fixture");
-		},
-		runner: async (_exe, args) => {
-			events.push(`harness:${args[args.indexOf("--harness") + 1]}`);
-			return { exitCode: 0, stdout: "installed" };
-		},
-	};
 	const tailscale = {
 		...common,
 		user: "test",
@@ -210,26 +185,10 @@ function fixture() {
 		state,
 		seedNpm,
 		write,
-		axstack,
 		tailscale,
 		warnings,
 	};
 }
-
-it("prepares the real desktop-only Arch layout before either Axstack harness", async () => {
-	const f = fixture();
-	expect((await configureAxstack(f.axstack)).ok).toBe(true);
-	expect(
-		f.events.findIndex((s) => s.startsWith("npm --global")),
-	).toBeGreaterThanOrEqual(0);
-	expect(f.events.findIndex((s) => s.startsWith("npm --global"))).toBeLessThan(
-		f.events.indexOf("harness:claude"),
-	);
-	expect(fs.realpathSync(f.cli)).toBe(
-		path.join(f.home, ".local/lib/node_modules/t3/bin/t3.js"),
-	);
-	expect(f.events).toContain("harness:codex");
-});
 
 it("prepares standalone Tailscale setup with the verified CLI, then reruns without npm", async () => {
 	const f = fixture();
@@ -274,7 +233,7 @@ it.each([
 	if (present) f.state.nightly = "t3 v0.0.46-nightly.20261013.1";
 	fs.mkdirSync(path.dirname(f.cli), { recursive: true });
 	fs.symlinkSync("/usr/bin/t3-nightly", f.cli);
-	expect((await configureAxstack(f.axstack)).ok).toBe(true);
+	expect(await configureTailscaleT3(f.tailscale)).toBe(true);
 	expect(fs.realpathSync(f.cli)).toBe(
 		path.join(f.home, ".local/lib/node_modules/t3/bin/t3.js"),
 	);
@@ -283,17 +242,16 @@ it.each([
 it.each([
 	"npm failed",
 	"bad installed version",
-])("preserves a usable nightly alias across %s and runs no harness", async (kind) => {
+])("preserves a usable nightly alias across %s", async (kind) => {
 	const f = fixture();
 	f.state.nightly = "t3 v0.0.46-nightly.20261013.1";
 	fs.mkdirSync(path.dirname(f.cli), { recursive: true });
 	fs.symlinkSync("/usr/bin/t3-nightly", f.cli);
 	if (kind === "npm failed") f.state.npmOk = false;
 	else f.state.npmVersion = "0.0.45";
-	expect((await configureAxstack(f.axstack)).ok).toBe(false);
+	expect(await configureTailscaleT3(f.tailscale)).toBe(false);
 	expect(f.events.some((s) => s.startsWith("npm --global"))).toBe(true);
 	expect(fs.readlinkSync(f.cli)).toBe("/usr/bin/t3-nightly");
-	expect(f.events.some((s) => s.startsWith("harness:"))).toBe(false);
 });
 
 it.each([
@@ -302,9 +260,8 @@ it.each([
 ])("holds fresh setup without supported Node (%s), never apt or npm", async (version) => {
 	const f = fixture();
 	f.state.node = version;
-	const result = await configureAxstack(f.axstack);
-	expect(result.ok).toBe(false);
-	expect(result.harnesses.codex.reason).toContain("Node");
+	expect(await configureTailscaleT3(f.tailscale)).toBe(false);
+	expect(f.warnings.join(" ")).toContain("Node");
 	expect(
 		f.events.some(
 			(s) =>
@@ -323,20 +280,16 @@ it.each([
 	f.state.nightly = version;
 	fs.mkdirSync(path.dirname(f.cli), { recursive: true });
 	fs.symlinkSync("/usr/bin/t3-nightly", f.cli);
-	expect((await configureAxstack(f.axstack)).ok).toBe(false);
+	expect(await configureTailscaleT3(f.tailscale)).toBe(false);
 	expect(fs.readlinkSync(f.cli)).toBe("/usr/bin/t3-nightly");
-	expect(
-		f.events.some(
-			(s) => s.startsWith("npm --global") || s.startsWith("harness:"),
-		),
-	).toBe(false);
+	expect(f.events.some((s) => s.startsWith("npm --global"))).toBe(false);
 });
 
 it.each([
 	"file",
 	"dangling",
 	"archive",
-])("holds an unusable unmanaged %s without adoption or harness installs", async (kind) => {
+])("holds an unusable unmanaged %s without adoption", async (kind) => {
 	const f = fixture();
 	f.state.npmVersion = "unknown";
 	fs.mkdirSync(path.dirname(f.cli), { recursive: true });
@@ -351,17 +304,13 @@ it.each([
 	const before = fs.lstatSync(f.cli).isSymbolicLink()
 		? fs.readlinkSync(f.cli)
 		: fs.readFileSync(f.cli, "utf8");
-	expect((await configureAxstack(f.axstack)).ok).toBe(false);
+	expect(await configureTailscaleT3(f.tailscale)).toBe(false);
 	expect(
 		fs.lstatSync(f.cli).isSymbolicLink()
 			? fs.readlinkSync(f.cli)
 			: fs.readFileSync(f.cli, "utf8"),
 	).toBe(before);
-	expect(
-		f.events.some(
-			(s) => s.startsWith("npm --global") || s.startsWith("harness:"),
-		),
-	).toBe(false);
+	expect(f.events.some((s) => s.startsWith("npm --global"))).toBe(false);
 });
 
 it.each([
@@ -377,8 +326,8 @@ it.each([
 
 it("validates Node selected by the service PATH, including a shadowing mise shim", async () => {
 	const f = fixture(),
-		capture = f.axstack.captureCommandImpl;
-	f.axstack.captureCommandImpl = async (command, options) =>
+		capture = f.tailscale.captureCommandImpl;
+	f.tailscale.captureCommandImpl = async (command, options) =>
 		command === "node --version"
 			? {
 					exitCode: 0,
@@ -387,105 +336,22 @@ it("validates Node selected by the service PATH, including a shadowing mise shim
 						: "v24.10.0",
 				}
 			: capture(command, options);
-	const result = await configureAxstack(f.axstack);
-	expect(result.ok).toBe(false);
-	expect(result.harnesses.codex.reason).toContain("Node");
-	expect(
-		f.events.some(
-			(s) => s.startsWith("npm --global") || s.startsWith("harness:"),
-		),
-	).toBe(false);
-});
-
-it("reuses a stable custom shell CLI without replacing its working harness PATH", async () => {
-	const f = fixture(),
-		capture = f.axstack.captureCommandImpl,
-		paths = [];
-	f.axstack.env.PATH = `/custom/bin:/custom/harness-tools:${process.env.PATH}`;
-	f.axstack.runner = async (_exe, _args, options) => {
-		paths.push(options.env.PATH);
-		return { exitCode: 0, stdout: "installed" };
-	};
-	f.axstack.captureCommandImpl = async (command, options) =>
-		command === "command -v t3"
-			? { exitCode: 0, stdout: "/custom/t3" }
-			: command === "t3 --version"
-				? { exitCode: 0, stdout: "t3 v0.1.0" }
-				: capture(command, options);
-	expect((await configureAxstack(f.axstack)).ok).toBe(true);
-	expect(paths).toEqual([f.axstack.env.PATH, f.axstack.env.PATH, f.axstack.env.PATH]);
+	expect(await configureTailscaleT3(f.tailscale)).toBe(false);
+	expect(f.warnings.join(" ")).toContain("Node");
 	expect(f.events.some((s) => s.startsWith("npm --global"))).toBe(false);
 });
 
-for (const origin of ["managed npm", "unmanaged file", "archive alias"]) {
-	it.each(["T3 registry unavailable", "Node absent", "npm absent"])(
-		`reuses a runnable stable ${origin} when %s without CLI preparation`,
-		async (failure) => {
-			const f = fixture();
-			if (origin === "managed npm") f.seedNpm();
-			else if (origin === "unmanaged file") f.write(f.cli, "custom CLI");
-			else {
-				const target = path.join(f.home, ".local/opt/t3code-stable/t3-0.1.0-linux-x64/t3");
-				f.write(target, "archive CLI");
-				fs.mkdirSync(path.dirname(f.cli), { recursive: true });
-				fs.symlinkSync(target, f.cli);
-			}
-			const snapshot = () => ({
-				link: fs.lstatSync(f.cli).isSymbolicLink() ? fs.readlinkSync(f.cli) : null,
-				content: fs.readFileSync(f.cli, "utf8"),
-			});
-			const before = snapshot(), capture = f.axstack.captureCommandImpl;
-			let lookups = 0;
-			f.axstack.latestStableImpl = async () => {
-				lookups++;
-				if (failure === "T3 registry unavailable") throw new Error("T3 registry offline");
-				return "0.1.0";
-			};
-			f.axstack.captureCommandImpl = async (command, options) =>
-				(failure === "Node absent" && command === "node --version") ||
-				(failure === "npm absent" && command === "npm --version")
-					? { exitCode: 127, stdout: "" }
-					: capture(command, options);
-			expect((await configureAxstack(f.axstack)).ok).toBe(true);
-			expect(f.events.filter((s) => s.startsWith("harness:"))).toEqual(["harness:claude", "harness:codex", "harness:antigravity"]);
-			expect(snapshot()).toEqual(before);
-			expect(lookups).toBe(0);
-			expect(f.events.some((s) => s.startsWith("npm ") || s === "node --version")).toBe(false);
-		},
-	);
-}
-
-it("reuses a newer stable CLI without downgrade comparison while the service still holds", async () => {
+it("holds service migration for a newer custom CLI", async () => {
 	const f = fixture();
 	f.write(f.cli, "custom native CLI");
 	f.state.npmVersion = "0.2.0";
-	f.axstack.latestStableImpl = async () => { throw new Error("must not look up T3 for reuse"); };
-	expect((await configureAxstack(f.axstack)).ok).toBe(true);
-	expect(f.events.filter((s) => s.startsWith("harness:"))).toHaveLength(3);
 	expect(await configureTailscaleT3(f.tailscale)).toBe(false);
 	expect(fs.readFileSync(f.cli, "utf8")).toBe("custom native CLI");
-	expect(f.events.some((s) => s.startsWith("npm --global") || s.includes(" service install"))).toBe(false);
-});
-
-it.each([
-	[0, "unknown"],
-	[0, "t3 v0.0.99"],
-	[0, "t3 v0.1.0-nightly.1"],
-	[127, "t3 v0.1.0"],
-	[null, "probe failed"],
-])("holds unusable custom CLI exit=%s output=%s without replacement", async (exitCode, stdout) => {
-	const f = fixture(), capture = f.axstack.captureCommandImpl;
-	f.write(f.cli, "keep custom bytes");
-	f.axstack.captureCommandImpl = async (command, options) => {
-		if (command !== "t3 --version") return capture(command, options);
-		if (exitCode === null) throw new Error(stdout);
-		return { exitCode, stdout };
-	};
-	const result = await configureAxstack(f.axstack);
-	expect(result.ok).toBe(false);
-	expect(result.harnesses.claude.reason).toContain("T3");
-	expect(fs.readFileSync(f.cli, "utf8")).toBe("keep custom bytes");
-	expect(f.events.some((s) => s.startsWith("npm --global") || s.startsWith("harness:"))).toBe(false);
+	expect(
+		f.events.some(
+			(s) => s.startsWith("npm --global") || s.includes(" service install"),
+		),
+	).toBe(false);
 });
 
 it.each([
@@ -510,16 +376,9 @@ it.each([
 	).toBe(false);
 });
 
-it("carries the validated service PATH into harness and service invocations", async () => {
-	const f = fixture(),
-		harnessPaths = [];
-	f.axstack.runner = async (_exe, _args, options) => {
-		harnessPaths.push(options.env.PATH);
-		return { exitCode: 0, stdout: "installed" };
-	};
-	expect((await configureAxstack(f.axstack)).ok).toBe(true);
+it("carries the validated service PATH into service invocations", async () => {
+	const f = fixture();
 	const servicePath = `${f.home}/.local/bin:${f.home}/.bun/bin:${f.home}/.local/share/mise/shims:/usr/local/bin:/usr/bin:/bin`;
-	expect(harnessPaths).toEqual([servicePath, servicePath, servicePath]);
 	const run = f.tailscale.runCommandImpl,
 		servicePaths = [];
 	f.tailscale.runCommandImpl = async (command, options) => {
