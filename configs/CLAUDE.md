@@ -23,7 +23,6 @@ Template configuration files copied to user's `~/.config/` during setup.
 | `vencord/`      | Vencord Discord theme               | Modifying Discord appearance              |
 | `discord/`      | Discord theme manifest deploying the Omarchy theme's Vencord CSS into Vesktop/Vencord | Modifying which theme CSS or enabled themes Discord clients receive |
 | `t3/`          | Importable T3 Aurora theme snapshot (not deployed by setup) | Editing the T3 theme |
-| `agent-profile/` | Shared T3 Code profile (PROFILE.md) deployed verbatim to Claude, Codex, Opencode and Antigravity | Modifying the single configurable agent identity |
 | `hermes-relay/` | Immutable Hermes runtime bootstrap pin | Updating the Hermes runtime pin |
 | `kde/`          | KDE Ocean theme bundle (5 components)   | Modifying KDE theme deployment            |
 | `kwin/`         | KWin script placing KDE Activity windows on outputs by connector name | Modifying activity-window output placement |
