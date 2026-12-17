@@ -35,7 +35,7 @@ links, and theme preferences. Workflow skills are managed through Axstack.
 | --- | --- |
 | `configure_t3_code_server.js` | Debian runtime, CLI installation, Connect disablement and user service |
 | `configure_tailscale_t3.js` | Arch package, daemon, browser login, operator and user-service setup |
-| `t3_desktop_preflight.js` | Shared desktop/backend guard; initializes missing desktop settings with Local off |
+| `t3_desktop_preflight.js` | Read-only backend guard that holds service setup when a detected desktop lacks preferences |
 | `t3_tailscale.js` | Shared CLI floor, drop-in, tailnet HTTPS readiness and pairing guidance |
 
 `configure_tailscale_t3.js` runs after Arch installs T3 and configures the
