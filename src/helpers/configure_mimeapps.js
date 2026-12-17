@@ -8,6 +8,22 @@ import { commandExists, log, safeCopyFile } from "../common/utils.js";
 const HOME_DEFAULT = homedir();
 const DEFAULTS_SECTION = "Default Applications";
 const DIRECTORY_ENTRY = /^\s*inode\/directory\s*=\s*(.*?)\s*$/;
+const DEFAULT_ENTRY = /^\s*([^#=\s][^=]*?)\s*=\s*(.*?)\s*$/;
+// Hyprland's xdg-mime and portal read this list before mimeapps.list.
+const DESKTOP_MIMEAPPS = "hyprland-mimeapps.list";
+const BROWSER_HANDLER = "haoshoku-browser.desktop";
+const BROWSER_MIME_TYPES = new Set([
+	"text/html",
+	"x-scheme-handler/http",
+	"x-scheme-handler/https",
+	"x-scheme-handler/about",
+	"x-scheme-handler/unknown",
+]);
+// omarchy-browser.desktop delegates back to mimeapps.list, so it stays.
+const ROUTED_BROWSER_HANDLERS = new Set([
+	BROWSER_HANDLER,
+	"omarchy-browser.desktop",
+]);
 const RETIRED_DESKTOP_HANDLERS = [
 	"zee5-hd.desktop",
 	"crunchyroll-hd.desktop",
@@ -150,6 +166,60 @@ function withDirectoryHandler(content, handler) {
 }
 
 /**
+ * Point each [Default Applications] browser entry whose first handler is not
+ * a routed one at haoshoku-browser.desktop. Every other line, including empty
+ * values, comments and other sections, stays byte-identical.
+ */
+function withRoutedBrowserHandlers(content) {
+	let inDefaults = false;
+	return content
+		.split("\n")
+		.map((line) => {
+			const section = sectionName(line);
+			if (section !== null) {
+				inDefaults = section === DEFAULTS_SECTION;
+				return line;
+			}
+			const match = inDefaults && line.match(DEFAULT_ENTRY);
+			if (!match || !BROWSER_MIME_TYPES.has(match[1])) return line;
+			const first = match[2].split(";")[0].trim();
+			if (!first || ROUTED_BROWSER_HANDLERS.has(first)) return line;
+			const ending = line.endsWith("\r") ? "\r" : "";
+			return `${match[1]}=${BROWSER_HANDLER}${ending}`;
+		})
+		.join("\n");
+}
+
+/** Copy `content` to `dest` through a staging file and safeCopyFile. */
+function writeStaged(liveDir, dest, content, copyOptions) {
+	const stagingDir = fs.mkdtempSync(path.join(liveDir, ".mimeapps-"));
+	try {
+		const stagedFile = path.join(stagingDir, path.basename(dest));
+		fs.writeFileSync(stagedFile, content);
+		safeCopyFile(stagedFile, dest, copyOptions);
+	} finally {
+		fs.rmSync(stagingDir, { recursive: true, force: true });
+	}
+}
+
+/**
+ * A stale browser in an existing hyprland-mimeapps.list would win over the
+ * deployed mimeapps.list, so reconcile it. Never create the file.
+ */
+function reconcileDesktopBrowserOverrides(liveDir) {
+	const file = path.join(liveDir, DESKTOP_MIMEAPPS);
+	if (!fs.existsSync(file)) return;
+	const current = fs.readFileSync(file, "utf8");
+	const next = withRoutedBrowserHandlers(current);
+	if (next === current) return;
+	// Atomic rename replaces a symlink instead of writing through it.
+	writeStaged(liveDir, file, next, { atomic: true });
+	log.info(
+		`Routed stale browser defaults in ${DESKTOP_MIMEAPPS} to ${BROWSER_HANDLER}`,
+	);
+}
+
+/**
  * The repo directory handler (folio.desktop) belongs to Omarchy hosts only;
  * other desktops keep whatever handler they already had.
  */
@@ -171,6 +241,8 @@ function readIfExists(file) {
  * Creates ~/.config/ if missing. If the repo source file is absent, logs a
  * warning and skips (partial-sync is intentional — no error thrown).
  * Off Omarchy, the live inode/directory handler replaces the repo's one.
+ * An existing ~/.config/hyprland-mimeapps.list keeps Omarchy's router but
+ * has any other browser default pointed at haoshoku-browser.desktop.
  *
  * @param {{ home?: string, projectRoot?: string, isOmarchy?: boolean, detectOmarchyImpl?: () => Promise<boolean> }} opts
  */
@@ -196,15 +268,9 @@ export async function syncMimeappsConfig(opts = {}) {
 			fs.readFileSync(repoFile, "utf8"),
 			directoryHandler(readIfExists(liveFile)),
 		);
-		const stagingDir = fs.mkdtempSync(path.join(liveDir, ".mimeapps-"));
-		try {
-			const stagedFile = path.join(stagingDir, "mimeapps.list");
-			fs.writeFileSync(stagedFile, content);
-			safeCopyFile(stagedFile, liveFile);
-		} finally {
-			fs.rmSync(stagingDir, { recursive: true, force: true });
-		}
+		writeStaged(liveDir, liveFile, content);
 	}
+	reconcileDesktopBrowserOverrides(liveDir);
 	syncDesktopHandlers(repoApplicationsDir, liveApplicationsDir);
 	log.success("mimeapps.list synced to ~/.config/");
 }
