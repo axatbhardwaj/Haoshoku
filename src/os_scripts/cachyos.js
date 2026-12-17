@@ -15,6 +15,7 @@ import {
 	startSudoSession,
 } from "../common/utils.js";
 import { syncWorktreeCleanup } from "../helpers/configure_worktree_cleanup.js";
+import { configureArdiaRepo } from "../helpers/configure_ardia_repo.js";
 import { configureAudio } from "../helpers/configure_audio.js";
 import { configureAxstack } from "../helpers/configure_axstack.js";
 import { configureBash } from "../helpers/configure_bash.js";
@@ -258,6 +259,7 @@ export async function installSystemPackages(
 	isOmarchy,
 	{
 		deviceType = "pc",
+		configureArdiaRepoImpl = configureArdiaRepo,
 		installArchPackageBatchImpl = installArchPackageBatch,
 		getInstalledPackagesImpl = getInstalledPackages,
 		readFileImpl = fs.readFileSync,
@@ -268,6 +270,7 @@ export async function installSystemPackages(
 	} = {},
 ) {
 	log.info("Preparing for package installation...");
+	await configureArdiaRepoImpl({ deviceType, isOmarchy });
 	log.info("Installing packages from file lists...");
 	const content = readFileImpl(
 		isEngineeringWorker(deviceType) ? IOBOX_APPLIST_PATH : PARU_APPLIST_PATH,

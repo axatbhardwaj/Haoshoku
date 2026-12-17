@@ -1,0 +1,46 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+conf=${PACMAN_CONF:-/etc/pacman.conf}
+
+repo_block() {
+  cat <<'REPO'
+
+[ardia]
+SigLevel = Required TrustedOnly
+Server = https://ardia.dev/arch/stable/$arch
+REPO
+}
+
+as_root() {
+  if (( EUID == 0 )); then
+    "$@"
+  else
+    sudo -n "$@"
+  fi
+}
+
+# Serialize setup and refresh without replacing the file or changing its mode.
+exec 9<"$conf"
+flock -x 9
+if [[ ${1:-} == --rollback ]]; then
+  # Only undo our own append if the exact block is still the entire suffix.
+  [[ ${2:-} =~ ^[0-9]+$ ]] || exit 1
+  repo_block | cmp --ignore-initial="$2:0" -- "$conf" -
+  as_root truncate --no-create --size="$2" -- "$conf"
+  exit 0
+fi
+
+if grep -Eq '^[[:space:]]*\[ardia(-nightly)?\][[:space:]]*$' <&9; then
+  exit 0
+else
+  # Only "no match" is safe to append to.
+  [[ $? == 1 ]] || exit 1
+fi
+
+offset=$(stat -Lc %s -- "$conf")
+repo_block | as_root tee -a -- "$conf" >/dev/null
+# An empty response means another writer already configured this repository.
+if [[ ${1:-} == --setup ]]; then
+  printf '%s\n' "$offset"
+fi

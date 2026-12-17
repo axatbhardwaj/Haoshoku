@@ -50,6 +50,7 @@ describe("bounded T3 package hold in full Arch setup", () => {
 				commandExistsImpl: async () => true,
 				installSystemPackagesImpl: (aurHelper, isOmarchy, options) => installSystemPackages(aurHelper, isOmarchy, {
 					...options,
+					configureArdiaRepoImpl: noop,
 					readFileImpl: () => "chromium\nt3code-bin\n",
 					getInstalledPackagesImpl: async () => new Set(["ttf-jetbrains-mono-nerd", "t3code-nightly-bin"]),
 					installArchPackageBatchImpl: (packages, batch) => installArchPackageBatch(packages, {
