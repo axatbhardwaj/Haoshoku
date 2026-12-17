@@ -57,7 +57,8 @@ haoshoku
 ## Arch app setup
 
 Supported setup retains T3, Debian Hermes, Claude/Codex, Axstack,
-Git/gh/gh-stack, shared agent instructions and unrelated desktop/editor setup.
+Git/gh/gh-stack and unrelated desktop/editor setup. Axstack owns shared
+instructions. Keep Markdown sync, backup and rule patching retired.
 Future installers must not restore Matt Pocock skills, visual-explainer, Claude
 Remote Control, stay-awake or PR watch, including the whole legacy agent-skills
 route. Reruns do not uninstall existing copies. See the README for all eleven
