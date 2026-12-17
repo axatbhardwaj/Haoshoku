@@ -336,17 +336,16 @@ export async function configureBrowserIntegration({
 	installUserScriptsImpl = installUserScripts,
 	configureArdiaSettingsImpl = configureArdiaSettings,
 } = {}) {
+	// Brave Flux profiles stay desktop-only; Ardia routing runs on every host.
 	if (!isEngineeringWorker(deviceType)) await configureChromiumProfilesImpl();
 	await installUserScriptsImpl();
-	if (!isEngineeringWorker(deviceType)) {
-		await configureMimeappsImpl();
-		try {
-			await configureArdiaSettingsImpl();
-		} catch (err) {
-			log.warning(
-				`Ardia link setting failed (${err?.message ?? err}). Retry: haoshoku --mimeapps`,
-			);
-		}
+	await configureMimeappsImpl();
+	try {
+		await configureArdiaSettingsImpl();
+	} catch (err) {
+		log.warning(
+			`Ardia link setting failed (${err?.message ?? err}). Retry: haoshoku --mimeapps`,
+		);
 	}
 }
 
