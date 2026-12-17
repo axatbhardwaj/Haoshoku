@@ -88,7 +88,11 @@ package or unmanaged desktop remains a bounded T3 package hold. The
 holds service setup if a detected desktop lacks preferences. Haoshoku leaves
 desktop and provider settings unchanged.
 
-Claude and Codex setup skip config synchronization when their CLI installation fails.
+Arch and Debian setup still install the Claude and Codex CLIs and report
+installation failures. Axstack manages harness settings. Haoshoku leaves
+existing status lines and Claude gitignore files in place. The retired
+`--claude`, `--claude-update`, `--claude-backup`, `--codex` and
+`--codex-backup` options exit 2 before setup or logging.
 
 ## Arch and Omarchy behavior
 
@@ -114,19 +118,13 @@ Claude and Codex setup skip config synchronization when their CLI installation f
 
 Haoshoku deploys the compact Claude/Codex instructions. Routing and review
 workflow policy live in Axstack. Independent skills are managed separately.
-Back up live instruction edits with:
-
-```bash
-haoshoku --claude-backup
-haoshoku --codex-backup
-```
 
 The shared profile lives at `configs/agent-profile/PROFILE.md`. Apply it to
 Claude, Codex, Opencode, and Antigravity with `haoshoku --agents`, or capture
 the live Claude copy with `haoshoku --agents-backup`. The bundled policy routes
 both Notion accounts and Linear through the configured Executor MCP while T3 Code
 remains responsible for orchestration. Profile sync preserves the live Axstack-owned
-routing block; shared, Claude and Codex profile backups strip it so Axstack can
+routing block; the shared profile backup strips it so Axstack can
 own it on fresh hosts. For the one-line correction-rule change, use the
 [scoped deployment and rollback command](README/agent-rule-patch.md).
 T3 native main UI thread balancing stays enabled. The explicit worker
@@ -247,15 +245,8 @@ configuration. Machine-local secrets can be stored in
 ## One-shot configuration
 
 ```bash
-haoshoku --claude
-haoshoku --claude-backup
-haoshoku --claude-update
-haoshoku --codex
-haoshoku --codex-backup
 haoshoku --server-t3-code
 haoshoku --server-executor https://axat-vps.tail140c22.ts.net
-# With EXECUTOR_AUTHORIZATION supplied securely in the environment:
-haoshoku --executor-clients https://executor.example.net/mcp
 haoshoku --device-type laptop
 haoshoku --device-type iobox
 haoshoku --device-type iosatellite
