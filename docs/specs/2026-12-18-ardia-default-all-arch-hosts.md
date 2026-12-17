@@ -27,7 +27,7 @@ flowchart LR
     W1["signed [ardia] repo + ardia-bin"]
     W2["Omarchy pre-refresh-pacman.d hook"]
     W3["haoshoku-browser<br/>no overlay move or reveal<br/>(workspaces.lua absent)"]
-    W4["mimeapps.list +<br/>haoshoku-browser.desktop<br/>(same handler set)"]
+    W4["mimeapps.list +<br/>haoshoku-browser.desktop<br/>(only when ardia or<br/>brave-origin runs)"]
     W5["openLinksInLittleArdia: false<br/>theme untouched"]
     W6["Brave Flux profiles skipped"]
   end
@@ -43,8 +43,9 @@ flowchart LR
 | `[ardia]` repo, `ardia-bin` | yes | yes (x64 only) | no |
 | Omarchy refresh hook | when Omarchy | when Omarchy | no |
 | `haoshoku-browser` overlay | `special:browser-flux` | focus only | no |
-| `mimeapps.list` | yes | yes | no |
-| `openLinksInLittleArdia: false` | yes | yes | no |
+| `mimeapps.list` | yes | when `ardia` or `brave-origin` runs | no |
+| `openLinksInLittleArdia: false` | yes | when `ardia` or `brave-origin` runs | no |
+| Stale `hyprland-mimeapps.list` browser | routed | routed | no |
 | Brave Flux profiles | yes | skipped | no |
 
 ## Design
@@ -56,8 +57,21 @@ flowchart LR
 2. `configureBrowserIntegration` runs user scripts, `mimeapps.list` and the
    non-fatal Ardia link setting on every Arch device type. `mimeapps.list`
    ships one handler set, so workers also get the `google-chrome.desktop`
-   shadow. Brave Flux profiles stay desktop-only.
-3. `haoshoku-browser` reads
+   shadow. Brave Flux profiles stay desktop-only. A worker first checks that
+   `ardia` (managed or not) or `brave-origin` is runnable. With neither, it
+   warns and keeps its existing default, because `haoshoku-browser` would
+   exit 127.
+3. `syncMimeappsConfig` reconciles an existing
+   `~/.config/hyprland-mimeapps.list`, which Hyprland's `xdg-mime` reads
+   before `mimeapps.list`. In `[Default Applications]`, a `text/html`,
+   `http`, `https`, `about` or `unknown` entry whose first handler is not
+   `omarchy-browser.desktop` or `haoshoku-browser.desktop` becomes
+   `haoshoku-browser.desktop`. Omarchy's router delegates to
+   `mimeapps.list`, so it stays. Every other line stays byte-identical. The
+   write goes through a staging file and an atomic `safeCopyFile`, so a
+   symlinked list is replaced, not written through. A missing list is never
+   created.
+4. `haoshoku-browser` reads
    `${XDG_CONFIG_HOME:-$HOME/.config}/hypr/haoshoku/workspaces.lua`.
    - Present (desktops): unchanged. Park the window in
      `special:browser-flux`, reveal it, focus it, then exec the browser.
@@ -65,9 +79,34 @@ flowchart LR
      `Super+B` bind, so the overlay would trap Ardia out of reach. Focus the
      existing window, then exec the browser.
    - The jq filter accepts only a non-empty string `.address`.
-4. `haoshoku --ardia` runs the repo step and the link setting alone. It
-   exits 1 when the repo step fails, including `unowned-binary`. A
-   non-x64 skip exits 0.
+5. `configureArdiaRepo({ allowDbRefresh })` decides before any key import
+   or `pacman.conf` change whether a database refresh is needed: `[ardia]`
+   is missing, or `pacman -Si ardia-bin` fails. Full setup passes the
+   default `true` and keeps `-Sy` (Omarchy) or `-Syu` (plain Arch). With
+   `false`, a needed refresh returns `db-refresh-required` untouched; an
+   already synced repo installs with `-S` only.
+6. `haoshoku --ardia` runs the repo step and then the link setting alone.
+   Without `--allow-db-refresh`, it never syncs or upgrades pacman's
+   databases, so it cannot leave a partial upgrade. `--allow-db-refresh`
+   is a modifier, not a mode: alone it exits 2 instead of running full
+   setup.
+
+```mermaid
+---
+config:
+  layout: elk
+---
+flowchart TD
+  A["haoshoku --ardia<br/>[--allow-db-refresh]"] --> B{"Arch-family host?"}
+  B -- no --> X2["exit 2<br/>no helper, no config.json"]
+  B -- yes --> C["configureArdiaRepo"]
+  C --> D{"result"}
+  D -- "skipped (non-x64)" --> Z0["exit 0, no config.json"]
+  D -- "db-refresh-required,<br/>unowned-binary, install failure" --> X1["exit 1, no config.json"]
+  D -- installed --> E["configureArdiaSettings"]
+  E -- ok --> Z["exit 0"]
+  E -- "invalid JSON, unsafe target" --> X1b["exit 1"]
+```
 
 ## Security boundary
 
@@ -88,8 +127,10 @@ flowchart LR
 
 ## Verification
 
-- Unit tests: repo helper on workers, browser integration per device type,
-  router with and without `workspaces.lua`, `--ardia` exit codes, help text
-  and default-run reachability.
+- Unit tests: repo helper on workers and its refresh policy, browser
+  integration per device type and runnable browser, Hyprland override
+  reconciliation (real `xdg-mime` when installed), router with and without
+  `workspaces.lua`, `--ardia` host, refresh and settings exit codes, help
+  text and default-run reachability.
 - `bash -n` and `shellcheck -S warning` on `haoshoku-browser`.
 - `bun run lint` and `axstack pr facts --security`.
