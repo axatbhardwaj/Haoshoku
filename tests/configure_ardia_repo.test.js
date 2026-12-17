@@ -320,3 +320,45 @@ it("does not treat a locally disabled GnuPG 2.x key as trusted", async () => {
 	expect(commands.some((cmd) => cmd.startsWith("curl "))).toBe(true);
 	expect(commands).toContain(`sudo -n pacman-key --lsign-key ${fingerprint}`);
 });
+
+// Mutation caught: probing after the key import lets a standalone run that
+// must refuse still change pacman's keyring.
+it.each([
+	["no [ardia] section", "[core]\n#[ardia]", true],
+	["a configured but unsynced [ardia]", block, false],
+])("refuses a db refresh with %s before any key or config change", async (_, original, synced) => {
+	const { options, commands, warnings } = fixture({ synced });
+	fs.writeFileSync(conf, original);
+	expect(await configureArdiaRepo({ ...options, allowDbRefresh: false })).toEqual({
+		ok: false,
+		skipped: false,
+		reason: "db-refresh-required",
+	});
+	expect(commands).toEqual(original === block ? ["pacman -Si ardia-bin"] : []);
+	expect(fs.readFileSync(conf, "utf8")).toBe(original);
+	expect(fs.existsSync(destination)).toBe(false);
+	expect(warnings).toEqual([expect.stringContaining("--allow-db-refresh")]);
+});
+
+it("installs with -S and no refresh when [ardia] is already synced", async () => {
+	const { options, commands } = fixture({ local: trusted });
+	fs.writeFileSync(conf, block);
+	expect(
+		await configureArdiaRepo({ ...options, allowDbRefresh: false, isOmarchy: true }),
+	).toEqual({ ok: true, skipped: false });
+	expect(commands.some((cmd) => /pacman -Sy/.test(cmd))).toBe(false);
+	expect(commands.at(-1)).toBe(install("-S"));
+	expect(fs.readFileSync(conf, "utf8")).toBe(block);
+});
+
+it.each([
+	[true, "-Sy"],
+	[false, "-Syu"],
+])("keeps the full-setup refresh when allowed (Omarchy %j)", async (isOmarchy, flags) => {
+	const { options, commands } = fixture({ local: trusted, synced: false });
+	expect(
+		(await configureArdiaRepo({ ...options, allowDbRefresh: true, isOmarchy })).ok,
+	).toBe(true);
+	expect(commands.at(-1)).toBe(install(flags));
+	expect(fs.readFileSync(conf, "utf8")).toBe(`[core]\n#[ardia]\n${block}`);
+});
