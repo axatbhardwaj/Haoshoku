@@ -218,7 +218,6 @@ function runArchDefaultPath({ isOmarchy = true, gitAnswer = true } = {}) {
 					configureClaudeImpl: record("claude"),
 					installGhStackImpl: record("ghStack"),
 					configureCodexImpl: record("codex"),
-					syncAgentsConfigImpl: record("agents", true),
 					configureAxstackImpl: record("axstack", { ok: true }),
 				}),
 				configureBraveOriginFlagsImpl: async () => {},
@@ -287,9 +286,6 @@ function runDebianDefaultPath() {
 			}));
 			mock.module(${JSON.stringify(helperPath("configure_codex.js"))}, () => ({
 				configureCodex: record("codex"),
-			}));
-			mock.module(${JSON.stringify(helperPath("configure_agents.js"))}, () => ({
-				syncAgentsConfig: record("agents", true),
 			}));
 			mock.module(${JSON.stringify(helperPath("configure_axstack.js"))}, () => ({
 				configureAxstack: record("axstack", { ok: true }),
@@ -369,7 +365,6 @@ function userAppDoubles(overrides = {}) {
 		configureClaudeImpl: async () => {},
 		installGhStackImpl: async () => {},
 		configureCodexImpl: async () => {},
-		syncAgentsConfigImpl: async () => {},
 		configureAxstackImpl: async () => ({ ok: true }),
 		...overrides,
 	};
