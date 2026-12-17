@@ -1027,3 +1027,131 @@ describe("Omarchy-scoped directory handler", () => {
 		expect(ardia).toEqual({ settings: { openLinksInLittleArdia: false } });
 	}, 30_000);
 });
+
+describe("hyprland-mimeapps.list browser overrides", () => {
+	const hyprlandFile = () =>
+		path.join(tmpHome, ".config", "hyprland-mimeapps.list");
+	const seedHyprland = (content) => {
+		fs.mkdirSync(path.dirname(hyprlandFile()), { recursive: true });
+		fs.writeFileSync(hyprlandFile(), content);
+	};
+	const sync = () =>
+		mimeapps.syncMimeappsConfig({ home: tmpHome, projectRoot: PROJECT_ROOT });
+	const STALE = [
+		"# Kept comment",
+		"[Default Applications]",
+		"text/html=old-browser.desktop",
+		"x-scheme-handler/http=brave-origin.desktop;chromium.desktop",
+		"x-scheme-handler/https=chromium.desktop\r",
+		"x-scheme-handler/about=old-browser.desktop",
+		"x-scheme-handler/unknown=old-browser.desktop",
+		"x-scheme-handler/mailto=thunderbird.desktop",
+		"image/png=imv.desktop",
+		"",
+		"[Added Associations]",
+		"text/html=old-browser.desktop;",
+		"",
+	].join("\n");
+
+	// Mutation caught: Hyprland's xdg-mime reads this list before mimeapps.list,
+	// so a stale browser here silently bypasses haoshoku-browser.desktop.
+	it("routes stale browser defaults and keeps every other line", async () => {
+		seedHyprland(STALE);
+		await sync();
+		expect(fs.readFileSync(hyprlandFile(), "utf8")).toBe(
+			STALE.replace(
+				"text/html=old-browser.desktop\n",
+				"text/html=haoshoku-browser.desktop\n",
+			)
+				.replace(
+					"http=brave-origin.desktop;chromium.desktop",
+					"http=haoshoku-browser.desktop",
+				)
+				.replace("https=chromium.desktop\r", "https=haoshoku-browser.desktop\r")
+				.replace("about=old-browser.desktop", "about=haoshoku-browser.desktop")
+				.replace(
+					"unknown=old-browser.desktop",
+					"unknown=haoshoku-browser.desktop",
+				),
+		);
+		expect(fs.existsSync(`${hyprlandFile()}.haoshoku-first-capture`)).toBe(
+			true,
+		);
+	});
+
+	it("leaves Omarchy's router and haoshoku-browser untouched", async () => {
+		const routed =
+			"[Default Applications]\nx-scheme-handler/http=omarchy-browser.desktop\nx-scheme-handler/https=omarchy-browser.desktop\ntext/html=haoshoku-browser.desktop\n";
+		seedHyprland(routed);
+		const before = fs.statSync(hyprlandFile()).mtimeMs;
+		await sync();
+		expect(fs.readFileSync(hyprlandFile(), "utf8")).toBe(routed);
+		expect(fs.statSync(hyprlandFile()).mtimeMs).toBe(before);
+		expect(fs.readdirSync(path.dirname(hyprlandFile()))).not.toContain(
+			"hyprland-mimeapps.list.bak",
+		);
+	});
+
+	it("does not create hyprland-mimeapps.list", async () => {
+		await sync();
+		expect(fs.existsSync(hyprlandFile())).toBe(false);
+	});
+
+	it("replaces a symlinked list instead of writing through it", async () => {
+		const target = path.join(tmpHome, "shared-mimeapps.list");
+		fs.writeFileSync(target, STALE);
+		fs.mkdirSync(path.dirname(hyprlandFile()), { recursive: true });
+		fs.symlinkSync(target, hyprlandFile());
+		await sync();
+		expect(fs.readFileSync(target, "utf8")).toBe(STALE);
+		expect(fs.lstatSync(hyprlandFile()).isFile()).toBe(true);
+		expect(fs.readFileSync(hyprlandFile(), "utf8")).toContain(
+			"text/html=haoshoku-browser.desktop",
+		);
+	});
+
+	const xdgMime = Bun.which("xdg-mime");
+	// Real xdg-mime proves the reconciled list wins under Hyprland.
+	it.skipIf(!xdgMime)(
+		"makes Hyprland's xdg-mime pick haoshoku-browser",
+		async () => {
+			const bin = path.join(tmpHome, "bin");
+			const empty = path.join(tmpHome, "empty");
+			const applications = path.join(
+				tmpHome,
+				".local",
+				"share",
+				"applications",
+			);
+			fs.mkdirSync(bin, { recursive: true });
+			fs.mkdirSync(empty, { recursive: true });
+			fs.mkdirSync(applications, { recursive: true });
+			for (const name of ["old-browser", "haoshoku-browser"])
+				fs.writeFileSync(path.join(bin, name), "#!/bin/sh\n", { mode: 0o755 });
+			fs.writeFileSync(
+				path.join(applications, "old-browser.desktop"),
+				"[Desktop Entry]\nType=Application\nName=Old\nExec=old-browser %U\n",
+			);
+			const query = () =>
+				Bun.spawnSync([xdgMime, "query", "default", "x-scheme-handler/https"], {
+					env: {
+						HOME: tmpHome,
+						PATH: `${bin}:/usr/bin:/bin`,
+						XDG_CURRENT_DESKTOP: "Hyprland",
+						XDG_CONFIG_HOME: path.join(tmpHome, ".config"),
+						XDG_CONFIG_DIRS: empty,
+						XDG_DATA_HOME: path.join(tmpHome, ".local", "share"),
+						XDG_DATA_DIRS: empty,
+					},
+				})
+					.stdout.toString()
+					.trim();
+			seedHyprland(
+				STALE.replace("https=chromium.desktop\r", "https=old-browser.desktop"),
+			);
+			expect(query()).toBe("old-browser.desktop");
+			await sync();
+			expect(query()).toBe("haoshoku-browser.desktop");
+		},
+	);
+});
