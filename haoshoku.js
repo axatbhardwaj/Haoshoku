@@ -126,7 +126,7 @@ if (retiredOption) {
 			? "Manage existing services and watchers separately; existing installations are left untouched."
 			: "Manage independent skills separately; existing skills are left untouched.";
 	console.error(
-		`${flag} has been retired from Haoshoku. ${guidance} Use haoshoku --axstack for Axstack workflows.`,
+		`${flag} has been retired from Haoshoku. ${guidance} Use haoshoku --axstack for the Axstack package only.`,
 	);
 	process.exit(2);
 }
