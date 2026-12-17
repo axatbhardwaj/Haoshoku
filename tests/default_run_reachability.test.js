@@ -198,8 +198,8 @@ function runArchDefaultPath({ isOmarchy = true, gitAnswer = true } = {}) {
 				ensureAurHelperImpl: record("aur", "paru"),
 				installDevToolsImpl: record("devTools"),
 				commandExistsImpl: async (command) => command === "omarchy" && ${isOmarchy},
-				// Run the real package step so its Ardia repo call is observed.
 				installSystemPackagesImpl: async (aurHelper, isOmarchy, options) => {
+					// Run the real package step so its Ardia repo call is observed.
 					calls.push("systemPackages");
 					await installSystemPackages(aurHelper, isOmarchy, {
 						...options,
