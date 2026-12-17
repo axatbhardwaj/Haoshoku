@@ -22,6 +22,11 @@ it("packs retained agent tools without retired payloads or helpers", () => {
 			files.filter(
 				(file) =>
 					file.startsWith("configs/agent-profile/") ||
+					file === "configs/fleet-routing.json" ||
+					file === "configs/scripts/collector-model-select" ||
+					/src\/helpers\/(?:agent_instructions|agent_targets|agent_rule_.*|configure_agents|axstack_voa|configure_fleet_routing|fleet_routing_policy)\.js$/.test(
+						file,
+					) ||
 					file.startsWith("configs/upstream-skills/") ||
 					/^configs\/(?:claude|codex|claude-remote-control|claude-stay-awake|pr-watch)\//.test(
 						file,
@@ -36,6 +41,8 @@ it("packs retained agent tools without retired payloads or helpers", () => {
 		).toEqual([]);
 		for (const file of [
 			"haoshoku.js",
+			"configs/fleet.json",
+			"configs/scripts/haoshoku-browser",
 			"src/helpers/configure_axstack.js",
 			"src/helpers/configure_hermes_relay.js",
 			"src/helpers/configure_t3_code_server.js",
