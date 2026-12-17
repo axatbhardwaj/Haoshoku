@@ -9,7 +9,8 @@ and the target checks below pass. This change deploys nothing to live hosts.
 The profile reuses `common/paru_applist_iobox.txt` and all iobox exclusions in
 full setup and standalone device commands. Like iobox, it installs `ardia-bin`
 from the signed `[ardia]` repo and opens links in Ardia without the desktop
-`special:browser-flux` overlay. No additional package list, package
+`special:browser-flux` overlay. It keeps its existing browser default until
+`ardia` or `brave-origin` is runnable. No additional package list, package
 removal or hardware-model detection is involved. Explicit `--device-type`
 selection wins over stored values, then fleet hostname, then DMI/battery
 inference. A stored desktop/laptop choice remains until explicitly changed.
