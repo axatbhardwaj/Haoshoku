@@ -562,6 +562,20 @@ report(obs.focus)`);
 	);
 
 	luaIt(
+		"launches T3 Code through its desktop entry when no window exists",
+		() => {
+			const result = run(`${threeMonitors}
+load_workspaces()
+windows = {}
+press("SUPER + ALT + T")
+report(obs.exec)`);
+			expect(result.reports[0]).toEqual([
+				"[workspace 43 silent] uwsm-app -- t3code.desktop",
+			]);
+		},
+	);
+
+	luaIt(
 		"shifts T3 Code between Primary slot 1 and Portrait slot 3 via Meta+Alt+T or workspace click",
 		() => {
 			const result = run(`${threeMonitors}
@@ -649,7 +663,7 @@ end
 report({ start = obs.start, exec = obs.exec, retired = still_bound })`);
 			expect(result.reports[0]).toEqual({
 				exec: [
-					"omarchy-launch-or-focus ^com\\.t3tools\\.T3Code$ t3code",
+					"omarchy-launch-or-focus ^com\\.t3tools\\.T3Code$ t3code.desktop",
 					"haoshoku-gaming-workspace toggle",
 				],
 				retired: {},
@@ -657,7 +671,7 @@ report({ start = obs.start, exec = obs.exec, retired = still_bound })`);
 					"haoshoku-default-browser",
 					"/usr/bin/kdeconnectd",
 					"[workspace special:steam silent] uwsm-app -- steam",
-					"uwsm-app -- t3code",
+					"uwsm-app -- t3code.desktop",
 					"uwsm-app -- vesktop",
 					"uwsm-app -- teams-for-linux",
 					"uwsm-app -- notion-desktop",
