@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 13.2.0 - 2026-12-18
 
 - Make Ardia the default browser on iobox and iosatellite too. Workers install `ardia-bin` from the signed `[ardia]` repo with the Omarchy refresh hook, deploy `mimeapps.list` and turn off `openLinksInLittleArdia`. Brave Flux profiles stay desktop-only, and axat-vps stays browser-free.
 - Keep worker links out of `special:browser-flux`. Without `workspaces.lua`, `haoshoku-browser` only focuses the existing Ardia window. It also ignores clients with an empty address.
