@@ -483,19 +483,20 @@ report(obs)`);
 	});
 
 	luaIt(
-		"applies Aurora glass before the opaque Brave streaming override",
+		"keeps Ardia opaque and applies Brave glass before streaming",
 		() => {
 			const [rules] = run(`${threeMonitors}
 load_workspaces()
 report(obs.window_rules)`).reports;
 			const glass = "0.88 override 0.84 override";
+			const opaque = "1 override 1 override";
 			expect(rules.filter((rule) => rule.opacity)).toEqual([
-				{ match: "^(ardia|ardia-little)$", opacity: glass },
+				{ match: "^(ardia|ardia-little)$", opacity: opaque },
 				{ match: "^brave-.*__-Default$", opacity: glass },
 				{
 					match:
 						"^(brave-youtube\\.com__-Default|brave-www\\.crunchyroll\\.com__-Default|brave-www\\.jiohotstar\\.com__-Default|brave-reanime\\.to__home-Default|brave-www\\.netflix\\.com__-Default|brave-www\\.twitch\\.tv__-Default)$",
-					opacity: "1 override 1 override",
+					opacity: opaque,
 				},
 			]);
 		},
