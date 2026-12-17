@@ -66,6 +66,8 @@ function deployModeFeaturesFromCli() {
 			(flag) =>
 				flag !== "--os" &&
 				flag !== "--device-type" &&
+				// Modifies --ardia only; full setup always allows its refresh.
+				flag !== "--allow-db-refresh" &&
 				!excludedNonDefaultModes.has(flag) &&
 				!flag.endsWith("-backup") &&
 				!flag.endsWith("-list"),
@@ -223,6 +225,7 @@ function runArchDefaultPath({ isOmarchy = true, gitAnswer = true } = {}) {
 						configureMimeappsImpl: record("mimeapps"),
 						configureArdiaSettingsImpl: record("ardiaSettings"),
 						installUserScriptsImpl: record("scripts"),
+						commandExistsImpl: record("browserProbe", false),
 					}),
 					configureAudioImpl: record("audio"),
 					configureBashImpl: record("bash"),
