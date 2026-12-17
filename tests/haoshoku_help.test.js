@@ -70,8 +70,7 @@ describe("haoshoku CLI help", () => {
 	it("retains portable one-shot configuration modes", () => {
 		const source = fs.readFileSync(CLI, "utf8");
 		for (const flag of [
-			"--claude",
-			"--codex",
+			"--agents",
 			"--audio",
 			"--mimeapps",
 			"--omarchy-appearance",
