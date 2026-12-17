@@ -121,7 +121,7 @@ it("rejects combined modes before provisioning", () => {
 	const r = runMode([
 		"--server-executor",
 		"https://gateway.example",
-		"--codex",
+		"--agents",
 	]);
 	expect(r.code, r.output).toBe(2);
 	expect(r.output).toContain("mutually exclusive");
