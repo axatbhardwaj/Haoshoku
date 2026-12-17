@@ -83,9 +83,10 @@ Unmanaged executables, custom links and fleet archive aliases remain unchanged;
 CLI preparation and service migration hold them until explicitly selected by
 the operator. Unknown/newer CLI
 versions and unsupported runtimes hold migration, and installing stable over an existing nightly
-package or unmanaged desktop remains a bounded T3 package hold. Desktop Local
-environment, single-server preflight and provider settings retain their existing
-policy; no theme synchronization is added.
+package or unmanaged desktop remains a bounded T3 package hold. The
+[single-server preflight](README/debian-server.md#t3-single-backend-preflight)
+holds service setup if a detected desktop lacks preferences. Haoshoku leaves
+desktop and provider settings unchanged.
 
 Claude and Codex setup skip config synchronization when their CLI installation fails.
 
@@ -131,46 +132,21 @@ own it on fresh hosts. For the one-line correction-rule change, use the
 T3 native main UI thread balancing stays enabled. The explicit worker
 `environmentId` determines execution separately. iobook remains an access point
 for workload placement. See [iobook T3 access](README/iobox-profile-and-fleet.md#iobook-t3-access)
-for the service setup and [fleet routing policy](README/fleet-routing.md) for
-account-local deployment, proof gates and scoped rollback.
+for the service setup. Haoshoku retains host identity, SSH and T3 pairing
+through `configs/fleet.json`. Axstack reads worker routing from
+`~/.config/axstack/fleet-routing.json` with a read-only fallback to
+`~/.config/haoshoku/fleet-routing.json` during migration. Haoshoku leaves
+custom routing and backups untouched.
 
-T3 Code owns agent orchestration, and Axstack supplies routing policy.
-Claude/Codex runtime state and `settings.json` remain machine-local.
+T3 Code owns agent orchestration. Claude/Codex runtime state and
+`settings.json` remain machine-local.
 
 ### Collector schedule selection
 
-The Bun script `configs/scripts/collector-model-select` calls
-`axstack-quota pick --role axstack-sweeper --json`. Axstack handles quota
-access. The selector uses `modelSelection.provider` to choose an existing
-T3 schedule. It never rewrites the task's model, prompt or recurrence.
-
-Before deploying on a collector host, keep the selector timer inactive.
-Check that Bun and the v2 `axstack-quota` executable are available to the
-service. The selector checks `~/.local/bin` before the service PATH.
-Verify `~/.config/collector-model-select.json` maps each provider
-(`antigravity`, `claudeAgent`, `codex`) to a distinct existing collector
-task ID in `~/.t3/userdata/statev2.sqlite`. Check the tasks' models and
-medium effort in T3. Include a legacy `grok` row only if it still exists
-and should be disabled when another provider wins.
-
-From the reviewed checkout, preview before replacing the local script.
-Dry-run only checks the pick. It skips the map and database. Axstack may
-refresh its quota cache.
-
-```bash
-bun configs/scripts/collector-model-select --dry-run
-# After a valid pick and the mapping checks above, install just this script.
-install -Dm755 --backup=numbered configs/scripts/collector-model-select \
-  "$HOME/.local/bin/collector-model-select"
-"$HOME/.local/bin/collector-model-select" --dry-run
-```
-
-`bun haoshoku.js --scripts` also installs it, along with all other user
-scripts and retired-script cleanup. Neither install starts a timer.
-On an authorized run without `--dry-run`, the chosen task becomes due
-immediately if newly enabled. Other enabled mapped tasks lose their next
-run. Unchanged rows keep their cadence. Exit 2 means no switch was made.
-Check the picker, map and task IDs before retrying.
+Use Axstack quota selection to choose a model, then configure the collector
+and its recurrence in T3 Code’s native scheduler. Haoshoku no longer ships
+or installs the selector. Rerunning `--scripts` preserves existing copies
+and schedule opt-ins. No timer is added.
 
 Profile sync is separate. When authorized, run `bun haoshoku.js --agents`
 from the merged checkout as each target user. Verify the four files match
