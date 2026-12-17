@@ -344,3 +344,10 @@ test("standalone --axstack-check neither creates nor prunes run logs", async () 
 	await check();
 	expect(fs.readdirSync(f.dir)).toEqual(before);
 });
+
+test("conflicting Axstack modes still record the CLI error", async () => {
+	const f = fixture();
+	const result = await cli(f, ["--axstack", "--axstack-check"]);
+	expect(result.exitCode).toBe(2);
+	expect(readLog(f).text).toContain("mutually exclusive");
+});
