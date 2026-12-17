@@ -98,7 +98,7 @@ containing that feature until it is released; see its separate bring-up checklis
    [Subscriptions via CLIProxyAPI hub](#subscriptions-via-cliproxyapi-hub); no
    per-host Claude or Codex subscription logins are needed.
 7. Rerun `bun haoshoku.js --axstack` if the first setup reported incomplete
-   Axstack harness setup.
+   Axstack package setup. Verify with `bun haoshoku.js --axstack-check`.
 8. Supply `EXECUTOR_AUTHORIZATION` securely as described in
    [Executor clients](../README.md#opt-in-executor-clients), then register once:
 
