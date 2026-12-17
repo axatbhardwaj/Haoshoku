@@ -99,12 +99,9 @@ containing that feature until it is released; see its separate bring-up checklis
    per-host Claude or Codex subscription logins are needed.
 7. Rerun `bun haoshoku.js --axstack` if the first setup reported incomplete
    Axstack package setup. Verify with `bun haoshoku.js --axstack-check`.
-8. Supply `EXECUTOR_AUTHORIZATION` securely as described in
-   [Executor clients](../README.md#opt-in-executor-clients), then register once:
-
-   ```bash
-   bun haoshoku.js --executor-clients https://axat-vps.tail140c22.ts.net/mcp
-   ```
+8. If you need [Executor clients](opt-in-executor-clients.md), check existing
+   registrations first. Use `t3_mcp_server_update` for T3 or the standalone
+   client's native MCP registration with `https://axat-vps.tail140c22.ts.net/mcp`.
 9. Run `gh auth login` and set your Git name/email; Omarchy skips Git identity setup.
    Then rerun `bun haoshoku.js --gh-stack` if the first setup skipped gh-stack.
    The end-of-run **Next steps** block lists incomplete gh-stack and Axstack
