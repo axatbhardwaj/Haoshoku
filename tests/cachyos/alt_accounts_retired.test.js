@@ -47,7 +47,6 @@ function runIoboxDefault() {
 		configureClaudeImpl: noop,
 		installGhStackImpl: noop,
 		configureCodexImpl: noop,
-		syncAgentsConfigImpl: noop,
 		configureAxstackImpl: async () => ({ ok: true }),
 	});
 }
