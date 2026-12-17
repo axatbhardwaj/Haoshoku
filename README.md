@@ -400,7 +400,8 @@ Some programs omit colours or progress bars when their output is captured.
 Known credential patterns and Tailscale login URLs are redacted before writing.
 The final line shows the log path; failures also show their count and names.
 If logging is unavailable, Haoshoku warns once and continues.
-`--help`, `--version`, `--share-log` and standalone `--axstack-check` leave existing logs untouched.
+`--help`, `--version`, `--share-log` and standalone `--axstack` or
+`--axstack-check` runs never create or prune logs.
 
 Normal runs upload nothing. To share the latest completed run, or a specific log:
 
