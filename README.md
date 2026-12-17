@@ -43,21 +43,33 @@ haoshoku --os arch
 `bun haoshoku.js --os arch` works without creating a global link. The legacy
 `--os cachyos` spelling is accepted with a deprecation warning.
 
-Install the latest Axstack release from npm, verified against its registry
-SHA-512 integrity, and configure its Claude and Codex harness targets with
-`haoshoku --axstack`. Axstack requires Bun >= 1.3.14 and
-`t3` stable >= 0.1.0 on PATH. Haoshoku enforces that floor independently of
-Axstack. On Arch/Omarchy, desktop and engineering-worker setup explicitly selects
+### Axstack package
+
+Run `haoshoku --axstack` with Bun >= 1.3.14 on PATH to install or update
+only the Axstack npm package. Haoshoku verifies the registry SHA-512 before
+extracting a download, then checks the package name, bin entry and exact
+version before switching `~/.local/bin/axstack` atomically. Releases live in
+`~/.local/share/axstack/releases/<version>`. A failed upgrade leaves the
+previous shim in place. Newer releases and same-version custom builds stay
+in place and must pass verification.
+
+Run `haoshoku --axstack-check` for a read-only check of the shim, its
+package binding and `axstack --version`. It never fetches a release or
+creates or prunes run logs. Neither flag installs skills, configures
+harnesses or providers, edits instructions, prepares T3, manages Axstack Now,
+deploys fleet routing, builds tools or starts workflows.
+
+### T3 prerequisites
+
+On Arch/Omarchy, desktop and engineering-worker setup explicitly selects
 `aur/t3code-bin`, so an older Omarchy repository package cannot win the lookup.
 An already installed desktop below 0.1.0, prerelease or unknown version is held;
 Haoshoku prints `yay -S aur/t3code-bin` (or the selected helper) for a backed-up,
 operator-controlled replacement. Unrelated packages continue.
 
 The stable desktop package can ship only `t3code`; setup does not assume it also
-provides `/usr/bin/t3`. Axstack harness installation reuses an already runnable
-stable CLI >=0.1.0 on the caller's PATH, including unmanaged and fleet archive
-CLIs, without a T3 registry lookup or Node/npm prerequisite checks. When CLI
-preparation is needed, Haoshoku installs supported `t3@latest` under `~/.local`
+provides `/usr/bin/t3`. When T3 service setup needs CLI preparation,
+Haoshoku installs supported `t3@latest` under `~/.local`
 or reuses a genuinely available stable package-owned CLI. Standalone
 `--tailscale-t3` retains its strict origin/version/runtime guards. Arch lists
 include `nodejs` and `npm`; the selected Node runtime must meet ^22.16, ^23.11 or
@@ -75,42 +87,7 @@ package or unmanaged desktop remains a bounded T3 package hold. Desktop Local
 environment, single-server preflight and provider settings retain their existing
 policy; no theme synchronization is added.
 
-Run `haoshoku --axstack-check` to report the shim/version, each harness check,
-and `roles.json` presence at `~/.claude/skills/axstack/roles.json` and
-`~/.agents/skills/axstack/roles.json` separately. The role-file readback
-does not affect check success.
 Claude and Codex setup skip config synchronization when their CLI installation fails.
-
-### Axstack Now on io and iobook
-
-`haoshoku --axstack` also sets up Axstack Now, the private T3 frontend, on fresh and
-retained stable Axstack releases from 2.3.0 onward. Haoshoku matches
-`~/.t3/userdata/environment-id` against the bundled `configs/fleet-routing.json`.
-Other hosts and headless setups skip this step. On io and iobook, start T3
-Desktop once to create `~/.t3/userdata/desktop-settings.json`, then rerun setup.
-
-The supported desktop is T3 0.1.16 at `~/.local/share/t3code/T3-Code.AppImage`
-with SHA-256 `a2ac3008b3335247ec097d3e09d08caf43ce7187fd40f46f930f0d4e4313c8de`.
-A different AppImage is skipped even with a compatible CLI. Keep your current
-desktop until its build is supported.
-
-- The installed shim supplies the pin through `axstack voa release --json`.
-  Status lines use `VOA`. If `axstack voa verify` accepts the current managed directory, setup keeps
-  it without downloading or rewriting settings, even without a receipt.
-- A fresh copy requires rsync, Tailscale and a trusted SSH host key for
-  `axat-vps`. Haoshoku fetches the revision's private `dist/` tree in batch
-  mode, verifies it in private staging, then renames it into
-  `~/.local/share/axstack-now/0.1.16/<full-revision>`. An existing destination
-  must pass verification. Investigate any mismatch before retrying.
-- `axstack voa install` rechecks the tree and manages the reversible
-  `customFrontend.directory` binding. It can update an owned installation.
-  If a different custom frontend blocks setup, review that selection in
-  T3 before retrying. Reopen T3 Desktop when ready. Setup never restarts it.
-
-Standalone `haoshoku --axstack-check` reports skipped prerequisites and fails
-on missing bindings or frontend drift on eligible desktops. It never fetches,
-binds, creates run logs or prunes them. After resolving a failure, run
-`haoshoku --axstack` and check again.
 
 ## Arch and Omarchy behavior
 
@@ -247,7 +224,7 @@ The whole legacy `--agent-skills` route is retired, including archive/unlink
 and sync behavior. Boolean, value-bearing `--flag=value`, malformed and combined
 retired forms are refused before logging or setup; they cannot fall through to
 full OS setup. Manage independent skills separately; use `haoshoku --axstack`
-for Axstack workflows. Existing user-owned skills and configuration remain in place.
+for the Axstack package only. Existing user-owned skills and configuration remain in place.
 
 ### Retired service and watcher commands
 
