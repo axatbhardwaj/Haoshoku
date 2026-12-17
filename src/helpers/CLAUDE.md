@@ -13,7 +13,7 @@ Standalone setup scripts for specific tools.
 | `configure_claude.js` | Claude config sync, backup, update     | Adding Claude config features, debugging sync |
 | `configure_agents.js` | Deploys the shared `PROFILE.md` to Claude, Codex, Opencode and Antigravity | Changing global agent instruction deploy |
 | `agent_instructions.js` | Preserves the Axstack-owned block when replacing the profile | Changing profile/Axstack block handling |
-| `configure_axstack.js` | Latest npm Axstack release install with registry SHA-512 integrity verification under `~/.local/share/axstack/releases/<version>` with the `~/.local/bin/axstack` shim, no silent downgrade, then `axstack install --harness claude\|codex`; `checkAxstack` reports shim/version/harness state and both roles.json paths; Arch harnesses reuse an already runnable stable CLI >=0.1.0 on the caller PATH without ownership, Node/npm or T3 registry prerequisites; absent CLI and exact managed nightly links use shared supported npm CLI preparation, retaining origin/version checks and staged replacement that preserves the old alias on failure; unmanaged CLI mutation and service migration still hold | Changing registry resolution or install verification, or debugging `--axstack`/`--axstack-check` |
+| `configure_axstack.js` | Axstack package only. Verifies registry SHA-512, package binding and exact version before switching the shim. Checks are read-only. | Changing registry resolution or install verification, or debugging `--axstack`/`--axstack-check` |
 | `configure_codex.js` | Codex CLI plus personal config sync/backup | Adding Codex setup features or debugging config sync |
 | `codex_status_line.js` | Codex status-line export and merge into live config | Changing Codex status-line sync |
 | `configure_gh_stack.js` | Idempotent `github/gh-stack` extension install | Adding or debugging stacked-PR tooling setup |
@@ -29,7 +29,7 @@ Standalone setup scripts for specific tools.
 | `configure_t3_code_server.js` | Debian stable >=0.1.0 T3 service over Tailscale with `t3@latest` installation and version/origin holds; runtime/CLI prerequisites can precede desktop preflight; service changes require it; disables Connect and verifies HTTPS readiness | Changing CLI floor checks, service drop-ins, Tailscale mapping, or pairing guidance |
 | `configure_tailscale_t3.js` | Arch Tailscale package, browser login, operator and T3 user-service reconciliation | Debugging `--tailscale-t3` or Arch phone access |
 | `fleet_routing_policy.js` | Schema-1 policy shape and secret/runtime-field rejection before deployment | Changing the policy contract |
-| `configure_fleet_routing.js` | Validated account-local policy copy, conflict pinning, backup and scoped receipt rollback; called by Axstack setup | Changing fleet policy deployment |
+| `configure_fleet_routing.js` | Validated account-local policy copy, conflict pinning, backup and scoped receipt rollback | Changing fleet policy deployment |
 | `configure_fleet_ssh.js` | Fleet SSH host config from the fleet manifest | Changing fleet SSH setup |
 | `configure_iosatellite_power.js` | Managed logind lid ignores, effective/runtime checks and safe reboot guidance | Changing iosatellite closed-lid policy |
 | `configure_t3_op.js` | Engineering-worker T3 1Password service-account token wiring (status only, no token logging) | Changing `op` setup for T3 |
