@@ -116,17 +116,13 @@ existing status lines and Claude gitignore files in place. The retired
 
 ## Agent and orchestration policy
 
-Haoshoku deploys the compact Claude/Codex instructions. Routing and review
-workflow policy live in Axstack. Independent skills are managed separately.
+Axstack owns shared instructions. Haoshoku rejects `--agents`,
+`--agents-backup` and the former rule patch script (plan, deploy and rollback)
+with exit code 2 before setup. Existing instruction files stay in place.
 
-The shared profile lives at `configs/agent-profile/PROFILE.md`. Apply it to
-Claude, Codex, Opencode, and Antigravity with `haoshoku --agents`, or capture
-the live Claude copy with `haoshoku --agents-backup`. The bundled policy routes
-both Notion accounts and Linear through the configured Executor MCP while T3 Code
-remains responsible for orchestration. Profile sync preserves the live Axstack-owned
-routing block; the shared profile backup strips it so Axstack can
-own it on fresh hosts. For the one-line correction-rule change, use the
-[scoped deployment and rollback command](README/agent-rule-patch.md).
+Verify all five Axstack installations before deploying this change. Context
+migration is a separate operation. Haoshoku does not start it.
+
 T3 native main UI thread balancing stays enabled. The explicit worker
 `environmentId` determines execution separately. iobook remains an access point
 for workload placement. See [iobook T3 access](README/iobox-profile-and-fleet.md#iobook-t3-access)
@@ -145,12 +141,6 @@ Use Axstack quota selection to choose a model, then configure the collector
 and its recurrence in T3 Code’s native scheduler. Haoshoku no longer ships
 or installs the selector. Rerunning `--scripts` preserves existing copies
 and schedule opt-ins. No timer is added.
-
-Profile sync is separate. When authorized, run `bun haoshoku.js --agents`
-from the merged checkout as each target user. Verify the four files match
-the bundled profile plus their respective pre-sync Axstack routing blocks
-byte for byte. Avoid `--agents-backup` during rollout, as it writes in the
-opposite direction.
 
 ### Current reconciliation and authority
 
