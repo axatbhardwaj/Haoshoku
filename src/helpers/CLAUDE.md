@@ -10,17 +10,12 @@ Standalone setup scripts for specific tools.
 | `configure_brave_managed_policies.js` | Brave theme/default-browser managed policies plus policy-tree repair | Modifying browser policies, theme color sync, or policy ownership |
 | `configure_brave_origin_flags.js` | `~/.config/brave-origin-flags.conf` from Omarchy stock `chrome-flags.conf` (system, then per-user, then built-in list) plus validated `braveOriginFlags` `extra`/`disable` overrides in `~/.haoshoku.json`; invalid, non-object or unreadable config (fail-closed: only a missing file means no overrides; snapshotted without throwing before device-type repair) or a symlinked destination leaves the file untouched | Changing Brave Origin launch flags or their per-host overrides |
 | `configure_chromium_profiles.js` | Validated shared browser-profile registry seeding in `~/.haoshoku.json` | Modifying managed browser profiles or session-name validation |
-| `configure_claude.js` | Claude config sync, backup, update     | Adding Claude config features, debugging sync |
+| `configure_claude.js` | Claude CLI installation | Changing the installer or its result handling |
 | `configure_agents.js` | Deploys the shared `PROFILE.md` to Claude, Codex, Opencode and Antigravity | Changing global agent instruction deploy |
 | `agent_instructions.js` | Preserves the Axstack-owned block when replacing the profile | Changing profile/Axstack block handling |
 | `configure_axstack.js` | Axstack package only. Verifies registry SHA-512, package binding and exact version before switching the shim. Checks are read-only. | Changing registry resolution or install verification, or debugging `--axstack`/`--axstack-check` |
-| `configure_codex.js` | Codex CLI plus personal config sync/backup | Adding Codex setup features or debugging config sync |
-| `codex_status_line.js` | Codex status-line export and merge into live config | Changing Codex status-line sync |
+| `configure_codex.js` | Codex CLI installation | Changing the installer or its result handling |
 | `configure_gh_stack.js` | Idempotent `github/gh-stack` extension install | Adding or debugging stacked-PR tooling setup |
-| `configure_executor_clients.js` | Explicit Claude/Codex user-scope Executor registration, endpoint/auth validation and truthful config-only result | Changing `--executor-clients` |
-| `executor_client_config.js` | Byte-preserving JSON insertion and TOML append with duplicate/unsupported/conflict refusals | Changing supported client config contracts |
-| `executor_client_files.js` | Actual write-parent trust checks (distinct from default Claude legacy lookup), no-op detection, changed-input checks and in-memory recovery without backups | Changing client file preservation |
-| `executor_client_connection.js` | Short authenticated Executor initialize check | Changing client connectivity checks |
 | `configure_executor_server.js` | Opt-in Debian Executor prerequisites, image digest pinning and truthful provisioning result | Changing `--server-executor` or its injected process boundary |
 | `executor_deployment.js` | Managed compose generation and read-only filesystem/container/port preservation checks | Changing Executor deployment identity or data ownership rules |
 | `executor_readiness.js` | Local/public health and OAuth metadata probes: at most five attempts, four retries | Changing Executor application/origin verification |
