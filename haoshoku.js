@@ -16,10 +16,6 @@ import {
 	runCommand,
 } from "./src/common/utils.js";
 import {
-	backupAgentsConfig,
-	syncAgentsConfig,
-} from "./src/helpers/configure_agents.js";
-import {
 	backupAudioConfig,
 	syncAudioConfig,
 } from "./src/helpers/configure_audio.js";
@@ -87,6 +83,8 @@ const retiredOption = process.argv
 		[
 			...retiredSettings,
 			...retiredClients,
+			"--agents",
+			"--agents-backup",
 			"--skills",
 			"--skills-update",
 			"--skills-list",
@@ -109,6 +107,12 @@ if (retiredOption) {
 			? "Use your client's native MCP registration or t3_mcp_server_update for T3. Existing opt-ins are unchanged."
 			: "Use Axstack for Claude and Codex settings. Existing files are unchanged.";
 		console.error(`${flag} has been retired from Haoshoku. ${guidance}`);
+		process.exit(2);
+	}
+	if (flag === "--agents" || flag === "--agents-backup") {
+		console.error(
+			`${flag} has been retired. Manage shared instructions through Axstack context. Existing files are unchanged.`,
+		);
 		process.exit(2);
 	}
 	if (flag === "--monitors" || flag === "--hyprmoncfg-backup") {
@@ -153,14 +157,6 @@ const informational = process.argv
 
 program
 	.option("--os <type>", "Specify the target OS (arch, debian-server)")
-	.option(
-		"--agents",
-		"Deploy shared agent profile (PROFILE.md) to Claude, Codex, Opencode and Antigravity",
-	)
-	.option(
-		"--agents-backup",
-		"Backup live Claude profile to configs/agent-profile/PROFILE.md",
-	)
 	.option("--axstack", "Install or update the Axstack package only")
 	.option("--axstack-check", "Verify the Axstack package only")
 	.option("--fleet-ssh", "Configure Tailscale SSH and managed SSH files on an Arch fleet host")
@@ -371,16 +367,6 @@ async function runAction(options) {
 			))
 		)
 			process.exitCode = 1;
-		return;
-	}
-
-	if (options.agentsBackup) {
-		await backupAgentsConfig();
-		return;
-	}
-
-	if (options.agents) {
-		await syncAgentsConfig();
 		return;
 	}
 
