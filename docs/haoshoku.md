@@ -51,7 +51,7 @@ T3 Code owns agent orchestration. Debian server setup requires stable T3 Code
 [tailnet SSH firewall](../README.md#debian-tailnet-ssh-firewall) checks readiness
 before UFW mutation and reports incomplete hardening through the overall setup
 result, including existing public rules and inactive-UFW enable refusal. Omarchy binds `Super+T`
-to launch or focus T3 Code stable (`t3code`). Both T3 setup helpers enforce the
+to launch or focus T3 Code stable (`t3code.desktop`). Both T3 setup helpers enforce the
 [single-backend preflight](../README.md#t3-single-backend-preflight), including reruns. See the [migration note](../README.md#existing-host-migration)
 for existing host artifacts that require manual retirement.
 
