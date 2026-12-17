@@ -26,9 +26,12 @@ Haoshoku reads `desktop-settings.json` under the effective T3 base directory's
 process evidence. Only an explicit JSON `localEnvironmentEnabled: false` proves
 Local environment is disabled. A missing key means enabled. When desktop
 settings are missing and a desktop installation, unit or process is detected,
-Haoshoku creates them with Local environment off after checking the directories.
-You do not need to open the desktop first. Creation is exclusive: an existing
-settings file is never overwritten. Headless setups can proceed without settings;
+Haoshoku holds service setup without creating preferences. For absent
+preferences at the default base only, preview with `axstack desktop install`
+and explicitly run `axstack desktop install --apply` to create them. Haoshoku
+never runs either command. For existing settings or a custom base, use T3 Code
+desktop to disable **Local environment** and choose the **Stable** update
+channel, then retry. Headless setups can proceed without settings, but
 an unused listening port does not prove a headless setup.
 
 Enabled, malformed, unreadable or conflicting directory/settings evidence, and
