@@ -74,6 +74,7 @@ describe("haoshoku CLI help", () => {
 			"--scripts",
 			"--audio",
 			"--mimeapps",
+			"--ardia",
 			"--omarchy-appearance",
 			"--discord-theme",
 		]) {
