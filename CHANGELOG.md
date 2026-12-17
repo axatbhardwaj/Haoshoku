@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 13.1.0 - 2026-12-18
 
 - Open default links and the Omarchy `Super+B` overlay in Ardia. Keep Brave Origin for `--app=` web apps and as the link fallback when Ardia is unavailable.
 - Provide `ardia-bin` through Ardia's signed `[ardia]` repository and preserve it with an Omarchy `pre-refresh-pacman.d` hook.
