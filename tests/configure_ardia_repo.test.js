@@ -85,17 +85,31 @@ function fixture({
 }
 
 it.each([
-	["iobox", "x64", "engineering-worker"],
-	["iosatellite", "x64", "engineering-worker"],
-	["pc", "arm64", "unsupported-arch"],
-])("skips %s on %s without commands", async (deviceType, arch, reason) => {
+	"pc",
+	"iobox",
+	"iosatellite",
+])("skips %s on arm64 without commands", async (deviceType) => {
 	const { options, commands } = fixture();
-	expect(await configureArdiaRepo({ ...options, deviceType, arch })).toEqual({
-		ok: true,
-		skipped: true,
-		reason,
-	});
+	expect(
+		await configureArdiaRepo({ ...options, deviceType, arch: "arm64" }),
+	).toEqual({ ok: true, skipped: true, reason: "unsupported-arch" });
 	expect(commands).toEqual([]);
+});
+
+// Mutation caught: restoring the engineering-worker skip leaves workers
+// without ardia-bin, so haoshoku-browser falls back to Brave Flux.
+it.each([
+	"iobox",
+	"iosatellite",
+])("installs ardia-bin and the Omarchy hook on %s x64", async (deviceType) => {
+	const { options, commands } = fixture();
+	expect(
+		await configureArdiaRepo({ ...options, deviceType, isOmarchy: true }),
+	).toEqual({ ok: true, skipped: false });
+	expect(commands.slice(-2)).toEqual([`bash ${source} --setup`, install("-Sy")]);
+	expect(fs.readFileSync(conf, "utf8")).toBe(`[core]\n#[ardia]\n${block}`);
+	expect(fs.statSync(destination).mode & 0o777).toBe(0o755);
+	expect(fs.readFileSync(destination)).toEqual(fs.readFileSync(source));
 });
 
 it("refuses an unmanaged tarball before changing the keyring or config", async () => {
