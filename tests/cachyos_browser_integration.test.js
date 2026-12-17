@@ -40,9 +40,48 @@ describe("CachyOS browser integration", () => {
 			configureMimeappsImpl: record("mimeapps"),
 			installUserScriptsImpl: record("scripts"),
 			configureArdiaSettingsImpl: record("ardia"),
+			commandExistsImpl: record("probe"),
 		});
 
+		// Desktops keep Brave Flux, so they never probe for a browser.
 		expect(calls).toEqual(["profiles", "scripts", "mimeapps", "ardia"]);
+	});
+
+	// Mutation caught: routing a worker with no runnable browser switches its
+	// working default to a haoshoku-browser launcher that exits 127.
+	it.each([
+		["ardia", ["ardia"], ["probe:ardia", "mimeapps", "ardia"]],
+		["only brave-origin", ["brave-origin"], ["probe:ardia", "probe:brave-origin", "mimeapps", "ardia"]],
+		["neither browser", [], ["probe:ardia", "probe:brave-origin"]],
+	])("routes a worker with %s only when a browser is runnable", async (_, runnable, expected) => {
+		const calls = [];
+		const warnings = [];
+		const record = (name) => async () => calls.push(name);
+		const warning = spyOn(log, "warning").mockImplementation((message) =>
+			warnings.push(message),
+		);
+		try {
+			await configureBrowserIntegration({
+				deviceType: "iosatellite",
+				configureChromiumProfilesImpl: record("profiles"),
+				configureMimeappsImpl: record("mimeapps"),
+				installUserScriptsImpl: async () => {},
+				configureArdiaSettingsImpl: record("ardia"),
+				commandExistsImpl: async (command) => {
+					calls.push(`probe:${command}`);
+					return runnable.includes(command);
+				},
+			});
+		} finally {
+			warning.mockRestore();
+		}
+
+		expect(calls).toEqual(expected);
+		expect(warnings).toEqual(
+			runnable.length
+				? []
+				: [expect.stringContaining("kept the existing browser default")],
+		);
 	});
 
 	// Mutation caught: a throwing Ardia setting must not abort app setup.
@@ -59,6 +98,7 @@ describe("CachyOS browser integration", () => {
 				configureArdiaSettingsImpl: async () => {
 					throw new Error("boom");
 				},
+				commandExistsImpl: async () => true,
 			});
 		} finally {
 			warning.mockRestore();
@@ -123,6 +163,7 @@ describe("device-aware user apps", () => {
 					installUserScriptsImpl: record("scripts"),
 					configureMimeappsImpl: record("mimeapps"),
 					configureArdiaSettingsImpl: record("ardia"),
+					commandExistsImpl: async (command) => command === "ardia",
 				}),
 			configureAudioImpl: record("audio"),
 			configureBashImpl: record("bash"),
