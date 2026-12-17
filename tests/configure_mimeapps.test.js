@@ -1018,5 +1018,12 @@ describe("Omarchy-scoped directory handler", () => {
 				: "inode/directory=org.kde.dolphin.desktop",
 		);
 		expect(deployed).not.toContain("Nautilus");
+		const ardia = JSON.parse(
+			fs.readFileSync(
+				path.join(tmpHome, ".config", "ardia", "config.json"),
+				"utf8",
+			),
+		);
+		expect(ardia).toEqual({ settings: { openLinksInLittleArdia: false } });
 	}, 30_000);
 });
