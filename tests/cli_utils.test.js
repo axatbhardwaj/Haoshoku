@@ -16,7 +16,7 @@ function registeredModeFlags(source) {
 		),
 	]
 		.map((match) => match[2].match(/--[a-z0-9-]+/)[0])
-		.filter((flag) => flag !== "--os" && flag !== "--executor-targets")
+		.filter((flag) => flag !== "--os")
 		.map((flag) =>
 			flag
 				.slice(2)
@@ -95,7 +95,7 @@ describe("findActiveModeFlags", () => {
 	});
 
 	it("returns the single set flag when exactly one is set", () => {
-		expect(findActiveModeFlags({ claude: true })).toEqual(["claude"]);
+		expect(findActiveModeFlags({ agents: true })).toEqual(["agents"]);
 	});
 
 	it("treats the T3 Code server installer as a one-shot mode", () => {
@@ -134,7 +134,7 @@ describe("findActiveModeFlags", () => {
 	});
 
 	it("ignores falsy flag values", () => {
-		expect(findActiveModeFlags({ claude: false, skills: undefined })).toEqual(
+		expect(findActiveModeFlags({ agents: false, skills: undefined })).toEqual(
 			[],
 		);
 	});
@@ -154,9 +154,9 @@ describe("findActiveModeFlags", () => {
 	});
 
 	it("returns both names when two mode flags are set", () => {
-		const result = findActiveModeFlags({ claude: true, audio: true });
+		const result = findActiveModeFlags({ agents: true, audio: true });
 		expect(result.length).toBe(2);
-		expect(result).toContain("claude");
+		expect(result).toContain("agents");
 		expect(result).toContain("audio");
 	});
 
