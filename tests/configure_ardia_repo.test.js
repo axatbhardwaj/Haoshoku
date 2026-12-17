@@ -289,3 +289,20 @@ it("leaves a competing setup's append intact when pacman throws", async () => {
 	expect(commands.some((cmd) => cmd.includes("--rollback"))).toBe(false);
 	expect(fs.readFileSync(conf, "utf8")).toBe(`[core]\n#[ardia]\n${block}`);
 });
+
+// GnuPG 2.x marks a disabled key with "D" in field 12, not field 2.
+const disabled = `pub:f::::::::::scESCD:\n${fpr}`;
+
+it("rejects a GnuPG 2.x disabled key before import", async () => {
+	const { options, commands, warnings } = fixture({ downloaded: disabled });
+	expect((await configureArdiaRepo(options)).ok).toBe(false);
+	expect(warnings[0]).toMatch(/fingerprint/i);
+	expect(commands.some((cmd) => cmd.startsWith("sudo"))).toBe(false);
+});
+
+it("does not treat a locally disabled GnuPG 2.x key as trusted", async () => {
+	const { options, commands } = fixture({ local: disabled });
+	expect((await configureArdiaRepo(options)).ok).toBe(true);
+	expect(commands.some((cmd) => cmd.startsWith("curl "))).toBe(true);
+	expect(commands).toContain(`sudo -n pacman-key --lsign-key ${fingerprint}`);
+});
