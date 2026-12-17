@@ -74,10 +74,43 @@ const SHIM_COMMAND = new RegExp(
 	String.raw`^(?:#!/bin/sh\n)?exec (?:bun|${SHIM_PATH.source}) (?:${SHIM_PATH.source}) "\$@"$`,
 );
 
-function releaseFromShim(shimPath) {
+// Inspect each component without resolving unknown links. Only Bun's exact
+// global layout is an external installation that we can verify in place.
+function bunGlobalRelease(home, shimPath) {
+	const globalBin = path.join(home, ".bun/bin/axstack");
+	const entry = "../install/global/node_modules/axstack/bin/axstack.js";
+	if (
+		shimPath !== path.join(home, ".local/bin/axstack") ||
+		fs.readlinkSync(shimPath) !== globalBin ||
+		!fs.lstatSync(path.join(home, ".bun")).isDirectory() ||
+		!fs.lstatSync(path.dirname(globalBin)).isDirectory() ||
+		fs.readlinkSync(globalBin) !== entry
+	)
+		throw Error("unknown Axstack link");
+	let root = path.join(home, ".bun");
+	for (const part of ["install", "global", "node_modules"]) {
+		root = path.join(root, part);
+		if (!fs.lstatSync(root).isDirectory()) throw Error("invalid Bun directory");
+	}
+	const cliPath = path.join(root, "axstack/bin/axstack.js");
+	const version = validateBinding({ cliPath });
+	return { status: "resolved", version, cliPath, bunGlobal: true };
+}
+
+function releaseFromShim(shimPath, home) {
 	try {
-		if (!fs.lstatSync(shimPath, { throwIfNoEntry: false }))
-			return { status: "missing", version: null };
+		if (shimPath === path.join(home, ".local/bin/axstack")) {
+			for (const dir of [".local", ".local/bin"]) {
+				const stat = fs.lstatSync(path.join(home, dir), {
+					throwIfNoEntry: false,
+				});
+				if (stat && !stat.isDirectory()) throw Error("invalid shim directory");
+			}
+		}
+		const shim = fs.lstatSync(shimPath, { throwIfNoEntry: false });
+		if (!shim) return { status: "missing", version: null };
+		if (shim.isSymbolicLink()) return bunGlobalRelease(home, shimPath);
+		if (!shim.isFile()) throw Error("invalid shim");
 		const content = fs.readFileSync(shimPath, "utf8").trim();
 		const match = content.match(SHIM_COMMAND);
 		if (!match) throw Error();
@@ -118,10 +151,13 @@ function validateBinding({ cliPath, version }) {
 	const bin = typeof pkg.bin === "string" ? pkg.bin : pkg.bin?.axstack;
 	if (
 		pkg.name !== "axstack" ||
-		pkg.version !== version ||
+		typeof pkg.version !== "string" ||
+		!VERSION_PATTERN.test(pkg.version) ||
+		(version !== undefined && pkg.version !== version) ||
 		!["bin/axstack.js", "./bin/axstack.js"].includes(bin)
 	)
 		throw Error("Axstack package name, version or bin mismatch");
+	return pkg.version;
 }
 
 async function verifyPackage(release, { runner, home, bunPath }) {
@@ -247,7 +283,7 @@ export async function configureAxstack(options = {}) {
 	const runner = options.runner ?? defaultRunner;
 	const bunPath = options.bunPath ?? (options.which ?? Bun.which)("bun");
 	const shimPath = path.join(binDir, "axstack");
-	const installed = releaseFromShim(shimPath);
+	const installed = releaseFromShim(shimPath, home);
 	const installedVersion = installed.version;
 	if (!bunPath) {
 		const reason =
@@ -271,13 +307,27 @@ export async function configureAxstack(options = {}) {
 		return failedResult(reason, "kept", installedVersion);
 	}
 	const { version: latestVersion } = latest;
+	// Bun owns prerelease ordering for its global packages. Literal shims
+	// retain the existing same-version custom build policy.
+	const compare = installed.bunGlobal ? Bun.semver.order : compareVersions;
 	const comparison = installedVersion
-		? compareVersions(installedVersion, latestVersion)
+		? compare(installedVersion, latestVersion)
 		: -1;
-	if (comparison >= 0) {
+	if (comparison >= 0 || installed.bunGlobal) {
 		const report = await checkAxstack({ home, binDir, runner });
 		if (!report.ok)
 			return failedResult(report.version.reason, "kept", installedVersion);
+		if (report.shim.version !== installedVersion)
+			return failedResult(
+				"Axstack changed during verification",
+				"kept",
+				installedVersion,
+			);
+		if (comparison < 0) {
+			const reason = `Bun global Axstack ${installedVersion} is older than ${latestVersion}. Upgrade with bun add -g axstack@latest, then run haoshoku --axstack-check.`;
+			log.warning(reason);
+			return failedResult(reason, "kept", installedVersion);
+		}
 		const action =
 			comparison > 0
 				? "kept-newer"
@@ -337,7 +387,7 @@ export async function checkAxstack(options = {}) {
 		options.binDir ?? path.join(home, ".local/bin"),
 		"axstack",
 	);
-	const release = releaseFromShim(shimPath);
+	const release = releaseFromShim(shimPath, home);
 	const shim = {
 		path: shimPath,
 		present: release.status !== "missing",
