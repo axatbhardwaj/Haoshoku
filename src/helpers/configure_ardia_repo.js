@@ -131,16 +131,21 @@ function binaryExists(fsImpl, binaryPath) {
 	}
 }
 
-async function installFlags(addedRepo, isOmarchy, capture) {
-	if (!addedRepo) {
-		const probe = await capture("pacman -Si ardia-bin", {
-			expectFailure: true,
-		});
-		if (probe.exitCode === 0) return "-S";
-	}
+// A configured repo whose sync DB already lists ardia-bin installs with -S.
+async function isSynced(configured, capture) {
+	if (!configured) return false;
+	const probe = await capture("pacman -Si ardia-bin", { expectFailure: true });
+	return probe.exitCode === 0;
+}
+
+function installFlags(synced, isOmarchy) {
+	if (synced) return "-S";
 	// Omarchy already upgraded and guards -Syu. Plain Arch must upgrade on sync.
 	return isOmarchy ? "-Sy" : "-Syu";
 }
+
+const REFRESH_REFUSAL =
+	"Standalone --ardia refuses a partial or unattended pacman upgrade because [ardia] is not synced yet. Run the full haoshoku setup, or upgrade the system first and rerun with --ardia --allow-db-refresh.";
 
 function deployHook(fsImpl, source, destination) {
 	const dir = path.dirname(destination);
@@ -157,9 +162,12 @@ function deployHook(fsImpl, source, destination) {
 }
 
 // deviceType stays accepted for callers; every Arch host now installs Ardia.
+// allowDbRefresh: false never syncs or upgrades pacman's databases; it
+// refuses before any key or pacman.conf change when a sync would be needed.
 export async function configureArdiaRepo({
 	deviceType: _deviceType = "pc",
 	isOmarchy = false,
+	allowDbRefresh = true,
 	arch = process.arch,
 	home = homedir(),
 	pacmanConfPath = "/etc/pacman.conf",
@@ -186,14 +194,21 @@ export async function configureArdiaRepo({
 			}
 		}
 
+		reason = "pacman-conf";
+		const configured = () =>
+			hasArdiaRepoSection(fsImpl.readFileSync(pacmanConfPath, "utf8"));
+		const addedRepo = !configured();
+		const synced = await isSynced(!addedRepo, captureCommandImpl);
+		if (!synced && !allowDbRefresh) {
+			logImpl.warning(REFRESH_REFUSAL);
+			return { ok: false, skipped: false, reason: "db-refresh-required" };
+		}
+
 		reason = "signing-key";
 		await ensureSigningKey(fsImpl, runCommandImpl, captureCommandImpl);
 
 		reason = "pacman-conf";
 		const source = path.join(projectRoot, "configs", HOOK);
-		const configured = () =>
-			hasArdiaRepoSection(fsImpl.readFileSync(pacmanConfPath, "utf8"));
-		const addedRepo = !configured();
 		const hookOptions = {
 			env: { ...process.env, PACMAN_CONF: pacmanConfPath },
 		};
@@ -209,7 +224,7 @@ export async function configureArdiaRepo({
 		}
 
 		reason = "package-install";
-		const flags = await installFlags(addedRepo, isOmarchy, captureCommandImpl);
+		const flags = installFlags(synced, isOmarchy);
 		const install = `sudo -n pacman ${flags} --needed --noconfirm ardia-bin`;
 		try {
 			if (!(await runCommandImpl(install)))
