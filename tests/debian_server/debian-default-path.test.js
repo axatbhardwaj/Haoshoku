@@ -39,7 +39,6 @@ describe("Debian default path", () => {
 			"gh-stack",
 			"worktree-cleanup",
 			"codex",
-			"agents",
 			"axstack",
 			"hermes-relay",
 			"t3-code-server",
@@ -99,7 +98,6 @@ describe("Debian default path", () => {
 			codexError: "Codex installer unavailable",
 		});
 		expect(result).toBe(true);
-		expect(events).toContainEqual({ type: "helper", name: "agents" });
 		expect(events).toContainEqual({ type: "helper", name: "axstack" });
 		expect(events).not.toContainEqual({
 			type: "helper",
