@@ -6,6 +6,7 @@ Standalone setup scripts for specific tools.
 
 | File                  | What                                   | When to read                                  |
 | --------------------- | -------------------------------------- | --------------------------------------------- |
+| `configure_ardia_settings.js` | Sets `settings.openLinksInLittleArdia: false` in Ardia's watched `config.json` (absolute `XDG_CONFIG_HOME` or `~/.config`) so links open in main Ardia; preserves other keys, never writes a theme, refuses symlinked or wrong-type targets and invalid JSON, writes atomically | Changing Ardia link behavior or its config ownership |
 | `configure_bash.js` | Portable Bash fragment deploy plus idempotent `.bashrc` source wiring | Adding or debugging Bash setup |
 | `configure_brave_managed_policies.js` | Brave theme/default-browser managed policies plus policy-tree repair | Modifying browser policies, theme color sync, or policy ownership |
 | `configure_brave_origin_flags.js` | `~/.config/brave-origin-flags.conf` from Omarchy stock `chrome-flags.conf` (system, then per-user, then built-in list) plus validated `braveOriginFlags` `extra`/`disable` overrides in `~/.haoshoku.json`; invalid, non-object or unreadable config (fail-closed: only a missing file means no overrides; snapshotted without throwing before device-type repair) or a symlinked destination leaves the file untouched | Changing Brave Origin launch flags or their per-host overrides |
