@@ -3,9 +3,6 @@
 import { homedir } from "node:os";
 import { Command } from "commander";
 import preflightExecutorArgs from "./src/common/haoshoku/preflight.js";
-import {
-	configureExecutorClients,
-} from "./src/helpers/configure_executor_clients.js";
 import prompts from "prompts";
 import { startRunLog } from "./src/common/run_log.js";
 import { detectOS, findActiveModeFlags } from "./src/common/cli_utils.js";
@@ -32,14 +29,6 @@ import {
 } from "./src/helpers/configure_axstack.js";
 import { configureBraveManagedPolicies } from "./src/helpers/configure_brave_managed_policies.js";
 import { configureSplitLockSudoers } from "./src/helpers/configure_split_lock_sudoers.js";
-import {
-	backupClaudeConfig,
-	syncClaudeConfig,
-} from "./src/helpers/configure_claude.js";
-import {
-	backupCodexConfig,
-	syncCodexConfig,
-} from "./src/helpers/configure_codex.js";
 import {
 	configureExecutorServer,
 } from "./src/helpers/configure_executor_server.js";
@@ -83,10 +72,21 @@ import { runDebianServerSetup } from "./src/os_scripts/debian_server.js";
 
 // Check raw arguments before parsing or starting logs so retired commands cannot
 // fall through to setup, including malformed values and combined modes.
+const retiredSettings = [
+	"--claude",
+	"--claude-backup",
+	"--claude-update",
+	"--codex",
+	"--codex-backup",
+];
+const retiredClients = ["--executor-clients", "--executor-targets"];
 const retiredOption = process.argv
 	.slice(2)
-	.find((arg) =>
+	.map((arg) => arg.split("=", 1)[0])
+	.find((flag) =>
 		[
+			...retiredSettings,
+			...retiredClients,
 			"--skills",
 			"--skills-update",
 			"--skills-list",
@@ -100,10 +100,17 @@ const retiredOption = process.argv
 			"--pr-watch-backup",
 			"--monitors",
 			"--hyprmoncfg-backup",
-		].includes(arg.split("=")[0]),
+		].includes(flag),
 	);
 if (retiredOption) {
-	const flag = retiredOption.split("=")[0];
+	const flag = retiredOption;
+	if (retiredSettings.includes(flag) || retiredClients.includes(flag)) {
+		const guidance = retiredClients.includes(flag)
+			? "Use your client's native MCP registration or t3_mcp_server_update for T3. Existing opt-ins are unchanged."
+			: "Use Axstack for Claude and Codex settings. Existing files are unchanged.";
+		console.error(`${flag} has been retired from Haoshoku. ${guidance}`);
+		process.exit(2);
+	}
 	if (flag === "--monitors" || flag === "--hyprmoncfg-backup") {
 		console.error(
 			`${flag} has been retired from Haoshoku. Omarchy 4.6 manages monitors natively: use the Omarchy monitor settings UI or omarchy-hyprland-monitor-* (omarchy hyprland monitor ...). Existing hyprmoncfg installs are left untouched; see README/omarchy-workspaces.md to retire them.`,
@@ -120,13 +127,7 @@ if (retiredOption) {
 	process.exit(2);
 }
 
-const {
-	clientMode,
-	clientEndpoint,
-	clientTargets,
-	executorIndex,
-	executorOrigin,
-} = preflightExecutorArgs();
+const { executorIndex, executorOrigin } = preflightExecutorArgs();
 
 const program = new Command();
 
@@ -153,23 +154,6 @@ const informational = process.argv
 program
 	.option("--os <type>", "Specify the target OS (arch, debian-server)")
 	.option(
-		"--claude",
-		"Deploy Claude Code config (statusline, .gitignore)",
-	)
-	.option(
-		"--claude-backup",
-		"Backup Claude Code config (statusline, .gitignore)",
-	)
-	.option("--claude-update", "Redeploy the packaged Claude Code config")
-	.option(
-		"--codex",
-		"Deploy Codex native status line to ~/.codex/",
-	)
-	.option(
-		"--codex-backup",
-		"Backup Codex native status line to configs/codex/",
-	)
-	.option(
 		"--agents",
 		"Deploy shared agent profile (PROFILE.md) to Claude, Codex, Opencode and Antigravity",
 	)
@@ -192,14 +176,6 @@ program
 	.option(
 		"--server-executor <https-origin>",
 		"Provision Executor on Debian (opt-in; HTTPS origin (Tailscale Serve or public proxy))",
-	)
-	.option(
-		"--executor-clients <https-endpoint>",
-		"Register Executor HTTP MCP for selected targets (default: claude,codex; opt-in)",
-	)
-	.option(
-		"--executor-targets <list>",
-		"Comma-separated targets for --executor-clients: t3, hermes, claude, codex",
 	)
 	.option(
 		"--gh-stack",
@@ -347,17 +323,8 @@ const runLog = informational || standaloneAxstack
 	? null
 	: startRunLog({
 			version: program.version(),
-			argv: clientMode
-				? [
-						process.argv[0],
-						process.argv[1],
-						"--executor-clients",
-						"[https-endpoint]",
-						...(clientTargets
-							? ["--executor-targets", clientTargets.join(",")]
-							: []),
-					]
-				: executorIndex === -1
+			argv:
+				executorIndex === -1
 					? process.argv
 					: [
 							process.argv[0],
@@ -392,16 +359,6 @@ async function runAction(options) {
 		return;
 	}
 
-	if (options.executorClients) {
-		if (
-			!(await configureExecutorClients(clientEndpoint, {
-				targets: clientTargets,
-			}))
-		)
-			process.exitCode = 1;
-		return;
-	}
-
 	if (options.serverExecutor) {
 		if (!(await configureExecutorServer(executorOrigin))) process.exitCode = 1;
 		return;
@@ -414,26 +371,6 @@ async function runAction(options) {
 			))
 		)
 			process.exitCode = 1;
-		return;
-	}
-
-	if (options.claudeUpdate) {
-		await syncClaudeConfig();
-		return;
-	}
-
-	if (options.claudeBackup) {
-		await backupClaudeConfig();
-		return;
-	}
-
-	if (options.codexBackup) {
-		await backupCodexConfig();
-		return;
-	}
-
-	if (options.codex) {
-		await syncCodexConfig();
 		return;
 	}
 
@@ -502,11 +439,6 @@ async function runAction(options) {
 		if (result !== "installed" && result !== "already-installed") {
 			process.exitCode = 1;
 		}
-		return;
-	}
-
-	if (options.claude) {
-		await syncClaudeConfig();
 		return;
 	}
 
