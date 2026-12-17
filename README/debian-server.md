@@ -5,8 +5,8 @@ haoshoku --os debian-server
 ```
 
 The Debian path remains deliberately headless. In addition to server hardening,
-it installs Claude and Codex with their status lines, Axstack, and Hermes
-Telegram transport.
+it installs the Claude and Codex CLIs, the Axstack package and Hermes
+Telegram transport. Existing harness settings and status lines stay in place.
 T3 Code is required and runs without a prompt; an incomplete T3 setup fails
 Debian setup. `haoshoku --server-t3-code` runs the same step on its own.
 
