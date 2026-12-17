@@ -424,7 +424,9 @@ o.window("^[Ss]potify$", { workspace = "special:music" })
 o.window("^([Ss]ignal|brave-web\\.whatsapp\\.com__-Default|TelegramDesktop|org\\.telegram\\.desktop)$", { workspace = "special:communication" })
 
 -- Aurora glass overrides looknfeel.lua. Keep streaming last so video stays opaque.
-o.window("^(ardia|ardia-little)$", { opacity = "0.88 override 0.84 override" })
+-- Ardia stays opaque: its Wayland subsurface set_opaque_region leaves a
+-- translucent strip when the sidebar collapses under < 1.0 opacity.
+o.window("^(ardia|ardia-little)$", { opacity = "1 override 1 override" })
 o.window("^brave-.*__-Default$", { opacity = "0.88 override 0.84 override" })
 o.window("^(brave-youtube\\.com__-Default|brave-www\\.crunchyroll\\.com__-Default|brave-www\\.jiohotstar\\.com__-Default|brave-reanime\\.to__home-Default|brave-www\\.netflix\\.com__-Default|brave-www\\.twitch\\.tv__-Default)$",
   { opacity = "1 override 1 override" })
