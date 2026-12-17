@@ -4,7 +4,7 @@
 
 - Open default links and the Omarchy `Super+B` overlay in Ardia. Keep Brave Origin for `--app=` web apps and as the link fallback when Ardia is unavailable.
 - Provide `ardia-bin` through Ardia's signed `[ardia]` repository and preserve it with an Omarchy `pre-refresh-pacman.d` hook.
-- Apply **0.88/0.84** active/inactive Hyprland glass to Ardia, Little Ardia and Brave web apps. Keep streaming web apps opaque at **1.0**.
+- Apply **0.88/0.84** active/inactive Hyprland glass to Brave web apps. Keep streaming web apps, Ardia and Little Ardia opaque at **1.0**; lower Ardia opacity leaves a translucent strip when its sidebar collapses.
 
 ## 13.0.0 - 2026-12-17
 
