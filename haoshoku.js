@@ -198,6 +198,10 @@ program
 		"Install ardia-bin from Ardia's signed [ardia] repo (Arch x64) and apply Ardia's main-window link setting",
 	)
 	.option(
+		"--allow-db-refresh",
+		"With --ardia, authorize pacman database sync/upgrade when [ardia] is not yet synced",
+	)
+	.option(
 		"--worktree-cleanup",
 		"Deploy disk cleanup to ~/.local/share/disk-cleanup/ and enable the daily disk-cleanup timer",
 	)
@@ -351,6 +355,13 @@ async function runAction(options) {
 		process.exit(2);
 	}
 
+	// A modifier, not a mode: alone it must never fall through to full setup.
+	if (options.allowDbRefresh && !options.ardia) {
+		log.error("--allow-db-refresh only applies with --ardia.");
+		process.exitCode = 2;
+		return;
+	}
+
 	if (
 		["workspaces", "audio", "audioBackup"].includes(activeFlags[0]) &&
 		isEngineeringWorker(readConfiguredDeviceType(homedir()))
@@ -457,14 +468,23 @@ async function runAction(options) {
 	}
 
 	if (options.ardia) {
+		if (detectOS() !== "arch") {
+			log.error("--ardia requires an Arch-family host.");
+			process.exitCode = 2;
+			return;
+		}
 		const isOmarchy = await commandExists("omarchy");
 		const repoResult = await configureArdiaRepo({
 			deviceType: options.deviceType,
 			isOmarchy,
+			allowDbRefresh: Boolean(options.allowDbRefresh),
 		});
-		await configureArdiaSettings();
 		// A failed install or an unmanaged /usr/bin/ardia must not exit 0.
 		if (!repoResult.ok && !repoResult.skipped) process.exitCode = 1;
+		// Write Ardia's config only once ardia-bin is actually installed.
+		if (!repoResult.ok || repoResult.skipped) return;
+		const settingsResult = await configureArdiaSettings();
+		if (!settingsResult?.ok) process.exitCode = 1;
 		return;
 	}
 
