@@ -286,13 +286,17 @@ focused-monitor navigation. See
 2-monitor layouts, overlays, legacy-file retirement and the io check.
 
 **Ardia** opens default browser links through `haoshoku-browser.desktop`.
-On Omarchy, `Super+B` opens Ardia in `special:browser-flux`. Little Ardia
-stays separate. The `[ardia]` pacman repository supplies `ardia-bin`, and an
-Omarchy `pre-refresh-pacman.d` hook keeps the repo across refreshes. Ardia
-keeps its default theme.
+On Omarchy, `Super+B` opens Ardia in `special:browser-flux`. A link moves the
+most recent Ardia window into that overlay, shows it on the focused monitor and
+opens the URL as a tab there. Setup and `haoshoku --mimeapps` set Ardia's
+`openLinksInLittleArdia` to `false` in `~/.config/ardia/config.json`, so links
+skip the Little Ardia popup. Little Ardia stays separate. The `[ardia]` pacman
+repository supplies `ardia-bin`, and an Omarchy `pre-refresh-pacman.d` hook
+keeps the repo across refreshes. Ardia keeps its default theme.
 
 **Brave Origin** still runs `--app=` web apps and handles default links when
-`ardia` is missing from PATH. WhatsApp, most web apps and legacy KDE browser
+`ardia` is missing from PATH. A hidden `google-chrome.desktop` shadow keeps
+`omarchy-launch-webapp` on Brave Origin even when Google Chrome is installed. WhatsApp, most web apps and legacy KDE browser
 shortcuts share `~/.config/brave-haoshoku/flux`. Netflix uses its own profile.
 Haoshoku preserves custom registries in `~/.haoshoku.json` but only launches
 the managed Flux entry with class `chromium-flux`. Use Brave Containers in
