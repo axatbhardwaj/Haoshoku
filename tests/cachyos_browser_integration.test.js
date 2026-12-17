@@ -136,8 +136,9 @@ describe("device-aware user apps", () => {
 		});
 		expect(result).toEqual({ claude: { ok: true }, codex: { ok: true } });
 		expect(calls).toEqual([
+			// Mutation caught: workers need Ardia routing but not Brave Flux.
 			...(["iobox", "iosatellite"].includes(deviceType)
-				? ["scripts"]
+				? ["scripts", "mimeapps", "ardia"]
 				: ["profiles", "scripts", "mimeapps", "ardia", "audio"]),
 			"bash",
 			"fastfetch",
