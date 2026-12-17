@@ -114,10 +114,11 @@ test.each([
 	"3.0.0",
 	"3.1.0",
 	"2.9.9",
+	"3.0.0-rc.1",
 ])("verifies the Bun global shim for %s without replacing it", (version) => {
 	const { run, shim } = fixture({ version });
 	for (const flag of [check, setup, setup]) {
-		const held = flag === setup && version === "2.9.9";
+		const held = flag === setup && ["2.9.9", "3.0.0-rc.1"].includes(version);
 		const { calls, output } = run(flag, held ? 1 : 0);
 		expect(calls.filter((s) => s.startsWith("exec "))).toEqual([
 			"exec " + shim + " --version",
