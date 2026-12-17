@@ -21,6 +21,7 @@ export const MODE_FLAGS = [
 	"audioBackup",
 	"mimeapps",
 	"mimeappsBackup",
+	"ardia",
 	"worktreeCleanup",
 	"worktreeCleanupBackup",
 	"deviceType",
