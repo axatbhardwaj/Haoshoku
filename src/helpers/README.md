@@ -1,25 +1,11 @@
 # src/helpers/
 
-## Claude and Codex config
+## Claude and Codex installation
 
-Haoshoku manages an explicit, portable policy surface:
-
-- `configs/agent-profile/PROFILE.md` (single shared agent instructions source deployed via `--agents` to `~/.claude/CLAUDE.md`, `~/.codex/AGENTS.md`, `~/.config/opencode/AGENTS.md`, and `~/.gemini/GEMINI.md`)
-- `configs/claude/{statusline-command.sh,gitignore.template}`
-- `configs/codex/status-line.toml`
-
-The Codex status-line file contains only `tui.status_line`. `--codex` merges
-that value into `~/.codex/config.toml`, preserving other settings and keeping a
-private rollback copy before a change. `--codex-backup` exports only that value,
-not the full live config. Invalid or ambiguous TOML stops the merge.
-
-The backup commands capture only those files. Runtime state, credentials,
-`settings.json`, agents, plugins, and skill directories stay machine-owned.
-Deploys never walk either engine's home directory, and a Git-tracked file in
-`~/.claude/` wins over the portable baseline.
-
-Use `--claude-backup` and `--codex-backup` after changing the live policy; use
-`--claude` and `--codex` to restore it.
+Arch and Debian install both CLIs and report failures. Axstack manages
+harness settings. Haoshoku leaves status lines and Claude gitignore files
+untouched. Shared instructions still come from `configs/agent-profile/PROFILE.md`
+via `--agents` for Claude, Codex, Opencode and Antigravity.
 
 ## Skills
 
