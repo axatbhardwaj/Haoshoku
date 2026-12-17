@@ -85,17 +85,31 @@ function fixture({
 }
 
 it.each([
-	["iobox", "x64", "engineering-worker"],
-	["iosatellite", "x64", "engineering-worker"],
-	["pc", "arm64", "unsupported-arch"],
-])("skips %s on %s without commands", async (deviceType, arch, reason) => {
+	"pc",
+	"iobox",
+	"iosatellite",
+])("skips %s on arm64 without commands", async (deviceType) => {
 	const { options, commands } = fixture();
-	expect(await configureArdiaRepo({ ...options, deviceType, arch })).toEqual({
-		ok: true,
-		skipped: true,
-		reason,
-	});
+	expect(
+		await configureArdiaRepo({ ...options, deviceType, arch: "arm64" }),
+	).toEqual({ ok: true, skipped: true, reason: "unsupported-arch" });
 	expect(commands).toEqual([]);
+});
+
+// Mutation caught: restoring the engineering-worker skip leaves workers
+// without ardia-bin, so haoshoku-browser falls back to Brave Flux.
+it.each([
+	"iobox",
+	"iosatellite",
+])("installs ardia-bin and the Omarchy hook on %s x64", async (deviceType) => {
+	const { options, commands } = fixture();
+	expect(
+		await configureArdiaRepo({ ...options, deviceType, isOmarchy: true }),
+	).toEqual({ ok: true, skipped: false });
+	expect(commands.slice(-2)).toEqual([`bash ${source} --setup`, install("-Sy")]);
+	expect(fs.readFileSync(conf, "utf8")).toBe(`[core]\n#[ardia]\n${block}`);
+	expect(fs.statSync(destination).mode & 0o777).toBe(0o755);
+	expect(fs.readFileSync(destination)).toEqual(fs.readFileSync(source));
 });
 
 it("refuses an unmanaged tarball before changing the keyring or config", async () => {
@@ -305,4 +319,46 @@ it("does not treat a locally disabled GnuPG 2.x key as trusted", async () => {
 	expect((await configureArdiaRepo(options)).ok).toBe(true);
 	expect(commands.some((cmd) => cmd.startsWith("curl "))).toBe(true);
 	expect(commands).toContain(`sudo -n pacman-key --lsign-key ${fingerprint}`);
+});
+
+// Mutation caught: probing after the key import lets a standalone run that
+// must refuse still change pacman's keyring.
+it.each([
+	["no [ardia] section", "[core]\n#[ardia]", true],
+	["a configured but unsynced [ardia]", block, false],
+])("refuses a db refresh with %s before any key or config change", async (_, original, synced) => {
+	const { options, commands, warnings } = fixture({ synced });
+	fs.writeFileSync(conf, original);
+	expect(await configureArdiaRepo({ ...options, allowDbRefresh: false })).toEqual({
+		ok: false,
+		skipped: false,
+		reason: "db-refresh-required",
+	});
+	expect(commands).toEqual(original === block ? ["pacman -Si ardia-bin"] : []);
+	expect(fs.readFileSync(conf, "utf8")).toBe(original);
+	expect(fs.existsSync(destination)).toBe(false);
+	expect(warnings).toEqual([expect.stringContaining("--allow-db-refresh")]);
+});
+
+it("installs with -S and no refresh when [ardia] is already synced", async () => {
+	const { options, commands } = fixture({ local: trusted });
+	fs.writeFileSync(conf, block);
+	expect(
+		await configureArdiaRepo({ ...options, allowDbRefresh: false, isOmarchy: true }),
+	).toEqual({ ok: true, skipped: false });
+	expect(commands.some((cmd) => /pacman -Sy/.test(cmd))).toBe(false);
+	expect(commands.at(-1)).toBe(install("-S"));
+	expect(fs.readFileSync(conf, "utf8")).toBe(block);
+});
+
+it.each([
+	[true, "-Sy"],
+	[false, "-Syu"],
+])("keeps the full-setup refresh when allowed (Omarchy %j)", async (isOmarchy, flags) => {
+	const { options, commands } = fixture({ local: trusted, synced: false });
+	expect(
+		(await configureArdiaRepo({ ...options, allowDbRefresh: true, isOmarchy })).ok,
+	).toBe(true);
+	expect(commands.at(-1)).toBe(install(flags));
+	expect(fs.readFileSync(conf, "utf8")).toBe(`[core]\n#[ardia]\n${block}`);
 });

@@ -18,6 +18,14 @@ describe("haoshoku-browser Ardia routing and Brave Origin fallback", () => {
 	beforeEach(() => {
 		directory = fs.mkdtempSync(path.join(os.tmpdir(), "haoshoku-chromium-"));
 		call = path.join(directory, "special-workspace-call");
+		// Desktop hosts deploy workspaces.lua; worker tests remove it.
+		fs.mkdirSync(path.join(directory, ".config", "hypr", "haoshoku"), {
+			recursive: true,
+		});
+		fs.writeFileSync(
+			path.join(directory, ".config", "hypr", "haoshoku", "workspaces.lua"),
+			"",
+		);
 		// Never discover a real browser, even on a host with Ardia installed.
 		for (const tool of ["bash", "dirname", "head", "id", "jq", "ls", "touch"]) {
 			fs.symlinkSync(Bun.which(tool), path.join(directory, tool));
@@ -86,6 +94,7 @@ printf '%s\\0' flux-wrapper "$@" > "$ROUTER_CALL"
 			HYPRLAND_INSTANCE_SIGNATURE: "fixture",
 			PATH: directory,
 			ROUTER_CALL: call,
+			XDG_CONFIG_HOME: path.join(directory, ".config"),
 			...extraEnv,
 		};
 		for (const key of dropEnv) {
@@ -262,6 +271,115 @@ printf '%s\\0' ardia "$@" > "$ROUTER_CALL"
 			expect(dispatches.some((line) => line.includes("window.move"))).toBe(
 				false,
 			);
+		});
+
+		// Mutation caught: an empty address sorted first used to win, so the
+		// router skipped focus and the URL opened behind the active workspace.
+		it("ignores an Ardia client with an empty address", async () => {
+			const result = await run(
+				JSON.stringify([
+					{ class: "ardia", address: "", focusHistoryID: 0 },
+					{
+						class: "ardia",
+						address: "0x9",
+						focusHistoryID: 1,
+						workspace: { name: "special:browser-flux" },
+					},
+				]),
+				urls,
+				{
+					env: {
+						HYPR_DISPATCH_LOG: log,
+						HYPR_MONITORS: JSON.stringify([
+							{
+								focused: true,
+								specialWorkspace: { name: "special:browser-flux" },
+							},
+						]),
+					},
+				},
+			);
+			expect(result.exitCode).toBe(0);
+			expect(fs.readFileSync(log, "utf8").trim().split("\n")).toEqual([
+				'hl.dsp.focus({ window = "address:0x9" })',
+				"ardia fixture",
+			]);
+		});
+
+		describe("on a worker host without workspaces.lua", () => {
+			const workerClients = JSON.stringify([
+				{
+					class: "ardia",
+					address: "0xa",
+					focusHistoryID: 0,
+					workspace: { name: "3" },
+				},
+			]);
+			const hiddenOverlay = JSON.stringify([
+				{ focused: true, specialWorkspace: { name: "" } },
+			]);
+
+			beforeEach(() => {
+				fs.rmSync(path.join(directory, ".config", "hypr"), {
+					recursive: true,
+					force: true,
+				});
+			});
+
+			// Mutation caught: workers have no Super+B bind, so a move or
+			// toggle into special:browser-flux traps Ardia out of reach.
+			it("focuses Ardia without moving it or revealing the overlay", async () => {
+				const result = await run(workerClients, urls, {
+					env: { HYPR_DISPATCH_LOG: log, HYPR_MONITORS: hiddenOverlay },
+				});
+				expect(result.exitCode).toBe(0);
+				expect(forwardedArguments()).toEqual(["ardia", ...urls]);
+				const dispatches = fs.readFileSync(log, "utf8").trim().split("\n");
+				expect(dispatches).toEqual([
+					'hl.dsp.focus({ window = "address:0xa" })',
+					"ardia fixture",
+				]);
+				expect(dispatches.some((line) => line.includes("window.move"))).toBe(
+					false,
+				);
+				expect(
+					dispatches.some((line) => line.includes("toggle_special")),
+				).toBe(false);
+			});
+
+			it("launches Ardia with the URL when no window exists", async () => {
+				const result = await run("[]", urls, {
+					env: { HYPR_DISPATCH_LOG: log, HYPR_MONITORS: hiddenOverlay },
+				});
+				expect(result.exitCode).toBe(0);
+				expect(forwardedArguments()).toEqual(["ardia", ...urls]);
+				expect(fs.readFileSync(log, "utf8").trim()).toBe("ardia fixture");
+			});
+
+			it("uses the overlay when XDG_CONFIG_HOME holds workspaces.lua", async () => {
+				const config = path.join(directory, "xdg");
+				fs.mkdirSync(path.join(config, "hypr", "haoshoku"), {
+					recursive: true,
+				});
+				fs.writeFileSync(
+					path.join(config, "hypr", "haoshoku", "workspaces.lua"),
+					"",
+				);
+				const result = await run(workerClients, urls, {
+					env: {
+						HYPR_DISPATCH_LOG: log,
+						HYPR_MONITORS: hiddenOverlay,
+						XDG_CONFIG_HOME: config,
+					},
+				});
+				expect(result.exitCode).toBe(0);
+				expect(fs.readFileSync(log, "utf8").trim().split("\n")).toEqual([
+					'hl.dsp.window.move({ workspace = "special:browser-flux", window = "address:0xa", follow = false })',
+					'hl.dsp.workspace.toggle_special("browser-flux")',
+					'hl.dsp.focus({ window = "address:0xa" })',
+					"ardia fixture",
+				]);
+			});
 		});
 
 		it("launches Ardia directly outside Hyprland", async () => {

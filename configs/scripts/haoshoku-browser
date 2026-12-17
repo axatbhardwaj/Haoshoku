@@ -31,8 +31,14 @@ fi
 # Park the most recent browser window in the overlay, then reveal the overlay
 # on the focused monitor and focus that window, so the running browser opens
 # the URL as a tab there instead of jumping to a regular workspace.
+# Worker hosts have no workspaces.lua and no Super+B bind, so the overlay
+# would trap the browser out of reach; there we only focus the window.
 if [[ -n "${HYPRLAND_INSTANCE_SIGNATURE:-}" ]]; then
 	overlay="special:browser-flux"
+	use_overlay=false
+	if [[ -f "${XDG_CONFIG_HOME:-$HOME/.config}/hypr/haoshoku/workspaces.lua" ]]; then
+		use_overlay=true
+	fi
 	clients_json="$(hyprctl clients -j 2>/dev/null || true)"
 	monitors_json="$(hyprctl monitors -j 2>/dev/null || true)"
 	existing_addr=""
@@ -41,7 +47,8 @@ if [[ -n "${HYPRLAND_INSTANCE_SIGNATURE:-}" ]]; then
 		existing="$(jq -r --arg class "$class" '
 			[
 				.[]?
-				| select(type == "object" and .class == $class and (.address | type) == "string")
+				| select(type == "object" and .class == $class)
+				| select((.address | type) == "string" and (.address | length) > 0)
 				| select((.focusHistoryID | type) == "number" and .focusHistoryID >= 0)
 			]
 			| sort_by(.focusHistoryID)
@@ -53,10 +60,10 @@ if [[ -n "${HYPRLAND_INSTANCE_SIGNATURE:-}" ]]; then
 			IFS=$'\t' read -r existing_addr existing_ws <<<"$existing" || true
 		fi
 	fi
-	if [[ -n "$existing_addr" && "$existing_ws" != "$overlay" ]]; then
+	if [[ "$use_overlay" == true && -n "$existing_addr" && "$existing_ws" != "$overlay" ]]; then
 		hyprctl dispatch "hl.dsp.window.move({ workspace = \"$overlay\", window = \"address:$existing_addr\", follow = false })" >/dev/null 2>&1 || true
 	fi
-	if [[ -n "$monitors_json" ]]; then
+	if [[ "$use_overlay" == true && -n "$monitors_json" ]]; then
 		already_shown="$(jq -r --arg ws "$overlay" '
 			any(.[]?; type == "object" and .focused == true and .specialWorkspace?.name? == $ws)
 		' <<<"$monitors_json" 2>/dev/null || true)"

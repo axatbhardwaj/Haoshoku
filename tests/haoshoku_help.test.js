@@ -74,11 +74,19 @@ describe("haoshoku CLI help", () => {
 			"--scripts",
 			"--audio",
 			"--mimeapps",
+			"--ardia",
 			"--omarchy-appearance",
 			"--discord-theme",
 		]) {
 			expect(help).toContain(flag);
 		}
+	});
+
+	it("documents --allow-db-refresh as the --ardia sync opt-in", () => {
+		const help = output(["--help"]).replace(/\s+/g, " ");
+		expect(help).toContain(
+			"--allow-db-refresh With --ardia, authorize pacman database sync/upgrade when [ardia] is not yet synced",
+		);
 	});
 
 	it("omits retired skill modes while retaining Axstack", () => {

@@ -16,7 +16,8 @@ function registeredModeFlags(source) {
 		),
 	]
 		.map((match) => match[2].match(/--[a-z0-9-]+/)[0])
-		.filter((flag) => flag !== "--os")
+		// --os picks the setup target; --allow-db-refresh modifies --ardia.
+		.filter((flag) => !["--os", "--allow-db-refresh"].includes(flag))
 		.map((flag) =>
 			flag
 				.slice(2)
@@ -200,7 +201,7 @@ describe("findActiveModeFlags", () => {
 		).toEqual(["omarchyPlugins", "omarchyBar", "34Migrate"]);
 	});
 
-	it("covers every Commander one-shot option and excludes only --os", () => {
+	it("covers every Commander one-shot option except the two modifiers", () => {
 		const source = fs.readFileSync(
 			path.resolve(import.meta.dir, "..", "haoshoku.js"),
 			"utf8",

@@ -86,6 +86,7 @@ const TEST_CALLER_CONTRACTS = new Map([
 			"configureMimeappsImpl",
 			"installUserScriptsImpl",
 			"configureArdiaSettingsImpl",
+			"commandExistsImpl",
 		],
 	],
 ]);

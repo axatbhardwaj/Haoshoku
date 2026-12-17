@@ -260,6 +260,8 @@ haoshoku --audio
 haoshoku --audio-backup
 haoshoku --mimeapps
 haoshoku --mimeapps-backup
+haoshoku --ardia
+haoshoku --ardia --allow-db-refresh
 haoshoku --gh-stack
 haoshoku --worktree-cleanup
 haoshoku --workspaces
@@ -285,14 +287,31 @@ focused-monitor navigation. See
 [workspace policy and migration](README/omarchy-workspaces.md) for the 1- and
 2-monitor layouts, overlays, legacy-file retirement and the io check.
 
-**Ardia** opens default browser links through `haoshoku-browser.desktop`.
-On Omarchy, `Super+B` opens Ardia in `special:browser-flux`. A link moves the
-most recent Ardia window into that overlay, shows it on the focused monitor and
-opens the URL as a tab there. Setup and `haoshoku --mimeapps` set Ardia's
-`openLinksInLittleArdia` to `false` in `~/.config/ardia/config.json`, so links
-skip the Little Ardia popup. Little Ardia stays separate. The `[ardia]` pacman
-repository supplies `ardia-bin`, and an Omarchy `pre-refresh-pacman.d` hook
-keeps the repo across refreshes. Ardia keeps its default theme.
+**Ardia** opens default browser links through `haoshoku-browser.desktop` on
+all four Arch hosts: io, iobook, iobox and iosatellite. axat-vps (Debian) gets
+no browser. On Omarchy desktops, `Super+B` opens Ardia in
+`special:browser-flux`. A link moves the most recent Ardia window into that
+overlay, shows it on the focused monitor and opens the URL as a tab there.
+Workers have no `workspaces.lua` and no `Super+B`, so the router only focuses
+the existing Ardia window. Setup, `haoshoku --mimeapps` and `haoshoku --ardia`
+set Ardia's `openLinksInLittleArdia` to `false` in
+`~/.config/ardia/config.json`, so links skip the Little Ardia popup. Little
+Ardia stays separate. The signed `[ardia]` pacman repository supplies
+`ardia-bin` on x64, and an Omarchy `pre-refresh-pacman.d` hook keeps the repo
+across refreshes. A worker switches its default only when `ardia` or
+`brave-origin` is runnable; otherwise setup warns and keeps the old default.
+An existing `~/.config/hyprland-mimeapps.list` keeps `omarchy-browser.desktop`
+but has any other browser default routed to `haoshoku-browser.desktop`.
+
+`haoshoku --ardia` runs only that install and then the link setting on an
+Arch-family host; elsewhere it exits 2. It never syncs pacman's databases:
+when `[ardia]` is missing or not synced yet it exits 1 untouched. Run full
+setup, or upgrade the system first and pass `--ardia --allow-db-refresh`.
+It also exits 1 if the install fails, finds an unmanaged `/usr/bin/ardia`
+or cannot write a valid Ardia config, and writes no config without a real
+install. Ardia keeps its default theme. Enable the Command Line
+plugin, **Automation → Let programs control Ardia** and account sign-ins by
+hand on each host; setup never grants them.
 
 **Brave Origin** still runs `--app=` web apps and handles default links when
 `ardia` is missing from PATH. A hidden `google-chrome.desktop` shadow keeps

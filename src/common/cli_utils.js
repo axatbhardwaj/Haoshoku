@@ -5,7 +5,8 @@ import fs from "node:fs";
  *
  * `--os` is intentionally NOT in this set: it selects the OS target for the
  * default full-setup path and composes with that path rather than picking a
- * one-shot mode. Every other documented `.option(...)` flag is a mode flag and
+ * one-shot mode. `--allow-db-refresh` is also excluded: it only modifies
+ * `--ardia`. Every other documented `.option(...)` flag is a mode flag and
  * exactly one may be passed per invocation.
  */
 export const MODE_FLAGS = [
@@ -21,6 +22,7 @@ export const MODE_FLAGS = [
 	"audioBackup",
 	"mimeapps",
 	"mimeappsBackup",
+	"ardia",
 	"worktreeCleanup",
 	"worktreeCleanupBackup",
 	"deviceType",

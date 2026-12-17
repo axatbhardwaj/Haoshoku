@@ -66,6 +66,8 @@ function deployModeFeaturesFromCli() {
 			(flag) =>
 				flag !== "--os" &&
 				flag !== "--device-type" &&
+				// Modifies --ardia only; full setup always allows its refresh.
+				flag !== "--allow-db-refresh" &&
 				!excludedNonDefaultModes.has(flag) &&
 				!flag.endsWith("-backup") &&
 				!flag.endsWith("-list"),
@@ -105,6 +107,7 @@ const DELIBERATE_OMISSIONS = {
 		],
 		["--audio", "WirePlumber routing depends on desktop device profiles."],
 		["--mimeapps", "Default-app routing is a desktop-session concern."],
+		["--ardia", "axat-vps is excluded from browser installation."],
 		["--scripts", "The managed user scripts are desktop app launchers."],
 		["--workspaces", "Hyprland workspaces do not exist on a headless server."],
 		[
@@ -183,6 +186,7 @@ function runArchDefaultPath({ isOmarchy = true, gitAnswer = true } = {}) {
 			const {
 				configureBrowserIntegration,
 				configureUserApps,
+				installSystemPackages,
 				runCachyOSSetup,
 			} = await import(${JSON.stringify(modulePath)});
 			await runCachyOSSetup({
@@ -196,7 +200,19 @@ function runArchDefaultPath({ isOmarchy = true, gitAnswer = true } = {}) {
 				ensureAurHelperImpl: record("aur", "paru"),
 				installDevToolsImpl: record("devTools"),
 				commandExistsImpl: async (command) => command === "omarchy" && ${isOmarchy},
-				installSystemPackagesImpl: record("systemPackages"),
+				installSystemPackagesImpl: async (aurHelper, isOmarchy, options) => {
+					// Run the real package step so its Ardia repo call is observed.
+					calls.push("systemPackages");
+					await installSystemPackages(aurHelper, isOmarchy, {
+						...options,
+						configureArdiaRepoImpl: record("ardia", { ok: true }),
+						readFileImpl: () => "",
+						installArchPackageBatchImpl: async () => ({ failed: [], missing: [], invalid: [] }),
+						getInstalledPackagesImpl: async () => new Set(["ttf-jetbrains-mono-nerd"]),
+						runCommandImpl: async () => true,
+						promptUserImpl: async () => false,
+					});
+				},
 				installFlatpakAppsImpl: record("flatpaks"),
 				configureUserAppsImpl: (options) => configureUserApps({
         syncWorktreeCleanupImpl: async () => {},
@@ -209,6 +225,7 @@ function runArchDefaultPath({ isOmarchy = true, gitAnswer = true } = {}) {
 						configureMimeappsImpl: record("mimeapps"),
 						configureArdiaSettingsImpl: record("ardiaSettings"),
 						installUserScriptsImpl: record("scripts"),
+						commandExistsImpl: record("browserProbe", false),
 					}),
 					configureAudioImpl: record("audio"),
 					configureBashImpl: record("bash"),
