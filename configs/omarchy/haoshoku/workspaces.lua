@@ -14,6 +14,9 @@ local T3_PORTRAIT_SLOT = 3
 local PRIMARY_SLOTS = 10
 local SIDE_SLOTS = 5
 local LAUNCH_GUARD_SECONDS = 10
+-- T3 Code ships as an AppImage with this launcher entry and no t3code
+-- command on PATH; uwsm-app launches entries by their .desktop ID.
+local T3_LAUNCH = "t3code.desktop"
 
 -- Exact window classes per app. Matching is plain string equality: Lua
 -- patterns would read the "-" in these classes as a quantifier.
@@ -667,12 +670,12 @@ local function toggle_t3_portrait()
   end
   local found = summon_t3(target_id)
   if not found then
-    hl.exec_cmd("[workspace " .. tostring(target_id) .. " silent] " .. o.launch("t3code"))
+    hl.exec_cmd("[workspace " .. tostring(target_id) .. " silent] " .. o.launch(T3_LAUNCH))
   end
   hl.dispatch(hl.dsp.focus({ workspace = tostring(target_id) }))
 end
 
-o.bind("SUPER + T", "T3 Code", o.launch_sole("^com\\.t3tools\\.T3Code$", "t3code"))
+o.bind("SUPER + T", "T3 Code", o.launch_sole("^com\\.t3tools\\.T3Code$", T3_LAUNCH))
 o.bind("SUPER + ALT + T", "Toggle T3 Code on portrait monitor", toggle_t3_portrait)
 -- bindings.lua unbinds SUPER + SHIFT + G; hyprland.lua requires it first, so
 -- this later bind owns the chord.
@@ -687,7 +690,7 @@ o.exec_on_start("haoshoku-default-browser")
 o.exec_on_start("/usr/bin/kdeconnectd")
 -- Steam lives in special:steam (SUPER + S) and autostarts silently there at login; Omakade opens on gaming slot 2 (SUPER + SHIFT + G).
 o.exec_on_start("[workspace special:steam silent] uwsm-app -- steam")
-o.launch_on_start("t3code")
+o.launch_on_start(T3_LAUNCH)
 o.launch_on_start("vesktop")
 o.launch_on_start("teams-for-linux")
 o.launch_on_start("notion-desktop")
