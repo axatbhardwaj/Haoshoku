@@ -177,8 +177,8 @@ program
 		"--agents-backup",
 		"Backup live Claude profile to configs/agent-profile/PROFILE.md",
 	)
-	.option("--axstack", "Install or update the pinned Axstack release")
-	.option("--axstack-check", "Check Axstack release and harness setup")
+	.option("--axstack", "Install or update the Axstack package only")
+	.option("--axstack-check", "Verify the Axstack package only")
 	.option("--fleet-ssh", "Configure Tailscale SSH and managed SSH files on an Arch fleet host")
 	.option(
 		"--server-t3-code",
