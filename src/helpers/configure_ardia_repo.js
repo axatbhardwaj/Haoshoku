@@ -1,7 +1,6 @@
 import fs from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import path from "node:path";
-import { isEngineeringWorker } from "../common/device_type.js";
 import { PROJECT_ROOT } from "../common/paths.js";
 import { log, runCommand, runCommandCapture } from "../common/utils.js";
 
@@ -157,8 +156,9 @@ function deployHook(fsImpl, source, destination) {
 	}
 }
 
+// deviceType stays accepted for callers; every Arch host now installs Ardia.
 export async function configureArdiaRepo({
-	deviceType = "pc",
+	deviceType: _deviceType = "pc",
 	isOmarchy = false,
 	arch = process.arch,
 	home = homedir(),
@@ -169,8 +169,6 @@ export async function configureArdiaRepo({
 	captureCommandImpl = runCommandCapture,
 	logImpl = log,
 } = {}) {
-	if (isEngineeringWorker(deviceType))
-		return { ok: true, skipped: true, reason: "engineering-worker" };
 	if (arch !== "x64")
 		return { ok: true, skipped: true, reason: "unsupported-arch" };
 
