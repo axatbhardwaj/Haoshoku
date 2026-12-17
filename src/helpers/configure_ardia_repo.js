@@ -22,6 +22,8 @@ export function parseGpgPrimaryFingerprints(output) {
 		switch (fields[0]) {
 			case "pub":
 				if (["r", "e", "d", "i", "n"].includes(fields[1])) return [];
+				// GnuPG 2.x reports a disabled key as "D" in field 12.
+				if (fields[11]?.includes("D")) return [];
 				primary = true;
 				fingerprints.push(null);
 				break;
