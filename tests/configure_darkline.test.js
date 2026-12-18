@@ -288,6 +288,35 @@ describe("verified Darkline installation", () => {
 			`Exec="${customBin}/darkline-desktop" %F\n`,
 		);
 	});
+
+	it("succeeds when TMPDIR or an OS ancestor above home is a symlink", async () => {
+		const { install } = release();
+		const link = (real, name) => {
+			fs.mkdirSync(path.join(scratch, real), { recursive: true });
+			fs.symlinkSync(path.join(scratch, real), path.join(scratch, name));
+			return path.join(scratch, name);
+		};
+		const linkedTmp = link("real-tmp", "linked-tmp");
+		const linkedHome = path.join(link("var-home", "home-link"), "alice");
+		const target = `${linkedHome}/.local/share/applications/anomaly.darkline.desktop`;
+		const prevTmpdir = process.env.TMPDIR;
+		process.env.TMPDIR = linkedTmp;
+		try {
+			const opts = { home: linkedHome, binDir: undefined, dataHome: undefined };
+			expect(await install(opts)).toMatchObject({ ok: true, installed: true });
+			const bin = `${linkedHome}/.local/bin/darkline-desktop`;
+			const content = fs.readFileSync(target, "utf8");
+			fs.writeFileSync(target, content.replace(`Exec=${bin}`, `Exec="${bin}"`));
+			expect(fixDarklineDesktopExec({ home: linkedHome })).toMatchObject({
+				ok: true,
+				changed: true,
+				reason: "unquoted",
+			});
+		} finally {
+			if (prevTmpdir === undefined) delete process.env.TMPDIR;
+			else process.env.TMPDIR = prevTmpdir;
+		}
+	});
 });
 
 describe("Darkline desktop Exec repair", () => {
@@ -307,11 +336,12 @@ describe("Darkline desktop Exec repair", () => {
 	});
 
 	it.each([
-		"/opt/My Viewer/darkline",
-		"/opt/viewer[1]/darkline",
-		"/opt/$viewer",
-	])("preserves Exec quotes for %s", (command) => {
-		const original = `[Desktop Entry]\nExec="${command}" %F\n`;
+		'[Desktop Entry]\nExec="/opt/My Viewer/darkline" %F\n',
+		'[Desktop Entry]\nExec="/opt/viewer[1]/darkline" %F\n',
+		'[Desktop Entry]\nExec="/opt/$viewer" %F\n',
+		'[Desktop Entry]\nExec="/opt/darkline"foo %F\n',
+		'[Desktop Entry]\nExec="/opt/darkline"" %F"\n',
+	])("preserves unsafe or malformed Exec line %j", (original) => {
 		writeFile(desktop, original);
 		expect(fixDarklineDesktopExec({ dataHome })).toEqual({
 			ok: true,
