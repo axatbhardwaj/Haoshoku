@@ -1308,7 +1308,9 @@ describe("deployed desktop Exec under a minimal PATH", () => {
 		});
 		const home = path.join(tmpHome, "with space");
 		fs.mkdirSync(path.join(home, ".local", "bin"), { recursive: true });
-		fs.writeFileSync(path.join(home, ".local", "bin", "haoshoku-browser"), "");
+		fs.writeFileSync(path.join(home, ".local", "bin", "haoshoku-browser"), "", {
+			mode: 0o755,
+		});
 
 		await syncCapturingWarnings({ home, projectRoot: tmpProjectRoot });
 
@@ -1337,5 +1339,51 @@ describe("deployed desktop Exec under a minimal PATH", () => {
 		expect(fs.readdirSync(applications())).toEqual([
 			"haoshoku-browser.desktop",
 		]);
+	});
+
+	it("ignores directories on PATH and non-executable files in ~/.local/bin", async () => {
+		seedFakeRepo({
+			"claude-code-url-handler.desktop": CLAUDE_HANDLER_DESKTOP,
+			"haoshoku-browser.desktop": "[Desktop Entry]\nExec=haoshoku-browser %U\n",
+		});
+		const fakePathDir = path.join(tmpHome, "path-with-dir");
+		fs.mkdirSync(path.join(fakePathDir, "claude"), {
+			recursive: true,
+			mode: 0o755,
+		});
+		const localBin = path.join(tmpHome, ".local", "bin");
+		fs.mkdirSync(localBin, { recursive: true });
+		fs.writeFileSync(path.join(localBin, "claude"), "not executable\n", {
+			mode: 0o644,
+		});
+		fs.writeFileSync(path.join(localBin, "haoshoku-browser"), "#!/bin/sh\n", {
+			mode: 0o644,
+		});
+
+		const originalPath = process.env.PATH;
+		let warnings;
+		try {
+			process.env.PATH = fakePathDir;
+			warnings = await syncCapturingWarnings({
+				home: tmpHome,
+				projectRoot: tmpProjectRoot,
+			});
+		} finally {
+			process.env.PATH = originalPath;
+		}
+
+		expect(warnings).toContain(
+			"applications/claude-code-url-handler.desktop requires claude in ~/.local/bin or on PATH",
+		);
+		expect(warnings).toContain(
+			"applications/haoshoku-browser.desktop requires haoshoku-browser in ~/.local/bin; also run haoshoku --scripts",
+		);
+		// Non-executable ~/.local/bin/claude must not hijack Exec= away from PATH.
+		expect(
+			fs.readFileSync(
+				path.join(applications(), "claude-code-url-handler.desktop"),
+				"utf8",
+			),
+		).toBe(CLAUDE_HANDLER_DESKTOP);
 	});
 });
