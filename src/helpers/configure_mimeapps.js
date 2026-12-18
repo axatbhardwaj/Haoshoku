@@ -5,10 +5,15 @@ import path from "node:path";
 import { PROJECT_ROOT as PROJECT_ROOT_DEFAULT } from "../common/paths.js";
 
 import { commandExists, log, safeCopyFile } from "../common/utils.js";
+import {
+	fixDarklineDesktopExec,
+	isSafeUnquotedExecPath,
+} from "./configure_darkline.js";
 
 const HOME_DEFAULT = homedir();
 const DEFAULTS_SECTION = "Default Applications";
-const DIRECTORY_ENTRY = /^\s*inode\/directory\s*=\s*(.*?)\s*$/;
+const DIRECTORY_TYPE = "inode/directory";
+const PDF_TYPE = "application/pdf";
 const DEFAULT_ENTRY = /^\s*([^#=\s][^=]*?)\s*=\s*(.*?)\s*$/;
 // Hyprland's xdg-mime and portal read this list before mimeapps.list.
 const DESKTOP_MIMEAPPS = "hyprland-mimeapps.list";
@@ -97,11 +102,6 @@ function onPath(command, pathEnv = process.env.PATH ?? "") {
 	return pathEnv
 		.split(path.delimiter)
 		.some((dir) => Boolean(dir) && isExecutableFile(path.join(dir, command)));
-}
-
-/** Whether `command` can sit unquoted as the first token of a Desktop Entry Exec= line. */
-function isSafeUnquotedExecPath(command) {
-	return /^\/[A-Za-z0-9._+@/-]+$/.test(command);
 }
 
 /**
@@ -248,37 +248,38 @@ function sectionName(line) {
 	);
 }
 
-/** Index of each [Default Applications] inode/directory entry. */
-function directoryEntries(lines) {
+/** Index of each matching entry in [Default Applications]. */
+function defaultEntries(lines, mimeType) {
 	const indexes = [];
 	let inDefaults = false;
 	lines.forEach((line, index) => {
 		const section = sectionName(line);
 		if (section !== null) inDefaults = section === DEFAULTS_SECTION;
-		else if (inDefaults && DIRECTORY_ENTRY.test(line)) indexes.push(index);
+		else if (inDefaults && line.match(DEFAULT_ENTRY)?.[1] === mimeType)
+			indexes.push(index);
 	});
 	return indexes;
 }
 
-/** The [Default Applications] inode/directory handler, or null. */
-function directoryHandler(content) {
+/** The handler in [Default Applications], or null. */
+function defaultHandler(content, mimeType) {
 	const lines = content.split("\n");
-	const [first] = directoryEntries(lines);
+	const [first] = defaultEntries(lines, mimeType);
 	return first === undefined
 		? null
-		: lines[first].match(DIRECTORY_ENTRY)[1] || null;
+		: lines[first].match(DEFAULT_ENTRY)[2] || null;
 }
 
 /**
- * Set the [Default Applications] inode/directory handler, or remove it when
+ * Set a [Default Applications] handler, or remove it when
  * `handler` is null. Replaces the first entry in place, inserts one after the
  * section header (creating the section) when absent, and leaves every other
  * line byte-identical.
  */
-function withDirectoryHandler(content, handler) {
+function withDefaultHandler(content, mimeType, handler) {
 	const lines = content.split("\n");
-	const [first, ...duplicates] = directoryEntries(lines);
-	const entry = handler === null ? null : `inode/directory=${handler}`;
+	const [first, ...duplicates] = defaultEntries(lines, mimeType);
+	const entry = handler === null ? null : `${mimeType}=${handler}`;
 	const ending = (line) => (line.endsWith("\r") ? "\r" : "");
 	if (first !== undefined) {
 		if (entry === null) duplicates.unshift(first);
@@ -335,20 +336,22 @@ function writeStaged(liveDir, dest, content, copyOptions) {
 }
 
 /**
- * A stale browser in an existing hyprland-mimeapps.list would win over the
- * deployed mimeapps.list, so reconcile it. Never create the file.
+ * Hyprland's overrides win over mimeapps.list. Update explicit browser and
+ * PDF defaults in that file when applicable.
  */
-function reconcileDesktopBrowserOverrides(liveDir) {
+function reconcileDesktopOverrides(liveDir, pdfOnly, pdfHandler) {
 	const file = path.join(liveDir, DESKTOP_MIMEAPPS);
 	if (!fs.existsSync(file)) return;
 	const current = fs.readFileSync(file, "utf8");
-	const next = withRoutedBrowserHandlers(current);
+	let next = pdfOnly ? current : withRoutedBrowserHandlers(current);
+	const desktopPdf = defaultHandler(next, PDF_TYPE);
+	if (pdfHandler && desktopPdf && desktopPdf !== pdfHandler) {
+		next = withDefaultHandler(next, PDF_TYPE, pdfHandler);
+	}
 	if (next === current) return;
 	// Atomic rename replaces a symlink instead of writing through it.
 	writeStaged(liveDir, file, next, { atomic: true });
-	log.info(
-		`Routed stale browser defaults in ${DESKTOP_MIMEAPPS} to ${BROWSER_HANDLER}`,
-	);
+	log.info(`Synced default handlers in ${DESKTOP_MIMEAPPS}`);
 }
 
 /**
@@ -375,8 +378,9 @@ function readIfExists(file) {
  * Off Omarchy, the live inode/directory handler replaces the repo's one.
  * An existing ~/.config/hyprland-mimeapps.list keeps Omarchy's router but
  * has any other browser default pointed at haoshoku-browser.desktop.
+ * Workers without a runnable browser may deploy just the PDF association.
  *
- * @param {{ home?: string, projectRoot?: string, isOmarchy?: boolean, detectOmarchyImpl?: () => Promise<boolean> }} opts
+ * @param {{ home?: string, projectRoot?: string, isOmarchy?: boolean, detectOmarchyImpl?: () => Promise<boolean>, pdfOnly?: boolean }} opts
  */
 export async function syncMimeappsConfig(opts = {}) {
 	const {
@@ -388,23 +392,42 @@ export async function syncMimeappsConfig(opts = {}) {
 		repoScriptsDir,
 	} = resolvePaths(opts);
 
+	const repair = fixDarklineDesktopExec({ home: opts.home });
+	if (!repair.ok)
+		log.warning(`Darkline launcher repair skipped (${repair.reason}).`);
+
 	if (!fs.existsSync(repoFile)) {
 		log.warning(`No mimeapps.list source found at ${repoFile} — skipping`);
 		return;
 	}
 
+	const repoContent = fs.readFileSync(repoFile, "utf8");
+	const pdfHandler = defaultHandler(repoContent, PDF_TYPE);
+	if (opts.pdfOnly && !pdfHandler) return;
+
 	fs.mkdirSync(liveDir, { recursive: true });
-	if (await resolveIsOmarchy(opts)) {
+	if (opts.pdfOnly) {
+		const current = readIfExists(liveFile);
+		const content = withDefaultHandler(current, PDF_TYPE, pdfHandler);
+		if (content !== current) writeStaged(liveDir, liveFile, content);
+	} else if (await resolveIsOmarchy(opts)) {
 		safeCopyFile(repoFile, liveFile);
 	} else {
-		const content = withDirectoryHandler(
-			fs.readFileSync(repoFile, "utf8"),
-			directoryHandler(readIfExists(liveFile)),
+		const content = withDefaultHandler(
+			repoContent,
+			DIRECTORY_TYPE,
+			defaultHandler(readIfExists(liveFile), DIRECTORY_TYPE),
 		);
 		writeStaged(liveDir, liveFile, content);
 	}
-	reconcileDesktopBrowserOverrides(liveDir);
-	syncDesktopHandlers(repoApplicationsDir, liveApplicationsDir, repoScriptsDir);
+	reconcileDesktopOverrides(liveDir, opts.pdfOnly, pdfHandler);
+	if (!opts.pdfOnly) {
+		syncDesktopHandlers(
+			repoApplicationsDir,
+			liveApplicationsDir,
+			repoScriptsDir,
+		);
+	}
 	log.success("mimeapps.list synced to ~/.config/");
 }
 
@@ -433,9 +456,10 @@ export async function backupMimeappsConfig(opts = {}) {
 	} else {
 		fs.writeFileSync(
 			repoFile,
-			withDirectoryHandler(
+			withDefaultHandler(
 				fs.readFileSync(liveFile, "utf8"),
-				directoryHandler(readIfExists(repoFile)),
+				DIRECTORY_TYPE,
+				defaultHandler(readIfExists(repoFile), DIRECTORY_TYPE),
 			),
 		);
 	}
