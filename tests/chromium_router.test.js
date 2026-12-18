@@ -707,6 +707,93 @@ printf '%s\\0' ardia "$@" > "$ROUTER_CALL"
 		]);
 	});
 
+	// Mutation caught: [[ -x ]] matches a 0755 directory and exits 126 instead of
+	// falling back to haoshoku-chromium-flux on PATH.
+	it("falls back to PATH when sibling Flux helper is a directory or symlink to one", async () => {
+		for (const kind of ["directory", "symlink-to-directory"]) {
+			const localBin = path.join(directory, `local-bin-${kind}`);
+			fs.mkdirSync(localBin);
+			const router = path.join(localBin, "haoshoku-browser");
+			fs.copyFileSync(browserRouter, router);
+			fs.chmodSync(router, 0o755);
+			const sibling = path.join(localBin, "haoshoku-chromium-flux");
+			if (kind === "directory") {
+				fs.mkdirSync(sibling, { mode: 0o755 });
+			} else {
+				const targetDir = path.join(directory, "flux-target-dir");
+				fs.mkdirSync(targetDir, { mode: 0o755 });
+				fs.symlinkSync(targetDir, sibling);
+			}
+			fs.rmSync(call, { force: true });
+
+			const proc = Bun.spawn(["bash", router, `https://example.test/${kind}`], {
+				env: {
+					HOME: directory,
+					HYPRLAND_INSTANCE_SIGNATURE: "",
+					PATH: directory,
+					ROUTER_CALL: call,
+					XDG_RUNTIME_DIR: directory,
+				},
+			});
+
+			expect(await proc.exited).toBe(0);
+			expect(forwardedArguments()).toEqual([
+				"flux-wrapper",
+				`https://example.test/${kind}`,
+			]);
+		}
+	});
+
+	it("follows a symlinked sibling Flux wrapper and rejects a profiles directory cleanly", async () => {
+		const localBin = path.join(directory, "local-bin-symlink");
+		fs.mkdirSync(localBin);
+		const router = path.join(localBin, "haoshoku-browser");
+		fs.copyFileSync(browserRouter, router);
+		fs.chmodSync(router, 0o755);
+		const realFlux = path.join(directory, "real-flux-wrapper");
+		fs.renameSync(path.join(directory, "haoshoku-chromium-flux"), realFlux);
+		fs.symlinkSync(realFlux, path.join(localBin, "haoshoku-chromium-flux"));
+		fs.mkdirSync(path.join(localBin, "haoshoku-chromium-profiles"), {
+			mode: 0o755,
+		});
+
+		const outsideHypr = Bun.spawn(
+			["bash", router, "https://example.test/symlink"],
+			{
+				env: {
+					HOME: directory,
+					HYPRLAND_INSTANCE_SIGNATURE: "",
+					PATH: directory,
+					ROUTER_CALL: call,
+					XDG_RUNTIME_DIR: directory,
+				},
+			},
+		);
+		expect(await outsideHypr.exited).toBe(0);
+		expect(forwardedArguments()).toEqual([
+			"flux-wrapper",
+			"https://example.test/symlink",
+		]);
+
+		const insideHypr = Bun.spawn(
+			["bash", router, "https://example.test/profiles-dir"],
+			{
+				env: {
+					HOME: directory,
+					HYPRLAND_INSTANCE_SIGNATURE: "sig-test",
+					PATH: directory,
+					ROUTER_CALL: call,
+					XDG_RUNTIME_DIR: directory,
+				},
+				stderr: "pipe",
+			},
+		);
+		expect(await insideHypr.exited).toBe(1);
+		expect(await new Response(insideHypr.stderr).text()).toContain(
+			"missing haoshoku-chromium-profiles helper",
+		);
+	});
+
 	// Mutation caught: accepting jq's partial stdout after a parse failure can send
 	// URLs to DeFi based on malformed client data instead of taking the Flux fallback.
 	it("falls back to Flux when valid client JSON has malformed trailing data", async () => {
