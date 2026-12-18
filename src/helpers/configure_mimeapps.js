@@ -59,10 +59,109 @@ function resolvePaths({
 			"mimeapps",
 			"applications",
 		),
+		repoScriptsDir: path.join(projectRoot, "configs", "scripts"),
 	};
 }
 
-function syncDesktopHandlers(repoApplicationsDir, liveApplicationsDir) {
+/** Whether an executable `command` sits in a $PATH directory right now. */
+function onPath(command, pathEnv = process.env.PATH ?? "") {
+	return pathEnv.split(path.delimiter).some((dir) => {
+		if (!dir) return false;
+		try {
+			fs.accessSync(path.join(dir, command), fs.constants.X_OK);
+			return true;
+		} catch {
+			return false;
+		}
+	});
+}
+
+/**
+ * Point the first Exec= line's leading token at `command`, leaving the rest
+ * of that line and every other byte (including CRLF endings) unchanged.
+ */
+function withExecCommand(content, command) {
+	const lines = content.split("\n");
+	const index = lines.findIndex((line) => line.startsWith("Exec="));
+	lines[index] = lines[index].replace(
+		/^Exec=(\s*)\S+/,
+		(_, space) => `Exec=${space}${command}`,
+	);
+	return lines.join("\n");
+}
+
+/** Write `content` to `dest` via a sibling temp file and atomic rename. */
+function writeAtomic(dest, content, mode) {
+	const temp = path.join(
+		path.dirname(dest),
+		`.${path.basename(dest)}.${process.pid}.${Date.now()}.tmp`,
+	);
+	try {
+		// "wx" refuses a pre-existing temp path, symlink or not.
+		fs.writeFileSync(temp, content, { flag: "wx", mode });
+		fs.chmodSync(temp, mode);
+		// rename replaces a symlinked destination instead of writing through it.
+		fs.renameSync(temp, dest);
+	} catch (error) {
+		fs.rmSync(temp, { force: true });
+		throw error;
+	}
+}
+
+/**
+ * Deploy one repo .desktop entry. A bare Exec= command that Haoshoku manages
+ * (or that already sits in ~/.local/bin) becomes its absolute ~/.local/bin
+ * path, because xdg-mime and omarchy-cmd-default-browser reject entries whose
+ * command is not on a minimal $PATH. Paths with whitespace stay bare, since
+ * Omarchy launchers split Exec= on the first space.
+ */
+function deployDesktopEntry(sourcePath, liveApplicationsDir, repoScriptsDir) {
+	const name = path.basename(sourcePath);
+	let content = fs.readFileSync(sourcePath, "utf8");
+	const execCommand = content
+		.split("\n")
+		.find((line) => line.startsWith("Exec="))
+		?.slice("Exec=".length)
+		.trim()
+		.match(/^\S+/)?.[0];
+	if (execCommand && path.basename(execCommand) === execCommand) {
+		const localBinCommand = path.resolve(
+			liveApplicationsDir,
+			"..",
+			"..",
+			"bin",
+			execCommand,
+		);
+		const isManagedScript = fs.existsSync(
+			path.join(repoScriptsDir, execCommand),
+		);
+		const hasLocalBin = fs.existsSync(localBinCommand);
+		if (isManagedScript && !hasLocalBin) {
+			log.warning(
+				`applications/${name} requires ${execCommand} in ~/.local/bin; also run haoshoku --scripts`,
+			);
+		} else if (!hasLocalBin && !onPath(execCommand)) {
+			log.warning(
+				`applications/${name} requires ${execCommand} in ~/.local/bin or on PATH`,
+			);
+		}
+		if ((isManagedScript || hasLocalBin) && !/\s/.test(localBinCommand)) {
+			content = withExecCommand(content, localBinCommand);
+		}
+	}
+	writeAtomic(
+		path.join(liveApplicationsDir, name),
+		content,
+		fs.statSync(sourcePath).mode & 0o777,
+	);
+	log.info(`Synced applications/${name}`);
+}
+
+function syncDesktopHandlers(
+	repoApplicationsDir,
+	liveApplicationsDir,
+	repoScriptsDir,
+) {
 	for (const desktop of RETIRED_DESKTOP_HANDLERS) {
 		const retiredPath = path.join(liveApplicationsDir, desktop);
 		if (fs.existsSync(retiredPath)) {
@@ -78,31 +177,11 @@ function syncDesktopHandlers(repoApplicationsDir, liveApplicationsDir) {
 		withFileTypes: true,
 	})) {
 		if (!entry.isFile() || !entry.name.endsWith(".desktop")) continue;
-		const sourcePath = path.join(repoApplicationsDir, entry.name);
-		const execLine = fs
-			.readFileSync(sourcePath, "utf8")
-			.split("\n")
-			.find((line) => line.startsWith("Exec="));
-		const execCommand = execLine
-			?.slice("Exec=".length)
-			.trim()
-			.match(/^\S+/)?.[0];
-		if (execCommand && path.basename(execCommand) === execCommand) {
-			const localBinCommand = path.resolve(
-				liveApplicationsDir,
-				"..",
-				"..",
-				"bin",
-				execCommand,
-			);
-			if (!fs.existsSync(localBinCommand)) {
-				log.warning(
-					`applications/${entry.name} requires ${execCommand} in ~/.local/bin; also run haoshoku --scripts`,
-				);
-			}
-		}
-		fs.copyFileSync(sourcePath, path.join(liveApplicationsDir, entry.name));
-		log.info(`Synced applications/${entry.name}`);
+		deployDesktopEntry(
+			path.join(repoApplicationsDir, entry.name),
+			liveApplicationsDir,
+			repoScriptsDir,
+		);
 	}
 }
 
@@ -253,6 +332,7 @@ export async function syncMimeappsConfig(opts = {}) {
 		liveApplicationsDir,
 		repoFile,
 		repoApplicationsDir,
+		repoScriptsDir,
 	} = resolvePaths(opts);
 
 	if (!fs.existsSync(repoFile)) {
@@ -271,7 +351,7 @@ export async function syncMimeappsConfig(opts = {}) {
 		writeStaged(liveDir, liveFile, content);
 	}
 	reconcileDesktopBrowserOverrides(liveDir);
-	syncDesktopHandlers(repoApplicationsDir, liveApplicationsDir);
+	syncDesktopHandlers(repoApplicationsDir, liveApplicationsDir, repoScriptsDir);
 	log.success("mimeapps.list synced to ~/.config/");
 }
 
