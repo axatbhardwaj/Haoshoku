@@ -323,25 +323,28 @@ install. Ardia keeps its default theme. Enable the Command Line
 plugin, **Automation → Let programs control Ardia** and account sign-ins by
 hand on each host; setup never grants them.
 
-**Brave Origin** still runs `--app=` web apps and handles default links when
-`ardia` is missing from PATH. A hidden `google-chrome.desktop` shadow keeps
-`omarchy-launch-webapp` on Brave Origin even when Google Chrome is installed. WhatsApp, most web apps and legacy KDE browser
-shortcuts share `~/.config/brave-haoshoku/flux`. Netflix uses its own profile.
+**WhatsApp** is the only managed web app. It opens through Brave Origin
+in the communication overlay (`Super+G`), directly with
+`Super+Shift+Alt+G`, or from the WhatsApp desktop launcher. It shares
+`~/.config/brave-haoshoku/flux` with legacy KDE browser shortcuts.
+Use **Ardia** tabs or Top Apps for other sites, including Widevine streaming
+on Linux. `haoshoku --mimeapps` removes the retired Omarchy launchers and
+the duplicate WhatsApp launcher while preserving native launchers and
+WhatsApp's installed icon.
+
+**Brave Origin** handles default links when `ardia` is missing from PATH.
+A hidden `google-chrome.desktop` shadow keeps `omarchy-launch-webapp` on
+Brave Origin even when Google Chrome is installed.
 Haoshoku preserves custom registries in `~/.haoshoku.json` but only launches
 the managed Flux entry with class `chromium-flux`. Use Brave Containers in
 Flux for multiple accounts.
 
 Hyprland applies glass at **0.88/0.84** opacity (active/inactive) to
-Brave web apps. YouTube, Crunchyroll, JioHotstar, Re:ANIME, Netflix and
-Twitch stay opaque at **1.0**. Ardia and Little Ardia also stay opaque at
-**1.0**, because lower opacity leaves a translucent strip when the Ardia
-sidebar collapses.
+WhatsApp. Ardia and Little Ardia stay opaque at **1.0**, because lower
+opacity leaves a translucent strip when the Ardia sidebar collapses.
 
 On first Brave launch, choose **Proceed with Origin for free on Linux** if
-prompted. Enable **Widevine** in `brave://settings/extensions` in the profile
-used for DRM sites. Login and DRM setup are manual. Haoshoku does not copy
-cookies or credentials, change browser acceleration preferences or verify
-playback.
+prompted. Browser sign-ins are manual.
 
 Use `haoshoku --device-type pc`, `laptop`, `iobox` or `iosatellite` to override automatic detection.
 Explicit overrides and stored choices precede fleet hostname detection, which
