@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it } from "bun:test";
-import fs from "node:fs";
 import { createHash } from "node:crypto";
+import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
@@ -301,6 +301,7 @@ describe("selected integration retirement", () => {
 					},
 				};
 				const installers = {
+					configureDarklineImpl: async () => ({ ok: true }),
 					configureClaudeImpl: () => configureClaude({ installOptions }),
 					configureCodexImpl: () => configureCodex({ installOptions }),
 				};

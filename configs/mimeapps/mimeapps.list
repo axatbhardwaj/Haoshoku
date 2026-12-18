@@ -1,4 +1,5 @@
 [Default Applications]
+application/pdf=anomaly.darkline.desktop
 x-scheme-handler/claude-cli=claude-code-url-handler.desktop
 x-scheme-handler/discord=vesktop.desktop
 inode/directory=folio.desktop

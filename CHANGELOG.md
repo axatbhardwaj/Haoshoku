@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Install signed Darkline releases for PDFs on Arch axnet hosts and the static CLI on Debian. Add `--darkline` and repair safe quoted Darkline launcher paths during MIME sync.
+
 ## 13.2.1 - 2026-12-18
 
 - Keep links and private windows working when `PATH` lacks `~/.local/bin`, as in portals, systemd units and non-login SSH. `haoshoku-browser` runs its sibling `haoshoku-chromium-flux` directly and turns Omarchy's `--inprivate`/`--temporary-profile` back into `--incognito`. `--mimeapps` writes Haoshoku `.desktop` entries with an absolute `~/.local/bin` `Exec=` when the path is safe unquoted and the installed script matches the repo or is not yet installed (warning to run `haoshoku --scripts` when missing); unsafe paths keep the bare command silently, and stale installed scripts keep the bare command while warning to run `haoshoku --scripts` then `haoshoku --mimeapps`. `claude-code-url-handler.desktop` no longer warns when `claude` is on `PATH`.

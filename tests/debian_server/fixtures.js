@@ -2,9 +2,7 @@ import { expect } from "bun:test";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import {
-	buildFail2banJail,
-} from "../../src/os_scripts/debian_server.js";
+import { buildFail2banJail } from "../../src/os_scripts/debian_server.js";
 
 // A fake `run` that records every command it sees and returns a configured
 // result per command substring. Defaults to `true` (success) for any command
@@ -92,7 +90,7 @@ export function makeFakeCapture(overrides = {}) {
 			return probeOutput(
 				"# Set to yes to apply rules to support IPv6\nIPV6=yes\n",
 			);
-		throw new Error("Unexpected fixture probe: " + command);
+		throw new Error(`Unexpected fixture probe: ${command}`);
 	};
 	return { capture, calls };
 }
@@ -111,6 +109,7 @@ export function runDefaultSetupWithSafeDoubles({
 	claudeResult = { ok: true, reason: "installed" },
 	codexResult = { ok: true, reason: "installed" },
 	codexError = null,
+	darklineFailure = null,
 	relayResult = true,
 	t3Result = true,
 	missingTailscale = false,
@@ -192,7 +191,14 @@ export function runDefaultSetupWithSafeDoubles({
 		mock.module(${JSON.stringify(modulePath("src/helpers/configure_t3_code_server.js"))}, () => ({ configureT3CodeServer: record("t3-code-server", ${JSON.stringify(t3Result)}) }));
 		mock.module(${JSON.stringify(modulePath("src/helpers/configure_paseo_server.js"))}, () => ({ configurePaseoServer: record("paseo-server", false) }));
 		const { runDebianServerSetup } = await import(${JSON.stringify(debianModule)} + "?default-path-test");
-		const result = await runDebianServerSetup();
+		const result = await runDebianServerSetup({
+			configureDarklineImpl: async (options) => {
+				events.push({ type: "helper", name: "darkline", options });
+				const failure = ${JSON.stringify(darklineFailure)};
+				if (failure === "fetch threw") throw new Error(failure);
+				return failure ? { ok: false, reason: failure } : { ok: true };
+			},
+		});
 		console.log("DEBIAN_EVENTS=" + JSON.stringify(events));
 		console.log("DEBIAN_RESULT=" + JSON.stringify(result));
 	`;
@@ -226,7 +232,10 @@ export function runDefaultSetupWithSafeDoubles({
 
 export const ufwRow = (to, from = "Anywhere", action = "ALLOW") =>
 	`${to.padEnd(26)} ${action.padEnd(12)}${from}`;
-export const realTailnetStatus = activeFirewall.replaceAll("ALLOW IN", "ALLOW   ");
+export const realTailnetStatus = activeFirewall.replaceAll(
+	"ALLOW IN",
+	"ALLOW   ",
+);
 export const profileInfo = (name, ports) =>
 	`Profile: ${name}\nTitle: Fixture application\nDescription: Fixture service ports\n\n${ports.length > 1 || ports[0]?.includes(",") ? "Ports" : "Port"}:\n${ports.map((port) => `  ${port}`).join("\n")}\n`;
 export function f1Capture({

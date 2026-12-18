@@ -33,10 +33,14 @@ describe("CachyOS browser integration", () => {
 	// exists can leave the desktop handler pointing at a missing command.
 	it("seeds profiles and installs scripts before deploying MIME handlers", async () => {
 		const calls = [];
-		const record = (name) => async () => calls.push(name);
+		const record = (name, result) => async () => {
+			calls.push(name);
+			return result;
+		};
 
 		await configureBrowserIntegration({
 			configureChromiumProfilesImpl: record("profiles"),
+			configureDarklineImpl: record("darkline", { ok: true }),
 			configureMimeappsImpl: record("mimeapps"),
 			installUserScriptsImpl: record("scripts"),
 			configureArdiaSettingsImpl: record("ardia"),
@@ -44,19 +48,36 @@ describe("CachyOS browser integration", () => {
 		});
 
 		// Desktops keep Brave Flux, so they never probe for a browser.
-		expect(calls).toEqual(["profiles", "scripts", "mimeapps", "ardia"]);
+		expect(calls).toEqual([
+			"profiles",
+			"scripts",
+			"darkline",
+			"mimeapps",
+			"ardia",
+		]);
 	});
 
 	// Mutation caught: routing a worker with no runnable browser switches its
 	// working default to a haoshoku-browser launcher that exits 127.
 	it.each([
-		["ardia", ["ardia"], ["probe:ardia", "mimeapps", "ardia"]],
-		["only brave-origin", ["brave-origin"], ["probe:ardia", "probe:brave-origin", "mimeapps", "ardia"]],
-		["neither browser", [], ["probe:ardia", "probe:brave-origin"]],
+		["ardia", ["ardia"], ["probe:ardia", "darkline", "mimeapps", "ardia"]],
+		[
+			"only brave-origin",
+			["brave-origin"],
+			["probe:ardia", "probe:brave-origin", "darkline", "mimeapps", "ardia"],
+		],
+		[
+			"neither browser",
+			[],
+			["probe:ardia", "probe:brave-origin", "darkline", "mimeapps:pdf-only"],
+		],
 	])("routes a worker with %s only when a browser is runnable", async (_, runnable, expected) => {
 		const calls = [];
 		const warnings = [];
-		const record = (name) => async () => calls.push(name);
+		const record = (name, result) => async () => {
+			calls.push(name);
+			return result;
+		};
 		const warning = spyOn(log, "warning").mockImplementation((message) =>
 			warnings.push(message),
 		);
@@ -64,7 +85,10 @@ describe("CachyOS browser integration", () => {
 			await configureBrowserIntegration({
 				deviceType: "iosatellite",
 				configureChromiumProfilesImpl: record("profiles"),
-				configureMimeappsImpl: record("mimeapps"),
+				configureDarklineImpl: record("darkline", { ok: true }),
+				configureMimeappsImpl: async ({ pdfOnly } = {}) => {
+					calls.push(pdfOnly ? "mimeapps:pdf-only" : "mimeapps");
+				},
 				installUserScriptsImpl: async () => {},
 				configureArdiaSettingsImpl: record("ardia"),
 				commandExistsImpl: async (command) => {
@@ -93,6 +117,7 @@ describe("CachyOS browser integration", () => {
 		try {
 			await configureBrowserIntegration({
 				configureChromiumProfilesImpl: async () => {},
+				configureDarklineImpl: async () => ({ ok: true }),
 				configureMimeappsImpl: async () => {},
 				installUserScriptsImpl: async () => {},
 				configureArdiaSettingsImpl: async () => {
@@ -107,6 +132,33 @@ describe("CachyOS browser integration", () => {
 		expect(warnings).toEqual([
 			"Ardia link setting failed (boom). Retry: haoshoku --mimeapps",
 		]);
+	});
+
+	it.each([
+		"offline",
+		"fetch threw",
+	])("continues MIME setup when Darkline is %s", async (reason) => {
+		const warnings = spyOn(log, "warning").mockImplementation(() => {});
+		const calls = [];
+		try {
+			await configureBrowserIntegration({
+				configureChromiumProfilesImpl: async () => {},
+				installUserScriptsImpl: async () => {},
+				configureDarklineImpl: async () => {
+					if (reason === "fetch threw") throw new Error(reason);
+					return { ok: false, reason };
+				},
+				configureMimeappsImpl: async () => calls.push("mimeapps"),
+				configureArdiaSettingsImpl: async () => calls.push("ardia"),
+				commandExistsImpl: async () => true,
+			});
+			expect(warnings).toHaveBeenCalledWith(
+				expect.stringContaining(`Darkline installation failed (${reason})`),
+			);
+			expect(calls).toEqual(["mimeapps", "ardia"]);
+		} finally {
+			warnings.mockRestore();
+		}
 	});
 
 	it("runs browser integration from the CachyOS user-app setup", async () => {
@@ -161,6 +213,7 @@ describe("device-aware user apps", () => {
 					...options,
 					configureChromiumProfilesImpl: record("profiles"),
 					installUserScriptsImpl: record("scripts"),
+					configureDarklineImpl: record("darkline", { ok: true }),
 					configureMimeappsImpl: record("mimeapps"),
 					configureArdiaSettingsImpl: record("ardia"),
 					commandExistsImpl: async (command) => command === "ardia",
@@ -179,8 +232,8 @@ describe("device-aware user apps", () => {
 		expect(calls).toEqual([
 			// Mutation caught: workers need Ardia routing but not Brave Flux.
 			...(["iobox", "iosatellite"].includes(deviceType)
-				? ["scripts", "mimeapps", "ardia"]
-				: ["profiles", "scripts", "mimeapps", "ardia", "audio"]),
+				? ["scripts", "darkline", "mimeapps", "ardia"]
+				: ["profiles", "scripts", "darkline", "mimeapps", "ardia", "audio"]),
 			"bash",
 			"fastfetch",
 			"ghostty",

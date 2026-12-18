@@ -262,6 +262,7 @@ haoshoku --mimeapps
 haoshoku --mimeapps-backup
 haoshoku --ardia
 haoshoku --ardia --allow-db-refresh
+haoshoku --darkline
 haoshoku --gh-stack
 haoshoku --worktree-cleanup
 haoshoku --workspaces
@@ -286,6 +287,15 @@ music, communication and Steam overlays. Meta+numbers keep stock
 focused-monitor navigation. See
 [workspace policy and migration](README/omarchy-workspaces.md) for the 1- and
 2-monitor layouts, overlays, legacy-file retirement and the io check.
+
+**Darkline** is the default PDF viewer on the four Arch axnet hosts: io,
+iobook, iobox and iosatellite. Setup installs Darkline and its CLI on those
+hosts and the static CLI on axat-vps (Debian). It verifies Anomaly's Ed25519
+signature and the selected download's SHA-256 before installing.
+
+Use `haoshoku --darkline` to install or repair Darkline on its own. Run
+`haoshoku --mimeapps` to apply the PDF default and fix launchers that quote
+a safe executable path after a Darkline update.
 
 **Ardia** opens default browser links through `haoshoku-browser.desktop` on
 all four Arch hosts: io, iobook, iobox and iosatellite. axat-vps (Debian) gets

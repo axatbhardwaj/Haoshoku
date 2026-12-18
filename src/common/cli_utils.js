@@ -23,6 +23,7 @@ export const MODE_FLAGS = [
 	"mimeapps",
 	"mimeappsBackup",
 	"ardia",
+	"darkline",
 	"worktreeCleanup",
 	"worktreeCleanupBackup",
 	"deviceType",
