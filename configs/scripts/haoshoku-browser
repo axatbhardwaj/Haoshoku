@@ -1,6 +1,24 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+# omarchy-launch-browser matches edge/[Ll]adybird against the full Exec= path
+# when rewriting --private, so a matching home path can turn --incognito into
+# another browser's private flag.
+args=()
+passthrough=false
+for arg in "$@"; do
+	if [[ "$passthrough" == true ]]; then
+		args+=("$arg")
+	elif [[ "$arg" == "--" ]]; then
+		passthrough=true
+		args+=("$arg")
+	elif [[ "$arg" == "--inprivate" || "$arg" == "--temporary-profile" ]]; then
+		args+=("--incognito")
+	else
+		args+=("$arg")
+	fi
+done
+
 if [[ -z "${HYPRLAND_INSTANCE_SIGNATURE:-}" ]]; then
 	# xdg-open callers spawned outside the compositor session (portals, systemd
 	# units, remote shells) lack the signature, which silently breaks hyprctl
@@ -21,9 +39,9 @@ elif [[ -z "${HYPRLAND_INSTANCE_SIGNATURE:-}" ]]; then
 	script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 	flux_helper="$script_dir/haoshoku-chromium-flux"
 	if [[ -f "$flux_helper" && -x "$flux_helper" ]]; then
-		exec "$flux_helper" "$@"
+		exec "$flux_helper" "${args[@]}"
 	fi
-	exec haoshoku-chromium-flux "$@"
+	exec haoshoku-chromium-flux "${args[@]}"
 else
 	profiles_helper="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)/haoshoku-chromium-profiles"
 	[[ -f "$profiles_helper" && -x "$profiles_helper" ]] || { echo "missing haoshoku-chromium-profiles helper" >&2; exit 1; }
@@ -83,4 +101,4 @@ if [[ -n "${HYPRLAND_INSTANCE_SIGNATURE:-}" ]]; then
 	fi
 fi
 
-exec "${browser[@]}" "$@"
+exec "${browser[@]}" "${args[@]}"
