@@ -143,6 +143,12 @@ The `browser-flux` overlay has one member, Ardia (`ardia`). Little Ardia
 The Brave Origin fallback retains `--class=chromium-flux`. Keep that exact
 Wayland class to avoid a registry migration and duplicate-class conflicts.
 
+WhatsApp is the only managed web app. It opens through
+`haoshoku-chromium-flux` in the communication overlay or from
+`SUPER + SHIFT + ALT + G`. Use Ardia tabs or Top Apps for other sites,
+including Widevine streaming on Linux. Omarchy's fullscreen, split and
+Activity shortcuts use their stock chords again.
+
 Steam stays in `special:steam`. Only the main window (`title = "^Steam$"`)
 tiles, overriding Omarchy’s stock floating rule; secondary Steam windows float
 without centering, so menus and hover tooltips stay at the pointer. Game windows use the process-tree watcher in

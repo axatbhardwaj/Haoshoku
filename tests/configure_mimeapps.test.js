@@ -81,6 +81,164 @@ describe("configure_mimeapps module shape", () => {
 	});
 });
 
+describe("retired Omarchy web apps", () => {
+	let applications;
+	let legacyIcons;
+	let hicolorIcons;
+
+	beforeEach(() => {
+		const share = path.join(tmpHome, ".local", "share");
+		applications = path.join(share, "applications");
+		legacyIcons = path.join(applications, "icons");
+		hicolorIcons = path.join(share, "icons", "hicolor", "256x256", "apps");
+		fs.mkdirSync(legacyIcons, { recursive: true });
+		fs.mkdirSync(hicolorIcons, { recursive: true });
+		seedRepoMimeapps();
+	});
+
+	const sync = (projectRoot = tmpProjectRoot) =>
+		mimeapps.syncMimeappsConfig({
+			home: tmpHome,
+			projectRoot,
+			isOmarchy: true,
+		});
+
+	const launcher = (name) => path.join(applications, `${name}.desktop`);
+	const writeLauncher = (name, exec) =>
+		fs.writeFileSync(launcher(name), `[Desktop Entry]\nExec=${exec}\n`);
+
+	function writeIcons(name, slug) {
+		const icons = [
+			path.join(legacyIcons, `${name}.png`),
+			path.join(hicolorIcons, `${name}.png`),
+			path.join(hicolorIcons, `${slug}.png`),
+		];
+		for (const icon of icons) fs.writeFileSync(icon, "icon");
+		return icons;
+	}
+
+	it("removes the retired Omarchy launchers and both forms of their icons", async () => {
+		const retired = [
+			"Basecamp",
+			"Discord",
+			"Figma",
+			"Fizzy",
+			"GitHub",
+			"Google Contacts",
+			"Google Maps",
+			"Google Messages",
+			"Google Photos",
+			"HEY",
+			"ReAnime",
+			"Twitch",
+			"VOA Desk",
+			"X",
+			"YouTube",
+			"Zoom",
+		];
+		for (const name of retired)
+			writeLauncher(name, "omarchy-launch-webapp https://example.test/");
+		writeLauncher("Google Maps", "omarchy-webapp-handler-browser %u");
+		writeLauncher("Other app", "omarchy-launch-webapp https://example.test/");
+		const icons = writeIcons("Google Maps", "google-maps");
+
+		await sync();
+		await sync();
+
+		for (const name of retired)
+			expect(fs.existsSync(launcher(name)), name).toBe(false);
+		for (const icon of icons) expect(fs.existsSync(icon), icon).toBe(false);
+		expect(fs.existsSync(launcher("Other app"))).toBe(true);
+	});
+
+	it("preserves native launchers and their legacy and hicolor icons", async () => {
+		writeLauncher("Discord", "/usr/bin/discord");
+		fs.appendFileSync(launcher("Discord"), "Comment=omarchy-launch-webapp\n");
+		const icons = writeIcons("Discord", "discord");
+
+		await sync();
+
+		expect(fs.readFileSync(launcher("Discord"), "utf8")).toContain(
+			"Exec=/usr/bin/discord\n",
+		);
+		for (const icon of icons)
+			expect(fs.readFileSync(icon, "utf8")).toBe("icon");
+	});
+
+	it("preserves symlinked launchers and icons even when their targets match", async () => {
+		const target = path.join(tmpProjectRoot, "outside.desktop");
+		const content =
+			"[Desktop Entry]\nExec=omarchy-launch-webapp https://example.test/\n";
+		fs.writeFileSync(target, content);
+		fs.symlinkSync(target, launcher("Discord"));
+		const discordIcons = writeIcons("Discord", "discord");
+
+		writeLauncher("GitHub", "omarchy-launch-webapp https://example.test/");
+		const iconLinks = [
+			path.join(legacyIcons, "GitHub.png"),
+			path.join(hicolorIcons, "GitHub.png"),
+			path.join(hicolorIcons, "github.png"),
+		];
+		const missingIcon = path.join(tmpProjectRoot, "missing.png");
+		const targets = [target, target, missingIcon];
+		for (const [index, icon] of iconLinks.entries())
+			fs.symlinkSync(targets[index], icon);
+
+		await sync();
+
+		expect(fs.readlinkSync(launcher("Discord"))).toBe(target);
+		for (const icon of discordIcons)
+			expect(fs.readFileSync(icon, "utf8")).toBe("icon");
+		expect(fs.existsSync(launcher("GitHub"))).toBe(false);
+		expect(iconLinks.map((icon) => fs.readlinkSync(icon))).toEqual(targets);
+		expect(fs.readFileSync(target, "utf8")).toBe(content);
+		expect(fs.existsSync(missingIcon)).toBe(false);
+	});
+
+	it("cleans up orphaned legacy icons and preserves matching hicolor icons", async () => {
+		const [legacy, ...hicolor] = writeIcons("Twitch", "twitch");
+
+		await sync();
+
+		expect(fs.existsSync(legacy)).toBe(false);
+		for (const icon of hicolor)
+			expect(fs.readFileSync(icon, "utf8")).toBe("icon");
+	});
+
+	it("does not prune icons through symlinked directories", async () => {
+		writeLauncher("Twitch", "omarchy-launch-webapp https://example.test/");
+		const icons = writeIcons("Twitch", "twitch");
+		for (const directory of [legacyIcons, path.dirname(hicolorIcons)]) {
+			const target = path.join(tmpProjectRoot, path.basename(directory));
+			fs.renameSync(directory, target);
+			fs.symlinkSync(target, directory);
+		}
+
+		await sync();
+
+		expect(fs.existsSync(launcher("Twitch"))).toBe(false);
+		for (const icon of icons)
+			expect(fs.readFileSync(icon, "utf8")).toBe("icon");
+	});
+
+	it("replaces the duplicate Omarchy WhatsApp launcher and keeps its icons", async () => {
+		writeLauncher(
+			"WhatsApp",
+			"omarchy-launch-webapp https://web.whatsapp.com/",
+		);
+		const icons = writeIcons("WhatsApp", "whatsapp");
+
+		await sync(PROJECT_ROOT);
+
+		expect(fs.existsSync(launcher("WhatsApp"))).toBe(false);
+		for (const icon of icons)
+			expect(fs.readFileSync(icon, "utf8")).toBe("icon");
+		const desktop = fs.readFileSync(launcher("whatsapp-web"), "utf8");
+		expect(desktop).toContain("Name=WhatsApp\n");
+		expect(desktop).toContain("Icon=whatsapp\n");
+	});
+});
+
 // ---------------------------------------------------------------------------
 // syncMimeappsConfig — repo → live
 // ---------------------------------------------------------------------------
@@ -486,7 +644,8 @@ describe("seeded configs/mimeapps/ (in-tree static config)", () => {
 			"utf8",
 		);
 
-		expect(desktop).toContain("Name=WhatsApp Web");
+		expect(desktop).toContain("Name=WhatsApp\n");
+		expect(desktop).toContain("Icon=whatsapp\n");
 		expect(desktop).toContain(
 			`Exec=haoshoku-chromium-flux --app=https://web.whatsapp.com/`,
 		);

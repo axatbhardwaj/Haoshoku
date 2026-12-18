@@ -200,9 +200,12 @@ report(active_rules())`);
 				"special:communication": scrollingRule("special:communication"),
 				"special:stash": scrollingRule("special:stash"),
 			};
-			for (let s = 1; s <= 5; s++) expected[String(20 + s)] = owned(String(20 + s), "HDMI-A-1");
-			for (let s = 1; s <= 10; s++) expected[String(30 + s)] = owned(String(30 + s), "DP-1");
-			for (let s = 1; s <= 5; s++) expected[String(40 + s)] = owned(String(40 + s), "DP-2");
+			for (let s = 1; s <= 5; s++)
+				expected[String(20 + s)] = owned(String(20 + s), "HDMI-A-1");
+			for (let s = 1; s <= 10; s++)
+				expected[String(30 + s)] = owned(String(30 + s), "DP-1");
+			for (let s = 1; s <= 5; s++)
+				expected[String(40 + s)] = owned(String(40 + s), "DP-2");
 			expect(result.reports[0]).toEqual(expected);
 		},
 	);
@@ -482,65 +485,62 @@ report(obs)`);
 		expect(hide.toggles).toEqual(["browser-flux"]);
 	});
 
-	luaIt(
-		"keeps Ardia opaque and applies Brave glass before streaming",
-		() => {
-			const [rules] = run(`${threeMonitors}
+	luaIt("keeps Ardia opaque and applies Brave glass for WhatsApp", () => {
+		const [rules] = run(`${threeMonitors}
 load_workspaces()
 report(obs.window_rules)`).reports;
-			const glass = "0.88 override 0.84 override";
-			const opaque = "1 override 1 override";
-			expect(rules.filter((rule) => rule.opacity)).toEqual([
-				{ match: "^(ardia|ardia-little)$", opacity: opaque },
-				{ match: "^brave-.*__-Default$", opacity: glass },
-				{
-					match:
-						"^(brave-youtube\\.com__-Default|brave-www\\.crunchyroll\\.com__-Default|brave-www\\.jiohotstar\\.com__-Default|brave-reanime\\.to__home-Default|brave-www\\.netflix\\.com__-Default|brave-www\\.twitch\\.tv__-Default)$",
-					opacity: opaque,
-				},
-			]);
-		},
-	);
+		expect(rules.filter((rule) => rule.opacity)).toEqual([
+			{ match: "^(ardia|ardia-little)$", opacity: "1 override 1 override" },
+			{ match: "^brave-.*__-Default$", opacity: "0.88 override 0.84 override" },
+		]);
+	});
 
-	luaIt(
-		"toggles restored media and assistant overlays and relocates F/J stock binds",
-		() => {
-			const result = run(`${threeMonitors}
+	luaIt("retires web app overlays and restores stock F, J, and Shift+T", () => {
+		const [observed, removedBinds] = run(`${threeMonitors}
+o.bind("SUPER + F", "Full screen", hl.dsp.window.fullscreen({ mode = "fullscreen" }))
+o.bind("SUPER + J", "Toggle window split", hl.dsp.layout("togglesplit"))
+o.bind("SUPER + SHIFT + T", "Activity", "btop")
 load_workspaces()
-press("SUPER + Y")
-press("SUPER + N")
-press("SUPER + J")
-press("SUPER + R")
 press("SUPER + F")
+press("SUPER + J")
 press("SUPER + SHIFT + T")
-press("SUPER + SHIFT + X")
 press("SUPER + I")
-report(obs)`);
-			const [observed] = result.reports;
-			expect(observed.toggles).toEqual([
-				"youtube",
-				"netflix",
-				"jiohotstar",
-				"crunchyroll",
-				"reanime",
-				"twitch",
-				"x",
-				"assistants",
-			]);
-			expect(observed.exec).toEqual([
-				"[workspace special:youtube silent] uwsm-app -- haoshoku-chromium-flux --app=https://youtube.com/",
-				"[workspace special:netflix silent] uwsm-app -- brave-origin --user-data-dir=$HOME/.config/brave-haoshoku/netflix --disable-gpu --no-first-run --no-default-browser-check --app=https://www.netflix.com/",
-				"[workspace special:jiohotstar silent] uwsm-app -- haoshoku-chromium-flux --app=https://www.jiohotstar.com/",
-				"[workspace special:crunchyroll silent] uwsm-app -- haoshoku-chromium-flux --app=https://www.crunchyroll.com/",
-				"[workspace special:reanime silent] uwsm-app -- haoshoku-chromium-flux --app=https://reanime.to/home",
-				"[workspace special:twitch silent] uwsm-app -- haoshoku-chromium-flux --app=https://www.twitch.tv/",
-				"[workspace special:x silent] uwsm-app -- haoshoku-chromium-flux --app=https://x.com/",
-				"[workspace special:assistants silent] uwsm-app -- codex-desktop",
-				"[workspace special:assistants silent] uwsm-app -- claude-desktop",
-				"[workspace special:assistants silent] uwsm-app -- antigravity",
-			]);
-		},
-	);
+report(obs)
+report({
+  bound("SUPER + Y"),
+  bound("SUPER + N"),
+  bound("SUPER + R"),
+  bound("SUPER + SHIFT + X"),
+  bound("SUPER + CTRL + SHIFT + J"),
+  bound("SUPER + CTRL + SHIFT + F"),
+})`).reports;
+		expect(removedBinds).toEqual([false, false, false, false, false, false]);
+		expect(observed.toggles).toEqual(["assistants"]);
+		expect(observed.other).toEqual([
+			{ kind: "fullscreen", value: { mode: "fullscreen" } },
+			{ kind: "layout", value: "togglesplit" },
+		]);
+		expect(observed.exec).toEqual([
+			"btop",
+			"[workspace special:assistants silent] uwsm-app -- codex-desktop",
+			"[workspace special:assistants silent] uwsm-app -- claude-desktop",
+			"[workspace special:assistants silent] uwsm-app -- antigravity",
+		]);
+		const retired = [
+			"youtube",
+			"netflix",
+			"jiohotstar",
+			"crunchyroll",
+			"reanime",
+			"twitch",
+			"x",
+		];
+		expect(
+			observed.window_rules.filter(({ workspace }) =>
+				retired.includes(workspace?.replace(/^special:/, "").split(" ")[0]),
+			),
+		).toEqual([]);
+	});
 
 	luaIt(
 		"orders special:communication left-to-right as Signal, WhatsApp, Telegram",
@@ -559,24 +559,19 @@ report(obs)`);
 				{ monitor: "HDMI-A-1" },
 				{ window: "address:0xsg" },
 			]);
-			expect(observed.other).toEqual([{ kind: "swap", value: { direction: "l" } }]);
-		},
-	);
-
-	luaIt(
-		"opens X and Spotify on the portrait monitor when one is connected",
-		() => {
-			const result = run(`${threeMonitors}
-load_workspaces()
-press("SUPER + SHIFT + X")
-press("SUPER + M")
-report(obs.focus)`);
-			expect(result.reports[0]).toEqual([
-				{ monitor: "DP-2" },
-				{ monitor: "DP-2" },
+			expect(observed.other).toEqual([
+				{ kind: "swap", value: { direction: "l" } },
 			]);
 		},
 	);
+
+	luaIt("opens Spotify on the portrait monitor when one is connected", () => {
+		const result = run(`${threeMonitors}
+load_workspaces()
+press("SUPER + M")
+report(obs.focus)`);
+		expect(result.reports[0]).toEqual([{ monitor: "DP-2" }]);
+	});
 
 	luaIt(
 		"launches T3 Code through its desktop entry when no window exists",
@@ -823,10 +818,8 @@ report(obs)`);
 		},
 	);
 
-	luaIt(
-		"never moves or focuses untitled popups on XWayland or Wayland",
-		() => {
-			const result = run(`${fluxOwner}
+	luaIt("never moves or focuses untitled popups on XWayland or Wayland", () => {
+		const result = run(`${fluxOwner}
 for _, popup in ipairs({
   { class = "steam", title = "", xwayland = true },
   { class = "", title = "", xwayland = true },
@@ -837,10 +830,9 @@ for _, popup in ipairs({
   { class = "" },
 }) do open_popup(popup) end
 report(obs)`);
-			expect(result.reports[0].moves).toEqual({});
-			expect(result.reports[0].focus).toEqual({});
-		},
-	);
+		expect(result.reports[0].moves).toEqual({});
+		expect(result.reports[0].focus).toEqual({});
+	});
 
 	luaIt(
 		"leaves Little Ardia independent even when it shares the visible browser's pid",
@@ -899,7 +891,7 @@ for _, popup in ipairs({
   { class = "", title = "Game", tags = { ["steam-game"] = true } },
   { class = "", title = "Picture in picture", pinned = true },
   { class = "notion", title = "Notion" },
-  { class = "brave-x.com__-Default", title = "X" },
+  { class = "brave-web.whatsapp.com__-Default", title = "WhatsApp" },
 }) do open_popup(popup) end
 report(obs)`);
 			// The notion role is still placed on its app slot by the role handler.
@@ -917,15 +909,15 @@ report(obs)`);
 load_workspaces()
 local flux = { class = "chromium-flux", address = "0xflux", pid = 9000001,
   workspace = { id = -97, name = "special:browser-flux" } }
-local x = { class = "brave-x.com__-Default", address = "0xx", pid = 9000001,
-  workspace = { id = -96, name = "special:x" } }
+local whatsapp = { class = "brave-web.whatsapp.com__-Default", address = "0xwa", pid = 9000001,
+  workspace = { id = -96, name = "special:communication" } }
 visible_special["special:browser-flux"] = "DP-1"
-visible_special["special:x"] = "DP-2"
+visible_special["special:communication"] = "DP-2"
 local cases = {
-  { order = { flux, x }, monitor = "DP-1" },
-  { order = { x, flux }, monitor = "DP-1" },
-  { order = { flux, x }, monitor = "HDMI-A-1" },
-  { order = { x, flux } },
+  { order = { flux, whatsapp }, monitor = "DP-1" },
+  { order = { whatsapp, flux }, monitor = "DP-1" },
+  { order = { flux, whatsapp }, monitor = "HDMI-A-1" },
+  { order = { whatsapp, flux } },
 }
 for index, case in ipairs(cases) do
   reset()
@@ -935,15 +927,16 @@ for index, case in ipairs(cases) do
   emit("window.open", popup)
   report(obs.moves)
 end`);
-			const [fluxFirst, xFirst, otherMonitor, unknownMonitor] = result.reports;
-			expect(fluxFirst).toEqual([
+			const [fluwhatsappFirst, whatsappFirst, otherMonitor, unknownMonitor] =
+				result.reports;
+			expect(fluwhatsappFirst).toEqual([
 				{
 					follow: false,
 					window: "address:0xpop1",
 					workspace: "special:browser-flux",
 				},
 			]);
-			expect(xFirst).toEqual([
+			expect(whatsappFirst).toEqual([
 				{
 					follow: false,
 					window: "address:0xpop2",
@@ -955,24 +948,21 @@ end`);
 		},
 	);
 
-	luaIt(
-		"counts one overlay once even when its monitor is unknown",
-		() => {
-			const result = run(`${fluxOwner}
+	luaIt("counts one overlay once even when its monitor is unknown", () => {
+		const result = run(`${fluxOwner}
 visible_special["special:browser-flux"] = "UNKNOWN-1"
 table.insert(windows, { class = "ardia", address = "0xflux2", pid = 9000001,
   workspace = { id = -97, name = "special:browser-flux" } })
 open_popup({ class = "", title = "Sign in" })
 report(obs.moves)`);
-			expect(result.reports[0]).toEqual([
-				{
-					follow: false,
-					window: "address:0xpop2",
-					workspace: "special:browser-flux",
-				},
-			]);
-		},
-	);
+		expect(result.reports[0]).toEqual([
+			{
+				follow: false,
+				window: "address:0xpop2",
+				workspace: "special:browser-flux",
+			},
+		]);
+	});
 
 	luaIt(
 		"skips popups with an unknown pid without reading procfs or erroring",
@@ -1001,9 +991,9 @@ flux.workspace = labelled
 open_popup({ class = "", title = "Sign in" })
 report(obs)
 reset()
-table.insert(windows, { class = "brave-x.com__-Default", address = "0xx", pid = 9000001,
-  workspace = { id = -96, name = "special:x" } })
-visible_special["special:x"] = "DP-2"
+table.insert(windows, { class = "brave-web.whatsapp.com__-Default", address = "0xwa", pid = 9000001,
+  workspace = { id = -96, name = "special:communication" } })
+visible_special["special:communication"] = "DP-2"
 open_popup({ class = "", title = "Sign in", workspace = labelled })
 report(obs)`);
 			const [buried, inside] = result.reports;

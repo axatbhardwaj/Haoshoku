@@ -8,12 +8,12 @@ import {
 } from "../src/common/omarchy_binds.js";
 
 const repoRoot = path.join(import.meta.dir, "..");
-const swaps = JSON.parse(
+const { schema_version: schemaVersion, swaps } = JSON.parse(
 	fs.readFileSync(
 		path.join(repoRoot, "configs", "omarchy", "keybinding-swaps.json"),
 		"utf8",
 	),
-).swaps;
+);
 const allowedReasons = new Set([
 	"workspace_collision",
 	"modifier_reordering",
@@ -113,6 +113,7 @@ describe("Omarchy keybinding swaps", () => {
 	});
 
 	it("retains the registry schema and the dispatcher semantics of every relocation", () => {
+		expect(schemaVersion).toBe(2);
 		for (const swap of swaps) {
 			expect(allowedReasons.has(swap.reason), swap.key_combination_taken).toBe(
 				true,
@@ -246,25 +247,52 @@ describe("Omarchy keybinding swaps", () => {
 		expect(JSON.stringify(swaps)).not.toContain("nautilus");
 	});
 
-	it("keeps restored overlay chords out of bindings.lua and drops code: entries", () => {
+	it("leaves retired workspace chords to stock and drops code: entries", () => {
+		const operations = [...overlaySources.values()].flatMap((source) =>
+			parseBindOperations(source),
+		);
 		const registered = swaps.map((swap) =>
 			canonicalChord(swap.hl_unbind.match(/^hl\.unbind\("([^"]+)"\)$/)[1]),
 		);
-		const bindings = parseBindOperations(
-			sourceFor("configs/omarchy/haoshoku/bindings.lua"),
-		).map(({ chord }) => chord);
 
 		for (const chord of [
 			"SUPER + F",
 			"SUPER + J",
-			"SUPER + SHIFT + X",
-			"SUPER + N",
+			"SUPER + SHIFT + T",
 			"SUPER + CTRL + SHIFT + F",
 			"SUPER + CTRL + SHIFT + J",
 		]) {
-			expect(bindings, chord).not.toContain(canonicalChord(chord));
+			expect(
+				operations.map((operation) => operation.chord),
+				chord,
+			).not.toContain(canonicalChord(chord));
+			expect(registered, chord).not.toContain(canonicalChord(chord));
 		}
 		expect(registered.filter((chord) => chord.includes("code:"))).toEqual([]);
+	});
+
+	it("records retired stock web app chords in bindings.lua and redacts New email", () => {
+		const swap = (chord) =>
+			swaps.find((entry) => entry.hl_unbind === `hl.unbind("${chord}")`);
+		for (const chord of [
+			"SUPER + SHIFT + X",
+			"SUPER + SHIFT + ALT + A",
+			"SUPER + SHIFT + ALT + E",
+			"SUPER + SHIFT + ALT + X",
+		]) {
+			expect(swap(chord), chord).toMatchObject({
+				config_file: "configs/omarchy/haoshoku/bindings.lua",
+				reason: "deleted_by_user",
+			});
+		}
+		expect(swap("SUPER + SHIFT + ALT + E")).toMatchObject({
+			key_combination_taken: "ALT SHIFT SUPER, E",
+			previous_binding:
+				'o.bind("SUPER + SHIFT + ALT + E", "New email", { webapp = "<removed>" })',
+			moved_from_dispatcher: "webapp",
+			moved_from_arg: "<removed>",
+			previous_binding_redacted: true,
+		});
 	});
 
 	it("records every overlay reclaim in workspaces.lua with its Omarchy 4.6 stock literal", () => {
@@ -284,14 +312,6 @@ describe("Omarchy keybinding swaps", () => {
 				'o.bind("SUPER + SHIFT + S", "Google Maps", { webapp = "https://maps.google.com/", focus = true })',
 			"SUPER + L":
 				'o.bind("SUPER + L", "Cycle workspace layout", "omarchy-hyprland-workspace-layout-toggle")',
-			"SUPER + F":
-				'o.bind("SUPER + F", "Full screen", hl.dsp.window.fullscreen({ mode = "fullscreen" }))',
-			"SUPER + J":
-				'o.bind("SUPER + J", "Toggle window split", hl.dsp.layout("togglesplit"))',
-			"SUPER + SHIFT + X":
-				'o.bind("SUPER + SHIFT + X", "X", { webapp = "https://x.com/" })',
-			"SUPER + SHIFT + T":
-				'o.bind("SUPER + SHIFT + T", "Activity", { tui = "btop" })',
 			"SUPER + I":
 				'o.bind("SUPER + I", "Switch input language", "omarchy-input-method cycle")',
 		};

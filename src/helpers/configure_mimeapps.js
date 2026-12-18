@@ -41,6 +41,27 @@ const RETIRED_DESKTOP_HANDLERS = [
 	// Replaced by the official Omarchy notion-desktop package.
 	"notion-chromium.desktop",
 ];
+const RETIRED_OMARCHY_WEBAPPS = [
+	"Basecamp",
+	"Discord",
+	"Figma",
+	"Fizzy",
+	"GitHub",
+	"Google Contacts",
+	"Google Maps",
+	"Google Messages",
+	"Google Photos",
+	"HEY",
+	"ReAnime",
+	"Twitch",
+	"VOA Desk",
+	"WhatsApp",
+	"X",
+	"YouTube",
+	"Zoom",
+];
+const OMARCHY_WEBAPP_EXEC =
+	/^Exec=.*(?:omarchy-launch-webapp|omarchy-webapp-handler)/m;
 
 /**
  * Resolve the live and in-repo mimeapps.list paths from injected home +
@@ -54,9 +75,19 @@ function resolvePaths({
 	projectRoot = PROJECT_ROOT_DEFAULT,
 } = {}) {
 	return {
+		home,
 		liveFile: path.join(home, ".config", "mimeapps.list"),
 		liveDir: path.join(home, ".config"),
 		liveApplicationsDir: path.join(home, ".local", "share", "applications"),
+		liveIconsDir: path.join(
+			home,
+			".local",
+			"share",
+			"icons",
+			"hicolor",
+			"256x256",
+			"apps",
+		),
 		repoFile: path.join(projectRoot, "configs", "mimeapps", "mimeapps.list"),
 		repoDir: path.join(projectRoot, "configs", "mimeapps"),
 		repoApplicationsDir: path.join(
@@ -210,11 +241,82 @@ function deployDesktopEntry(sourcePath, liveApplicationsDir, repoScriptsDir) {
 	log.info(`Synced applications/${name}`);
 }
 
-function syncDesktopHandlers(
-	repoApplicationsDir,
-	liveApplicationsDir,
-	repoScriptsDir,
-) {
+function hasPlainDirectoryPath(home, dir) {
+	let parent = home;
+	for (const segment of path.relative(home, dir).split(path.sep)) {
+		parent = path.join(parent, segment);
+		if (!fs.lstatSync(parent, { throwIfNoEntry: false })?.isDirectory())
+			return false;
+	}
+	return true;
+}
+
+function unlinkRegularFile(file, expected) {
+	const info = fs.lstatSync(file, { throwIfNoEntry: false });
+	if (!info?.isFile()) return false;
+	if (expected && (info.dev !== expected.dev || info.ino !== expected.ino))
+		return false;
+	try {
+		fs.unlinkSync(file);
+		return true;
+	} catch (error) {
+		if (error.code === "ENOENT") return false;
+		throw error;
+	}
+}
+
+function pruneOmarchyWebapps({ home, liveApplicationsDir, liveIconsDir }) {
+	if (!hasPlainDirectoryPath(home, liveApplicationsDir)) return;
+	const legacyIconsDir = path.join(liveApplicationsDir, "icons");
+	const hasLegacyIcons = hasPlainDirectoryPath(home, legacyIconsDir);
+	const hasHicolorIcons = hasPlainDirectoryPath(home, liveIconsDir);
+
+	for (const name of RETIRED_OMARCHY_WEBAPPS) {
+		const desktop = path.join(liveApplicationsDir, `${name}.desktop`);
+		const info = fs.lstatSync(desktop, { throwIfNoEntry: false });
+		if (info) {
+			if (!info.isFile()) continue;
+			let content;
+			try {
+				content = fs.readFileSync(desktop, {
+					encoding: "utf8",
+					flag:
+						fs.constants.O_RDONLY |
+						fs.constants.O_NOFOLLOW |
+						fs.constants.O_NONBLOCK,
+				});
+			} catch (error) {
+				if (error.code === "ENOENT" || error.code === "ELOOP") continue;
+				throw error;
+			}
+			if (
+				!OMARCHY_WEBAPP_EXEC.test(content) ||
+				!unlinkRegularFile(desktop, info)
+			)
+				continue;
+			log.info(`Removed retired Omarchy web app applications/${name}.desktop`);
+		}
+
+		// The managed WhatsApp launcher still uses the installed icon.
+		if (name === "WhatsApp") continue;
+		if (hasLegacyIcons)
+			unlinkRegularFile(path.join(legacyIconsDir, `${name}.png`));
+		// Orphans in hicolor may belong to another application.
+		if (info && hasHicolorIcons) {
+			const slug = name
+				.toLowerCase()
+				.replace(/[^a-z0-9]+/g, "-")
+				.replace(/^-|-$/g, "");
+			unlinkRegularFile(path.join(liveIconsDir, `${name}.png`));
+			if (slug !== name)
+				unlinkRegularFile(path.join(liveIconsDir, `${slug}.png`));
+		}
+	}
+}
+
+function syncDesktopHandlers(paths) {
+	const { repoApplicationsDir, liveApplicationsDir, repoScriptsDir } = paths;
+	pruneOmarchyWebapps(paths);
 	for (const desktop of RETIRED_DESKTOP_HANDLERS) {
 		const retiredPath = path.join(liveApplicationsDir, desktop);
 		if (fs.existsSync(retiredPath)) {
@@ -383,14 +485,8 @@ function readIfExists(file) {
  * @param {{ home?: string, projectRoot?: string, isOmarchy?: boolean, detectOmarchyImpl?: () => Promise<boolean>, pdfOnly?: boolean }} opts
  */
 export async function syncMimeappsConfig(opts = {}) {
-	const {
-		liveFile,
-		liveDir,
-		liveApplicationsDir,
-		repoFile,
-		repoApplicationsDir,
-		repoScriptsDir,
-	} = resolvePaths(opts);
+	const paths = resolvePaths(opts);
+	const { liveFile, liveDir, repoFile } = paths;
 
 	const repair = fixDarklineDesktopExec({ home: opts.home });
 	if (!repair.ok)
@@ -422,11 +518,7 @@ export async function syncMimeappsConfig(opts = {}) {
 	}
 	reconcileDesktopOverrides(liveDir, opts.pdfOnly, pdfHandler);
 	if (!opts.pdfOnly) {
-		syncDesktopHandlers(
-			repoApplicationsDir,
-			liveApplicationsDir,
-			repoScriptsDir,
-		);
+		syncDesktopHandlers(paths);
 	}
 	log.success("mimeapps.list synced to ~/.config/");
 }
