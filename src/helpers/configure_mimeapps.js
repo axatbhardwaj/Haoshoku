@@ -81,6 +81,11 @@ function onPath(command, pathEnv = process.env.PATH ?? "") {
 		.some((dir) => Boolean(dir) && isExecutableFile(path.join(dir, command)));
 }
 
+/** Whether `command` can sit unquoted as the first token of a Desktop Entry Exec= line. */
+function isSafeUnquotedExecPath(command) {
+	return /^\/[A-Za-z0-9._+@/-]+$/.test(command);
+}
+
 /**
  * Point the first Exec= line's leading token at `command`, leaving the rest
  * of that line and every other byte (including CRLF endings) unchanged.
@@ -130,8 +135,9 @@ function writeAtomic(dest, content, mode) {
  * Deploy one repo .desktop entry. A bare Exec= command that Haoshoku manages
  * (or that already sits in ~/.local/bin) becomes its absolute ~/.local/bin
  * path, because xdg-mime and omarchy-cmd-default-browser reject entries whose
- * command is not on a minimal $PATH. Paths with whitespace stay bare, since
- * Omarchy launchers split Exec= on the first space.
+ * command is not on a minimal $PATH. Paths outside the conservative unquoted
+ * Exec= allowlist stay bare, since Omarchy launchers and xdg-mime do not
+ * implement Desktop Entry quoting or escaping.
  */
 function deployDesktopEntry(sourcePath, liveApplicationsDir, repoScriptsDir) {
 	const name = path.basename(sourcePath);
@@ -163,7 +169,10 @@ function deployDesktopEntry(sourcePath, liveApplicationsDir, repoScriptsDir) {
 				`applications/${name} requires ${execCommand} in ~/.local/bin or on PATH`,
 			);
 		}
-		if ((isManagedScript || hasLocalBin) && !/\s/.test(localBinCommand)) {
+		if (
+			(isManagedScript || hasLocalBin) &&
+			isSafeUnquotedExecPath(localBinCommand)
+		) {
 			content = withExecCommand(content, localBinCommand);
 		}
 	}
