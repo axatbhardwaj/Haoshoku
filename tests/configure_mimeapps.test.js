@@ -810,12 +810,18 @@ describe("seeded configs/mimeapps/ (in-tree static config)", () => {
 		};
 		// Shipped by Omarchy itself; deployed only on Omarchy hosts.
 		const omarchyProvided = new Set(["folio.desktop"]);
+		// Installed by configureDarkline in the default Arch path.
+		const installedDirectly = new Set(["anomaly.darkline.desktop"]);
 		const installed = new Set(
 			packageLists.split("\n").map((line) => line.trim()),
 		);
 		const uncovered = referenced.filter((desktopFile) => {
 			if (deployedHandlers.has(desktopFile)) return false;
-			if (omarchyProvided.has(desktopFile)) return false;
+			if (
+				omarchyProvided.has(desktopFile) ||
+				installedDirectly.has(desktopFile)
+			)
+				return false;
 			const packageName = desktopFile.replace(/\.desktop$/, "");
 			if (installed.has(packageName)) return false;
 			const alias = providerAliases[desktopFile];
@@ -1625,4 +1631,95 @@ exec haoshoku-chromium-flux "$@"
 				expect(launchPrivate(home, [])).toEqual(fluxPrivateArgv(home));
 		}
 	}, 30_000);
+});
+
+describe("Darkline PDF default", () => {
+	const pdfDefault = "application/pdf=anomaly.darkline.desktop";
+	const xdgMime = Bun.which("xdg-mime");
+
+	it("ships Darkline under Default Applications", () => {
+		const config = fs.readFileSync(
+			path.join(CONFIGS_MIMEAPPS_DIR, "mimeapps.list"),
+			"utf8",
+		);
+		const defaults = config
+			.split("[Default Applications]\n")[1]
+			?.split(/^\[/m)[0];
+		expect(defaults?.split("\n")).toContain(pdfDefault);
+	});
+
+	it.skipIf(!xdgMime)("repairs Darkline lookup on a minimal PATH", async () => {
+		const bin = path.join(tmpHome, ".local", "bin");
+		const dataHome = path.join(tmpHome, ".local", "share");
+		const applications = path.join(dataHome, "applications");
+		const configHome = path.join(tmpHome, ".config");
+		const empty = path.join(tmpHome, "empty");
+		for (const dir of [bin, applications, configHome, empty]) {
+			fs.mkdirSync(dir, { recursive: true });
+		}
+		const exec = path.join(bin, "darkline-desktop");
+		const desktop = path.join(applications, "anomaly.darkline.desktop");
+		fs.writeFileSync(exec, "#!/bin/sh\n", { mode: 0o755 });
+		fs.writeFileSync(
+			desktop,
+			`[Desktop Entry]\nType=Application\nName=Darkline\nExec="${exec}" %F\nMimeType=application/pdf;\n`,
+		);
+		fs.writeFileSync(
+			path.join(applications, "org.gnome.Papers.desktop"),
+			"[Desktop Entry]\nType=Application\nName=Papers\nExec=/usr/bin/true %F\nMimeType=application/pdf;\n",
+		);
+		// Isolate the quoting regression from the repo's default association.
+		fs.writeFileSync(
+			path.join(tmpProjectRoot, "configs", "mimeapps", "mimeapps.list"),
+			`[Default Applications]\n${pdfDefault};org.gnome.Papers.desktop;\n`,
+		);
+		await mimeapps.syncMimeappsConfig({
+			home: tmpHome,
+			projectRoot: tmpProjectRoot,
+			isOmarchy: false,
+		});
+
+		const query = Bun.spawnSync(
+			[xdgMime, "query", "default", "application/pdf"],
+			{
+				env: {
+					HOME: tmpHome,
+					PATH: "/usr/bin:/bin",
+					XDG_CURRENT_DESKTOP: "Hyprland",
+					XDG_CONFIG_HOME: configHome,
+					XDG_CONFIG_DIRS: empty,
+					XDG_DATA_HOME: dataHome,
+					XDG_DATA_DIRS: empty,
+				},
+			},
+		);
+		expect(query.exitCode).toBe(0);
+		expect(query.stdout.toString().trim()).toBe("anomaly.darkline.desktop");
+		expect(fs.readFileSync(desktop, "utf8")).toContain(`Exec=${exec} %F\n`);
+	});
+
+	it("syncs only the PDF default for a worker without a runnable browser", async () => {
+		const liveConfig = path.join(tmpHome, ".config", "mimeapps.list");
+		const original =
+			"[Default Applications]\ntext/html=old-browser.desktop\napplication/pdf=org.gnome.Papers.desktop\n";
+		seedLiveMimeapps();
+		fs.writeFileSync(liveConfig, original);
+		const desktopOverride = path.join(
+			tmpHome,
+			".config",
+			"hyprland-mimeapps.list",
+		);
+		fs.writeFileSync(desktopOverride, original);
+		await mimeapps.syncMimeappsConfig({
+			home: tmpHome,
+			projectRoot: PROJECT_ROOT,
+			pdfOnly: true,
+		});
+		expect(fs.readFileSync(desktopOverride, "utf8")).toBe(
+			original.replace("application/pdf=org.gnome.Papers.desktop", pdfDefault),
+		);
+		expect(fs.readFileSync(liveConfig, "utf8")).toBe(
+			original.replace("application/pdf=org.gnome.Papers.desktop", pdfDefault),
+		);
+	});
 });
