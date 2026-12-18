@@ -12,14 +12,36 @@ if [[ -z "${HYPRLAND_INSTANCE_SIGNATURE:-}" ]]; then
 	fi
 fi
 
+# Omarchy's launcher matches edge and [Ll]adybird against the full Exec= path,
+# so a matching home path turns --private into --inprivate or
+# --temporary-profile. Restore the Chromium flag before -- only.
+args=()
+end_of_options=false
+for argument in "$@"; do
+	if [[ "$end_of_options" == false ]]; then
+		case "$argument" in
+		--) end_of_options=true ;;
+		--inprivate | --temporary-profile) argument=--incognito ;;
+		esac
+	fi
+	args+=("$argument")
+done
+
 if command -v ardia >/dev/null 2>&1; then
 	class=ardia
 	browser=(ardia)
 elif [[ -z "${HYPRLAND_INSTANCE_SIGNATURE:-}" ]]; then
-	exec haoshoku-chromium-flux "$@"
+	# Minimal-PATH callers (portals, systemd units) cannot see the install
+	# directory, so prefer the sibling helper when it is a regular executable.
+	script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+	flux_helper="$script_dir/haoshoku-chromium-flux"
+	if [[ -f "$flux_helper" && -x "$flux_helper" ]]; then
+		exec "$flux_helper" "${args[@]}"
+	fi
+	exec haoshoku-chromium-flux "${args[@]}"
 else
 	profiles_helper="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)/haoshoku-chromium-profiles"
-	[[ -x "$profiles_helper" ]] || { echo "missing haoshoku-chromium-profiles helper" >&2; exit 1; }
+	[[ -f "$profiles_helper" && -x "$profiles_helper" ]] || { echo "missing haoshoku-chromium-profiles helper" >&2; exit 1; }
 
 	# The profile helper exposes only Flux, even with a legacy registry.
 	profile_json="$("$profiles_helper" get flux)"
@@ -76,4 +98,4 @@ if [[ -n "${HYPRLAND_INSTANCE_SIGNATURE:-}" ]]; then
 	fi
 fi
 
-exec "${browser[@]}" "$@"
+exec "${browser[@]}" "${args[@]}"
