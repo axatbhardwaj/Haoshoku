@@ -175,6 +175,9 @@ describe("syncMimeappsConfig — deploys mimeapps.list to ~/.config/", () => {
 			path.join(applicationsDir, "chromium.desktop"),
 			"[Desktop Entry]\nExec=haoshoku-chromium-flux %U\n",
 		);
+		const scriptsDir = path.join(tmpProjectRoot, "configs", "scripts");
+		fs.mkdirSync(scriptsDir, { recursive: true });
+		fs.writeFileSync(path.join(scriptsDir, "haoshoku-chromium-flux"), "");
 		const warnings = [];
 		const originalWarning = log.warning;
 		log.warning = (message) => warnings.push(message);
@@ -517,7 +520,7 @@ describe("seeded configs/mimeapps/ (in-tree static config)", () => {
 			"utf8",
 		);
 		const exec = content.split("\n").find((line) => line.startsWith("Exec="));
-		expect(exec).toBe(`Exec=haoshoku-chromium-flux --app=${url}`);
+		expect(exec).toBe(`Exec=${bin}/haoshoku-chromium-flux --app=${url}`);
 		const process = Bun.spawn(exec.slice(5).split(" "), {
 			env: {
 				...globalThis.process.env,
@@ -586,7 +589,7 @@ describe("seeded configs/mimeapps/ (in-tree static config)", () => {
 			"utf8",
 		);
 		expect(deployed).toContain(
-			`Exec=haoshoku-chromium-flux --app=https://web.whatsapp.com/`,
+			`Exec=${tmpHome}/.local/bin/haoshoku-chromium-flux --app=https://web.whatsapp.com/`,
 		);
 		expect(deployed).not.toContain("Exec=caelestia toggle communication");
 	});
@@ -626,7 +629,7 @@ describe("seeded configs/mimeapps/ (in-tree static config)", () => {
 		// focused-monitor overlay reveal with omarchy-hyprland-focus-app.
 		expect(handler).not.toContain("StartupWMClass");
 		expect(handler).not.toContain("Chromium");
-		expect(handler).toContain("Exec=haoshoku-browser %U");
+		expect(handler).toContain(`Exec=${tmpHome}/.local/bin/haoshoku-browser %U`);
 		expect(handler).toContain(
 			"MimeType=text/html;x-scheme-handler/http;x-scheme-handler/https;x-scheme-handler/about;x-scheme-handler/unknown;",
 		);
@@ -663,12 +666,13 @@ describe("seeded configs/mimeapps/ (in-tree static config)", () => {
 			)
 			.split("\n");
 
-		expect(shadow).toContain("Exec=haoshoku-chromium-flux %U");
+		const fluxExec = `Exec=${tmpHome}/.local/bin/haoshoku-chromium-flux %U`;
+		expect(shadow).toContain(fluxExec);
 		expect(shadow).toContain("NoDisplay=true");
 		expect(shadow).toContain("Name=Brave Origin");
 		expect(shadow).toContain("Icon=brave-origin");
 		expect(shadow.filter((line) => line.startsWith("Exec="))).toEqual([
-			"Exec=haoshoku-chromium-flux %U",
+			fluxExec,
 		]);
 	});
 
@@ -717,7 +721,7 @@ describe("seeded configs/mimeapps/ (in-tree static config)", () => {
 
 			expect(proc.exitCode).toBe(0);
 			expect(fs.readFileSync(handoff, "utf8").trim().split("\n")).toEqual([
-				"haoshoku-chromium-flux",
+				`${tmpHome}/.local/bin/haoshoku-chromium-flux`,
 				"--app=https://app.example.test/",
 			]);
 		},
@@ -1126,8 +1130,14 @@ describe("hyprland-mimeapps.list browser overrides", () => {
 			fs.mkdirSync(bin, { recursive: true });
 			fs.mkdirSync(empty, { recursive: true });
 			fs.mkdirSync(applications, { recursive: true });
-			for (const name of ["old-browser", "haoshoku-browser"])
-				fs.writeFileSync(path.join(bin, name), "#!/bin/sh\n", { mode: 0o755 });
+			const localBin = path.join(tmpHome, ".local", "bin");
+			fs.mkdirSync(localBin, { recursive: true });
+			fs.writeFileSync(path.join(bin, "old-browser"), "#!/bin/sh\n", {
+				mode: 0o755,
+			});
+			fs.writeFileSync(path.join(localBin, "haoshoku-browser"), "#!/bin/sh\n", {
+				mode: 0o755,
+			});
 			fs.writeFileSync(
 				path.join(applications, "old-browser.desktop"),
 				"[Desktop Entry]\nType=Application\nName=Old\nExec=old-browser %U\n",
