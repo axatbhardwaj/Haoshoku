@@ -2,14 +2,24 @@ import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { syncMimeappsConfig } from "../src/helpers/configure_mimeapps.js";
 
+const projectRoot = path.join(import.meta.dir, "..");
 const browserRouter = path.join(
-	import.meta.dir,
-	"..",
+	projectRoot,
 	"configs",
 	"scripts",
 	"haoshoku-browser",
 );
+const fluxScript = path.join(
+	projectRoot,
+	"configs",
+	"scripts",
+	"haoshoku-chromium-flux",
+);
+const omarchyLaunchBrowser = "/usr/share/omarchy/bin/omarchy-launch-browser";
+const omarchyDefaultBrowser =
+	"/usr/share/omarchy/bin/omarchy-cmd-default-browser";
 
 describe("haoshoku-browser Ardia routing and Brave Origin fallback", () => {
 	let directory;
@@ -880,4 +890,122 @@ printf '%s\\0' ardia "$@" > "$ROUTER_CALL"
 			"https://example.test/already-open",
 		]);
 	});
+
+	// Mutation caught: omarchy-launch-browser matches edge/[Ll]adybird against
+	// an expanded Exec= path, turning --private into --inprivate or
+	// --temporary-profile instead of --incognito.
+	it("normalizes Omarchy private-mode aliases to --incognito before --", async () => {
+		for (const flag of ["--inprivate", "--temporary-profile"]) {
+			fs.rmSync(call, { force: true });
+			const result = await run("[]", [
+				flag,
+				"https://example.test/private",
+				"--",
+				"--inprivate",
+				"--temporary-profile",
+			]);
+			expect(result.exitCode).toBe(0);
+			expect(forwardedArguments()).toEqual([
+				...fluxLaunch(),
+				"--incognito",
+				"https://example.test/private",
+				"--",
+				"--inprivate",
+				"--temporary-profile",
+			]);
+		}
+	});
+
+	it.skipIf(
+		!fs.existsSync(omarchyLaunchBrowser) ||
+			!fs.existsSync(omarchyDefaultBrowser),
+	)(
+		"keeps --incognito through real omarchy-launch-browser for edge/ladybird homes",
+		async () => {
+			const stubBin = path.join(directory, "omarchy-stubs");
+			fs.mkdirSync(stubBin, { recursive: true });
+			for (const tool of [
+				"bash",
+				"basename",
+				"date",
+				"dirname",
+				"grep",
+				"head",
+				"id",
+				"ls",
+			]) {
+				fs.symlinkSync(Bun.which(tool), path.join(stubBin, tool));
+			}
+			fs.symlinkSync(
+				omarchyDefaultBrowser,
+				path.join(stubBin, "omarchy-cmd-default-browser"),
+			);
+			fs.writeFileSync(
+				path.join(stubBin, "omarchy-cmd-browser-handoff"),
+				"#!/usr/bin/env bash\nexit 1\n",
+				{ mode: 0o755 },
+			);
+			fs.writeFileSync(
+				path.join(stubBin, "systemd-run"),
+				'#!/usr/bin/env bash\nwhile [[ $# -gt 0 ]]; do\n  case "$1" in\n    --user|--quiet|--collect) shift ;;\n    --unit=*|--property=*) shift ;;\n    *) break ;;\n  esac\ndone\nexec "$@"\n',
+				{ mode: 0o755 },
+			);
+			fs.writeFileSync(
+				path.join(stubBin, "uwsm-app"),
+				`#!/usr/bin/env bash\n[[ "\${1:-}" == "--" ]] && shift\nexec "$@"\n`,
+				{ mode: 0o755 },
+			);
+			fs.writeFileSync(
+				path.join(stubBin, "brave-origin"),
+				'#!/usr/bin/env bash\nprintf \'%s\\0\' "$@" > "$ROUTER_CALL"\n',
+				{ mode: 0o755 },
+			);
+			const empty = path.join(directory, "empty-xdg");
+			fs.mkdirSync(empty, { recursive: true });
+
+			for (const homeName of ["plain", "hedgehog", "ladybird"]) {
+				const home = path.join(directory, homeName);
+				const localBin = path.join(home, ".local", "bin");
+				fs.mkdirSync(localBin, { recursive: true });
+				for (const [src, dest] of [
+					[browserRouter, path.join(localBin, "haoshoku-browser")],
+					[fluxScript, path.join(localBin, "haoshoku-chromium-flux")],
+				]) {
+					fs.copyFileSync(src, dest);
+					fs.chmodSync(dest, 0o755);
+				}
+				await syncMimeappsConfig({ home, projectRoot });
+				fs.rmSync(call, { force: true });
+
+				const proc = Bun.spawn(
+					[
+						"bash",
+						omarchyLaunchBrowser,
+						"--private",
+						`https://example.test/${homeName}`,
+					],
+					{
+						env: {
+							HOME: home,
+							HYPRLAND_INSTANCE_SIGNATURE: "",
+							PATH: stubBin,
+							ROUTER_CALL: call,
+							XDG_CONFIG_DIRS: empty,
+							XDG_CONFIG_HOME: path.join(home, ".config"),
+							XDG_DATA_DIRS: empty,
+							XDG_DATA_HOME: path.join(home, ".local", "share"),
+							XDG_RUNTIME_DIR: directory,
+						},
+					},
+				);
+				expect(await proc.exited).toBe(0);
+				expect(forwardedArguments()).toEqual([
+					`--user-data-dir=${home}/.config/brave-haoshoku/flux`,
+					"--class=chromium-flux",
+					"--incognito",
+					`https://example.test/${homeName}`,
+				]);
+			}
+		},
+	);
 });
