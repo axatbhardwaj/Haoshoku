@@ -27,13 +27,11 @@ const bindingsPath = path.join(
 const scriptsPath = path.join(repoRoot, "configs", "scripts");
 
 function filesUnder(directory) {
-	return fs
-		.readdirSync(directory, { withFileTypes: true })
-		.flatMap((entry) => {
-			const entryPath = path.join(directory, entry.name);
-			if (entry.isDirectory()) return filesUnder(entryPath);
-			return entry.isFile() ? [entryPath] : [];
-		});
+	return fs.readdirSync(directory, { withFileTypes: true }).flatMap((entry) => {
+		const entryPath = path.join(directory, entry.name);
+		if (entry.isDirectory()) return filesUnder(entryPath);
+		return entry.isFile() ? [entryPath] : [];
+	});
 }
 
 function sourceCommands(source) {
@@ -84,7 +82,9 @@ describe("Flux Brave Origin integration", () => {
 	let directory;
 
 	beforeEach(() => {
-		directory = fs.mkdtempSync(path.join(os.tmpdir(), "haoshoku-flux-wrapper-"));
+		directory = fs.mkdtempSync(
+			path.join(os.tmpdir(), "haoshoku-flux-wrapper-"),
+		);
 	});
 
 	afterEach(() => fs.rmSync(directory, { recursive: true, force: true }));
@@ -120,7 +120,7 @@ describe("Flux Brave Origin integration", () => {
 		);
 	});
 
-	it("routes every focus-aware web app through an explicit Brave profile", () => {
+	it("routes the sole web app shortcut through the shared Brave profile", () => {
 		const bindings = fs.readFileSync(bindingsPath, "utf8");
 		const webApps = bindings.slice(
 			bindings.indexOf("-- Web apps"),
@@ -137,24 +137,12 @@ describe("Flux Brave Origin integration", () => {
 			]),
 		);
 
-		expect(bindingsByChord.get("SUPER + P")).toEqual({
-			description: "Google Photos",
-			command:
-				'omarchy-launch-or-focus "brave-photos\\\\.google\\\\.com__-Default" "haoshoku-chromium-flux --app=https://photos.google.com/"',
-		});
-		expect(bindingsByChord.get("SUPER + SHIFT + ALT + A")).toEqual({
-			description: "Grok",
-			command:
-				'omarchy-launch-or-focus "brave-grok\\\\.com__-Default" "haoshoku-chromium-flux --app=https://grok.com"',
-		});
+		expect([...bindingsByChord.keys()]).toEqual(["SUPER + SHIFT + ALT + G"]);
 		expect(bindingsByChord.get("SUPER + SHIFT + ALT + G")).toEqual({
 			description: "WhatsApp",
 			command:
 				'omarchy-launch-or-focus "brave-web\\\\.whatsapp\\\\.com__-Default" "haoshoku-chromium-flux --app=https://web.whatsapp.com/"',
 		});
-		expect(bindingsByChord.get("SUPER + SHIFT + ALT + X")?.command).toBe(
-			'omarchy-launch-webapp "https://x.com/compose/post"',
-		);
 		expect(bindings).not.toContain("Chromium");
 	});
 
@@ -244,10 +232,7 @@ describe("Flux Brave Origin integration", () => {
 printf '%s\\0' "$@" > "$CAPTURED_ARGUMENTS"
 `,
 		);
-		fs.writeFileSync(
-			isolatedWrapper,
-			fs.readFileSync(wrapperPath, "utf8"),
-		);
+		fs.writeFileSync(isolatedWrapper, fs.readFileSync(wrapperPath, "utf8"));
 		fs.chmodSync(braveOrigin, 0o755);
 		fs.chmodSync(isolatedWrapper, 0o755);
 
@@ -264,7 +249,9 @@ printf '%s\\0' "$@" > "$CAPTURED_ARGUMENTS"
 		);
 
 		await proc.exited;
-		expect(fs.readFileSync(capturedArguments, "utf8").split("\0").filter(Boolean)).toEqual([
+		expect(
+			fs.readFileSync(capturedArguments, "utf8").split("\0").filter(Boolean),
+		).toEqual([
 			`--user-data-dir=${directory}/.config/brave-haoshoku/flux`,
 			"--class=chromium-flux",
 			"--class=caller-choice",
