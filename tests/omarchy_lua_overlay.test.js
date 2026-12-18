@@ -413,8 +413,27 @@ describe("Omarchy v4 Lua overlay", () => {
 		).toEqual(
 			Object.fromEntries(stockIdenticalChords.map((chord) => [chord, []])),
 		);
-		expect(touched("SUPER + P")).toEqual(["bind"]);
+		expect(touched("SUPER + P")).toEqual([]);
 		expect(touched("SUPER + CTRL + SHIFT + P")).toEqual([]);
+	});
+
+	it("suppresses retired stock web app chords without a replacement", () => {
+		const operations = readExistingOverlays().flatMap(({ source }) =>
+			parseBindOperations(source),
+		);
+		for (const chord of [
+			"SUPER + SHIFT + X",
+			"SUPER + SHIFT + ALT + A",
+			"SUPER + SHIFT + ALT + E",
+			"SUPER + SHIFT + ALT + X",
+		]) {
+			expect(
+				operations
+					.filter((operation) => operation.chord === canonicalChord(chord))
+					.map(({ type }) => type),
+				chord,
+			).toEqual(["unbind"]);
+		}
 	});
 
 	it("uses o.rebind and declarative actions for same-key stock overrides", () => {
@@ -641,8 +660,8 @@ describe("Omarchy v4 Lua overlay", () => {
 
 		expect(inventory).toEqual({
 			"bindings.lua": {
-				unbind: 18,
-				bind: 8,
+				unbind: 20,
+				bind: 5,
 				rebind: 2,
 				window: 0,
 				workspace: 0,
@@ -651,9 +670,9 @@ describe("Omarchy v4 Lua overlay", () => {
 			},
 			"workspaces.lua": {
 				unbind: 0,
-				bind: 15,
-				rebind: 12,
-				window: 23,
+				bind: 10,
+				rebind: 8,
+				window: 15,
 				workspace: 4,
 				execOnStart: 3,
 				env: 0,
