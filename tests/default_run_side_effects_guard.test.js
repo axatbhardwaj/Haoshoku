@@ -62,7 +62,7 @@ const TEST_CALLER_CONTRACTS = new Map([
 	[
 		"configureUser" + "Apps",
 		[
-            "syncWorktreeCleanupImpl",
+			"syncWorktreeCleanupImpl",
 			"commandExistsImpl",
 			"promptUserImpl",
 			"configureGitImpl",
@@ -83,6 +83,7 @@ const TEST_CALLER_CONTRACTS = new Map([
 		"configureBrowser" + "Integration",
 		[
 			"configureChromiumProfilesImpl",
+			"configureDarklineImpl",
 			"configureMimeappsImpl",
 			"installUserScriptsImpl",
 			"configureArdiaSettingsImpl",
