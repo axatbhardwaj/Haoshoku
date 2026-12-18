@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Keep `haoshoku-browser.desktop` the default browser when `PATH` lacks `~/.local/bin`, as in portals, systemd units and non-login SSH. Deployed `.desktop` entries now run Haoshoku scripts by absolute `~/.local/bin` path, and `haoshoku-browser` starts its sibling `haoshoku-chromium-flux` directly. `claude-code-url-handler.desktop` no longer warns when `claude` is on `PATH`.
+
 ## 13.2.0 - 2026-12-18
 
 - Make Ardia the default browser on iobox and iosatellite too. Workers install `ardia-bin` from the signed `[ardia]` repo with the Omarchy refresh hook, deploy `mimeapps.list` and turn off `openLinksInLittleArdia`. Brave Flux profiles stay desktop-only, and axat-vps stays browser-free.
