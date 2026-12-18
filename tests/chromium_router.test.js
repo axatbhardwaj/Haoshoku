@@ -3,21 +3,52 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
-const browserRouter = path.join(
-	import.meta.dir,
-	"..",
-	"configs",
-	"scripts",
-	"haoshoku-browser",
-);
+const shippedScripts = path.join(import.meta.dir, "..", "configs", "scripts");
+
+const privateArguments = [
+	"--inprivate",
+	"--temporary-profile",
+	"--incognito",
+	"--new-window",
+	"--",
+	"--inprivate",
+	"--temporary-profile",
+	"--",
+	"https://example.test/private",
+];
+const normalizedPrivate = [
+	"--incognito",
+	"--incognito",
+	"--incognito",
+	"--new-window",
+	"--",
+	"--inprivate",
+	"--temporary-profile",
+	"--",
+	"https://example.test/private",
+];
 
 describe("haoshoku-browser Ardia routing and Brave Origin fallback", () => {
 	let directory;
 	let call;
+	let scriptDir;
+	let browserRouter;
 
 	beforeEach(() => {
 		directory = fs.mkdtempSync(path.join(os.tmpdir(), "haoshoku-chromium-"));
 		call = path.join(directory, "special-workspace-call");
+		// Run a copy outside PATH so the shipped sibling Flux helper never runs
+		// and each test controls which siblings exist.
+		scriptDir = path.join(directory, "scripts");
+		fs.mkdirSync(scriptDir);
+		for (const script of ["haoshoku-browser", "haoshoku-chromium-profiles"]) {
+			fs.copyFileSync(
+				path.join(shippedScripts, script),
+				path.join(scriptDir, script),
+			);
+			fs.chmodSync(path.join(scriptDir, script), 0o755);
+		}
+		browserRouter = path.join(scriptDir, "haoshoku-browser");
 		// Desktop hosts deploy workspaces.lua; worker tests remove it.
 		fs.mkdirSync(path.join(directory, ".config", "hypr", "haoshoku"), {
 			recursive: true,
@@ -342,9 +373,9 @@ printf '%s\\0' ardia "$@" > "$ROUTER_CALL"
 				expect(dispatches.some((line) => line.includes("window.move"))).toBe(
 					false,
 				);
-				expect(
-					dispatches.some((line) => line.includes("toggle_special")),
-				).toBe(false);
+				expect(dispatches.some((line) => line.includes("toggle_special"))).toBe(
+					false,
+				);
 			});
 
 			it("launches Ardia with the URL when no window exists", async () => {
@@ -395,6 +426,127 @@ printf '%s\\0' ardia "$@" > "$ROUTER_CALL"
 			expect(forwardedArguments()).toEqual(["ardia", ...urls]);
 			expect(fs.readFileSync(log, "utf8").trim()).toBe("ardia none");
 		});
+
+		// Omarchy's launcher can rewrite --private for Edge/Ladybird home paths.
+		it("normalizes private flags before -- and keeps later arguments verbatim", async () => {
+			const result = await run("[]", privateArguments, {
+				env: { HYPR_DISPATCH_LOG: log, HYPR_MONITORS: "[]" },
+			});
+			expect(result.exitCode).toBe(0);
+			expect(forwardedArguments()).toEqual(["ardia", ...normalizedPrivate]);
+		});
+
+		it("launches Ardia with no arguments", async () => {
+			const result = await run("[]", [], {
+				env: { HYPR_DISPATCH_LOG: log, HYPR_MONITORS: "[]" },
+			});
+			expect(result.exitCode).toBe(0);
+			expect(result.stderr).toBe("");
+			expect(forwardedArguments()).toEqual(["ardia"]);
+		});
+	});
+
+	describe("outside Hyprland without Ardia", () => {
+		const outside = () => ({
+			env: { HYPRLAND_INSTANCE_SIGNATURE: "", XDG_RUNTIME_DIR: directory },
+		});
+		const url = "https://example.test/minimal path?q=$HOME";
+		const pathFlux = () => path.join(directory, "haoshoku-chromium-flux");
+		const siblingFlux = () => path.join(scriptDir, "haoshoku-chromium-flux");
+		const writeFlux = (file, label) =>
+			fs.writeFileSync(
+				file,
+				`#!/usr/bin/env bash
+printf '%s\\0' ${label} "$@" > "$ROUTER_CALL"
+`,
+				{ mode: 0o755 },
+			);
+
+		// Minimal-PATH callers (portals, systemd units) cannot see ~/.local/bin.
+		it("runs the sibling Flux helper when PATH excludes the script directory", async () => {
+			fs.rmSync(pathFlux());
+			writeFlux(siblingFlux(), "sibling-flux");
+			const result = await run("[]", [url], outside());
+			expect(result.exitCode).toBe(0);
+			expect(forwardedArguments()).toEqual(["sibling-flux", url]);
+		});
+
+		it("runs a sibling symlink that points to a regular executable", async () => {
+			fs.rmSync(pathFlux());
+			const target = path.join(directory, "real-flux");
+			writeFlux(target, "linked-flux");
+			fs.symlinkSync(target, siblingFlux());
+			const result = await run("[]", [url], outside());
+			expect(result.exitCode).toBe(0);
+			expect(forwardedArguments()).toEqual(["linked-flux", url]);
+		});
+
+		for (const [name, makeSibling] of [
+			["a 0755 directory", () => fs.mkdirSync(siblingFlux(), { mode: 0o755 })],
+			[
+				"a symlink to a directory",
+				() => {
+					const target = path.join(directory, "flux-dir");
+					fs.mkdirSync(target, { mode: 0o755 });
+					fs.symlinkSync(target, siblingFlux());
+				},
+			],
+		]) {
+			it(`falls back to Flux on PATH when the sibling is ${name}`, async () => {
+				makeSibling();
+				const result = await run("[]", [url], outside());
+				expect(result.exitCode).toBe(0);
+				expect(forwardedArguments()).toEqual(["flux-wrapper", url]);
+			});
+		}
+
+		it("normalizes private flags before -- for Flux and keeps later arguments verbatim", async () => {
+			const result = await run("[]", privateArguments, outside());
+			expect(result.exitCode).toBe(0);
+			expect(forwardedArguments()).toEqual([
+				"flux-wrapper",
+				...normalizedPrivate,
+			]);
+		});
+
+		it("normalizes private flags for the sibling Flux helper", async () => {
+			fs.rmSync(pathFlux());
+			writeFlux(siblingFlux(), "sibling-flux");
+			const result = await run("[]", privateArguments, outside());
+			expect(result.exitCode).toBe(0);
+			expect(forwardedArguments()).toEqual([
+				"sibling-flux",
+				...normalizedPrivate,
+			]);
+		});
+
+		it("launches Flux with no arguments", async () => {
+			const result = await run("[]", [], outside());
+			expect(result.exitCode).toBe(0);
+			expect(result.stderr).toBe("");
+			expect(forwardedArguments()).toEqual(["flux-wrapper"]);
+		});
+	});
+
+	it("exits 1 when the sibling profiles helper is a 0755 directory", async () => {
+		const profiles = path.join(scriptDir, "haoshoku-chromium-profiles");
+		fs.rmSync(profiles);
+		fs.mkdirSync(profiles, { mode: 0o755 });
+		const result = await run("[]", ["https://example.test/"]);
+		expect(result.exitCode).toBe(1);
+		expect(result.stderr).toContain(
+			"missing haoshoku-chromium-profiles helper",
+		);
+		expect(fs.existsSync(call)).toBe(false);
+	});
+
+	it("normalizes private flags before -- for Brave Origin Flux", async () => {
+		const result = await run("[]", privateArguments);
+		expect(result.exitCode).toBe(0);
+		expect(forwardedArguments()).toEqual([
+			...fluxLaunch(),
+			...normalizedPrivate,
+		]);
 	});
 
 	// A focused legacy custom profile must not divert URLs away from Flux.
