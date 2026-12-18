@@ -1,11 +1,12 @@
 # Changelog
 
-## Unreleased
+## 13.4.0 - 2026-12-19
 
-- Retire non-WhatsApp PWAs, overlays, shortcuts and Omarchy web app
-  launchers. Use Ardia tabs or Top Apps for those sites. Keep one
-  WhatsApp launcher and restore Omarchy's fullscreen, split and Activity
-  shortcuts.
+- Retire non-WhatsApp PWAs, their overlays and keybindings, and their
+  Omarchy web app launchers. Use Ardia tabs or Top Apps for those sites.
+  WhatsApp remains the sole managed PWA and keeps one desktop launcher.
+  Restore Omarchy's stock `SUPER+F` (fullscreen), `SUPER+J` (toggle split),
+  and `SUPER+SHIFT+T` (Activity).
 
 ## 13.3.0 - 2026-12-18
 
