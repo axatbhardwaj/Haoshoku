@@ -175,6 +175,9 @@ describe("syncMimeappsConfig — deploys mimeapps.list to ~/.config/", () => {
 			path.join(applicationsDir, "chromium.desktop"),
 			"[Desktop Entry]\nExec=haoshoku-chromium-flux %U\n",
 		);
+		const scriptsDir = path.join(tmpProjectRoot, "configs", "scripts");
+		fs.mkdirSync(scriptsDir, { recursive: true });
+		fs.writeFileSync(path.join(scriptsDir, "haoshoku-chromium-flux"), "");
 		const warnings = [];
 		const originalWarning = log.warning;
 		log.warning = (message) => warnings.push(message);
@@ -517,7 +520,7 @@ describe("seeded configs/mimeapps/ (in-tree static config)", () => {
 			"utf8",
 		);
 		const exec = content.split("\n").find((line) => line.startsWith("Exec="));
-		expect(exec).toBe(`Exec=haoshoku-chromium-flux --app=${url}`);
+		expect(exec).toBe(`Exec=${bin}/haoshoku-chromium-flux --app=${url}`);
 		const process = Bun.spawn(exec.slice(5).split(" "), {
 			env: {
 				...globalThis.process.env,
@@ -586,7 +589,7 @@ describe("seeded configs/mimeapps/ (in-tree static config)", () => {
 			"utf8",
 		);
 		expect(deployed).toContain(
-			`Exec=haoshoku-chromium-flux --app=https://web.whatsapp.com/`,
+			`Exec=${tmpHome}/.local/bin/haoshoku-chromium-flux --app=https://web.whatsapp.com/`,
 		);
 		expect(deployed).not.toContain("Exec=caelestia toggle communication");
 	});
@@ -626,7 +629,7 @@ describe("seeded configs/mimeapps/ (in-tree static config)", () => {
 		// focused-monitor overlay reveal with omarchy-hyprland-focus-app.
 		expect(handler).not.toContain("StartupWMClass");
 		expect(handler).not.toContain("Chromium");
-		expect(handler).toContain("Exec=haoshoku-browser %U");
+		expect(handler).toContain(`Exec=${tmpHome}/.local/bin/haoshoku-browser %U`);
 		expect(handler).toContain(
 			"MimeType=text/html;x-scheme-handler/http;x-scheme-handler/https;x-scheme-handler/about;x-scheme-handler/unknown;",
 		);
@@ -663,12 +666,13 @@ describe("seeded configs/mimeapps/ (in-tree static config)", () => {
 			)
 			.split("\n");
 
-		expect(shadow).toContain("Exec=haoshoku-chromium-flux %U");
+		const fluxExec = `Exec=${tmpHome}/.local/bin/haoshoku-chromium-flux %U`;
+		expect(shadow).toContain(fluxExec);
 		expect(shadow).toContain("NoDisplay=true");
 		expect(shadow).toContain("Name=Brave Origin");
 		expect(shadow).toContain("Icon=brave-origin");
 		expect(shadow.filter((line) => line.startsWith("Exec="))).toEqual([
-			"Exec=haoshoku-chromium-flux %U",
+			fluxExec,
 		]);
 	});
 
@@ -717,7 +721,7 @@ describe("seeded configs/mimeapps/ (in-tree static config)", () => {
 
 			expect(proc.exitCode).toBe(0);
 			expect(fs.readFileSync(handoff, "utf8").trim().split("\n")).toEqual([
-				"haoshoku-chromium-flux",
+				`${tmpHome}/.local/bin/haoshoku-chromium-flux`,
 				"--app=https://app.example.test/",
 			]);
 		},
@@ -1126,8 +1130,13 @@ describe("hyprland-mimeapps.list browser overrides", () => {
 			fs.mkdirSync(bin, { recursive: true });
 			fs.mkdirSync(empty, { recursive: true });
 			fs.mkdirSync(applications, { recursive: true });
-			for (const name of ["old-browser", "haoshoku-browser"])
-				fs.writeFileSync(path.join(bin, name), "#!/bin/sh\n", { mode: 0o755 });
+			fs.writeFileSync(path.join(bin, "old-browser"), "#!/bin/sh\n", {
+				mode: 0o755,
+			});
+			installRepoScript(
+				path.join(tmpHome, ".local", "bin"),
+				"haoshoku-browser",
+			);
 			fs.writeFileSync(
 				path.join(applications, "old-browser.desktop"),
 				"[Desktop Entry]\nType=Application\nName=Old\nExec=old-browser %U\n",
@@ -1154,4 +1163,466 @@ describe("hyprland-mimeapps.list browser overrides", () => {
 			expect(query()).toBe("haoshoku-browser.desktop");
 		},
 	);
+});
+
+// Records its argv in $HOME/launched-<name> so real launchers can be checked.
+const STUB_SCRIPT =
+	'#!/bin/sh\nprintf "%s\\n" "$@" > "$HOME/launched-$(basename "$0")"\n';
+const MINIMAL_PATH = "/usr/local/bin:/usr/bin:/bin";
+
+/** Install the shipped `script` into `localBin` as a 0755 file. */
+function installRepoScript(localBin, script) {
+	fs.mkdirSync(localBin, { recursive: true });
+	const dest = path.join(localBin, script);
+	fs.copyFileSync(path.join(PROJECT_ROOT, "configs", "scripts", script), dest);
+	fs.chmodSync(dest, 0o755);
+}
+
+describe("deployed desktop Exec under a minimal PATH", () => {
+	const applications = (home = tmpHome) =>
+		path.join(home, ".local", "share", "applications");
+	const minimalEnv = () => {
+		const empty = path.join(tmpHome, "empty");
+		fs.mkdirSync(empty, { recursive: true });
+		return {
+			HOME: tmpHome,
+			PATH: MINIMAL_PATH,
+			XDG_CONFIG_HOME: path.join(tmpHome, ".config"),
+			XDG_CONFIG_DIRS: empty,
+			XDG_DATA_HOME: path.join(tmpHome, ".local", "share"),
+			XDG_DATA_DIRS: empty,
+		};
+	};
+	const seedFakeRepo = (desktops) => {
+		const repoApplications = path.join(
+			tmpProjectRoot,
+			"configs",
+			"mimeapps",
+			"applications",
+		);
+		const scripts = path.join(tmpProjectRoot, "configs", "scripts");
+		fs.mkdirSync(repoApplications, { recursive: true });
+		fs.mkdirSync(scripts, { recursive: true });
+		// Matches the stub installs below, so they count as the current script.
+		fs.writeFileSync(path.join(scripts, "haoshoku-browser"), STUB_SCRIPT);
+		for (const [name, content] of Object.entries(desktops))
+			fs.writeFileSync(path.join(repoApplications, name), content);
+		seedRepoMimeapps();
+	};
+	const syncCapturingWarnings = async (opts) => {
+		const warnings = [];
+		const originalWarning = log.warning;
+		log.warning = (message) => warnings.push(message);
+		try {
+			await mimeapps.syncMimeappsConfig(opts);
+		} finally {
+			log.warning = originalWarning;
+		}
+		return warnings;
+	};
+
+	const xdgMime = "/usr/bin/xdg-mime";
+	const omarchyDefault = "/usr/share/omarchy/bin/omarchy-cmd-default-browser";
+	// Mutation caught: a bare Exec=haoshoku-browser makes both resolvers treat
+	// the handler as uninstalled once ~/.local/bin is off PATH.
+	it.skipIf(!fs.existsSync(xdgMime))(
+		"keeps haoshoku-browser.desktop the default without ~/.local/bin on PATH",
+		async () => {
+			const localBin = path.join(tmpHome, ".local", "bin");
+			installRepoScript(localBin, "haoshoku-browser");
+			await mimeapps.syncMimeappsConfig({
+				home: tmpHome,
+				projectRoot: PROJECT_ROOT,
+			});
+			const run = (argv) =>
+				Bun.spawnSync(argv, { env: minimalEnv() }).stdout.toString().trim();
+			const resolvers = [
+				[xdgMime, "query", "default", "x-scheme-handler/https"],
+			];
+			if (fs.existsSync(omarchyDefault))
+				resolvers.push(["bash", omarchyDefault]);
+
+			for (const argv of resolvers)
+				expect(run(argv)).toBe("haoshoku-browser.desktop");
+
+			// Control: the old bare Exec= loses under the same environment.
+			const handler = path.join(applications(), "haoshoku-browser.desktop");
+			fs.writeFileSync(
+				handler,
+				fs
+					.readFileSync(handler, "utf8")
+					.replace(
+						`Exec=${localBin}/haoshoku-browser`,
+						"Exec=haoshoku-browser",
+					),
+			);
+			for (const argv of resolvers)
+				expect(run(argv)).not.toBe("haoshoku-browser.desktop");
+		},
+	);
+
+	it("warns only for commands missing from ~/.local/bin and PATH", async () => {
+		seedFakeRepo({
+			"claude-code-url-handler.desktop": CLAUDE_HANDLER_DESKTOP,
+			"haoshoku-browser.desktop":
+				"[Desktop Entry]\r\nExec=haoshoku-browser %U\r\nName=Browser\r\n",
+		});
+		const agentBin = path.join(tmpHome, "agent-accounts", "bin");
+		fs.mkdirSync(agentBin, { recursive: true });
+		fs.writeFileSync(path.join(agentBin, "claude"), "#!/bin/sh\n", {
+			mode: 0o755,
+		});
+		const originalPath = process.env.PATH;
+		const opts = { home: tmpHome, projectRoot: tmpProjectRoot };
+		let warnings;
+		let missingClaude;
+		try {
+			process.env.PATH = `${agentBin}:${MINIMAL_PATH}`;
+			warnings = await syncCapturingWarnings(opts);
+			// Hosts may ship /usr/bin/claude, so use an empty PATH directory.
+			process.env.PATH = path.join(tmpHome, "empty-path");
+			missingClaude = await syncCapturingWarnings(opts);
+		} finally {
+			process.env.PATH = originalPath;
+		}
+
+		expect(warnings).toEqual([
+			"applications/haoshoku-browser.desktop requires haoshoku-browser in ~/.local/bin; also run haoshoku --scripts",
+		]);
+		expect(missingClaude.filter((line) => line.includes("claude"))).toEqual([
+			"applications/claude-code-url-handler.desktop requires claude in ~/.local/bin or on PATH",
+		]);
+		// CRLF and the rest of the line stay byte-identical.
+		expect(
+			fs.readFileSync(
+				path.join(applications(), "haoshoku-browser.desktop"),
+				"utf8",
+			),
+		).toBe(
+			`[Desktop Entry]\r\nExec=${tmpHome}/.local/bin/haoshoku-browser %U\r\nName=Browser\r\n`,
+		);
+		expect(
+			fs.readFileSync(
+				path.join(applications(), "claude-code-url-handler.desktop"),
+				"utf8",
+			),
+		).toBe(CLAUDE_HANDLER_DESKTOP);
+	});
+
+	// Unquoted Exec= tokens are parsed differently by desktop-file-validate, gio,
+	// xdg-mime and Omarchy launchers, so only conservative ASCII paths expand.
+	const MATRIX_DESKTOP =
+		"[Desktop Entry]\r\nType=Application\r\nName=Browser\r\nExec=haoshoku-browser %U\r\n";
+	const seedMatrixHome = (segment) => {
+		seedFakeRepo({
+			"haoshoku-browser.desktop": MATRIX_DESKTOP,
+			"claude-code-url-handler.desktop": CLAUDE_HANDLER_DESKTOP,
+		});
+		const home = path.join(tmpHome, segment);
+		const localBin = path.join(home, ".local", "bin");
+		fs.mkdirSync(localBin, { recursive: true });
+		fs.writeFileSync(path.join(localBin, "haoshoku-browser"), STUB_SCRIPT, {
+			mode: 0o755,
+		});
+		return { home, localBin };
+	};
+	const deployedEntry = (home, name) =>
+		fs.readFileSync(path.join(applications(home), name), "utf8");
+	const desktopFileValidate = Bun.which("desktop-file-validate");
+	// The validator rejects CRLF on its own, so it checks the LF form.
+	const expectValidDesktop = (content) => {
+		if (!desktopFileValidate) return;
+		const file = path.join(tmpHome, "validate.desktop");
+		fs.writeFileSync(file, content.replaceAll("\r\n", "\n"));
+		const proc = Bun.spawnSync([desktopFileValidate, file]);
+		expect(`${proc.stdout}${proc.stderr}`).toBe("");
+		expect(proc.exitCode).toBe(0);
+	};
+
+	it.each([
+		["single quote", "O'Neil"],
+		["percent field code", "user%u"],
+		["escaped percent", "user%%"],
+		["double quote", 'quote"home'],
+		["backslash", "back\\slash"],
+		["semicolon", "semi;colon"],
+		["dollar", "dollar$home"],
+		["open bracket", "glob[home"],
+		["close bracket", "glob]home"],
+		["colon", "colon:home"],
+		["tilde", "tilde~home"],
+		["hash", "hash#home"],
+		["ampersand", "amp&home"],
+		["equals sign", "eq=home"],
+		["space", "with space"],
+		["tab", "with\ttab"],
+		["C0 control", `ctl${String.fromCharCode(1)}home`],
+		["DEL", `del${String.fromCharCode(127)}home`],
+		["non-ASCII letter", "josé"],
+	])("keeps a bare Exec command for a home path with a %s", async (_, segment) => {
+		const { home } = seedMatrixHome(segment);
+
+		const warnings = await syncCapturingWarnings({
+			home,
+			projectRoot: tmpProjectRoot,
+		});
+
+		const deployed = deployedEntry(home, "haoshoku-browser.desktop");
+		expect(deployed).toBe(MATRIX_DESKTOP);
+		expect(
+			warnings.filter((line) => line.includes("haoshoku-browser")),
+		).toEqual([]);
+		expectValidDesktop(deployed);
+	});
+
+	const gio = Bun.which("gio");
+	// Positive controls: safe ASCII homes expand the current managed script and
+	// an unmanaged executable already installed in ~/.local/bin.
+	it.each([
+		"plain",
+		"user+1@host._-",
+	])("expands Exec to ~/.local/bin for the safe home %s", async (segment) => {
+		const { home, localBin } = seedMatrixHome(segment);
+		fs.writeFileSync(path.join(localBin, "claude"), STUB_SCRIPT, {
+			mode: 0o755,
+		});
+
+		const warnings = await syncCapturingWarnings({
+			home,
+			projectRoot: tmpProjectRoot,
+		});
+
+		const browser = deployedEntry(home, "haoshoku-browser.desktop");
+		const claude = deployedEntry(home, "claude-code-url-handler.desktop");
+		expect(warnings).toEqual([]);
+		expect(browser).toBe(
+			MATRIX_DESKTOP.replace(
+				"Exec=haoshoku-browser",
+				`Exec=${localBin}/haoshoku-browser`,
+			),
+		);
+		expect(claude).toBe(
+			CLAUDE_HANDLER_DESKTOP.replace("Exec=claude", `Exec=${localBin}/claude`),
+		);
+		expectValidDesktop(browser);
+		expectValidDesktop(claude);
+		if (!gio) return;
+
+		// gio parses the deployed Exec= and runs it without ~/.local/bin on PATH.
+		const launches = [
+			["haoshoku-browser.desktop", "https://example.test/", "haoshoku-browser"],
+			["claude-code-url-handler.desktop", "claude-cli://open", "claude"],
+		];
+		for (const [desktop, uri, command] of launches) {
+			const capture = path.join(home, `launched-${command}`);
+			const proc = Bun.spawnSync(
+				[gio, "launch", path.join(applications(home), desktop), uri],
+				{ env: { HOME: home, PATH: MINIMAL_PATH } },
+			);
+			expect(proc.exitCode).toBe(0);
+			for (let tries = 0; tries < 50 && !fs.existsSync(capture); tries++)
+				Bun.sleepSync(100);
+			const expected = command === "claude" ? ["--handle-uri", uri] : [uri];
+			expect(fs.readFileSync(capture, "utf8").trim().split("\n")).toEqual(
+				expected,
+			);
+		}
+	});
+
+	it("replaces a symlinked desktop entry instead of writing through it", async () => {
+		seedFakeRepo({
+			"haoshoku-browser.desktop": "[Desktop Entry]\nExec=haoshoku-browser %U\n",
+		});
+		const target = path.join(tmpHome, "outside.desktop");
+		fs.writeFileSync(target, "untouched\n");
+		fs.mkdirSync(applications(), { recursive: true });
+		const deployed = path.join(applications(), "haoshoku-browser.desktop");
+		fs.symlinkSync(target, deployed);
+
+		await syncCapturingWarnings({ home: tmpHome, projectRoot: tmpProjectRoot });
+
+		expect(fs.readFileSync(target, "utf8")).toBe("untouched\n");
+		expect(fs.lstatSync(deployed).isSymbolicLink()).toBe(false);
+		expect(fs.readdirSync(applications())).toEqual([
+			"haoshoku-browser.desktop",
+		]);
+	});
+
+	it("ignores directories on PATH and non-executable files in ~/.local/bin", async () => {
+		seedFakeRepo({
+			"claude-code-url-handler.desktop": CLAUDE_HANDLER_DESKTOP,
+			"haoshoku-browser.desktop": "[Desktop Entry]\nExec=haoshoku-browser %U\n",
+		});
+		const fakePathDir = path.join(tmpHome, "path-with-dir");
+		fs.mkdirSync(path.join(fakePathDir, "claude"), {
+			recursive: true,
+			mode: 0o755,
+		});
+		const localBin = path.join(tmpHome, ".local", "bin");
+		fs.mkdirSync(localBin, { recursive: true });
+		fs.writeFileSync(path.join(localBin, "claude"), "not executable\n", {
+			mode: 0o644,
+		});
+		fs.writeFileSync(path.join(localBin, "haoshoku-browser"), "#!/bin/sh\n", {
+			mode: 0o644,
+		});
+
+		const originalPath = process.env.PATH;
+		let warnings;
+		try {
+			process.env.PATH = fakePathDir;
+			warnings = await syncCapturingWarnings({
+				home: tmpHome,
+				projectRoot: tmpProjectRoot,
+			});
+		} finally {
+			process.env.PATH = originalPath;
+		}
+
+		expect(warnings).toContain(
+			"applications/claude-code-url-handler.desktop requires claude in ~/.local/bin or on PATH",
+		);
+		expect(warnings).toContain(
+			"applications/haoshoku-browser.desktop requires haoshoku-browser in ~/.local/bin; also run haoshoku --scripts",
+		);
+		// Non-executable ~/.local/bin/claude must not hijack Exec= away from PATH.
+		expect(
+			fs.readFileSync(
+				path.join(applications(), "claude-code-url-handler.desktop"),
+				"utf8",
+			),
+		).toBe(CLAUDE_HANDLER_DESKTOP);
+	});
+
+	// Pre-#305 router: passes Omarchy's private flag through unchanged and needs
+	// haoshoku-chromium-flux on PATH, because it never runs its sibling helper.
+	const LEGACY_ROUTER = `#!/usr/bin/env bash
+set -euo pipefail
+if command -v ardia >/dev/null 2>&1; then
+	exec ardia "$@"
+fi
+exec haoshoku-chromium-flux "$@"
+`;
+	const omarchyLaunchBrowser = "/usr/share/omarchy/bin/omarchy-launch-browser";
+	const canLaunchBrowser =
+		fs.existsSync(omarchyLaunchBrowser) && fs.existsSync(omarchyDefault);
+	const HOST_BROWSERS = new Set(["ardia", "brave-origin"]);
+	/**
+	 * Mirror every MINIMAL_PATH executable into `dir` except host browsers, so
+	 * the router reaches the stub brave-origin and never a real Ardia or Brave.
+	 */
+	const browserFreeMinimalPath = (dir) => {
+		if (fs.existsSync(dir)) return dir;
+		fs.mkdirSync(dir, { recursive: true });
+		// Earlier PATH entries win, as they would in a real lookup.
+		const seen = new Set(HOST_BROWSERS);
+		for (const source of MINIMAL_PATH.split(":")) {
+			if (!fs.existsSync(source)) continue;
+			for (const name of fs.readdirSync(source)) {
+				if (seen.has(name)) continue;
+				seen.add(name);
+				fs.symlinkSync(path.join(source, name), path.join(dir, name));
+			}
+		}
+		return dir;
+	};
+	const PRIVATE_URL = "https://example.test/private";
+	const STALE_WARNING =
+		"applications/haoshoku-browser.desktop kept bare Exec= because ~/.local/bin/haoshoku-browser differs from the repo script; run haoshoku --scripts then haoshoku --mimeapps";
+
+	/** Run the real omarchy-launch-browser --private and return brave-origin's argv. */
+	const launchPrivate = (home, extraPath) => {
+		const stubs = path.join(home, "stubs");
+		const empty = path.join(home, "empty");
+		const capture = path.join(home, "brave-argv");
+		fs.mkdirSync(stubs, { recursive: true });
+		fs.mkdirSync(empty, { recursive: true });
+		fs.rmSync(path.join(stubs, "omarchy-cmd-default-browser"), { force: true });
+		fs.symlinkSync(
+			omarchyDefault,
+			path.join(stubs, "omarchy-cmd-default-browser"),
+		);
+		fs.writeFileSync(
+			path.join(stubs, "omarchy-cmd-browser-handoff"),
+			'#!/bin/sh\nexec "$@"\n',
+			{ mode: 0o755 },
+		);
+		// The launcher probes --help for Firefox; only real launches are recorded.
+		fs.writeFileSync(
+			path.join(stubs, "brave-origin"),
+			`#!/bin/sh\nfor arg; do [ "$arg" = --help ] && exit 0; done\nprintf '%s\\n' "$@" > ${JSON.stringify(capture)}\n`,
+			{ mode: 0o755 },
+		);
+		fs.rmSync(capture, { force: true });
+
+		const proc = Bun.spawnSync(
+			[Bun.which("bash"), omarchyLaunchBrowser, "--private", PRIVATE_URL],
+			{
+				env: {
+					HOME: home,
+					PATH: [
+						stubs,
+						...extraPath,
+						browserFreeMinimalPath(path.join(tmpHome, "system-bin")),
+					].join(":"),
+					XDG_CONFIG_HOME: path.join(home, ".config"),
+					XDG_CONFIG_DIRS: empty,
+					XDG_DATA_HOME: path.join(home, ".local", "share"),
+					XDG_DATA_DIRS: empty,
+					// Never discover the host's live Hyprland session.
+					XDG_RUNTIME_DIR: empty,
+				},
+			},
+		);
+		expect(proc.stderr.toString()).toBe("");
+		expect(proc.exitCode).toBe(0);
+		return fs.readFileSync(capture, "utf8").trim().split("\n");
+	};
+	const fluxPrivateArgv = (home) => [
+		`--user-data-dir=${home}/.config/brave-haoshoku/flux`,
+		"--class=chromium-flux",
+		"--incognito",
+		PRIVATE_URL,
+	];
+
+	// Mutation caught: expanding Exec= to a stale router's absolute path lets
+	// Omarchy's edge/[Ll]adybird match turn --private into a flag the old router
+	// never normalizes, and drops its PATH-only Flux fallback.
+	it("keeps bare Exec for a stale router until haoshoku --scripts updates it", async () => {
+		for (const segment of ["plain", "hedgehog", "ladybird"]) {
+			const home = path.join(tmpHome, segment);
+			const localBin = path.join(home, ".local", "bin");
+			const handler = path.join(applications(home), "haoshoku-browser.desktop");
+			fs.mkdirSync(localBin, { recursive: true });
+			fs.writeFileSync(path.join(localBin, "haoshoku-browser"), LEGACY_ROUTER, {
+				mode: 0o755,
+			});
+			installRepoScript(localBin, "haoshoku-chromium-flux");
+
+			const stale = await syncCapturingWarnings({
+				home,
+				projectRoot: PROJECT_ROOT,
+			});
+
+			expect(fs.readFileSync(handler, "utf8")).toContain(
+				"\nExec=haoshoku-browser %U\n",
+			);
+			expect(stale).toContain(STALE_WARNING);
+			if (canLaunchBrowser)
+				expect(launchPrivate(home, [localBin])).toEqual(fluxPrivateArgv(home));
+
+			installRepoScript(localBin, "haoshoku-browser");
+			const current = await syncCapturingWarnings({
+				home,
+				projectRoot: PROJECT_ROOT,
+			});
+
+			expect(fs.readFileSync(handler, "utf8")).toContain(
+				`\nExec=${localBin}/haoshoku-browser %U\n`,
+			);
+			expect(current.filter((line) => line.includes("kept bare"))).toEqual([]);
+			if (canLaunchBrowser)
+				expect(launchPrivate(home, [])).toEqual(fluxPrivateArgv(home));
+		}
+	}, 30_000);
 });

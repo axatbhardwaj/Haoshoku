@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Keep links and private windows working when `PATH` lacks `~/.local/bin`, as in portals, systemd units and non-login SSH. `haoshoku-browser` runs its sibling `haoshoku-chromium-flux` directly and turns Omarchy's `--inprivate`/`--temporary-profile` back into `--incognito`. `--mimeapps` writes Haoshoku `.desktop` entries with an absolute `~/.local/bin` `Exec=` when the path is safe unquoted and the installed script matches the repo; otherwise it keeps the bare command and says to run `haoshoku --scripts`. `claude-code-url-handler.desktop` no longer warns when `claude` is on `PATH`.
+
 ## 13.2.0 - 2026-12-18
 
 - Make Ardia the default browser on iobox and iosatellite too. Workers install `ardia-bin` from the signed `[ardia]` repo with the Omarchy refresh hook, deploy `mimeapps.list` and turn off `openLinksInLittleArdia`. Brave Flux profiles stay desktop-only, and axat-vps stays browser-free.
