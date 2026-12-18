@@ -6,6 +6,29 @@ import { recordNextStep } from "../common/run_log.js";
 import { log } from "../common/utils.js";
 
 const VERSION_PATTERN = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z][0-9A-Za-z.-]*)?$/;
+// Axstack 7 names bin/axstack-entry.js in its manifest. Keep bin/axstack.js
+// so that a rollback to Axstack 6 still verifies. Anything else fails closed.
+const ENTRY_BINS = ["bin/axstack-entry.js", "bin/axstack.js"];
+const ENTRY_PATH = /\/package\/bin\/axstack(?:-entry)?\.js$/;
+const BIN_MISMATCH = "Axstack package name, version or bin mismatch";
+
+// Return the allow-listed entry the manifest names, or null.
+function manifestEntry(pkg) {
+	const bin = typeof pkg?.bin === "string" ? pkg.bin : pkg?.bin?.axstack;
+	if (typeof bin !== "string") return null;
+	const entry = bin.startsWith("./") ? bin.slice(2) : bin;
+	return ENTRY_BINS.includes(entry) ? entry : null;
+}
+
+// Resolve the entry file from a package root's own manifest.
+function packageEntry(root) {
+	const manifest = path.join(root, "package.json");
+	if (!fs.lstatSync(root).isDirectory() || !fs.lstatSync(manifest).isFile())
+		throw Error("invalid Axstack package files");
+	const entry = manifestEntry(JSON.parse(fs.readFileSync(manifest, "utf8")));
+	if (!entry) throw Error(BIN_MISMATCH);
+	return path.join(root, entry);
+}
 
 async function latestRelease(fetcher) {
 	const response = await fetcher("https://registry.npmjs.org/axstack/latest");
@@ -78,21 +101,23 @@ const SHIM_COMMAND = new RegExp(
 // global layout is an external installation that we can verify in place.
 function bunGlobalRelease(home, shimPath) {
 	const globalBin = path.join(home, ".bun/bin/axstack");
-	const entry = "../install/global/node_modules/axstack/bin/axstack.js";
+	const prefix = "../install/global/node_modules/axstack/";
 	if (
 		shimPath !== path.join(home, ".local/bin/axstack") ||
 		fs.readlinkSync(shimPath) !== globalBin ||
 		!fs.lstatSync(path.join(home, ".bun")).isDirectory() ||
-		!fs.lstatSync(path.dirname(globalBin)).isDirectory() ||
-		fs.readlinkSync(globalBin) !== entry
+		!fs.lstatSync(path.dirname(globalBin)).isDirectory()
 	)
 		throw Error("unknown Axstack link");
+	const link = fs.readlinkSync(globalBin);
+	const bin = link.startsWith(prefix) ? link.slice(prefix.length) : null;
+	if (!ENTRY_BINS.includes(bin)) throw Error("unknown Axstack link");
 	let root = path.join(home, ".bun");
 	for (const part of ["install", "global", "node_modules"]) {
 		root = path.join(root, part);
 		if (!fs.lstatSync(root).isDirectory()) throw Error("invalid Bun directory");
 	}
-	const cliPath = path.join(root, "axstack/bin/axstack.js");
+	const cliPath = path.join(root, "axstack", bin);
 	const version = validateBinding({ cliPath });
 	return { status: "resolved", version, cliPath, bunGlobal: true };
 }
@@ -144,14 +169,11 @@ function releaseFromShim(shimPath, home) {
 		if (!match) throw Error();
 		const runtime = match[1] ?? match[2] ?? match[3] ?? "bun";
 		const cliPath = match[4]?.replaceAll(`'"'"'`, "'") ?? match[5] ?? match[6];
-		if (
-			path.basename(runtime) !== "bun" ||
-			!cliPath.endsWith("/package/bin/axstack.js")
-		)
+		if (path.basename(runtime) !== "bun" || !ENTRY_PATH.test(cliPath))
 			throw Error();
 		const release = path.dirname(path.dirname(cliPath));
 		const candidate = cliPath.match(
-			/\/releases\/([^/]+)\/package\/bin\/axstack\.js$/,
+			/\/releases\/([^/]+)\/package\/bin\/axstack(?:-entry)?\.js$/,
 		)?.[1];
 		const version = VERSION_PATTERN.test(candidate ?? "")
 			? candidate
@@ -176,15 +198,16 @@ function validateBinding({ cliPath, version }) {
 	)
 		throw Error("invalid Axstack package files");
 	const pkg = JSON.parse(fs.readFileSync(manifest, "utf8"));
-	const bin = typeof pkg.bin === "string" ? pkg.bin : pkg.bin?.axstack;
+	const entry = manifestEntry(pkg);
 	if (
 		pkg.name !== "axstack" ||
 		typeof pkg.version !== "string" ||
 		!VERSION_PATTERN.test(pkg.version) ||
 		(version !== undefined && pkg.version !== version) ||
-		!["bin/axstack.js", "./bin/axstack.js"].includes(bin)
+		!entry ||
+		path.join(root, entry) !== cliPath
 	)
-		throw Error("Axstack package name, version or bin mismatch");
+		throw Error(BIN_MISMATCH);
 	return pkg.version;
 }
 
@@ -371,13 +394,10 @@ export async function configureAxstack(options = {}) {
 		return { ok: true, release: { action, version: installedVersion } };
 	}
 	const releaseRoot = path.join(dataDir, "releases", latestVersion);
-	const cliPath = path.join(releaseRoot, "package/bin/axstack.js");
+	const entryOf = (root) => packageEntry(path.join(root, "package"));
 	const verifyCandidate = (root) =>
 		verifyPackage(
-			{
-				cliPath: path.join(root, "package/bin/axstack.js"),
-				version: latestVersion,
-			},
+			{ cliPath: entryOf(root), version: latestVersion },
 			{ runner, home, bunPath },
 		);
 	let releaseAction = "kept";
@@ -398,6 +418,7 @@ export async function configureAxstack(options = {}) {
 			});
 			releaseAction = "installed";
 		}
+		const cliPath = entryOf(releaseRoot);
 		atomicWriteShim(
 			shimPath,
 			`#!/bin/sh\nexec ${shellQuote(bunPath)} ${shellQuote(cliPath)} "$@"\n`,
