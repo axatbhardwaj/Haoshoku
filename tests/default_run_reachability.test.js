@@ -222,6 +222,7 @@ function runArchDefaultPath({ isOmarchy = true, gitAnswer = true } = {}) {
 					configureGitImpl: undefined,
 					configureBrowserIntegrationImpl: () => configureBrowserIntegration({
 						configureChromiumProfilesImpl: record("chromiumProfiles"),
+						configureDarklineImpl: record("darkline", { ok: true }),
 						configureMimeappsImpl: record("mimeapps"),
 						configureArdiaSettingsImpl: record("ardiaSettings"),
 						installUserScriptsImpl: record("scripts"),
@@ -315,7 +316,7 @@ function runDebianDefaultPath() {
 				configureT3CodeServer: record("serverT3Code", true),
 			}));
 			const { runDebianServerSetup } = await import(${JSON.stringify(modulePath)});
-			await runDebianServerSetup();
+			await runDebianServerSetup({ configureDarklineImpl: record("darkline", { ok: true }) });
 			console.log("DEFAULT_CALLS=" + JSON.stringify(calls));
 		`,
 		"DEFAULT_CALLS",
@@ -369,7 +370,7 @@ function defaultSetupOverrides({
 
 function userAppDoubles(overrides = {}) {
 	return {
-        syncWorktreeCleanupImpl: async () => {},
+		syncWorktreeCleanupImpl: async () => {},
 		promptUserImpl: async () => false,
 		commandExistsImpl: async () => false,
 		configureGitImpl: async () => {},
