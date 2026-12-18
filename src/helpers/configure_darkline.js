@@ -53,10 +53,18 @@ function resolveDataHome(home, dataHome) {
 	return path.resolve(home ?? homedir(), ".local", "share");
 }
 
-/** Verify the entire directory chain before inspecting the final component. */
-function inspectTarget(fsImpl, target, type) {
+function stopBoundary(homeDir, targetDir) {
+	const rel = path.relative(homeDir, targetDir);
+	if (rel && !rel.startsWith("..") && !path.isAbsolute(rel)) return homeDir;
+	return path.dirname(targetDir);
+}
+
+/** Verify each path component below `stopAt` before inspecting the final component. */
+function inspectTarget(fsImpl, target, type, stopAt) {
 	const parent = path.dirname(target);
-	if (parent !== target) inspectTarget(fsImpl, parent, "directory");
+	if (parent !== target && target !== stopAt && parent !== stopAt) {
+		inspectTarget(fsImpl, parent, "directory", stopAt);
+	}
 	const info = fsImpl.lstatSync(target, { throwIfNoEntry: false });
 	if (info && !(type === "directory" ? info.isDirectory() : info.isFile())) {
 		throw new Error("unsafe-target");
@@ -64,9 +72,9 @@ function inspectTarget(fsImpl, target, type) {
 	return info;
 }
 
-function writeAtomic(fsImpl, dest, content, mode) {
+function writeAtomic(fsImpl, dest, content, mode, stopAt) {
 	const dir = path.dirname(dest);
-	inspectTarget(fsImpl, dest, "file");
+	inspectTarget(fsImpl, dest, "file", stopAt);
 	fsImpl.mkdirSync(dir, { recursive: true });
 	const temp = path.join(
 		dir,
@@ -96,24 +104,28 @@ function writeAtomic(fsImpl, dest, content, mode) {
 }
 
 export function fixDarklineDesktopExec({ home, dataHome, fsImpl = fs } = {}) {
-	const desktopPath = path.join(
-		resolveDataHome(home, dataHome),
-		"applications",
-		DESKTOP_FILE,
-	);
+	const dir = resolveDataHome(home, dataHome);
+	const stop = stopBoundary(path.resolve(home ?? homedir()), dir);
+	const desktopPath = path.join(dir, "applications", DESKTOP_FILE);
 	try {
-		const info = inspectTarget(fsImpl, desktopPath, "file");
+		const info = inspectTarget(fsImpl, desktopPath, "file", stop);
 		if (!info) return { ok: true, changed: false, reason: "missing" };
 
 		const lines = fsImpl.readFileSync(desktopPath, "utf8").split("\n");
 		const index = lines.findIndex((line) => line.startsWith("Exec="));
-		const match = /^Exec="(\/[A-Za-z0-9._+@/-]+)"([^\n]*)$/.exec(
+		const match = /^Exec="(\/[A-Za-z0-9._+@/-]+)"((?:[ \t][^\n]*)?\r?)$/.exec(
 			lines[index] ?? "",
 		);
 		if (!match) return { ok: true, changed: false, reason: "unchanged" };
 
 		lines[index] = `Exec=${match[1]}${match[2]}`;
-		writeAtomic(fsImpl, desktopPath, lines.join("\n"), info.mode & 0o7777);
+		writeAtomic(
+			fsImpl,
+			desktopPath,
+			lines.join("\n"),
+			info.mode & 0o7777,
+			stop,
+		);
 		return { ok: true, changed: true, reason: "unquoted" };
 	} catch (error) {
 		return {
@@ -240,23 +252,25 @@ function unpackRelease(fsImpl, spawnSyncImpl, scratch, tarball) {
 	return unpacked;
 }
 
-function requireFile(fsImpl, file) {
-	if (!inspectTarget(fsImpl, file, "file"))
+function requireFile(fsImpl, root, name) {
+	const file = path.join(root, name);
+	if (!inspectTarget(fsImpl, file, "file", root))
 		throw new Error("missing-release-file");
 	return file;
 }
 
-function planIcons(fsImpl, source, dest) {
-	if (!inspectTarget(fsImpl, source, "directory")) return [];
-	inspectTarget(fsImpl, dest, "directory");
+function planIcons(fsImpl, source, dest, destStop, sourceStop = source) {
+	if (!inspectTarget(fsImpl, source, "directory", sourceStop)) return [];
+	inspectTarget(fsImpl, dest, "directory", destStop);
 	return fsImpl
 		.readdirSync(source, { withFileTypes: true })
 		.flatMap((entry) => {
 			const from = path.join(source, entry.name);
 			const to = path.join(dest, entry.name);
-			if (entry.isDirectory()) return planIcons(fsImpl, from, to);
-			requireFile(fsImpl, from);
-			inspectTarget(fsImpl, to, "file");
+			if (entry.isDirectory())
+				return planIcons(fsImpl, from, to, destStop, sourceStop);
+			requireFile(fsImpl, source, entry.name);
+			inspectTarget(fsImpl, to, "file", destStop);
 			return [{ from, to }];
 		});
 }
@@ -298,10 +312,12 @@ function installDesktop({
 	receipt,
 	dataHome,
 	binDir,
+	binStop,
+	dataStop,
 	channel,
 }) {
-	const binary = requireFile(fsImpl, path.join(unpacked, "darkline-desktop"));
-	const launcher = requireFile(fsImpl, path.join(unpacked, DESKTOP_FILE));
+	const binary = requireFile(fsImpl, unpacked, "darkline-desktop");
+	const launcher = requireFile(fsImpl, unpacked, DESKTOP_FILE);
 	const managed =
 		!desktopInfo ||
 		fsImpl
@@ -312,16 +328,21 @@ function installDesktop({
 		? withDesktopExec(fsImpl.readFileSync(launcher, "utf8"), desktopBin)
 		: null;
 	const iconDir = path.join(dataHome, "icons");
-	const icons = planIcons(fsImpl, path.join(unpacked, "icons"), iconDir);
+	const icons = planIcons(
+		fsImpl,
+		path.join(unpacked, "icons"),
+		iconDir,
+		dataStop,
+	);
 	const hicolor = path.join(iconDir, "hicolor");
-	inspectTarget(fsImpl, hicolor, "directory");
+	inspectTarget(fsImpl, hicolor, "directory", dataStop);
 
 	for (const { from, to } of icons) {
-		writeAtomic(fsImpl, to, fsImpl.readFileSync(from), 0o644);
+		writeAtomic(fsImpl, to, fsImpl.readFileSync(from), 0o644, dataStop);
 	}
-	writeAtomic(fsImpl, desktopBin, fsImpl.readFileSync(binary), 0o755);
+	writeAtomic(fsImpl, desktopBin, fsImpl.readFileSync(binary), 0o755, binStop);
 	if (desktopContent !== null)
-		writeAtomic(fsImpl, desktopPath, desktopContent, 0o644);
+		writeAtomic(fsImpl, desktopPath, desktopContent, 0o644, dataStop);
 	const updater = {
 		app: "darkline",
 		artifact: "desktop",
@@ -329,7 +350,7 @@ function installDesktop({
 		method: "direct",
 		root: fsImpl.realpathSync(binDir),
 	};
-	writeAtomic(fsImpl, receipt, `${JSON.stringify(updater)}\n`, 0o644);
+	writeAtomic(fsImpl, receipt, `${JSON.stringify(updater)}\n`, 0o644, dataStop);
 	try {
 		spawnSyncImpl("update-desktop-database", [path.dirname(desktopPath)], {
 			stdio: "ignore",
@@ -338,7 +359,7 @@ function installDesktop({
 		// The desktop entry works without a cache refresh.
 	}
 	try {
-		if (inspectTarget(fsImpl, hicolor, "directory")) {
+		if (inspectTarget(fsImpl, hicolor, "directory", dataStop)) {
 			const now = new Date();
 			fsImpl.utimesSync(hicolor, now, now);
 		}
@@ -363,21 +384,27 @@ export async function configureDarkline({
 	if (platform !== "linux" || !["x64", "arm64"].includes(arch)) {
 		return { ok: false, reason: "unsupported-platform" };
 	}
+	const homeDir = path.resolve(home ?? homedir());
 	binDir = path.resolve(binDir);
 	dataHome = resolveDataHome(home, dataHome);
+	const binStop = stopBoundary(homeDir, binDir);
+	const dataStop = stopBoundary(homeDir, dataHome);
+	const check = (target, type, stop) =>
+		inspectTarget(fsImpl, target, type, stop);
 	const cli = path.join(binDir, "darkline");
 	const desktopBin = path.join(binDir, "darkline-desktop");
 	const desktopPath = path.join(dataHome, "applications", DESKTOP_FILE);
 	const receipt = path.join(dataHome, DARKLINE_APP_ID, "install.json");
+	const hicolor = path.join(dataHome, "icons", "hicolor");
 
 	try {
-		const cliInfo = inspectTarget(fsImpl, cli, "file");
+		const cliInfo = check(cli, "file", binStop);
 		const desktopBinInfo = cliOnly
 			? undefined
-			: inspectTarget(fsImpl, desktopBin, "file");
+			: check(desktopBin, "file", binStop);
 		const desktopInfo = cliOnly
 			? undefined
-			: inspectTarget(fsImpl, desktopPath, "file");
+			: check(desktopPath, "file", dataStop);
 		const executable = (file, info) => {
 			if (!info) return false;
 			try {
@@ -393,18 +420,14 @@ export async function configureDarkline({
 			(cliOnly || (executable(desktopBin, desktopBinInfo) && desktopInfo))
 		) {
 			if (!cliOnly) {
-				const repair = fixDarklineDesktopExec({ dataHome, fsImpl });
+				const repair = fixDarklineDesktopExec({ home, dataHome, fsImpl });
 				if (!repair.ok) return { ok: false, reason: repair.reason };
 			}
 			return { ok: true, installed: false, reason: "already-installed" };
 		}
 		if (!cliOnly) {
-			inspectTarget(fsImpl, receipt, "file");
-			inspectTarget(
-				fsImpl,
-				path.join(dataHome, "icons", "hicolor"),
-				"directory",
-			);
+			check(receipt, "file", dataStop);
+			check(hicolor, "directory", dataStop);
 		}
 
 		const { channel, tarball } = await downloadRelease({
@@ -414,18 +437,18 @@ export async function configureDarkline({
 			publicKeyPem,
 		});
 		const scratch = fsImpl.mkdtempSync(
-			path.join(tmpdir(), "haoshoku-darkline-"),
+			path.join(fsImpl.realpathSync(tmpdir()), "haoshoku-darkline-"),
 		);
 		try {
 			fsImpl.chmodSync(scratch, 0o700);
 			const unpacked = unpackRelease(fsImpl, spawnSyncImpl, scratch, tarball);
-			const binary = requireFile(fsImpl, path.join(unpacked, "darkline"));
-			inspectTarget(fsImpl, cli, "file");
+			const binary = requireFile(fsImpl, unpacked, "darkline");
+			check(cli, "file", binStop);
 			if (!cliOnly) {
 				// Recheck after the downloads to respect a launcher created in the meantime.
-				const currentDesktop = inspectTarget(fsImpl, desktopPath, "file");
-				inspectTarget(fsImpl, desktopBin, "file");
-				inspectTarget(fsImpl, receipt, "file");
+				const currentDesktop = check(desktopPath, "file", dataStop);
+				check(desktopBin, "file", binStop);
+				check(receipt, "file", dataStop);
 				installDesktop({
 					fsImpl,
 					spawnSyncImpl,
@@ -436,10 +459,12 @@ export async function configureDarkline({
 					receipt,
 					dataHome,
 					binDir,
+					binStop,
+					dataStop,
 					channel,
 				});
 			}
-			writeAtomic(fsImpl, cli, fsImpl.readFileSync(binary), 0o755);
+			writeAtomic(fsImpl, cli, fsImpl.readFileSync(binary), 0o755, binStop);
 		} finally {
 			fsImpl.rmSync(scratch, { recursive: true, force: true });
 		}
