@@ -1,9 +1,12 @@
 import fs from "node:fs";
 import { homedir } from "node:os";
 import path from "node:path";
-import { PROJECT_ROOT } from "../common/paths.js";
+import {
+	isEngineeringWorker,
+	promptDeviceType,
+} from "../common/device_type.js";
 import { omarchyEnv } from "../common/omarchy_command.js";
-import { isEngineeringWorker, promptDeviceType } from "../common/device_type.js";
+import { PROJECT_ROOT } from "../common/paths.js";
 import { withSpinner } from "../common/ui.js";
 import {
 	commandExists,
@@ -14,7 +17,6 @@ import {
 	safeCopyFile,
 	startSudoSession,
 } from "../common/utils.js";
-import { syncWorktreeCleanup } from "../helpers/configure_worktree_cleanup.js";
 import { configureArdiaRepo } from "../helpers/configure_ardia_repo.js";
 import { configureArdiaSettings } from "../helpers/configure_ardia_settings.js";
 import { configureAudio } from "../helpers/configure_audio.js";
@@ -25,22 +27,24 @@ import {
 	configureBraveOriginFlags,
 	readHaoshokuConfigText,
 } from "../helpers/configure_brave_origin_flags.js";
-import { configureSplitLockSudoers } from "../helpers/configure_split_lock_sudoers.js";
 import { configureChromiumProfiles } from "../helpers/configure_chromium_profiles.js";
 import { configureClaude } from "../helpers/configure_claude.js";
 import { configureCodex } from "../helpers/configure_codex.js";
+import { configureDarkline } from "../helpers/configure_darkline.js";
+import { configureFleetSsh } from "../helpers/configure_fleet_ssh.js";
 import { installGhStack } from "../helpers/configure_gh_stack.js";
-import { configureKdeConnectCommands } from "../helpers/configure_kde_connect.js";
 import { configureGhostty } from "../helpers/configure_ghostty.js";
+import { configureKdeConnectCommands } from "../helpers/configure_kde_connect.js";
 import { configureMimeapps } from "../helpers/configure_mimeapps.js";
 import { configureOmarchyAppearance } from "../helpers/configure_omarchy_appearance.js";
 import { configureOmarchyBar } from "../helpers/configure_omarchy_bar.js";
+import { configureOmarchyDictation } from "../helpers/configure_omarchy_dictation.js";
 import { configureOmarchyPlugins } from "../helpers/configure_omarchy_plugins.js";
 import { configureOmarchyWorkspaces } from "../helpers/configure_omarchy_workspaces.js";
 import { configureOmazed } from "../helpers/configure_omazed.js";
-import { configureOmarchyDictation } from "../helpers/configure_omarchy_dictation.js";
+import { configureSplitLockSudoers } from "../helpers/configure_split_lock_sudoers.js";
 import { configureTailscaleT3 } from "../helpers/configure_tailscale_t3.js";
-import { configureFleetSsh } from "../helpers/configure_fleet_ssh.js";
+import { syncWorktreeCleanup } from "../helpers/configure_worktree_cleanup.js";
 import { installUserScripts } from "../helpers/install_user_scripts.js";
 
 // URLs
@@ -72,12 +76,21 @@ const CUSTOM_FASTFETCH_CONFIG_PATH = path.join(
 // --- Helper Functions ---
 
 import {
-  getInstalledPackages, installArchPackageBatch, installGamingPackages,
-  installPackagesFromFile, omarchyScopedPackages, resolveAurHelper,
+	getInstalledPackages,
+	installArchPackageBatch,
+	installGamingPackages,
+	installPackagesFromFile,
+	omarchyScopedPackages,
+	resolveAurHelper,
 } from "./cachyos/packages.js";
+
 export {
-  normalizeArchPackageNames, resolveAurHelper, selectArchInstallCommand,
-  installGamingPackages, getInstalledPackages, installArchPackageBatch,
+	getInstalledPackages,
+	installArchPackageBatch,
+	installGamingPackages,
+	normalizeArchPackageNames,
+	resolveAurHelper,
+	selectArchInstallCommand,
 } from "./cachyos/packages.js";
 
 // --- Installation Functions ---
@@ -332,6 +345,7 @@ async function installFlatpakApps() {
 export async function configureBrowserIntegration({
 	deviceType = "pc",
 	configureChromiumProfilesImpl = configureChromiumProfiles,
+	configureDarklineImpl = configureDarkline,
 	configureMimeappsImpl = configureMimeapps,
 	installUserScriptsImpl = installUserScripts,
 	configureArdiaSettingsImpl = configureArdiaSettings,
@@ -342,14 +356,27 @@ export async function configureBrowserIntegration({
 	await installUserScriptsImpl();
 	// Workers have no Flux fallback guarantee. Without a runnable browser,
 	// haoshoku-browser would exit 127, so keep the existing default instead.
-	if (
+	const keepBrowserDefault =
 		isEngineeringWorker(deviceType) &&
 		!(await commandExistsImpl("ardia")) &&
-		!(await commandExistsImpl("brave-origin"))
-	) {
+		!(await commandExistsImpl("brave-origin"));
+	if (keepBrowserDefault) {
 		log.warning(
 			"Neither ardia nor brave-origin is runnable; kept the existing browser default. Retry: haoshoku --ardia",
 		);
+	}
+	let darklineInstalled = false;
+	try {
+		const result = await configureDarklineImpl();
+		darklineInstalled = result.ok;
+		if (!result.ok) throw new Error(result.reason);
+	} catch (error) {
+		log.warning(
+			`Darkline installation failed (${error?.message ?? error}). Retry: haoshoku --darkline`,
+		);
+	}
+	if (keepBrowserDefault) {
+		if (darklineInstalled) await configureMimeappsImpl({ pdfOnly: true });
 		return;
 	}
 	await configureMimeappsImpl();
@@ -635,7 +662,9 @@ export async function runCachyOSSetup({
 			const detail =
 				[
 					...(barOutcome.unconverged ?? []),
-					...(barOutcome.missingPlugins ?? []).map((id) => `${id} not installed`),
+					...(barOutcome.missingPlugins ?? []).map(
+						(id) => `${id} not installed`,
+					),
 					...(barOutcome.blockedSettings ?? []).map(
 						(setting) => `${setting} needs an object bar entry`,
 					),
