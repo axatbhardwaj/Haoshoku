@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+- Retire non-WhatsApp PWAs, overlays, shortcuts and Omarchy web app
+  launchers. Use Ardia tabs or Top Apps for those sites. Keep one
+  WhatsApp launcher and restore Omarchy's fullscreen, split and Activity
+  shortcuts.
+
 ## 13.3.0 - 2026-12-18
 
 - Install the Darkline desktop app and CLI on Arch axnet hosts and set
