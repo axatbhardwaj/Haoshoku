@@ -2,11 +2,15 @@
 
 import { homedir } from "node:os";
 import { Command } from "commander";
-import preflightExecutorArgs from "./src/common/haoshoku/preflight.js";
 import prompts from "prompts";
-import { startRunLog } from "./src/common/run_log.js";
 import { detectOS, findActiveModeFlags } from "./src/common/cli_utils.js";
-import { isEngineeringWorker, promptDeviceType } from "./src/common/device_type.js";
+import {
+	isEngineeringWorker,
+	promptDeviceType,
+} from "./src/common/device_type.js";
+import { readFleetStatus } from "./src/common/fleet.js";
+import preflightExecutorArgs from "./src/common/haoshoku/preflight.js";
+import { startRunLog } from "./src/common/run_log.js";
 import { getBanner, showBanner } from "./src/common/ui.js";
 import {
 	commandExists,
@@ -16,6 +20,8 @@ import {
 	readConfiguredDeviceType,
 	runCommand,
 } from "./src/common/utils.js";
+import { configureArdiaRepo } from "./src/helpers/configure_ardia_repo.js";
+import { configureArdiaSettings } from "./src/helpers/configure_ardia_settings.js";
 import {
 	backupAudioConfig,
 	syncAudioConfig,
@@ -24,14 +30,17 @@ import {
 	checkAxstack,
 	configureAxstack,
 } from "./src/helpers/configure_axstack.js";
-import { configureArdiaRepo } from "./src/helpers/configure_ardia_repo.js";
-import { configureArdiaSettings } from "./src/helpers/configure_ardia_settings.js";
 import { configureBraveManagedPolicies } from "./src/helpers/configure_brave_managed_policies.js";
-import { configureSplitLockSudoers } from "./src/helpers/configure_split_lock_sudoers.js";
 import {
-	configureExecutorServer,
-} from "./src/helpers/configure_executor_server.js";
+	configureDarkline,
+	fixDarklineDesktopExec,
+} from "./src/helpers/configure_darkline.js";
 import { configureDiscordTheme } from "./src/helpers/configure_discord_theme.js";
+import { configureExecutorServer } from "./src/helpers/configure_executor_server.js";
+import {
+	configureFleetSsh,
+	getArchFleetHost,
+} from "./src/helpers/configure_fleet_ssh.js";
 import {
 	ensureGamingConfig,
 	setGamingConfig,
@@ -44,27 +53,29 @@ import {
 	backupMimeappsConfig,
 	syncMimeappsConfig,
 } from "./src/helpers/configure_mimeapps.js";
-import { configureGtkIconTheme, configureOmarchyAppearance } from "./src/helpers/configure_omarchy_appearance.js";
+import {
+	configureGtkIconTheme,
+	configureOmarchyAppearance,
+} from "./src/helpers/configure_omarchy_appearance.js";
 import {
 	backupOmarchyBar,
 	configureOmarchyBar,
 } from "./src/helpers/configure_omarchy_bar.js";
 import { configureOmarchyPlugins } from "./src/helpers/configure_omarchy_plugins.js";
 import { configureOmarchyWorkspaces } from "./src/helpers/configure_omarchy_workspaces.js";
-import {
-	doctorExitCode,
-	formatDoctorReport,
-	runOmarchyDoctor,
-} from "./src/helpers/omarchy_doctor.js";
-import { configureTailscaleT3 } from "./src/helpers/configure_tailscale_t3.js";
-import { readFleetStatus } from "./src/common/fleet.js";
-import { configureFleetSsh, getArchFleetHost } from "./src/helpers/configure_fleet_ssh.js";
+import { configureSplitLockSudoers } from "./src/helpers/configure_split_lock_sudoers.js";
 import { configureT3CodeServer } from "./src/helpers/configure_t3_code_server.js";
+import { configureTailscaleT3 } from "./src/helpers/configure_tailscale_t3.js";
 import {
 	backupWorktreeCleanup,
 	syncWorktreeCleanup,
 } from "./src/helpers/configure_worktree_cleanup.js";
 import { installUserScripts } from "./src/helpers/install_user_scripts.js";
+import {
+	doctorExitCode,
+	formatDoctorReport,
+	runOmarchyDoctor,
+} from "./src/helpers/omarchy_doctor.js";
 import { shareLog } from "./src/helpers/share_log.js";
 import { runCachyOSSetup } from "./src/os_scripts/cachyos.js";
 import { runDebianServerSetup } from "./src/os_scripts/debian_server.js";
@@ -162,7 +173,10 @@ program
 	.option("--os <type>", "Specify the target OS (arch, debian-server)")
 	.option("--axstack", "Install or update the Axstack package only")
 	.option("--axstack-check", "Verify the Axstack package only")
-	.option("--fleet-ssh", "Configure Tailscale SSH and managed SSH files on an Arch fleet host")
+	.option(
+		"--fleet-ssh",
+		"Configure Tailscale SSH and managed SSH files on an Arch fleet host",
+	)
 	.option(
 		"--server-t3-code",
 		"Configure the T3 Code headless service over Tailscale on Debian (keeps Grok CLI on PATH)",
@@ -202,6 +216,10 @@ program
 		"With --ardia, authorize pacman database sync/upgrade when [ardia] is not yet synced",
 	)
 	.option(
+		"--darkline",
+		"Install verified Darkline binaries on Linux (static CLI only on Debian Server)",
+	)
+	.option(
 		"--worktree-cleanup",
 		"Deploy disk cleanup to ~/.local/share/disk-cleanup/ and enable the daily disk-cleanup timer",
 	)
@@ -209,7 +227,10 @@ program
 		"--worktree-cleanup-backup",
 		"Backup live disk-cleanup scripts, config and systemd units to configs/worktree-cleanup/",
 	)
-	.option("--device-type <type>", "Set device type (pc, laptop, iobox or iosatellite)")
+	.option(
+		"--device-type <type>",
+		"Set device type (pc, laptop, iobox or iosatellite)",
+	)
 	.option(
 		"--scripts",
 		"Deploy user scripts (configs/scripts/ → ~/.local/bin/) and prune retired entries",
@@ -291,14 +312,17 @@ if (
 	optionArgs.some((arg) => arg.split("=")[0] === "--omarchy-doctor")
 ) {
 	const { operands, unknown } = program.parseOptions(cliArgs);
-	if (unknown.length > 0) program.error(`error: unknown option '${unknown[0]}'`);
+	if (unknown.length > 0)
+		program.error(`error: unknown option '${unknown[0]}'`);
 	if (operands.length > 0) {
 		program.error(
 			`error: --omarchy-doctor takes no arguments: ${operands.join(" ")}`,
 		);
 	}
 	if (findActiveModeFlags(program.opts()).length >= 2) {
-		console.error("Mode flags are mutually exclusive — pass exactly one mode flag.");
+		console.error(
+			"Mode flags are mutually exclusive — pass exactly one mode flag.",
+		);
 		process.exit(2);
 	}
 	const { findings, skipped } = await runOmarchyDoctor();
@@ -310,7 +334,9 @@ if (
 if (!informational && process.argv.slice(2).includes("--fleet-ssh")) {
 	program.parseOptions(process.argv.slice(2));
 	if (findActiveModeFlags(program.opts()).length >= 2) {
-		console.error("Mode flags are mutually exclusive — pass exactly one mode flag.");
+		console.error(
+			"Mode flags are mutually exclusive — pass exactly one mode flag.",
+		);
 		process.exit(2);
 	}
 	if (!getArchFleetHost()) {
@@ -325,21 +351,23 @@ if (!informational && process.argv.slice(2).includes("--fleet-ssh")) {
 	}
 }
 const standaloneAxstack =
-	optionArgs.length === 1 && ["--axstack", "--axstack-check"].includes(optionArgs[0]);
-const runLog = informational || standaloneAxstack
-	? null
-	: startRunLog({
-			version: program.version(),
-			argv:
-				executorIndex === -1
-					? process.argv
-					: [
-							process.argv[0],
-							process.argv[1],
-							"--server-executor",
-							"[executor-origin]",
-						],
-		});
+	optionArgs.length === 1 &&
+	["--axstack", "--axstack-check"].includes(optionArgs[0]);
+const runLog =
+	informational || standaloneAxstack
+		? null
+		: startRunLog({
+				version: program.version(),
+				argv:
+					executorIndex === -1
+						? process.argv
+						: [
+								process.argv[0],
+								process.argv[1],
+								"--server-executor",
+								"[executor-origin]",
+							],
+			});
 if (runLog) process.once("exit", (code) => runLog.finish(code));
 
 async function runAction(options) {
@@ -485,6 +513,35 @@ async function runAction(options) {
 		if (!repoResult.ok || repoResult.skipped) return;
 		const settingsResult = await configureArdiaSettings();
 		if (!settingsResult?.ok) process.exitCode = 1;
+		return;
+	}
+
+	if (options.darkline) {
+		if (process.platform !== "linux") {
+			log.error("--darkline requires Linux.");
+			process.exitCode = 2;
+			return;
+		}
+		const cliOnly = detectOS() === "debian-server";
+		const result = await configureDarkline({ cliOnly });
+		if (!result.ok) {
+			log.error(`Darkline installation failed (${result.reason}).`);
+			process.exitCode = 1;
+			return;
+		}
+		if (!cliOnly) {
+			const repair = fixDarklineDesktopExec();
+			if (!repair.ok) {
+				log.error(`Darkline launcher repair failed (${repair.reason}).`);
+				process.exitCode = 1;
+				return;
+			}
+		}
+		log.success(
+			result.installed
+				? "Darkline installed."
+				: "Darkline is already installed.",
+		);
 		return;
 	}
 
