@@ -60,44 +60,22 @@ hl.unbind("SUPER + SHIFT + E")
 hl.unbind("SUPER + SHIFT + Y")
 hl.unbind("SUPER + SHIFT + P")
 
--- Web apps
--- If a web-app URL contains #, type it as ## to prevent Hyprland treating it as a comment.
-o.bind(
-  "SUPER + P",
-  "Google Photos",
-  "omarchy-launch-or-focus \"brave-photos\\.google\\.com__-Default\" \"haoshoku-chromium-flux --app=https://photos.google.com/\""
-)
-
+-- Retired stock web apps.
+hl.unbind("SUPER + SHIFT + X")
 hl.unbind("SUPER + SHIFT + ALT + A")
-o.bind(
-  "SUPER + SHIFT + ALT + A",
-  "Grok",
-  "omarchy-launch-or-focus \"brave-grok\\.com__-Default\" \"haoshoku-chromium-flux --app=https://grok.com\""
-)
+hl.unbind("SUPER + SHIFT + ALT + E")
+hl.unbind("SUPER + SHIFT + ALT + X")
+
+-- Web apps
 hl.unbind("SUPER + SHIFT + ALT + G")
 o.bind(
   "SUPER + SHIFT + ALT + G",
   "WhatsApp",
   "omarchy-launch-or-focus \"brave-web\\.whatsapp\\.com__-Default\" \"haoshoku-chromium-flux --app=https://web.whatsapp.com/\""
 )
--- X Post is ACTION-shaped, not APP-shaped: Brave Origin freezes the derived
--- app-id at window creation. After posting, X routes the window to /home, but
--- the class remains brave-x.com__compose_post-Default; focus-aware launching
--- would focus that stale home timeline forever, never reopen a composer, and
--- make the URL argument dead code. The criterion is intent, not whether the
--- URL bears a path: stable app destinations stay focus-aware, while one-shot
--- actions such as X Post stay launch-only.
-hl.unbind("SUPER + SHIFT + ALT + X")
-o.bind(
-  "SUPER + SHIFT + ALT + X",
-  "X Post",
-  "omarchy-launch-webapp \"https://x.com/compose/post\""
-)
 
--- SUPER CTRL SHIFT + G is where the workspace module relocates stock window
--- grouping (SUPER + G opens the communication overlay). Google Messages used
--- the same modifier set spelled SUPER SHIFT CTRL, so one keypress would fire
--- both binds. Launch Google Messages from Walker.
+-- CTRL SHIFT SUPER + G is where the workspace module relocates stock window
+-- grouping. Unbind the retired Google Messages shortcut before that relocation.
 hl.unbind("SUPER + SHIFT + CTRL + G")
 
 -- Add extra bindings here, for example:
