@@ -1,3 +1,4 @@
+import { randomBytes } from "node:crypto";
 import fs from "node:fs";
 import { homedir } from "node:os";
 import path from "node:path";
@@ -63,17 +64,21 @@ function resolvePaths({
 	};
 }
 
+/** Whether `filePath` is an executable regular file (following symlinks). */
+function isExecutableFile(filePath) {
+	try {
+		fs.accessSync(filePath, fs.constants.X_OK);
+		return fs.statSync(filePath).isFile();
+	} catch {
+		return false;
+	}
+}
+
 /** Whether an executable `command` sits in a $PATH directory right now. */
 function onPath(command, pathEnv = process.env.PATH ?? "") {
-	return pathEnv.split(path.delimiter).some((dir) => {
-		if (!dir) return false;
-		try {
-			fs.accessSync(path.join(dir, command), fs.constants.X_OK);
-			return true;
-		} catch {
-			return false;
-		}
-	});
+	return pathEnv
+		.split(path.delimiter)
+		.some((dir) => Boolean(dir) && isExecutableFile(path.join(dir, command)));
 }
 
 /**
@@ -94,16 +99,29 @@ function withExecCommand(content, command) {
 function writeAtomic(dest, content, mode) {
 	const temp = path.join(
 		path.dirname(dest),
-		`.${path.basename(dest)}.${process.pid}.${Date.now()}.tmp`,
+		`.${path.basename(dest)}.${process.pid}.${randomBytes(6).toString("hex")}.tmp`,
 	);
+	let created = false;
 	try {
 		// "wx" refuses a pre-existing temp path, symlink or not.
-		fs.writeFileSync(temp, content, { flag: "wx", mode });
+		const fd = fs.openSync(temp, "wx", mode);
+		created = true;
+		try {
+			fs.writeFileSync(fd, content);
+		} finally {
+			fs.closeSync(fd);
+		}
 		fs.chmodSync(temp, mode);
 		// rename replaces a symlinked destination instead of writing through it.
 		fs.renameSync(temp, dest);
 	} catch (error) {
-		fs.rmSync(temp, { force: true });
+		if (created) {
+			try {
+				fs.rmSync(temp, { force: true });
+			} catch {
+				// Best-effort cleanup; never mask the original error.
+			}
+		}
 		throw error;
 	}
 }
@@ -135,7 +153,7 @@ function deployDesktopEntry(sourcePath, liveApplicationsDir, repoScriptsDir) {
 		const isManagedScript = fs.existsSync(
 			path.join(repoScriptsDir, execCommand),
 		);
-		const hasLocalBin = fs.existsSync(localBinCommand);
+		const hasLocalBin = isExecutableFile(localBinCommand);
 		if (isManagedScript && !hasLocalBin) {
 			log.warning(
 				`applications/${name} requires ${execCommand} in ~/.local/bin; also run haoshoku --scripts`,
