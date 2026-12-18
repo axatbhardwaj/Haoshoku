@@ -22,19 +22,20 @@ function configureAxstack(options) {
 		...options,
 	});
 }
-const manifest = (version) => ({
+const ENTRY_BIN = "bin/axstack-entry.js";
+const manifest = (version, bin = "bin/axstack.js") => ({
 	name: "axstack",
 	version,
-	bin: { axstack: "bin/axstack.js" },
+	bin: { axstack: bin },
 });
-function seed(home, version) {
-	const target = releasePaths(home, version);
+function seed(home, version, bin) {
+	const target = releasePaths(home, version, bin);
 	fs.mkdirSync(path.dirname(target.cli), { recursive: true });
 	fs.mkdirSync(target.binDir, { recursive: true });
 	fs.writeFileSync(target.cli, "custom cli");
 	fs.writeFileSync(
 		path.join(target.release, "package.json"),
-		JSON.stringify(manifest(version)),
+		JSON.stringify(manifest(version, bin)),
 	);
 	fs.writeFileSync(target.shim, `#!/bin/sh\nexec bun "${target.cli}" "$@"\n`, {
 		mode: 0o755,
@@ -79,25 +80,26 @@ function paths(home) {
 	};
 }
 
-function makeExtractor(calls) {
+function makeExtractor(calls, bin) {
 	return async (_archivePath, destination) => {
 		calls.push(destination);
 		const packageRoot = path.join(destination, "package");
 		fs.mkdirSync(path.join(packageRoot, "bin"), { recursive: true });
 		fs.writeFileSync(path.join(packageRoot, "bin", "axstack.js"), "cli");
+		fs.writeFileSync(path.join(packageRoot, ENTRY_BIN), "entry");
 		fs.writeFileSync(
 			path.join(packageRoot, "package.json"),
-			JSON.stringify(manifest(LATEST_VERSION)),
+			JSON.stringify(manifest(LATEST_VERSION, bin)),
 		);
 	};
 }
 
-function releasePaths(home, version = LATEST_VERSION) {
+function releasePaths(home, version = LATEST_VERSION, bin = "bin/axstack.js") {
 	const target = paths(home);
 	const release = path.join(target.dataDir, "releases", version, "package");
 	return {
 		...target,
-		cli: path.join(release, "bin", "axstack.js"),
+		cli: path.join(release, bin),
 		release,
 		shim: path.join(target.binDir, "axstack"),
 	};
@@ -560,4 +562,114 @@ it("retains a custom package outside releases with an absolute Bun command", asy
 	fs.writeFileSync(target.shim, original);
 	expect((await configureAxstack({ home })).ok).toBe(true);
 	expect(fs.readFileSync(target.shim, "utf8")).toBe(original);
+});
+
+describe("Axstack entry bin from the package manifest", () => {
+	const runner = (calls) => async (executable, args) => {
+		calls.push([executable, ...args]);
+		return { exitCode: 0, stderr: "", stdout: LATEST_VERSION };
+	};
+
+	it("installs a release whose manifest names bin/axstack-entry.js", async () => {
+		const home = makeHome();
+		const target = releasePaths(home, LATEST_VERSION, ENTRY_BIN);
+		const calls = [];
+		const result = await configureAxstack({
+			...target,
+			home,
+			extractor: makeExtractor([], ENTRY_BIN),
+			runner: runner(calls),
+		});
+		expect(result.reason).toBeUndefined();
+		expect(result.ok).toBe(true);
+		expect(fs.readFileSync(target.shim, "utf8")).toBe(
+			`#!/bin/sh\nexec '/test/bin/bun' '${target.cli}' "$@"\n`,
+		);
+		expect(calls).toHaveLength(1);
+		expect(calls[0][1]).toEndWith("/package/bin/axstack-entry.js");
+		expect((await checkAxstack({ home, runner: runner([]) })).ok).toBe(true);
+	});
+
+	it("upgrades an older bin/axstack.js shim to the entry shim", async () => {
+		const home = makeHome();
+		seed(home, "0.24.6");
+		const target = releasePaths(home, LATEST_VERSION, ENTRY_BIN);
+		const result = await configureAxstack({
+			...target,
+			home,
+			extractor: makeExtractor([], ENTRY_BIN),
+			runner: runner([]),
+		});
+		expect(result.ok).toBe(true);
+		expect(result.release).toEqual({
+			action: "installed",
+			version: LATEST_VERSION,
+		});
+		expect(fs.readFileSync(target.shim, "utf8")).toContain(
+			`/releases/${LATEST_VERSION}/package/bin/axstack-entry.js'`,
+		);
+	});
+
+	it.each([
+		"./bin/axstack-entry.js",
+		"./bin/axstack.js",
+	])("accepts the ./ form %s", async (bin) => {
+		const home = makeHome();
+		const target = releasePaths(home, LATEST_VERSION, bin.slice(2));
+		const result = await configureAxstack({
+			...target,
+			home,
+			extractor: makeExtractor([], bin),
+			runner: runner([]),
+		});
+		expect(result.ok).toBe(true);
+		expect(fs.readFileSync(target.shim, "utf8")).toContain(`'${target.cli}'`);
+	});
+
+	it.each([
+		"bin/evil.js",
+		"../x.js",
+		"bin/../bin/axstack-entry.js",
+		"/bin/axstack-entry.js",
+		"bin/axstack-entry.js/",
+		"",
+	])("fails closed on a disallowed manifest bin %j", async (bin) => {
+		const home = makeHome();
+		const target = releasePaths(home);
+		const calls = [];
+		const result = await configureAxstack({
+			...target,
+			home,
+			extractor: makeExtractor([], bin),
+			runner: runner(calls),
+		});
+		expect(result.ok).toBe(false);
+		expect(result.reason).toContain("bin mismatch");
+		expect(fs.existsSync(target.shim)).toBe(false);
+		expect(calls).toEqual([]);
+	});
+
+	it.each([
+		["bin/axstack-entry.js", "bin/axstack.js"],
+		["bin/axstack.js", "bin/axstack-entry.js"],
+	])("fails closed when the manifest names %s but the shim runs %s", async (named, shimmed) => {
+		const home = makeHome();
+		const target = seed(home, LATEST_VERSION, shimmed);
+		const other = path.join(target.release, named);
+		fs.writeFileSync(other, "other");
+		fs.writeFileSync(
+			path.join(target.release, "package.json"),
+			JSON.stringify(manifest(LATEST_VERSION, named)),
+		);
+		const before = fs.readFileSync(target.shim, "utf8");
+		const calls = [];
+		expect((await checkAxstack({ home, runner: runner(calls) })).ok).toBe(
+			false,
+		);
+		expect((await configureAxstack({ home, runner: runner(calls) })).ok).toBe(
+			false,
+		);
+		expect(calls).toEqual([]);
+		expect(fs.readFileSync(target.shim, "utf8")).toBe(before);
+	});
 });

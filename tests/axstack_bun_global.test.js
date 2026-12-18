@@ -4,20 +4,21 @@ import os from "node:os";
 import path from "node:path";
 
 const cli = path.resolve(import.meta.dir, "../haoshoku.js");
-const entry = "../install/global/node_modules/axstack/bin/axstack.js";
+const entryFor = (bin) => `../install/global/node_modules/axstack/${bin}`;
+const entry = entryFor("bin/axstack.js");
 const roots = [];
 
 afterEach(() => {
 	for (const root of roots.splice(0)) fs.rmSync(root, { recursive: true });
 });
 
-function fixture(overrides = {}) {
+function fixture(overrides = {}, link = entry) {
 	const root = fs.mkdtempSync(path.join(os.tmpdir(), "bun global-"));
 	roots.push(root);
 	const home = path.join(root, "home");
 	const shim = path.join(home, ".local/bin/axstack");
 	const globalBin = path.join(home, ".bun/bin/axstack");
-	const file = path.resolve(path.dirname(globalBin), entry);
+	const file = path.resolve(path.dirname(globalBin), link);
 	const manifest = path.join(path.dirname(file), "../package.json");
 	const pkg = {
 		name: "axstack",
@@ -28,7 +29,7 @@ function fixture(overrides = {}) {
 	for (const target of [shim, globalBin, file])
 		fs.mkdirSync(path.dirname(target), { recursive: true });
 	fs.symlinkSync(globalBin, shim);
-	fs.symlinkSync(entry, globalBin);
+	fs.symlinkSync(link, globalBin);
 	fs.writeFileSync(manifest, JSON.stringify(pkg));
 	fs.writeFileSync(
 		file,
@@ -236,4 +237,26 @@ test.each([
 	expect(output).toContain("Bun global");
 	expect(output).toContain("~/.bun/bin/axstack");
 	expect(output).not.toContain("unparsable");
+});
+
+test("verifies a Bun global link to the manifest's bin/axstack-entry.js", () => {
+	const bin = "bin/axstack-entry.js";
+	const { run, shim } = fixture({ bin: { axstack: bin } }, entryFor(bin));
+	for (const flag of [check, setup]) {
+		const { calls, output } = run(flag, 0);
+		expect(
+			calls.filter((s) => s.startsWith("exec ")),
+			output,
+		).toEqual([`exec ${shim} --version`]);
+	}
+});
+
+test.each([
+	["bin/axstack-entry.js", "bin/axstack.js"],
+	["bin/axstack.js", "bin/axstack-entry.js"],
+	["bin/other.js", "bin/other.js"],
+])("rejects a global manifest naming %s when the link targets %s", (named, linked) => {
+	const { run } = fixture({ bin: { axstack: named } }, entryFor(linked));
+	for (const flag of [check, setup])
+		expect(run(flag, 1).calls.filter((s) => s.startsWith("exec "))).toEqual([]);
 });
