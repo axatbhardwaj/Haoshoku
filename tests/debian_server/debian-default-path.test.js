@@ -35,6 +35,7 @@ describe("Debian default path", () => {
 		);
 		expect(helpers).toEqual([
 			"git",
+			"darkline",
 			"claude",
 			"gh-stack",
 			"worktree-cleanup",
@@ -44,6 +45,27 @@ describe("Debian default path", () => {
 			"t3-code-server",
 		]);
 		expect(result).toBe(true);
+	});
+
+	it.each([
+		"offline",
+		"fetch threw",
+	])("requests the static Darkline CLI and continues on %s", (reason) => {
+		const { events, result } = runDefaultSetupWithSafeDoubles({
+			darklineFailure: reason,
+		});
+		expect(result).toBe(true);
+		expect(events).toContainEqual({
+			type: "helper",
+			name: "darkline",
+			options: { cliOnly: true },
+		});
+		expect(events).toContainEqual({
+			type: "warning",
+			message: expect.stringContaining(
+				`Darkline installation failed (${reason})`,
+			),
+		});
 	});
 
 	it("requires T3 Code without a prompt and runs the same server helper", () => {
