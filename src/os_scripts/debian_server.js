@@ -13,11 +13,12 @@ import {
 import { configureAxstack } from "../helpers/configure_axstack.js";
 import { configureClaude } from "../helpers/configure_claude.js";
 import { configureCodex } from "../helpers/configure_codex.js";
+import { configureDarkline } from "../helpers/configure_darkline.js";
 import { installGhStack } from "../helpers/configure_gh_stack.js";
 import { configureGit } from "../helpers/configure_git.js";
 import { configureHermesRelay } from "../helpers/configure_hermes_relay.js";
-import { setupFirewall } from "../helpers/configure_tailnet_firewall.js";
 import { configureT3CodeServer } from "../helpers/configure_t3_code_server.js";
+import { setupFirewall } from "../helpers/configure_tailnet_firewall.js";
 import { syncWorktreeCleanup } from "../helpers/configure_worktree_cleanup.js";
 
 // --- Constants ---
@@ -260,6 +261,7 @@ export async function runDebianServerSetup({
 	configureAxstackImpl = configureAxstack,
 	configureClaudeImpl = configureClaude,
 	configureCodexImpl = configureCodex,
+	configureDarklineImpl = configureDarkline,
 } = {}) {
 	// SUDO PREFLIGHT: nearly every step shells out via `sudo`. Without a valid
 	// sudo session each one fails individually yet the run still reports
@@ -284,6 +286,14 @@ export async function runDebianServerSetup({
 	// desktop variants only. Browser/MIME, Brave policy, user-script, audio,
 	// monitor, workspace, and Omazed configuration therefore remain Arch-only.
 	if (await promptUser("Configure git?", true)) await configureGit();
+	try {
+		const result = await configureDarklineImpl({ cliOnly: true });
+		if (!result.ok) throw new Error(result.reason);
+	} catch (error) {
+		log.warning(
+			`Darkline installation failed (${error?.message ?? error}). Retry: haoshoku --darkline`,
+		);
+	}
 	const claudeResult = await configureClaudeImpl();
 	if (claudeResult?.ok === false) {
 		log.warning(
