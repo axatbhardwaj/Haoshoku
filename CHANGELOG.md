@@ -1,8 +1,13 @@
 # Changelog
 
-## Unreleased
+## 13.3.0 - 2026-12-18
 
-- Install signed Darkline releases for PDFs on Arch axnet hosts and the static CLI on Debian. Add `--darkline` and repair safe quoted Darkline launcher paths during MIME sync.
+- Install the Darkline desktop app and CLI on Arch axnet hosts and set
+  `application/pdf=anomaly.darkline.desktop` as the PDF default. Install the
+  static `musl` CLI on Debian (`axat-vps`). Verify the Ed25519 signature on the
+  checksum list and the download's SHA-256 before installing. Use
+  `haoshoku --darkline` to install or repair Darkline on its own. `--mimeapps`
+  removes quotes from safe `Exec=` paths in `anomaly.darkline.desktop`.
 
 ## 13.2.1 - 2026-12-18
 
