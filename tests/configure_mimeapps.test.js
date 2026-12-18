@@ -1300,26 +1300,84 @@ describe("deployed desktop Exec under a minimal PATH", () => {
 		).toBe(CLAUDE_HANDLER_DESKTOP);
 	});
 
-	// Omarchy launchers split Exec= on the first space, so a home with
-	// whitespace must keep the portable bare command.
-	it("keeps a bare Exec command when the home path contains whitespace", async () => {
+	// Unquoted Exec= tokens are parsed differently by desktop-file-validate, gio,
+	// xdg-mime and Omarchy launchers, so only conservative ASCII paths expand.
+	it("keeps a bare Exec command when the home path has unsafe Exec characters", async () => {
+		const desktopSource =
+			"[Desktop Entry]\r\nType=Application\r\nName=Browser\r\nExec=haoshoku-browser %U\r\n";
 		seedFakeRepo({
-			"haoshoku-browser.desktop": "[Desktop Entry]\nExec=haoshoku-browser %U\n",
+			"haoshoku-browser.desktop": desktopSource,
+			"claude-code-url-handler.desktop": CLAUDE_HANDLER_DESKTOP,
 		});
-		const home = path.join(tmpHome, "with space");
-		fs.mkdirSync(path.join(home, ".local", "bin"), { recursive: true });
-		fs.writeFileSync(path.join(home, ".local", "bin", "haoshoku-browser"), "", {
-			mode: 0o755,
-		});
+		const unsafeHomes = [
+			"with space",
+			"with\ttab",
+			"O'Neil",
+			"user%u",
+			"user%%",
+			'quote"home',
+			"back\\slash",
+			"semi;colon",
+			"dollar$home",
+			"glob[a]",
+			"colon:home",
+			"tilde~home",
+			"hash#home",
+			"amp&home",
+			"eq=home",
+			`ctl${String.fromCharCode(1)}home`,
+			`del${String.fromCharCode(127)}home`,
+			"josé",
+		];
+		for (const segment of unsafeHomes) {
+			const home = path.join(tmpHome, segment);
+			fs.mkdirSync(path.join(home, ".local", "bin"), { recursive: true });
+			fs.writeFileSync(
+				path.join(home, ".local", "bin", "haoshoku-browser"),
+				"#!/bin/sh\n",
+				{ mode: 0o755 },
+			);
 
-		await syncCapturingWarnings({ home, projectRoot: tmpProjectRoot });
+			await syncCapturingWarnings({ home, projectRoot: tmpProjectRoot });
 
-		expect(
-			fs.readFileSync(
-				path.join(applications(home), "haoshoku-browser.desktop"),
-				"utf8",
-			),
-		).toBe("[Desktop Entry]\nExec=haoshoku-browser %U\n");
+			expect(
+				fs.readFileSync(
+					path.join(applications(home), "haoshoku-browser.desktop"),
+					"utf8",
+				),
+			).toBe(desktopSource);
+		}
+
+		// Positive controls: safe ASCII paths expand both managed scripts and
+		// unmanaged executables already installed in ~/.local/bin.
+		for (const segment of ["plain", "user+1@host._-"]) {
+			const home = path.join(tmpHome, segment);
+			const localBin = path.join(home, ".local", "bin");
+			fs.mkdirSync(localBin, { recursive: true });
+			fs.writeFileSync(path.join(localBin, "haoshoku-browser"), "#!/bin/sh\n", {
+				mode: 0o755,
+			});
+			fs.writeFileSync(path.join(localBin, "claude"), "#!/bin/sh\n", {
+				mode: 0o755,
+			});
+
+			await syncCapturingWarnings({ home, projectRoot: tmpProjectRoot });
+
+			expect(
+				fs.readFileSync(
+					path.join(applications(home), "haoshoku-browser.desktop"),
+					"utf8",
+				),
+			).toBe(
+				`[Desktop Entry]\r\nType=Application\r\nName=Browser\r\nExec=${localBin}/haoshoku-browser %U\r\n`,
+			);
+			expect(
+				fs.readFileSync(
+					path.join(applications(home), "claude-code-url-handler.desktop"),
+					"utf8",
+				),
+			).toContain(`Exec=${localBin}/claude --handle-uri %u`);
+		}
 	});
 
 	it("replaces a symlinked desktop entry instead of writing through it", async () => {
