@@ -342,9 +342,9 @@ printf '%s\\0' ardia "$@" > "$ROUTER_CALL"
 				expect(dispatches.some((line) => line.includes("window.move"))).toBe(
 					false,
 				);
-				expect(
-					dispatches.some((line) => line.includes("toggle_special")),
-				).toBe(false);
+				expect(dispatches.some((line) => line.includes("toggle_special"))).toBe(
+					false,
+				);
 			});
 
 			it("launches Ardia with the URL when no window exists", async () => {
@@ -674,7 +674,37 @@ printf '%s\\0' ardia "$@" > "$ROUTER_CALL"
 			env: { HYPRLAND_INSTANCE_SIGNATURE: "", XDG_RUNTIME_DIR: directory },
 		});
 		expect(result.exitCode).toBe(0);
-		expect(forwardedArguments()).toEqual(["flux-wrapper", ...urls]);
+		// The repo's sibling haoshoku-chromium-flux wins over the PATH mock.
+		expect(forwardedArguments()).toEqual([...fluxLaunch(), ...urls]);
+	});
+
+	// Mutation caught: a bare `exec haoshoku-chromium-flux` exits 127 when a
+	// portal or systemd unit runs the router with ~/.local/bin off PATH.
+	it("runs the sibling Flux wrapper when PATH excludes the script directory", async () => {
+		const localBin = path.join(directory, "local-bin");
+		fs.mkdirSync(localBin);
+		const router = path.join(localBin, "haoshoku-browser");
+		fs.copyFileSync(browserRouter, router);
+		fs.chmodSync(router, 0o755);
+		fs.renameSync(
+			path.join(directory, "haoshoku-chromium-flux"),
+			path.join(localBin, "haoshoku-chromium-flux"),
+		);
+		const proc = Bun.spawn(["bash", router, "https://example.test/"], {
+			env: {
+				HOME: directory,
+				HYPRLAND_INSTANCE_SIGNATURE: "",
+				PATH: directory,
+				ROUTER_CALL: call,
+				XDG_RUNTIME_DIR: directory,
+			},
+		});
+
+		expect(await proc.exited).toBe(0);
+		expect(forwardedArguments()).toEqual([
+			"flux-wrapper",
+			"https://example.test/",
+		]);
 	});
 
 	// Mutation caught: accepting jq's partial stdout after a parse failure can send
