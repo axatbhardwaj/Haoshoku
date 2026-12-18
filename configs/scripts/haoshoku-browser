@@ -16,6 +16,12 @@ if command -v ardia >/dev/null 2>&1; then
 	class=ardia
 	browser=(ardia)
 elif [[ -z "${HYPRLAND_INSTANCE_SIGNATURE:-}" ]]; then
+	# A minimal PATH (portals, systemd units, non-login SSH) lacks ~/.local/bin,
+	# so prefer the sibling wrapper deployed next to this script.
+	script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+	if [[ -x "$script_dir/haoshoku-chromium-flux" ]]; then
+		exec "$script_dir/haoshoku-chromium-flux" "$@"
+	fi
 	exec haoshoku-chromium-flux "$@"
 else
 	profiles_helper="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)/haoshoku-chromium-profiles"
