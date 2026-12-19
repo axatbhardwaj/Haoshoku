@@ -136,9 +136,8 @@ generic `com.mitchellh.ghostty`), T3 Code `com.t3tools.T3Code`, Zed
 `teams-for-linux` and Telegram `TelegramDesktop` / `org.telegram.desktop`.
 Overlay members are 1Password `com.onepassword.OnePassword` / `1Password` /
 `1password`, Spotify, Signal, WhatsApp `brave-web.whatsapp.com__-Default`,
-the six Brave streaming apps (`brave-youtube.com__-Default`,
-`brave-www.netflix.com__-Default`, `brave-www.jiohotstar.com__-Default`,
-`brave-www.crunchyroll.com__-Default`, `brave-reanime.to__home-Default`,
+the four Brave streaming apps (`brave-www.jiohotstar.com__-Default`,
+`brave-reanime.to__home-Default`, `brave-www.fancode.com__-Default`,
 `brave-www.twitch.tv__-Default`) and Steam `steam` / `Steam`. Read windows with
 `hl.get_windows()`; `hl.get_clients` is not an Omarchy 4.6 API.
 
@@ -147,15 +146,16 @@ The `browser-flux` overlay has one member, Ardia (`ardia`). Little Ardia
 The Brave Origin fallback retains `--class=chromium-flux`. Keep that exact
 Wayland class to avoid a registry migration and duplicate-class conflicts.
 
-WhatsApp and the six Brave Origin streaming overlays (`YouTube`, `Netflix`,
-`JioHotstar`, `Crunchyroll`, `Re:ANIME`, `Twitch`) are the only managed web
-apps. WhatsApp opens through `haoshoku-chromium-flux` in the communication
-overlay or from `SUPER + SHIFT + ALT + G`. The six streaming overlays are
-restored on `SUPER+Y/N/J/R/F/SHIFT+T` (with their opaque `1.0` override rule
-applied last after Brave glass, and fullscreen/split relocated to
-`SUPER + CTRL + SHIFT + F/J`) because Ardia on Linux still has Widevine DRM
-issues. `X` and all other non-streaming PWAs remain retired; use Ardia tabs or
-Top Apps for those sites.
+WhatsApp and the four Brave Origin streaming overlays (`JioHotstar`,
+`Re:ANIME`, `FanCode`, `Twitch`) are the only managed web apps. WhatsApp opens
+through `haoshoku-chromium-flux` in the communication overlay or from
+`SUPER + SHIFT + ALT + G`. The four streaming overlays are bound on
+`SUPER+J` (JioHotstar), `SUPER+R` (Re:ANIME), `SUPER+F` (FanCode), and
+`SUPER+SHIFT+T` (Twitch), with their opaque `1.0` override rule applied last
+after Brave glass and fullscreen/split relocated to
+`SUPER + CTRL + SHIFT + F/J`, because Ardia on Linux still has Widevine DRM
+issues. `YouTube`, `Netflix`, `Crunchyroll`, `X`, and all other non-streaming
+PWAs are retired; use Ardia tabs or Top Apps for those sites.
 
 Steam stays in `special:steam`. Only the main window (`title = "^Steam$"`)
 tiles, overriding Omarchy’s stock floating rule; secondary Steam windows float
@@ -190,7 +190,7 @@ downstream artifacts that Omarchy generates.
   profile class (currently only `chromium-flux`).
 - Aurora glass sets opacity to `0.88` when active and `0.84` when inactive
   for Brave web apps matching `^brave-.*__-Default$`. Apply the override for
-  the six Brave streaming apps last so video stays fully opaque (`1.0` in
+  the four Brave streaming apps last so video stays fully opaque (`1.0` in
   both states).
 - `ardia` and `ardia-little` stay fully opaque (`1.0` in both states).
   Ardia's Wayland subsurface sets an opaque region that leaves a translucent
