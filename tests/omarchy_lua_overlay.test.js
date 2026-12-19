@@ -434,6 +434,39 @@ describe("Omarchy v4 Lua overlay", () => {
 				chord,
 			).toEqual(["unbind"]);
 		}
+		const workspaces = readSource(workspacesPath);
+		expect(workspaces).not.toContain("special:x");
+		expect(workspaces).not.toContain("brave-x.com__-Default");
+	});
+
+	it("restores the six streaming overlays and opaque video override in workspaces.lua", () => {
+		const workspaces = readSource(workspacesPath);
+		const operations = parseBindOperations(workspaces);
+		const typesFor = (chord) =>
+			operations
+				.filter((operation) => operation.chord === canonicalChord(chord))
+				.map(({ type }) => type);
+
+		for (const chord of [
+			"SUPER + Y",
+			"SUPER + N",
+			"SUPER + R",
+			"SUPER + CTRL + SHIFT + J",
+			"SUPER + CTRL + SHIFT + F",
+		]) {
+			expect(typesFor(chord), chord).toEqual(["bind"]);
+		}
+		for (const chord of ["SUPER + J", "SUPER + F", "SUPER + SHIFT + T"]) {
+			expect(typesFor(chord), chord).toEqual(["unbind", "bind"]);
+		}
+		const glassIndex = workspaces.indexOf(
+			'o.window("^brave-.*__-Default$", { opacity = "0.88 override 0.84 override" })',
+		);
+		const opaqueIndex = workspaces.indexOf(
+			'o.window("^(brave-youtube\\\\.com__-Default|brave-www\\\\.crunchyroll\\\\.com__-Default|brave-www\\\\.jiohotstar\\\\.com__-Default|brave-reanime\\\\.to__home-Default|brave-www\\\\.netflix\\\\.com__-Default|brave-www\\\\.twitch\\\\.tv__-Default)$",',
+		);
+		expect(glassIndex).toBeGreaterThan(-1);
+		expect(opaqueIndex).toBeGreaterThan(glassIndex);
 	});
 
 	it("uses o.rebind and declarative actions for same-key stock overrides", () => {
@@ -670,9 +703,9 @@ describe("Omarchy v4 Lua overlay", () => {
 			},
 			"workspaces.lua": {
 				unbind: 0,
-				bind: 10,
-				rebind: 8,
-				window: 15,
+				bind: 15,
+				rebind: 11,
+				window: 22,
 				workspace: 4,
 				execOnStart: 3,
 				env: 0,

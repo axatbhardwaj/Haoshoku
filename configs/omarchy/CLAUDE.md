@@ -46,7 +46,8 @@ Workspace deploy and `--3-4-migrate` refuse before any write unless Omarchy is
 Documented exceptions to `o.rebind` and declarative actions:
 
 - Cross-key relocations keep `hl.unbind` plus `o.bind` on the new chord: only
-  `T` (T3 Code). `F`, `J` and `Shift+X` are stock again since OM-4.
+  `T` (T3 Code). `F` and `J` use `o.rebind` plus `o.bind` in `workspaces.lua`;
+  `Shift+X` stays unbound in `bindings.lua`.
 - Unbind-only blocks stay `hl.unbind`: they guard overlay hazards.
 - `haoshoku-chromium-flux` web apps keep their shell commands, because
   `{ webapp = ... }` would break the Brave profile and window-class contract.
@@ -134,20 +135,27 @@ generic `com.mitchellh.ghostty`), T3 Code `com.t3tools.T3Code`, Zed
 `dev.zed.Zed`, Omakade `io.github.tsouth89.Omakade`, `vesktop`,
 `teams-for-linux` and Telegram `TelegramDesktop` / `org.telegram.desktop`.
 Overlay members are 1Password `com.onepassword.OnePassword` / `1Password` /
-`1password`, Spotify, Signal, WhatsApp `brave-web.whatsapp.com__-Default` and
-Steam `steam` / `Steam`. Read windows with `hl.get_windows()`; `hl.get_clients`
-is not an Omarchy 4.6 API.
+`1password`, Spotify, Signal, WhatsApp `brave-web.whatsapp.com__-Default`,
+the six Brave streaming apps (`brave-youtube.com__-Default`,
+`brave-www.netflix.com__-Default`, `brave-www.jiohotstar.com__-Default`,
+`brave-www.crunchyroll.com__-Default`, `brave-reanime.to__home-Default`,
+`brave-www.twitch.tv__-Default`) and Steam `steam` / `Steam`. Read windows with
+`hl.get_windows()`; `hl.get_clients` is not an Omarchy 4.6 API.
 
 The `browser-flux` overlay has one member, Ardia (`ardia`). Little Ardia
 (`ardia-little`) stays independent even when it shares Ardia's process.
 The Brave Origin fallback retains `--class=chromium-flux`. Keep that exact
 Wayland class to avoid a registry migration and duplicate-class conflicts.
 
-WhatsApp is the only managed web app. It opens through
-`haoshoku-chromium-flux` in the communication overlay or from
-`SUPER + SHIFT + ALT + G`. Use Ardia tabs or Top Apps for other sites,
-including Widevine streaming on Linux. Omarchy's fullscreen, split and
-Activity shortcuts use their stock chords again.
+WhatsApp and the six Brave Origin streaming overlays (`YouTube`, `Netflix`,
+`JioHotstar`, `Crunchyroll`, `Re:ANIME`, `Twitch`) are the only managed web
+apps. WhatsApp opens through `haoshoku-chromium-flux` in the communication
+overlay or from `SUPER + SHIFT + ALT + G`. The six streaming overlays are
+restored on `SUPER+Y/N/J/R/F/SHIFT+T` (with their opaque `1.0` override rule
+applied last after Brave glass, and fullscreen/split relocated to
+`SUPER + CTRL + SHIFT + F/J`) because Ardia on Linux still has Widevine DRM
+issues. `X` and all other non-streaming PWAs remain retired; use Ardia tabs or
+Top Apps for those sites.
 
 Steam stays in `special:steam`. Only the main window (`title = "^Steam$"`)
 tiles, overriding Omarchy’s stock floating rule; secondary Steam windows float

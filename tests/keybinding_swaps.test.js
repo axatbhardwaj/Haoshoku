@@ -247,26 +247,25 @@ describe("Omarchy keybinding swaps", () => {
 		expect(JSON.stringify(swaps)).not.toContain("nautilus");
 	});
 
-	it("leaves retired workspace chords to stock and drops code: entries", () => {
-		const operations = [...overlaySources.values()].flatMap((source) =>
-			parseBindOperations(source),
-		);
+	it("keeps restored overlay chords out of bindings.lua and drops code: entries", () => {
 		const registered = swaps.map((swap) =>
 			canonicalChord(swap.hl_unbind.match(/^hl\.unbind\("([^"]+)"\)$/)[1]),
 		);
+		const bindings = parseBindOperations(
+			sourceFor("configs/omarchy/haoshoku/bindings.lua"),
+		).map(({ chord }) => chord);
 
 		for (const chord of [
 			"SUPER + F",
 			"SUPER + J",
 			"SUPER + SHIFT + T",
+			"SUPER + N",
+			"SUPER + Y",
+			"SUPER + R",
 			"SUPER + CTRL + SHIFT + F",
 			"SUPER + CTRL + SHIFT + J",
 		]) {
-			expect(
-				operations.map((operation) => operation.chord),
-				chord,
-			).not.toContain(canonicalChord(chord));
-			expect(registered, chord).not.toContain(canonicalChord(chord));
+			expect(bindings, chord).not.toContain(canonicalChord(chord));
 		}
 		expect(registered.filter((chord) => chord.includes("code:"))).toEqual([]);
 	});
@@ -312,6 +311,12 @@ describe("Omarchy keybinding swaps", () => {
 				'o.bind("SUPER + SHIFT + S", "Google Maps", { webapp = "https://maps.google.com/", focus = true })',
 			"SUPER + L":
 				'o.bind("SUPER + L", "Cycle workspace layout", "omarchy-hyprland-workspace-layout-toggle")',
+			"SUPER + F":
+				'o.bind("SUPER + F", "Full screen", hl.dsp.window.fullscreen({ mode = "fullscreen" }))',
+			"SUPER + J":
+				'o.bind("SUPER + J", "Toggle window split", hl.dsp.layout("togglesplit"))',
+			"SUPER + SHIFT + T":
+				'o.bind("SUPER + SHIFT + T", "Activity", { tui = "btop" })',
 			"SUPER + I":
 				'o.bind("SUPER + I", "Switch input language", "omarchy-input-method cycle")',
 		};
