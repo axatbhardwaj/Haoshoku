@@ -1,11 +1,13 @@
 # Changelog
 
-## Unreleased
+## 13.5.0 - 2026-12-20
 
 - Update Brave Origin streaming overlays to four active apps: add `FanCode` on
   `SUPER+F`, move `Re:ANIME` to `SUPER+R`, keep `JioHotstar` (`SUPER+J`) and
   `Twitch` (`SUPER+SHIFT+T`), narrow the opaque `1.0` video override rule to
-  those four apps, and retire `YouTube`, `Netflix`, and `Crunchyroll` overlays.
+  those four streaming overlays, and retire `YouTube` (`SUPER+Y`), `Netflix`
+  (`SUPER+N`), and `Crunchyroll` overlays. `WhatsApp` stays active (`SUPER+G` /
+  `SUPER+SHIFT+ALT+G`).
 
 ## 13.4.1 - 2026-12-20
 
