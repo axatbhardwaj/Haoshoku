@@ -323,19 +323,19 @@ install. Ardia keeps its default theme. Enable the Command Line
 plugin, **Automation → Let programs control Ardia** and account sign-ins by
 hand on each host; setup never grants them.
 
-**WhatsApp** and the six **Brave Origin streaming overlays** (`YouTube`,
-`Netflix`, `JioHotstar`, `Crunchyroll`, `Re:ANIME`, `Twitch`) are the only
-managed web apps. WhatsApp opens through Brave Origin in the communication
-overlay (`Super+G`), directly with `Super+Shift+Alt+G`, or from the WhatsApp
-desktop launcher, and shares `~/.config/brave-haoshoku/flux` with the Flux
-streaming overlays and legacy KDE browser shortcuts; Netflix uses its own
-profile (`~/.config/brave-haoshoku/netflix`) with `--disable-gpu`. The six
-streaming overlays are restored on `Super+Y/N/J/R/F/Shift+T` (relocating
-fullscreen and toggle split to `Super+Ctrl+Shift+F/J`) because Ardia on Linux
-still has Widevine DRM issues. `X` and all other non-streaming PWAs remain
-retired — use **Ardia** tabs or Top Apps for those sites. `haoshoku --mimeapps`
-removes the retired Omarchy launchers and the duplicate WhatsApp launcher while
-preserving native launchers and WhatsApp's installed icon.
+**WhatsApp** and the four **Brave Origin streaming overlays** (`JioHotstar`,
+`Re:ANIME`, `FanCode`, `Twitch`) are the only managed web apps. WhatsApp opens
+through Brave Origin in the communication overlay (`Super+G`), directly with
+`Super+Shift+Alt+G`, or from the WhatsApp desktop launcher, and shares
+`~/.config/brave-haoshoku/flux` with the Flux streaming overlays and legacy KDE
+browser shortcuts. The four streaming overlays are bound on `Super+J`
+(JioHotstar), `Super+R` (Re:ANIME), `Super+F` (FanCode), and `Super+Shift+T`
+(Twitch) (relocating fullscreen and toggle split to `Super+Ctrl+Shift+F/J`)
+because Ardia on Linux still has Widevine DRM issues. `YouTube`, `Netflix`,
+`Crunchyroll`, `X`, and all other non-streaming PWAs are retired — use
+**Ardia** tabs or Top Apps for those sites. `haoshoku --mimeapps` removes the
+retired Omarchy launchers and the duplicate WhatsApp launcher while preserving
+native launchers and WhatsApp's installed icon.
 
 **Brave Origin** handles default links when `ardia` is missing from PATH.
 A hidden `google-chrome.desktop` shadow keeps `omarchy-launch-webapp` on
@@ -345,10 +345,10 @@ the managed Flux entry with class `chromium-flux`. Use Brave Containers in
 Flux for multiple accounts.
 
 Hyprland applies glass at **0.88/0.84** opacity (active/inactive) to
-Brave web apps such as WhatsApp. YouTube, Crunchyroll, JioHotstar, Re:ANIME,
-Netflix and Twitch stay opaque at **1.0** via the final streaming override
-rule. Ardia and Little Ardia also stay opaque at **1.0**, because lower
-opacity leaves a translucent strip when the Ardia sidebar collapses.
+Brave web apps such as WhatsApp. JioHotstar, Re:ANIME, FanCode, and Twitch
+stay opaque at **1.0** via the final streaming override rule. Ardia and Little
+Ardia also stay opaque at **1.0**, because lower opacity leaves a translucent
+strip when the Ardia sidebar collapses.
 
 On first Brave launch, choose **Proceed with Origin for free on Linux** if
 prompted. Enable **Widevine** in `brave://settings/extensions` in the profile

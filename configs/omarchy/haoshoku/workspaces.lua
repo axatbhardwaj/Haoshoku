@@ -240,25 +240,14 @@ local OVERLAYS = {
   ["browser-flux"] = {
     { classes = { "ardia" }, command = "ardia" },
   },
-  youtube = {
-    { classes = { "brave-youtube.com__-Default" }, command = "haoshoku-chromium-flux --app=https://youtube.com/" },
-  },
-  netflix = {
-    {
-      classes = { "brave-www.netflix.com__-Default" },
-      -- Separate profile so --disable-gpu starts its own process instead of
-      -- joining the running GPU-enabled flux browser process.
-      command = "brave-origin --user-data-dir=$HOME/.config/brave-haoshoku/netflix --disable-gpu --no-first-run --no-default-browser-check --app=https://www.netflix.com/",
-    },
-  },
   jiohotstar = {
     { classes = { "brave-www.jiohotstar.com__-Default" }, command = "haoshoku-chromium-flux --app=https://www.jiohotstar.com/" },
   },
-  crunchyroll = {
-    { classes = { "brave-www.crunchyroll.com__-Default" }, command = "haoshoku-chromium-flux --app=https://www.crunchyroll.com/" },
-  },
   reanime = {
     { classes = { "brave-reanime.to__home-Default" }, command = "haoshoku-chromium-flux --app=https://reanime.to/home" },
+  },
+  fancode = {
+    { classes = { "brave-www.fancode.com__-Default" }, command = "haoshoku-chromium-flux --app=https://www.fancode.com/" },
   },
   twitch = {
     { classes = { "brave-www.twitch.tv__-Default" }, command = "haoshoku-chromium-flux --app=https://www.twitch.tv/" },
@@ -406,11 +395,9 @@ o.window("^[Ss]team$", { workspace = "special:steam silent", float = true })
 o.window("^SteamWebhelper$", { workspace = "special:steam", float = true })
 o.window({ class = "^[Ss]team$", title = "^Steam$" }, { workspace = "special:steam silent", tile = true })
 o.window("^ardia$", { workspace = "special:browser-flux" })
-o.window("^brave-youtube\\.com__-Default$", { workspace = "special:youtube" })
-o.window("^brave-www\\.netflix\\.com__-Default$", { workspace = "special:netflix" })
 o.window("^brave-www\\.jiohotstar\\.com__-Default$", { workspace = "special:jiohotstar" })
-o.window("^brave-www\\.crunchyroll\\.com__-Default$", { workspace = "special:crunchyroll" })
 o.window("^brave-reanime\\.to__home-Default$", { workspace = "special:reanime" })
+o.window("^brave-www\\.fancode\\.com__-Default$", { workspace = "special:fancode" })
 o.window("^brave-www\\.twitch\\.tv__-Default$", { workspace = "special:twitch" })
 o.window("^chatgpt$", { workspace = "special:assistants silent" })
 o.window("^com\\.anthropic\\.Claude$", { workspace = "special:assistants silent" })
@@ -424,8 +411,7 @@ o.window("^([Ss]ignal|brave-web\\.whatsapp\\.com__-Default|TelegramDesktop|org\\
 -- translucent strip when the sidebar collapses under < 1.0 opacity.
 o.window("^(ardia|ardia-little)$", { opacity = "1 override 1 override" })
 o.window("^brave-.*__-Default$", { opacity = "0.88 override 0.84 override" })
-o.window("^(brave-youtube\\.com__-Default|brave-www\\.crunchyroll\\.com__-Default|brave-www\\.jiohotstar\\.com__-Default|brave-reanime\\.to__home-Default|brave-www\\.netflix\\.com__-Default|brave-www\\.twitch\\.tv__-Default)$",
-  { opacity = "1 override 1 override" })
+o.window("^(brave-www\\.jiohotstar\\.com__-Default|brave-reanime\\.to__home-Default|brave-www\\.fancode\\.com__-Default|brave-www\\.twitch\\.tv__-Default)$", { opacity = "1 override 1 override" })
 
 hl.workspace_rule({ workspace = "special:communication", layout = "scrolling" })
 hl.workspace_rule({ workspace = "special:assistants", layout = "scrolling" })
@@ -586,12 +572,10 @@ o.rebind("SUPER + G", "Communication overlay", M.overlay("communication", { moni
 o.bind("SUPER + CTRL + SHIFT + G", "Toggle window grouping", hl.dsp.group.toggle())
 o.rebind("SUPER + S", "Steam overlay", M.overlay("steam"))
 o.bind("SUPER + B", "Browser overlay", M.overlay("browser-flux"))
-o.bind("SUPER + Y", "YouTube overlay", M.overlay("youtube"))
-o.bind("SUPER + N", "Netflix overlay", M.overlay("netflix"))
 o.rebind("SUPER + J", "JioHotstar overlay", M.overlay("jiohotstar"))
 o.bind("SUPER + CTRL + SHIFT + J", "Toggle window split", hl.dsp.layout("togglesplit"))
-o.bind("SUPER + R", "Crunchyroll overlay", M.overlay("crunchyroll"))
-o.rebind("SUPER + F", "Re:ANIME overlay", M.overlay("reanime"))
+o.bind("SUPER + R", "Re:ANIME overlay", M.overlay("reanime"))
+o.rebind("SUPER + F", "FanCode overlay", M.overlay("fancode"))
 o.bind("SUPER + CTRL + SHIFT + F", "Full screen", hl.dsp.window.fullscreen({ mode = "fullscreen" }))
 o.rebind("SUPER + SHIFT + T", "Twitch overlay", M.overlay("twitch"))
 o.rebind("SUPER + I", "AI assistants overlay", M.overlay("assistants", { ordered = true }))

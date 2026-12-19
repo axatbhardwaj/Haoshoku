@@ -496,19 +496,17 @@ report(obs.window_rules)`).reports;
 			{ match: "^brave-.*__-Default$", opacity: glass },
 			{
 				match:
-					"^(brave-youtube\\.com__-Default|brave-www\\.crunchyroll\\.com__-Default|brave-www\\.jiohotstar\\.com__-Default|brave-reanime\\.to__home-Default|brave-www\\.netflix\\.com__-Default|brave-www\\.twitch\\.tv__-Default)$",
+					"^(brave-www\\.jiohotstar\\.com__-Default|brave-reanime\\.to__home-Default|brave-www\\.fancode\\.com__-Default|brave-www\\.twitch\\.tv__-Default)$",
 				opacity: opaque,
 			},
 		]);
 	});
 
 	luaIt(
-		"toggles restored streaming and assistant overlays, relocates F/J, and keeps X retired",
+		"toggles active streaming and assistant overlays, relocates F/J, and keeps YouTube, Netflix, Crunchyroll, and X retired",
 		() => {
-			const [observed, xBound] = run(`${threeMonitors}
+			const [observed, yBound, nBound, xBound] = run(`${threeMonitors}
 load_workspaces()
-press("SUPER + Y")
-press("SUPER + N")
 press("SUPER + J")
 press("SUPER + R")
 press("SUPER + F")
@@ -517,14 +515,16 @@ press("SUPER + I")
 press("SUPER + CTRL + SHIFT + J")
 press("SUPER + CTRL + SHIFT + F")
 report(obs)
+report(bound("SUPER + Y"))
+report(bound("SUPER + N"))
 report(bound("SUPER + SHIFT + X"))`).reports;
+			expect(yBound).toBe(false);
+			expect(nBound).toBe(false);
 			expect(xBound).toBe(false);
 			expect(observed.toggles).toEqual([
-				"youtube",
-				"netflix",
 				"jiohotstar",
-				"crunchyroll",
 				"reanime",
+				"fancode",
 				"twitch",
 				"assistants",
 			]);
@@ -533,22 +533,18 @@ report(bound("SUPER + SHIFT + X"))`).reports;
 				{ kind: "fullscreen", value: { mode: "fullscreen" } },
 			]);
 			expect(observed.exec).toEqual([
-				"[workspace special:youtube silent] uwsm-app -- haoshoku-chromium-flux --app=https://youtube.com/",
-				"[workspace special:netflix silent] uwsm-app -- brave-origin --user-data-dir=$HOME/.config/brave-haoshoku/netflix --disable-gpu --no-first-run --no-default-browser-check --app=https://www.netflix.com/",
 				"[workspace special:jiohotstar silent] uwsm-app -- haoshoku-chromium-flux --app=https://www.jiohotstar.com/",
-				"[workspace special:crunchyroll silent] uwsm-app -- haoshoku-chromium-flux --app=https://www.crunchyroll.com/",
 				"[workspace special:reanime silent] uwsm-app -- haoshoku-chromium-flux --app=https://reanime.to/home",
+				"[workspace special:fancode silent] uwsm-app -- haoshoku-chromium-flux --app=https://www.fancode.com/",
 				"[workspace special:twitch silent] uwsm-app -- haoshoku-chromium-flux --app=https://www.twitch.tv/",
 				"[workspace special:assistants silent] uwsm-app -- codex-desktop",
 				"[workspace special:assistants silent] uwsm-app -- claude-desktop",
 				"[workspace special:assistants silent] uwsm-app -- antigravity",
 			]);
 			const streamingWorkspaces = new Set([
-				"special:youtube",
-				"special:netflix",
 				"special:jiohotstar",
-				"special:crunchyroll",
 				"special:reanime",
+				"special:fancode",
 				"special:twitch",
 			]);
 			expect(
@@ -557,33 +553,31 @@ report(bound("SUPER + SHIFT + X"))`).reports;
 				),
 			).toEqual([
 				{
-					match: "^brave-youtube\\.com__-Default$",
-					workspace: "special:youtube",
-				},
-				{
-					match: "^brave-www\\.netflix\\.com__-Default$",
-					workspace: "special:netflix",
-				},
-				{
 					match: "^brave-www\\.jiohotstar\\.com__-Default$",
 					workspace: "special:jiohotstar",
-				},
-				{
-					match: "^brave-www\\.crunchyroll\\.com__-Default$",
-					workspace: "special:crunchyroll",
 				},
 				{
 					match: "^brave-reanime\\.to__home-Default$",
 					workspace: "special:reanime",
 				},
 				{
+					match: "^brave-www\\.fancode\\.com__-Default$",
+					workspace: "special:fancode",
+				},
+				{
 					match: "^brave-www\\.twitch\\.tv__-Default$",
 					workspace: "special:twitch",
 				},
 			]);
+			const retiredWorkspaces = new Set([
+				"special:youtube",
+				"special:netflix",
+				"special:crunchyroll",
+				"special:x",
+			]);
 			expect(
-				observed.window_rules.filter(
-					({ workspace }) => workspace === "special:x",
+				observed.window_rules.filter(({ workspace }) =>
+					retiredWorkspaces.has(workspace),
 				),
 			).toEqual([]);
 		},
