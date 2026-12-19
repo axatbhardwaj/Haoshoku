@@ -485,62 +485,109 @@ report(obs)`);
 		expect(hide.toggles).toEqual(["browser-flux"]);
 	});
 
-	luaIt("keeps Ardia opaque and applies Brave glass for WhatsApp", () => {
+	luaIt("keeps Ardia opaque and applies Brave glass before streaming", () => {
 		const [rules] = run(`${threeMonitors}
 load_workspaces()
 report(obs.window_rules)`).reports;
+		const glass = "0.88 override 0.84 override";
+		const opaque = "1 override 1 override";
 		expect(rules.filter((rule) => rule.opacity)).toEqual([
-			{ match: "^(ardia|ardia-little)$", opacity: "1 override 1 override" },
-			{ match: "^brave-.*__-Default$", opacity: "0.88 override 0.84 override" },
+			{ match: "^(ardia|ardia-little)$", opacity: opaque },
+			{ match: "^brave-.*__-Default$", opacity: glass },
+			{
+				match:
+					"^(brave-youtube\\.com__-Default|brave-www\\.crunchyroll\\.com__-Default|brave-www\\.jiohotstar\\.com__-Default|brave-reanime\\.to__home-Default|brave-www\\.netflix\\.com__-Default|brave-www\\.twitch\\.tv__-Default)$",
+				opacity: opaque,
+			},
 		]);
 	});
 
-	luaIt("retires web app overlays and restores stock F, J, and Shift+T", () => {
-		const [observed, removedBinds] = run(`${threeMonitors}
-o.bind("SUPER + F", "Full screen", hl.dsp.window.fullscreen({ mode = "fullscreen" }))
-o.bind("SUPER + J", "Toggle window split", hl.dsp.layout("togglesplit"))
-o.bind("SUPER + SHIFT + T", "Activity", "btop")
+	luaIt(
+		"toggles restored streaming and assistant overlays, relocates F/J, and keeps X retired",
+		() => {
+			const [observed, xBound] = run(`${threeMonitors}
 load_workspaces()
-press("SUPER + F")
+press("SUPER + Y")
+press("SUPER + N")
 press("SUPER + J")
+press("SUPER + R")
+press("SUPER + F")
 press("SUPER + SHIFT + T")
 press("SUPER + I")
+press("SUPER + CTRL + SHIFT + J")
+press("SUPER + CTRL + SHIFT + F")
 report(obs)
-report({
-  bound("SUPER + Y"),
-  bound("SUPER + N"),
-  bound("SUPER + R"),
-  bound("SUPER + SHIFT + X"),
-  bound("SUPER + CTRL + SHIFT + J"),
-  bound("SUPER + CTRL + SHIFT + F"),
-})`).reports;
-		expect(removedBinds).toEqual([false, false, false, false, false, false]);
-		expect(observed.toggles).toEqual(["assistants"]);
-		expect(observed.other).toEqual([
-			{ kind: "fullscreen", value: { mode: "fullscreen" } },
-			{ kind: "layout", value: "togglesplit" },
-		]);
-		expect(observed.exec).toEqual([
-			"btop",
-			"[workspace special:assistants silent] uwsm-app -- codex-desktop",
-			"[workspace special:assistants silent] uwsm-app -- claude-desktop",
-			"[workspace special:assistants silent] uwsm-app -- antigravity",
-		]);
-		const retired = [
-			"youtube",
-			"netflix",
-			"jiohotstar",
-			"crunchyroll",
-			"reanime",
-			"twitch",
-			"x",
-		];
-		expect(
-			observed.window_rules.filter(({ workspace }) =>
-				retired.includes(workspace?.replace(/^special:/, "").split(" ")[0]),
-			),
-		).toEqual([]);
-	});
+report(bound("SUPER + SHIFT + X"))`).reports;
+			expect(xBound).toBe(false);
+			expect(observed.toggles).toEqual([
+				"youtube",
+				"netflix",
+				"jiohotstar",
+				"crunchyroll",
+				"reanime",
+				"twitch",
+				"assistants",
+			]);
+			expect(observed.other).toEqual([
+				{ kind: "layout", value: "togglesplit" },
+				{ kind: "fullscreen", value: { mode: "fullscreen" } },
+			]);
+			expect(observed.exec).toEqual([
+				"[workspace special:youtube silent] uwsm-app -- haoshoku-chromium-flux --app=https://youtube.com/",
+				"[workspace special:netflix silent] uwsm-app -- brave-origin --user-data-dir=$HOME/.config/brave-haoshoku/netflix --disable-gpu --no-first-run --no-default-browser-check --app=https://www.netflix.com/",
+				"[workspace special:jiohotstar silent] uwsm-app -- haoshoku-chromium-flux --app=https://www.jiohotstar.com/",
+				"[workspace special:crunchyroll silent] uwsm-app -- haoshoku-chromium-flux --app=https://www.crunchyroll.com/",
+				"[workspace special:reanime silent] uwsm-app -- haoshoku-chromium-flux --app=https://reanime.to/home",
+				"[workspace special:twitch silent] uwsm-app -- haoshoku-chromium-flux --app=https://www.twitch.tv/",
+				"[workspace special:assistants silent] uwsm-app -- codex-desktop",
+				"[workspace special:assistants silent] uwsm-app -- claude-desktop",
+				"[workspace special:assistants silent] uwsm-app -- antigravity",
+			]);
+			const streamingWorkspaces = new Set([
+				"special:youtube",
+				"special:netflix",
+				"special:jiohotstar",
+				"special:crunchyroll",
+				"special:reanime",
+				"special:twitch",
+			]);
+			expect(
+				observed.window_rules.filter(({ workspace }) =>
+					streamingWorkspaces.has(workspace),
+				),
+			).toEqual([
+				{
+					match: "^brave-youtube\\.com__-Default$",
+					workspace: "special:youtube",
+				},
+				{
+					match: "^brave-www\\.netflix\\.com__-Default$",
+					workspace: "special:netflix",
+				},
+				{
+					match: "^brave-www\\.jiohotstar\\.com__-Default$",
+					workspace: "special:jiohotstar",
+				},
+				{
+					match: "^brave-www\\.crunchyroll\\.com__-Default$",
+					workspace: "special:crunchyroll",
+				},
+				{
+					match: "^brave-reanime\\.to__home-Default$",
+					workspace: "special:reanime",
+				},
+				{
+					match: "^brave-www\\.twitch\\.tv__-Default$",
+					workspace: "special:twitch",
+				},
+			]);
+			expect(
+				observed.window_rules.filter(
+					({ workspace }) => workspace === "special:x",
+				),
+			).toEqual([]);
+		},
+	);
 
 	luaIt(
 		"orders special:communication left-to-right as Signal, WhatsApp, Telegram",
@@ -927,9 +974,9 @@ for index, case in ipairs(cases) do
   emit("window.open", popup)
   report(obs.moves)
 end`);
-			const [fluwhatsappFirst, whatsappFirst, otherMonitor, unknownMonitor] =
+			const [fluxFirst, whatsappFirst, otherMonitor, unknownMonitor] =
 				result.reports;
-			expect(fluwhatsappFirst).toEqual([
+			expect(fluxFirst).toEqual([
 				{
 					follow: false,
 					window: "address:0xpop1",
