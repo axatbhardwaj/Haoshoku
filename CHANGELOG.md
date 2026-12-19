@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+- Restore the six Brave Origin streaming overlays (`YouTube`, `Netflix`,
+  `JioHotstar`, `Crunchyroll`, `Re:ANIME`, `Twitch`), their opaque `1.0`
+  opacity override rule, and their `SUPER+Y/N/J/R/F/SHIFT+T` chords (with
+  fullscreen and toggle split relocated to `SUPER+CTRL+SHIFT+F/J`) because
+  Ardia on Linux still has Widevine DRM issues. `X` and all other
+  non-streaming PWAs remain retired.
+
 ## 13.4.0 - 2026-12-19
 
 - Retire non-WhatsApp PWAs, their overlays and keybindings, and their
