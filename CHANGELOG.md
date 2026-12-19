@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 13.4.1 - 2026-12-20
 
 - Restore the six Brave Origin streaming overlays (`YouTube`, `Netflix`,
   `JioHotstar`, `Crunchyroll`, `Re:ANIME`, `Twitch`), their opaque `1.0`
