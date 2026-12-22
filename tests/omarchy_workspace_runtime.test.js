@@ -1092,3 +1092,50 @@ report(moved)`);
 		},
 	);
 });
+
+describe("workspaces.lua border resizing under overlays", () => {
+	const setResize = (value) => ({ general: { resize_on_border: value } });
+
+	luaIt("turns border resizing off only while an overlay is showing", () => {
+		const result = run(`${threeMonitors}
+load_workspaces()
+emit("workspace.special_active", nil, monitors[1])
+report(#obs.configs)
+monitors[3].active_special_workspace = { name = "special:browser-flux" }
+emit("workspace.special_active", monitors[3].active_special_workspace, monitors[3])
+monitors[1].active_special_workspace = { name = "special:communication" }
+emit("workspace.special_active", monitors[1].active_special_workspace, monitors[1])
+monitors[3].active_special_workspace = nil
+emit("workspace.special_active", nil, monitors[3])
+report(obs.configs)
+monitors[1].active_special_workspace = nil
+emit("workspace.special_active", nil, monitors[1])
+report(obs.configs)`);
+		expect(result.reports).toEqual([
+			0,
+			[setResize(false)],
+			[setResize(false), setResize(true)],
+		]);
+	});
+
+	luaIt("reapplies after a reload with an overlay showing", () => {
+		const result = run(`${threeMonitors}
+monitors[3].active_special_workspace = { name = "special:browser-flux" }
+load_workspaces()
+emit("config.reloaded")
+report(obs.configs)`);
+		expect(result.reports[0]).toEqual([setResize(false)]);
+	});
+
+	luaIt("never enables border resizing the user turned off", () => {
+		const result = run(`${threeMonitors}
+resize_on_border = false
+load_workspaces()
+monitors[3].active_special_workspace = { name = "special:browser-flux" }
+emit("workspace.special_active", monitors[3].active_special_workspace, monitors[3])
+monitors[3].active_special_workspace = nil
+emit("workspace.special_active", nil, monitors[3])
+report(#obs.configs)`);
+		expect(result.reports[0]).toBe(0);
+	});
+});
