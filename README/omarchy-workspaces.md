@@ -64,6 +64,9 @@ Overlay behavior:
   and launches nothing.
 - Otherwise the overlay's apps already open elsewhere move in silently, and
   missing apps launch into it. Then it shows.
+- Moving the pointer to another monitor leaves the overlay open, even over a
+  fullscreen game. Resizing windows by dragging their borders is off while an
+  overlay shows.
 - A second press within ten seconds of a launch does not start another copy.
 - Window rules still route the same apps there when they open from Walker or
   a link.
