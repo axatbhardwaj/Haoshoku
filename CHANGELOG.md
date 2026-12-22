@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+- Keep overlays open when the pointer moves to another monitor while a
+  fullscreen game sits underneath. Mouse border resizing is off while any
+  special workspace is showing, because its hitbox reached past the monitor
+  edge and focused the game.
+
 ## 13.5.0 - 2026-12-20
 
 - Update Brave Origin streaming overlays to four active apps: add `FanCode` on
