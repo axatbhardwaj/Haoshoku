@@ -1092,3 +1092,102 @@ report(moved)`);
 		},
 	);
 });
+
+describe("workspaces.lua border resizing under overlays", () => {
+	const setResize = (value) => ({ general: { resize_on_border: value } });
+
+	luaIt("turns border resizing off only while an overlay is showing", () => {
+		const result = run(`${threeMonitors}
+load_workspaces()
+emit("workspace.special_active", nil, monitors[1])
+report(#obs.configs)
+monitors[3].active_special_workspace = { name = "special:browser-flux" }
+emit("workspace.special_active", monitors[3].active_special_workspace, monitors[3])
+monitors[1].active_special_workspace = { name = "special:communication" }
+emit("workspace.special_active", monitors[1].active_special_workspace, monitors[1])
+monitors[3].active_special_workspace = nil
+emit("workspace.special_active", nil, monitors[3])
+report(obs.configs)
+monitors[1].active_special_workspace = nil
+emit("workspace.special_active", nil, monitors[1])
+report(obs.configs)`);
+		expect(result.reports).toEqual([
+			0,
+			[setResize(false)],
+			[setResize(false), setResize(true)],
+		]);
+	});
+
+	luaIt("reapplies after a reload with an overlay showing", () => {
+		const result = run(`${threeMonitors}
+monitors[3].active_special_workspace = { name = "special:browser-flux" }
+load_workspaces()
+emit("config.reloaded")
+report(obs.configs)`);
+		expect(result.reports[0]).toEqual([setResize(false)]);
+	});
+
+	luaIt("never enables border resizing the user turned off", () => {
+		const result = run(`${threeMonitors}
+resize_on_border = false
+load_workspaces()
+monitors[3].active_special_workspace = { name = "special:browser-flux" }
+emit("workspace.special_active", monitors[3].active_special_workspace, monitors[3])
+monitors[3].active_special_workspace = nil
+emit("workspace.special_active", nil, monitors[3])
+report(#obs.configs)`);
+		expect(result.reports[0]).toBe(0);
+	});
+
+	const toggleOverlay = `
+monitors[3].active_special_workspace = { name = "special:browser-flux" }
+emit("workspace.special_active", monitors[3].active_special_workspace, monitors[3])
+report(resize_on_border)
+monitors[3].active_special_workspace = nil
+emit("workspace.special_active", nil, monitors[3])
+report(resize_on_border)`;
+
+	luaIt("honours a setting changed after the module loads", () => {
+		for (const [atLoad, final] of [
+			[true, false],
+			[false, true],
+		]) {
+			const result = run(`${threeMonitors}
+resize_on_border = ${atLoad}
+load_workspaces()
+resize_on_border = ${final}
+emit("config.reloaded")
+${toggleOverlay}`);
+			expect(result.reports).toEqual([false, final]);
+		}
+	});
+
+	luaIt("restores the setting when an overlay closes after a reload", () => {
+		const result = run(`${threeMonitors}
+load_workspaces()
+monitors[3].active_special_workspace = { name = "special:browser-flux" }
+emit("workspace.special_active", monitors[3].active_special_workspace, monitors[3])
+resize_on_border = true
+emit("config.reloaded")
+report(resize_on_border)
+monitors[3].active_special_workspace = nil
+emit("workspace.special_active", nil, monitors[3])
+report(resize_on_border)`);
+		expect(result.reports).toEqual([false, true]);
+	});
+
+	luaIt("restores the setting when the only monitor is unplugged", () => {
+		const result = run(`
+monitors = { { name = "DP-1", x = 0, block = 1, transform = 0,
+  active_special_workspace = { name = "special:browser-flux" } } }
+active_monitor = "DP-1"
+load_workspaces()
+emit("workspace.special_active", monitors[1].active_special_workspace, monitors[1])
+local gone = monitors[1]
+monitors = {}
+emit("monitor.removed", gone)
+fire_timers()
+report(resize_on_border)`);
+		expect(result.reports[0]).toBe(true);
+	});
+});

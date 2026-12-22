@@ -33,10 +33,11 @@ clock = 1000
 os.time = function() return clock end
 
 monitors, windows, active_monitor, active_workspace, visible_special = {}, {}, nil, nil, {}
+resize_on_border = true
 local events, timers, handles, binds = {}, {}, {}, {}
 obs = {
   moves = {}, toggles = {}, focus = {}, exec = {}, window_rules = {},
-  start = {}, unbinds = {}, layouts = {}, other = {},
+  start = {}, unbinds = {}, layouts = {}, other = {}, configs = {},
 }
 
 local function action(kind, value) return { kind = kind, value = value } end
@@ -80,7 +81,15 @@ hl = {
   window_rule = function(rule) table.insert(obs.window_rules, rule) end,
   bind = function(keys, dispatcher) binds[keys] = dispatcher end,
   unbind = function(keys) binds[keys] = nil; table.insert(obs.unbinds, keys) end,
-  get_config = function() return { top = 0, right = 0, bottom = 0, left = 0 } end,
+  config = function(options)
+    table.insert(obs.configs, options)
+    local general = options.general or {}
+    if general.resize_on_border ~= nil then resize_on_border = general.resize_on_border end
+  end,
+  get_config = function(name)
+    if name == "general.resize_on_border" then return resize_on_border end
+    return { top = 0, right = 0, bottom = 0, left = 0 }
+  end,
   layout = { register = function(name, provider) obs.layouts[name] = provider end },
   dispatch = function(dispatched)
     if dispatched.kind == "move" then table.insert(obs.moves, dispatched.value)

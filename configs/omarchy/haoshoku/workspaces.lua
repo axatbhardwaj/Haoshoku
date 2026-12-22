@@ -212,12 +212,50 @@ hl.on("monitor.layout_changed", function()
   M.apply()
   hl.timer(function() M.apply() end, { type = "oneshot", timeout = 1 })
 end)
+-- resize_on_border also makes a floating window's hitbox reach past its monitor.
+-- With a fullscreen game under an overlay, moving the pointer to the next
+-- monitor crosses that strip, focuses the game and hides the overlay. Border
+-- resizing is therefore off while any special workspace is showing.
+-- The setting is read when an overlay shows, because config loaded after this
+-- module may change it, and restored only if this module turned it off.
+local border_resize_suppressed = false
+
+local function overlay_showing()
+  for _, monitor in ipairs(hl.get_monitors()) do
+    if monitor.active_special_workspace then
+      return true
+    end
+  end
+  return false
+end
+
+local function sync_border_resize()
+  local showing = overlay_showing()
+  if showing and not border_resize_suppressed and hl.get_config("general.resize_on_border") == true then
+    border_resize_suppressed = true
+    hl.config({ general = { resize_on_border = false } })
+  elseif not showing and border_resize_suppressed then
+    border_resize_suppressed = false
+    hl.config({ general = { resize_on_border = true } })
+  end
+end
+
+hl.on("workspace.special_active", sync_border_resize)
+-- A reload restores the configured value while an overlay may still be showing.
+hl.on("config.reloaded", function()
+  border_resize_suppressed = false
+  sync_border_resize()
+end)
 -- Hyprland reports a removal from inside the monitor's teardown, where
 -- touching workspaces crashes it with mirrored outputs (see Omarchy's own
 -- monitor-workspaces.lua), so rebuild once the teardown has returned.
 hl.on("monitor.removed", function(monitor)
   local name = monitor and monitor.name
-  hl.timer(function() M.apply(name) end, { type = "oneshot", timeout = 1 })
+  hl.timer(function()
+    M.apply(name)
+    -- Unplugging the only monitor drops its overlay without a special_active event.
+    sync_border_resize()
+  end, { type = "oneshot", timeout = 1 })
 end)
 
 -- Utility overlays: special workspaces whose apps are gathered on demand.
