@@ -563,6 +563,31 @@ hl.on("window.open", function(window)
   end
 end)
 
+-- resize_on_border also makes a floating window's hitbox reach past its monitor.
+-- With a fullscreen game under an overlay, moving the pointer to the next
+-- monitor crosses that strip, focuses the game and hides the overlay. Border
+-- resizing is therefore off while any special workspace is showing.
+local border_resize = hl.get_config("general.resize_on_border") == true
+local border_resize_active = border_resize
+
+local function sync_border_resize()
+  local wanted = border_resize
+  for _, monitor in ipairs(hl.get_monitors()) do
+    if monitor.active_special_workspace then
+      wanted = false
+      break
+    end
+  end
+  if wanted ~= border_resize_active then
+    border_resize_active = wanted
+    hl.config({ general = { resize_on_border = wanted } })
+  end
+end
+
+hl.on("workspace.special_active", sync_border_resize)
+-- A reload restores the configured value while an overlay may still be showing.
+hl.on("config.reloaded", sync_border_resize)
+
 -- Each overlay reclaims a stock chord with o.rebind; the stock action moves to
 -- SUPER + CTRL + SHIFT + the same key where it is worth keeping.
 o.rebind("SUPER + O", "1Password overlay", M.overlay("1password"))
