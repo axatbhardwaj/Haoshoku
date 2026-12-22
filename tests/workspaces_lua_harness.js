@@ -81,7 +81,11 @@ hl = {
   window_rule = function(rule) table.insert(obs.window_rules, rule) end,
   bind = function(keys, dispatcher) binds[keys] = dispatcher end,
   unbind = function(keys) binds[keys] = nil; table.insert(obs.unbinds, keys) end,
-  config = function(options) table.insert(obs.configs, options) end,
+  config = function(options)
+    table.insert(obs.configs, options)
+    local general = options.general or {}
+    if general.resize_on_border ~= nil then resize_on_border = general.resize_on_border end
+  end,
   get_config = function(name)
     if name == "general.resize_on_border" then return resize_on_border end
     return { top = 0, right = 0, bottom = 0, left = 0 }
