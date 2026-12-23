@@ -42,7 +42,9 @@ binary acts as a PATH-shadow wrapper for that binary.
   no caller remains and a running Hyprland reloads cleanly.
 - Under Hyprland, the router focuses the most recent window of the chosen
   browser. A browser on screen on another monitor stays there; a hidden one is
-  revealed in `special:browser-flux` on the focused monitor. It uses
+  revealed in `special:browser-flux` on the focused monitor, unless that
+  overlay already shows on another monitor. A window under another overlay
+  counts as hidden. It uses
   the overlay only when `${XDG_CONFIG_HOME:-$HOME/.config}/hypr/haoshoku/workspaces.lua`
   exists. Workers (iobox, iosatellite) have no `Super+B` bind, so there it
   only focuses the window. Clients need a non-empty string `.address`. The
