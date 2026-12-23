@@ -50,9 +50,11 @@ else
 	browser=(brave-origin "--user-data-dir=$HOME/.config/brave-haoshoku/$profile" "--class=$class")
 fi
 
-# Park the most recent browser window in the overlay, then reveal the overlay
-# on the focused monitor and focus that window, so the running browser opens
-# the URL as a tab there instead of jumping to a regular workspace.
+# A browser already on screen on another monitor stays there. Otherwise park
+# the most recent window in the overlay and reveal it on the focused monitor.
+# Focusing the window makes the running browser open the URL as a tab in it.
+# Its monitor must be focused first: focusing a window in an overlay that shows
+# on another monitor makes Hyprland pull the overlay to the focused one.
 # Worker hosts have no workspaces.lua and no Super+B bind, so the overlay
 # would trap the browser out of reach; there we only focus the window.
 if [[ -n "${HYPRLAND_INSTANCE_SIGNATURE:-}" ]]; then
@@ -63,10 +65,22 @@ if [[ -n "${HYPRLAND_INSTANCE_SIGNATURE:-}" ]]; then
 	fi
 	clients_json="$(hyprctl clients -j 2>/dev/null || true)"
 	monitors_json="$(hyprctl monitors -j 2>/dev/null || true)"
+	# Workspace names are display labels that can repeat; addresses are unique.
+	workspace_id='def id: [.address?, .name?] | map(select(type == "string" and . != "")) | .[0] // "";'
+	# The unfocused monitor with workspace $1 on top, if any. An overlay covers
+	# the regular workspace under it.
+	other_monitor_showing() {
+		jq -r --arg ws "$1" "$workspace_id"'
+			first(.[]? | select(type == "object" and .focused != true)
+				| select((.specialWorkspace | id) as $special
+					| (if $special != "" then $special else (.activeWorkspace | id) end) == $ws)
+				| .name | select(type == "string" and . != ""))
+		' <<<"$monitors_json" 2>/dev/null || true
+	}
 	existing_addr=""
 	existing_ws=""
 	if [[ -n "$clients_json" ]]; then
-		existing="$(jq -r --arg class "$class" '
+		existing="$(jq -r --arg class "$class" "$workspace_id"'
 			[
 				.[]?
 				| select(type == "object" and .class == $class)
@@ -75,23 +89,35 @@ if [[ -n "${HYPRLAND_INSTANCE_SIGNATURE:-}" ]]; then
 			]
 			| sort_by(.focusHistoryID)
 			| .[0] // empty
-			| [.address, (.workspace?.name? // "" | tostring)]
+			| [.address, (.workspace | id)]
 			| @tsv
 		' <<<"$clients_json" 2>/dev/null || true)"
 		if [[ -n "$existing" ]]; then
 			IFS=$'\t' read -r existing_addr existing_ws <<<"$existing" || true
 		fi
 	fi
-	if [[ "$use_overlay" == true && -n "$existing_addr" && "$existing_ws" != "$overlay" ]]; then
-		hyprctl dispatch "hl.dsp.window.move({ workspace = \"$overlay\", window = \"address:$existing_addr\", follow = false })" >/dev/null 2>&1 || true
+	home_monitor=""
+	if [[ -n "$existing_ws" ]]; then
+		home_monitor="$(other_monitor_showing "$existing_ws")"
 	fi
-	if [[ "$use_overlay" == true && -n "$monitors_json" ]]; then
-		already_shown="$(jq -r --arg ws "$overlay" '
-			any(.[]?; type == "object" and .focused == true and .specialWorkspace?.name? == $ws)
-		' <<<"$monitors_json" 2>/dev/null || true)"
-		if [[ "$already_shown" != "true" ]]; then
-			hyprctl dispatch 'hl.dsp.workspace.toggle_special("browser-flux")' >/dev/null 2>&1 || true
+	if [[ "$use_overlay" == true && -z "$home_monitor" ]]; then
+		if [[ -n "$existing_addr" && "$existing_ws" != "$overlay" ]]; then
+			hyprctl dispatch "hl.dsp.window.move({ workspace = \"$overlay\", window = \"address:$existing_addr\", follow = false })" >/dev/null 2>&1 || true
 		fi
+		if [[ -n "$existing_addr" ]]; then
+			home_monitor="$(other_monitor_showing "$overlay")"
+		fi
+		if [[ -z "$home_monitor" && -n "$monitors_json" ]]; then
+			already_shown="$(jq -r --arg ws "$overlay" "$workspace_id"'
+				any(.[]?; type == "object" and .focused == true and (.specialWorkspace | id) == $ws)
+			' <<<"$monitors_json" 2>/dev/null || true)"
+			if [[ "$already_shown" == "false" ]]; then
+				hyprctl dispatch 'hl.dsp.workspace.toggle_special("browser-flux")' >/dev/null 2>&1 || true
+			fi
+		fi
+	fi
+	if [[ -n "$home_monitor" ]]; then
+		hyprctl dispatch "hl.dsp.focus({ monitor = \"$home_monitor\" })" >/dev/null 2>&1 || true
 	fi
 	if [[ -n "$existing_addr" ]]; then
 		hyprctl dispatch "hl.dsp.focus({ window = \"address:$existing_addr\" })" >/dev/null 2>&1 || true
