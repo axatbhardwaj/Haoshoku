@@ -300,8 +300,10 @@ a safe executable path after a Darkline update.
 **Ardia** opens default browser links through `haoshoku-browser.desktop` on
 all four Arch hosts: io, iobook, iobox and iosatellite. axat-vps (Debian) gets
 no browser. On Omarchy desktops, `Super+B` opens Ardia in
-`special:browser-flux`. A link moves the most recent Ardia window into that
-overlay, shows it on the focused monitor and opens the URL as a tab there.
+`special:browser-flux`. A link opens as a tab in the most recent Ardia window.
+If that window is on screen on another monitor it stays there; otherwise it
+moves into the overlay, which shows on the focused monitor unless it is already
+open on another one.
 Workers have no `workspaces.lua` and no `Super+B`, so the router only focuses
 the existing Ardia window. Setup, `haoshoku --mimeapps` and `haoshoku --ardia`
 set Ardia's `openLinksInLittleArdia` to `false` in
