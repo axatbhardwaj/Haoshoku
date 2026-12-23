@@ -65,18 +65,22 @@ if [[ -n "${HYPRLAND_INSTANCE_SIGNATURE:-}" ]]; then
 	fi
 	clients_json="$(hyprctl clients -j 2>/dev/null || true)"
 	monitors_json="$(hyprctl monitors -j 2>/dev/null || true)"
-	# The unfocused monitor showing workspace $1, if any.
+	# Workspace names are display labels that can repeat; addresses are unique.
+	workspace_id='def id: [.address?, .name?] | map(select(type == "string" and . != "")) | .[0] // "";'
+	# The unfocused monitor with workspace $1 on top, if any. An overlay covers
+	# the regular workspace under it.
 	other_monitor_showing() {
-		jq -r --arg ws "$1" '
-			first(.[]? | select(type == "object" and .focused != true
-				and (.activeWorkspace?.name? == $ws or .specialWorkspace?.name? == $ws))
-				| .name // empty)
+		jq -r --arg ws "$1" "$workspace_id"'
+			first(.[]? | select(type == "object" and .focused != true)
+				| select((.specialWorkspace | id) as $special
+					| (if $special != "" then $special else (.activeWorkspace | id) end) == $ws)
+				| .name | select(type == "string" and . != ""))
 		' <<<"$monitors_json" 2>/dev/null || true
 	}
 	existing_addr=""
 	existing_ws=""
 	if [[ -n "$clients_json" ]]; then
-		existing="$(jq -r --arg class "$class" '
+		existing="$(jq -r --arg class "$class" "$workspace_id"'
 			[
 				.[]?
 				| select(type == "object" and .class == $class)
@@ -85,7 +89,7 @@ if [[ -n "${HYPRLAND_INSTANCE_SIGNATURE:-}" ]]; then
 			]
 			| sort_by(.focusHistoryID)
 			| .[0] // empty
-			| [.address, (.workspace?.name? // "" | tostring)]
+			| [.address, (.workspace | id)]
 			| @tsv
 		' <<<"$clients_json" 2>/dev/null || true)"
 		if [[ -n "$existing" ]]; then
@@ -100,12 +104,14 @@ if [[ -n "${HYPRLAND_INSTANCE_SIGNATURE:-}" ]]; then
 		if [[ -n "$existing_addr" && "$existing_ws" != "$overlay" ]]; then
 			hyprctl dispatch "hl.dsp.window.move({ workspace = \"$overlay\", window = \"address:$existing_addr\", follow = false })" >/dev/null 2>&1 || true
 		fi
-		home_monitor="$(other_monitor_showing "$overlay")"
+		if [[ -n "$existing_addr" ]]; then
+			home_monitor="$(other_monitor_showing "$overlay")"
+		fi
 		if [[ -z "$home_monitor" && -n "$monitors_json" ]]; then
-			already_shown="$(jq -r --arg ws "$overlay" '
-				any(.[]?; type == "object" and .focused == true and .specialWorkspace?.name? == $ws)
+			already_shown="$(jq -r --arg ws "$overlay" "$workspace_id"'
+				any(.[]?; type == "object" and .focused == true and (.specialWorkspace | id) == $ws)
 			' <<<"$monitors_json" 2>/dev/null || true)"
-			if [[ "$already_shown" != "true" ]]; then
+			if [[ "$already_shown" == "false" ]]; then
 				hyprctl dispatch 'hl.dsp.workspace.toggle_special("browser-flux")' >/dev/null 2>&1 || true
 			fi
 		fi
