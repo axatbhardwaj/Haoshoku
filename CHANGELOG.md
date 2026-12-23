@@ -6,6 +6,8 @@
   fullscreen game sits underneath. Mouse border resizing is off while any
   special workspace is showing, because its hitbox reached past the monitor
   edge and focused the game.
+- Keep the browser on its own monitor when a link is clicked on another one.
+  A hidden browser still opens on the monitor where the link was clicked.
 
 ## 13.5.0 - 2026-12-20
 
