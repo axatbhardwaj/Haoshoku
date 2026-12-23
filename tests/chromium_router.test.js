@@ -209,14 +209,15 @@ printf '%s\\0' ardia "$@" > "$ROUTER_CALL"
 		});
 
 		describe("with two monitors and the link clicked on HDMI-A-1", () => {
-			const open = async (workspace, other, focused = {}) => {
+			const open = async (workspace, other, browserClass = "ardia") => {
 				const result = await run(
 					JSON.stringify([
 						{
-							class: "ardia",
+							class: browserClass,
 							address: "0xb",
 							focusHistoryID: 0,
-							workspace: { name: workspace },
+							workspace:
+								typeof workspace === "string" ? { name: workspace } : workspace,
 						},
 					]),
 					urls,
@@ -236,7 +237,6 @@ printf '%s\\0' ardia "$@" > "$ROUTER_CALL"
 									focused: true,
 									activeWorkspace: { name: "2" },
 									specialWorkspace: { name: "" },
-									...focused,
 								},
 							]),
 						},
@@ -279,6 +279,60 @@ printf '%s\\0' ardia "$@" > "$ROUTER_CALL"
 					focusOther,
 					...focusAndLaunch,
 				]);
+			});
+
+			// Mutation caught: a workspace under another overlay is not on screen;
+			// focusing a window there dismisses that overlay.
+			it("treats a browser covered by another overlay as hidden", async () => {
+				expect(
+					await open("11", {
+						specialWorkspace: { name: "special:communication" },
+					}),
+				).toEqual([move, toggle, ...focusAndLaunch]);
+			});
+
+			it("moves a browser covered by its own overlay into that overlay", async () => {
+				expect(await open("11", overlay)).toEqual([
+					move,
+					focusOther,
+					...focusAndLaunch,
+				]);
+			});
+
+			// Mutation caught: names are display labels and can repeat.
+			it("tells workspaces with the same label apart by address", async () => {
+				expect(
+					await open(
+						{ address: "12", name: "Work" },
+						{ activeWorkspace: { address: "11", name: "Work" } },
+					),
+				).toEqual([move, toggle, ...focusAndLaunch]);
+			});
+
+			it("recognizes a relabeled browser overlay by address", async () => {
+				const relabeled = { address: "special:browser-flux", name: "Flux" };
+				expect(await open(relabeled, { specialWorkspace: relabeled })).toEqual([
+					focusOther,
+					...focusAndLaunch,
+				]);
+			});
+
+			// Mutation caught: an overlay holding only other windows must not
+			// decide where a browser that is not running opens.
+			it("cold-launches on the clicked monitor", async () => {
+				expect(
+					await open("special:browser-flux", overlay, "other-app"),
+				).toEqual([toggle, "ardia fixture"]);
+			});
+
+			// Mutation caught: toggling without a readable monitor list can hide
+			// an overlay that is already showing.
+			it("does not toggle when the monitor list is malformed", async () => {
+				const result = await run("[]", urls, {
+					env: { HYPR_DISPATCH_LOG: log, HYPR_MONITORS: "not-json" },
+				});
+				expect(result.exitCode).toBe(0);
+				expect(fs.readFileSync(log, "utf8").trim()).toBe("ardia fixture");
 			});
 		});
 
