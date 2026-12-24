@@ -67,7 +67,7 @@ describe("workspaces.lua geometric placement", () => {
 	);
 
 	luaIt(
-		"uses the 2-monitor default: primary (1-10) on left, secondary (1-5) on right",
+		"uses the 2-monitor default: primary on left, secondary on right",
 		() => {
 			expect(
 				placements(`monitors = {
@@ -89,7 +89,7 @@ describe("workspaces.lua geometric placement", () => {
 	);
 
 	luaIt(
-		"places all single-monitor apps inside 1-10 with Gaming on slot 2",
+		"places all single-monitor apps inside 1-7 with Gaming on slot 2",
 		() => {
 			expect(
 				placements('monitors = { { name = "eDP-1", x = 0, block = 0 } }'),
@@ -188,7 +188,7 @@ describe("workspaces.lua workspace rules", () => {
 	});
 
 	luaIt(
-		"pins 1-10 on primary and 1-5 on side monitors, with portrait rows and scrolling overlays",
+		"pins 5 left, 7 middle and 5 right, with portrait rows and scrolling overlays",
 		() => {
 			const result = run(`${threeMonitors}
 load_workspaces()
@@ -202,13 +202,34 @@ report(active_rules())`);
 			};
 			for (let s = 1; s <= 5; s++)
 				expected[String(20 + s)] = owned(String(20 + s), "HDMI-A-1");
-			for (let s = 1; s <= 10; s++)
+			for (let s = 1; s <= 7; s++)
 				expected[String(30 + s)] = owned(String(30 + s), "DP-1");
 			for (let s = 1; s <= 5; s++)
 				expected[String(40 + s)] = owned(String(40 + s), "DP-2");
 			expect(result.reports[0]).toEqual(expected);
 		},
 	);
+
+	luaIt("pins 7 on the primary of two monitors and 7 on a single one", () => {
+		const pinnedIds = (monitors) =>
+			Object.values(
+				run(`${monitors}
+load_workspaces()
+report(active_rules())`).reports[0],
+			)
+				.filter((rule) => rule.persistent)
+				.map((rule) => Number(rule.workspace))
+				.sort((left, right) => left - right);
+		expect(
+			pinnedIds(`monitors = {
+  { name = "DP-9", x = 2560, block = 5 },
+  { name = "eDP-1", x = 0, block = 1 },
+}`),
+		).toEqual([11, 12, 13, 14, 15, 16, 17, 51, 52, 53, 54, 55]);
+		expect(
+			pinnedIds('monitors = { { name = "eDP-1", x = 0, block = 0 } }'),
+		).toEqual([1, 2, 3, 4, 5, 6, 7]);
+	});
 
 	luaIt(
 		"moves the portrait layout when monitors rotate (transforms 3, 5 and 7)",
@@ -293,7 +314,8 @@ report(active_rules())`);
 		for (const id of ["21", "22", "23", "24", "25"])
 			expect(after[id].persistent).toBe(false);
 		expect(after["41"]).toEqual(owned("41", "DP-2"));
-		expect(after["50"]).toEqual(owned("50", "DP-2"));
+		expect(after["47"]).toEqual(owned("47", "DP-2"));
+		expect(after["48"]).toBeUndefined();
 		expect(after["35"]).toEqual(owned("35", "DP-1"));
 		expect(after["36"].persistent).toBe(false);
 	});
