@@ -58,7 +58,17 @@ describe("haoshoku-browser Ardia routing and Brave Origin fallback", () => {
 			"",
 		);
 		// Never discover a real browser, even on a host with Ardia installed.
-		for (const tool of ["bash", "dirname", "head", "id", "jq", "ls", "touch"]) {
+		for (const tool of [
+			"bash",
+			"dirname",
+			"head",
+			"id",
+			"jq",
+			"ls",
+			"mkdir",
+			"rm",
+			"touch",
+		]) {
 			fs.symlinkSync(Bun.which(tool), path.join(directory, tool));
 		}
 		const hyprctl = path.join(directory, "hyprctl");
@@ -110,7 +120,7 @@ printf '%s\\0' flux-wrapper "$@" > "$ROUTER_CALL"
 	async function run(
 		clients,
 		urls,
-		{ chromiumProfiles, env: extraEnv = {}, dropEnv = [] } = {},
+		{ chromiumProfiles, clock, env: extraEnv = {}, dropEnv = [] } = {},
 	) {
 		if (chromiumProfiles !== undefined) {
 			fs.writeFileSync(
@@ -131,7 +141,15 @@ printf '%s\\0' flux-wrapper "$@" > "$ROUTER_CALL"
 		for (const key of dropEnv) {
 			delete env[key];
 		}
-		const proc = Bun.spawn(["bash", browserRouter, ...urls], {
+		// A fixed clock keeps second boundaries out of time limit checks.
+		const command = clock
+			? [
+					"-c",
+					`unset EPOCHSECONDS; EPOCHSECONDS=${clock}; source "$0" "$@"`,
+					browserRouter,
+				]
+			: [browserRouter];
+		const proc = Bun.spawn(["bash", ...command, ...urls], {
 			env,
 			stdout: "pipe",
 			stderr: "pipe",
@@ -161,7 +179,7 @@ printf '%s\\0' flux-wrapper "$@" > "$ROUTER_CALL"
 				path.join(directory, "ardia"),
 				`#!/usr/bin/env bash
 printf '%s\\n' "ardia \${HYPRLAND_INSTANCE_SIGNATURE:-none}" >> "$HYPR_DISPATCH_LOG"
-printf '%s\\0' ardia "$@" > "$ROUTER_CALL"
+printf '%s\\0' ardia "$@" >> "$ROUTER_CALL"
 `,
 				{ mode: 0o755 },
 			);
@@ -566,6 +584,327 @@ printf '%s\\0' ardia "$@" > "$ROUTER_CALL"
 			});
 			expect(result.exitCode).toBe(0);
 			expect(forwardedArguments()).toEqual(["ardia", ...normalizedPrivate]);
+		});
+
+		describe("with the native Notion app on PATH", () => {
+			const id = "28ffdd083dc3473e9c2da6ec011b58ac";
+			beforeEach(() => {
+				fs.writeFileSync(
+					path.join(directory, "notion-desktop"),
+					`#!/usr/bin/env bash
+printf '%s\\0' notion-desktop "$@" >> "$ROUTER_CALL"
+`,
+					{ mode: 0o755 },
+				);
+			});
+			// A hidden Ardia window makes any browser step show up in the log.
+			const clients = JSON.stringify([
+				{
+					class: "ardia",
+					address: "0xb",
+					focusHistoryID: 0,
+					workspace: { name: "12" },
+				},
+			]);
+			const open = async (...args) => {
+				fs.rmSync(call, { force: true });
+				const result = await run(clients, args, {
+					env: {
+						HYPR_DISPATCH_LOG: log,
+						HYPR_MONITORS: JSON.stringify([
+							{ focused: true, specialWorkspace: { name: "" } },
+						]),
+						LC_ALL: "C.UTF-8",
+						XDG_RUNTIME_DIR: directory,
+					},
+				});
+				expect(result).toEqual({ exitCode: 0, stderr: "" });
+				return forwardedArguments();
+			};
+			const inApp = (url) => [
+				"notion-desktop",
+				url.replace(/^https/i, "notion"),
+			];
+			const marker = () => path.join(directory, "haoshoku-notion", id);
+			const mark = (content) => {
+				fs.mkdirSync(path.dirname(marker()), { recursive: true });
+				fs.writeFileSync(marker(), content);
+			};
+			const now = () => Math.floor(Date.now() / 1000);
+
+			const uuid = "28ffdd08-3dc3-473e-9c2d-a6ec011b58ac";
+			for (const link of [
+				`www.notion.so/${id}`,
+				`notion.so/Some-Page-${id}`,
+				`www.notion.so/${uuid}`,
+				`www.notion.so/${uuid.replace("28", "a8").toUpperCase()}`,
+				`www.notion.so/p/acme/Plan-${id}`,
+				`app.notion.com/p/${id}`,
+				`app.notion.com/p/acme/Plan-${id}?v=${id}&pvs=4#${id}`,
+				`app.notion.com/p/acme-Plan-${id}/`,
+				"app.notion.com/p/acme/ENG-123",
+				"www.notion.so/p/eng-123",
+				`WWW.Notion.SO/Plan-${id}?source=copy_link`,
+				`www.notion.so/Plan-${id}?ref=(chat)`,
+				`www.notion.so/Plan-${id}/`,
+				`www.notion.so/${uuid.replace("473e", "833e")}`,
+				`www.notion.so/${uuid.replace("9c2d", "bc2d")}`,
+				`www.notion.so/${uuid.replace("9c2d", "bc2d").toUpperCase()}`,
+				`www.notion.so/Plan-(Q4)-C++-${id}`,
+				`app.notion.com/p/acme/It's,-a@b:c;d=e!*$&-${id}`,
+				`notion.so/p/acme/Plan-${id}`,
+				`notion.so/p/${uuid}`,
+				"notion.so/p/acme/ENG-123",
+			]) {
+				it(`opens ${link} in the app and leaves the browser alone`, async () => {
+					expect(await open(`https://${link}`)).toEqual([
+						"notion-desktop",
+						`notion://${link}`,
+					]);
+					// No overlay reveal or browser focus for a link it never gets.
+					expect(fs.existsSync(log)).toBe(false);
+				});
+			}
+
+			// Mutation caught: a loose host or path match sends sign-in, public
+			// site or lookalike links to an app that cannot open them.
+			for (const url of [
+				"https://www.notion.so/login",
+				"https://app.notion.com/install-integration?client_id=x",
+				`https://www.notion.so/login?next=${id}`,
+				`https://www.notion.com/help/${id}`,
+				// A route and a workspace look the same without /p/.
+				...[
+					`acme/Roadmap-${id}`,
+					`acme/${id}`,
+					"acme/ENG-123",
+					"ENG-123",
+					`team/${id}`,
+					`space/${id}`,
+					`invoice/${uuid}`,
+					`profiles/${uuid}`,
+					`ebd/${id}`,
+					`ebd/Plan-${id}`,
+					`__export/${id}`,
+					`chat/acme-${id}`,
+					`agent/acme-${id}`,
+					`code/acme-${id}`,
+					`collection/acme-${id}`,
+					`native/Plan-${id}`,
+					`p/../${id}`,
+					`p/%2e%2e/${id}`,
+					`p//${id}`,
+					`p/a/b/${id}`,
+					`p/Plan-${uuid}`,
+					`p/${id.toUpperCase()}`,
+					"p/12345678-1234-1234-1234-123456789abc",
+					`p/${uuid.replace("473e", "843e")}`,
+					`p/${uuid.replace("473e", "173e")}`,
+					`p/${uuid.replace("9c2d", "7c2d")}`,
+					`p/${uuid}0`,
+				].map((route) => `https://www.notion.so/${route}`),
+				`https://app.notion.com/${id}`,
+				`https://app.notion.com/chat/acme-${id}`,
+				`https://www.notion.so:8443/${id}`,
+				`https://team.notion.site/${id}`,
+				`https://www.notion.so.evil.test/${id}`,
+				`https://evil.test/www.notion.so/${id}`,
+				`https://evil.test/?next=https://www.notion.so/${id}`,
+				`https://www.notion.so/a\\b-${id}`,
+				`https://www.notion.so/a b-${id}`,
+				`https://www.notion.so/${id}?q=a b`,
+				`https://www.notion.so/${id}?q=\u00e9`,
+				`https://www.notion.so/${id}#\u00e9`,
+				`https://www.notion.so/\u00e9-${id}`,
+				`https://www.notion.so/a(b/${id}`,
+				`https://www.notion.so/p/a+b/${id}`,
+				`https://www.notion.so@evil.test/${id}`,
+				`http://www.notion.so/${id}`,
+				`https://www.notion.so/${id}0`,
+				`https://www.notion.so/${id} --flag`,
+				`https://www.notion.so/${id}\n--flag`,
+			]) {
+				it(`keeps ${JSON.stringify(url)} in the browser`, async () => {
+					expect(await open(url)).toEqual(["ardia", url]);
+				});
+			}
+
+			it("keeps a private or multi-link request in the browser", async () => {
+				const link = `https://www.notion.so/${id}`;
+				expect(await open("--incognito", link)).toEqual([
+					"ardia",
+					"--incognito",
+					link,
+				]);
+				expect(await open(link, link)).toEqual(["ardia", link, link]);
+			});
+
+			// Mutation caught: Notion can send a page back out as an https link,
+			// which would bounce between the app and this script forever.
+			it("sends a page that comes straight back to the browser", async () => {
+				const link = `https://app.notion.com/p/Plan-${id}`;
+				const returned = `https://www.notion.so/28ffdd08-3dc3-473e-9c2d-a6ec011b58ac?pvs=4`;
+				expect(await open(link)).toEqual(inApp(link));
+				expect(await open(returned)).toEqual(["ardia", returned]);
+			});
+
+			// Mutation caught: remembering only the last page lets two pages
+			// opened together keep resetting each other's guard.
+			it("remembers every page opened in the last 5 seconds", async () => {
+				const a = `https://www.notion.so/${id}`;
+				const b = `https://www.notion.so/${id.replace("28", "39")}`;
+				expect(await open(a)).toEqual(inApp(a));
+				expect(await open(b)).toEqual(inApp(b));
+				expect(await open(a)).toEqual(["ardia", a]);
+				expect(await open(b)).toEqual(["ardia", b]);
+			});
+
+			it("knows a page by any spelling of its ID", async () => {
+				const first = `https://www.notion.so/${uuid.toUpperCase()}`;
+				const returned = `https://app.notion.com/p/Plan-${id}`;
+				expect(await open(first)).toEqual(inApp(first));
+				expect(await open(returned)).toEqual(["ardia", returned]);
+			});
+
+			it("keeps the same task number apart in two workspaces", async () => {
+				const a = "https://app.notion.com/p/acme/ENG-123";
+				const b = "https://app.notion.com/p/beta/ENG-123";
+				const returned = "https://www.notion.so/p/acme/eng-123";
+				expect(await open(a)).toEqual(inApp(a));
+				expect(await open(b)).toEqual(inApp(b));
+				expect(await open(returned)).toEqual(["ardia", returned]);
+			});
+
+			it("uses the browser for exactly 5 seconds after opening the app", async () => {
+				const link = `https://www.notion.so/${id}`;
+				const at = async (clock) => {
+					fs.rmSync(call, { force: true });
+					mark("10000\n");
+					const env = { HYPR_DISPATCH_LOG: log, XDG_RUNTIME_DIR: directory };
+					const result = await run("[]", [link], { clock, env });
+					expect(result).toEqual({ exitCode: 0, stderr: "" });
+					return forwardedArguments();
+				};
+				expect(await at(9999)).toEqual(inApp(link));
+				expect(await at(10000)).toEqual(["ardia", link]);
+				expect(await at(10005)).toEqual(["ardia", link]);
+				expect(await at(10006)).toEqual(inApp(link));
+			});
+
+			it("reads a marker with leading zeros as a decimal number", async () => {
+				const link = `https://www.notion.so/${id}`;
+				mark("000000000008\n");
+				const env = { HYPR_DISPATCH_LOG: log, XDG_RUNTIME_DIR: directory };
+				const result = await run("[]", [link], { clock: 10, env });
+				expect(result).toEqual({ exitCode: 0, stderr: "" });
+				expect(forwardedArguments()).toEqual(["ardia", link]);
+			});
+
+			it("opens the app when Ardia is not installed", async () => {
+				fs.rmSync(path.join(directory, "ardia"));
+				const link = `https://www.notion.so/${id}`;
+				expect(await open(link)).toEqual(inApp(link));
+			});
+
+			it("accepts an uppercase scheme", async () => {
+				const link = `HTTPS://www.notion.so/${id}`;
+				expect(await open(link)).toEqual(inApp(link));
+			});
+
+			// Mutation caught: exec replaces the router, so a half-installed app
+			// would swallow the click.
+			for (const [name, script] of [
+				["interpreter", "#!/missing/interpreter\n"],
+				["program", "#!/usr/bin/env bash\nexec /missing/Notion\n"],
+			]) {
+				it(`uses the browser when the app's ${name} is missing`, async () => {
+					fs.writeFileSync(path.join(directory, "notion-desktop"), script);
+					const link = `https://www.notion.so/${id}`;
+					const env = { HYPR_DISPATCH_LOG: log, XDG_RUNTIME_DIR: directory };
+					const result = await run("[]", [link], { env });
+					expect(result.exitCode).toBe(0);
+					expect(forwardedArguments()).toEqual(["ardia", link]);
+					expect(fs.existsSync(marker())).toBe(false);
+				});
+			}
+
+			it("uses the browser when the app and marker cleanup both fail", async () => {
+				fs.writeFileSync(
+					path.join(directory, "notion-desktop"),
+					"#!/missing/interpreter\n",
+				);
+				const link = `https://www.notion.so/${id}`;
+				mark("0\n");
+				fs.chmodSync(path.dirname(marker()), 0o500);
+				const env = { HYPR_DISPATCH_LOG: log, XDG_RUNTIME_DIR: directory };
+				const result = await run("[]", [link], { env });
+				fs.chmodSync(path.dirname(marker()), 0o700);
+				expect(result.exitCode).toBe(0);
+				expect(forwardedArguments()).toEqual(["ardia", link]);
+			});
+
+			it("does not open the browser when the app itself exits with an error", async () => {
+				fs.writeFileSync(
+					path.join(directory, "notion-desktop"),
+					"#!/usr/bin/env bash\nexit 3\n",
+				);
+				const env = { HYPR_DISPATCH_LOG: log, XDG_RUNTIME_DIR: directory };
+				const result = await run("[]", [`https://www.notion.so/${id}`], {
+					env,
+				});
+				expect(result.exitCode).toBe(3);
+				expect(fs.existsSync(call)).toBe(false);
+			});
+
+			for (const [name, content] of [
+				["older than 5 seconds", () => `${now() - 6}\n`],
+				["in the future after a clock change", () => `${now() + 3600}\n`],
+				["malformed", () => `a[$(touch ${directory}/evaluated)]\n`],
+				["empty", () => ""],
+			]) {
+				it(`opens the app and renews a marker that is ${name}`, async () => {
+					const link = `https://www.notion.so/${id}`;
+					mark(content());
+					expect(await open(link)).toEqual(inApp(link));
+					expect(fs.existsSync(path.join(directory, "evaluated"))).toBe(false);
+					expect(await open(link)).toEqual(["ardia", link]);
+				});
+			}
+
+			it("uses the browser when it cannot read or record the page", async () => {
+				const link = `https://www.notion.so/${id}`;
+				fs.mkdirSync(marker(), { recursive: true });
+				expect(await open(link)).toEqual(["ardia", link]);
+				fs.rmdirSync(marker());
+				mark("0\n");
+				for (const mode of [0o200, 0o400]) {
+					fs.chmodSync(marker(), mode);
+					expect(await open(link)).toEqual(["ardia", link]);
+				}
+				fs.rmSync(path.dirname(marker()), { recursive: true });
+				fs.writeFileSync(path.dirname(marker()), "");
+				expect(await open(link)).toEqual(["ardia", link]);
+			});
+
+			for (const [name, change] of [
+				["missing", () => {}],
+				[
+					"not executable",
+					(app) =>
+						fs.writeFileSync(app, "#!/usr/bin/env bash\n", { mode: 0o644 }),
+				],
+				["a directory", (app) => fs.mkdirSync(app)],
+				["empty", (app) => fs.writeFileSync(app, "", { mode: 0o755 })],
+			]) {
+				it(`uses the browser when the app is ${name}`, async () => {
+					const app = path.join(directory, "notion-desktop");
+					fs.rmSync(app);
+					change(app);
+					const link = `https://www.notion.so/${id}`;
+					expect(await open(link)).toEqual(["ardia", link]);
+					expect(fs.existsSync(marker())).toBe(false);
+				});
+			}
 		});
 
 		it("launches Ardia with no arguments", async () => {
