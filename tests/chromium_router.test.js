@@ -58,7 +58,16 @@ describe("haoshoku-browser Ardia routing and Brave Origin fallback", () => {
 			"",
 		);
 		// Never discover a real browser, even on a host with Ardia installed.
-		for (const tool of ["bash", "dirname", "head", "id", "jq", "ls", "touch"]) {
+		for (const tool of [
+			"bash",
+			"dirname",
+			"head",
+			"id",
+			"jq",
+			"ls",
+			"mkdir",
+			"touch",
+		]) {
 			fs.symlinkSync(Bun.which(tool), path.join(directory, tool));
 		}
 		const hyprctl = path.join(directory, "hyprctl");
@@ -579,14 +588,39 @@ printf '%s\\0' notion-desktop "$@" > "$ROUTER_CALL"
 					{ mode: 0o755 },
 				);
 			});
+			// A hidden Ardia window makes any browser step show up in the log.
+			const clients = JSON.stringify([
+				{
+					class: "ardia",
+					address: "0xb",
+					focusHistoryID: 0,
+					workspace: { name: "12" },
+				},
+			]);
 			const open = async (...args) => {
-				const result = await run("[]", args, {
-					env: { HYPR_DISPATCH_LOG: log, XDG_RUNTIME_DIR: directory },
+				fs.rmSync(call, { force: true });
+				const result = await run(clients, args, {
+					env: {
+						HYPR_DISPATCH_LOG: log,
+						HYPR_MONITORS: JSON.stringify([
+							{ focused: true, specialWorkspace: { name: "" } },
+						]),
+						XDG_RUNTIME_DIR: directory,
+					},
 				});
-				expect(result.exitCode).toBe(0);
+				expect(result).toEqual({ exitCode: 0, stderr: "" });
 				return forwardedArguments();
 			};
-			const marker = () => path.join(directory, "haoshoku-notion-link");
+			const inApp = (url) => [
+				"notion-desktop",
+				url.replace(/^https/i, "notion"),
+			];
+			const marker = () => path.join(directory, "haoshoku-notion", id);
+			const mark = (content) => {
+				fs.mkdirSync(path.dirname(marker()), { recursive: true });
+				fs.writeFileSync(marker(), content);
+			};
+			const now = () => Math.floor(Date.now() / 1000);
 
 			for (const link of [
 				`www.notion.so/${id}`,
@@ -594,6 +628,10 @@ printf '%s\\0' notion-desktop "$@" > "$ROUTER_CALL"
 				`app.notion.com/p/${id}`,
 				`app.notion.com/p/team/Plan-${id}?v=${id}&pvs=4#${id}`,
 				"www.notion.so/28ffdd08-3dc3-473e-9c2d-a6ec011b58ac",
+				`www.notion.so/p/team/Plan-${id}`,
+				`app.notion.com/p/team-Plan-${id}/`,
+				`WWW.Notion.SO/team/Plan-${id}?source=copy_link`,
+				`www.notion.so/Plan-${id}?ref=(chat)`,
 			]) {
 				it(`opens ${link} in the app and leaves the browser alone`, async () => {
 					expect(await open(`https://${link}`)).toEqual([
@@ -612,6 +650,13 @@ printf '%s\\0' notion-desktop "$@" > "$ROUTER_CALL"
 				"https://app.notion.com/install-integration?client_id=x",
 				`https://www.notion.so/login?next=${id}`,
 				`https://www.notion.com/help/${id}`,
+				`https://app.notion.com/space/${id}`,
+				`https://app.notion.com/chat/team-${id}`,
+				`https://www.notion.so/space/${id}`,
+				`https://www.notion.so/chat/team-${id}`,
+				`https://www.notion.so/native/Plan-${id}`,
+				`https://www.notion.so/a/b/Plan-${id}`,
+				`https://www.notion.so:8443/${id}`,
 				`https://team.notion.site/${id}`,
 				`https://www.notion.so.evil.test/${id}`,
 				`https://evil.test/www.notion.so/${id}`,
@@ -641,31 +686,46 @@ printf '%s\\0' notion-desktop "$@" > "$ROUTER_CALL"
 			it("sends a page that comes straight back to the browser", async () => {
 				const link = `https://app.notion.com/p/Plan-${id}`;
 				const returned = `https://www.notion.so/28ffdd08-3dc3-473e-9c2d-a6ec011b58ac?pvs=4`;
-				expect((await open(link))[0]).toBe("notion-desktop");
+				expect(await open(link)).toEqual(inApp(link));
 				expect(await open(returned)).toEqual(["ardia", returned]);
 			});
 
-			it("opens another page, or the same page later, in the app", async () => {
-				const link = `https://www.notion.so/${id}`;
-				const other = `https://www.notion.so/${id.replace("28", "39")}`;
-				expect((await open(link))[0]).toBe("notion-desktop");
-				expect((await open(other))[0]).toBe("notion-desktop");
-				const old = Math.floor(Date.now() / 1000) - 6;
-				fs.writeFileSync(marker(), `${id} ${old}\n`);
-				expect((await open(link))[0]).toBe("notion-desktop");
+			// Mutation caught: remembering only the last page lets two pages
+			// opened together keep resetting each other's guard.
+			it("remembers every page opened in the last 5 seconds", async () => {
+				const a = `https://www.notion.so/${id}`;
+				const b = `https://www.notion.so/${id.replace("28", "39")}`;
+				expect(await open(a)).toEqual(inApp(a));
+				expect(await open(b)).toEqual(inApp(b));
+				expect(await open(a)).toEqual(["ardia", a]);
+				expect(await open(b)).toEqual(["ardia", b]);
 			});
 
-			it("ignores a malformed marker without evaluating it", async () => {
-				const evaluated = path.join(directory, "evaluated-marker");
-				fs.writeFileSync(marker(), `${id} a[$(touch ${evaluated})]\n`);
-				const link = `https://www.notion.so/${id}`;
-				expect((await open(link))[0]).toBe("notion-desktop");
-				expect(fs.existsSync(evaluated)).toBe(false);
-			});
+			for (const [name, content] of [
+				["older than 5 seconds", () => `${now() - 6}\n`],
+				["in the future after a clock change", () => `${now() + 3600}\n`],
+				["malformed", () => `a[$(touch ${directory}/evaluated)]\n`],
+				["empty", () => ""],
+			]) {
+				it(`opens the app and renews a marker that is ${name}`, async () => {
+					const link = `https://www.notion.so/${id}`;
+					mark(content());
+					expect(await open(link)).toEqual(inApp(link));
+					expect(fs.existsSync(path.join(directory, "evaluated"))).toBe(false);
+					expect(await open(link)).toEqual(["ardia", link]);
+				});
+			}
 
-			it("uses the browser when it cannot record the page", async () => {
-				fs.mkdirSync(marker());
+			it("uses the browser when it cannot read or record the page", async () => {
 				const link = `https://www.notion.so/${id}`;
+				fs.mkdirSync(marker(), { recursive: true });
+				expect(await open(link)).toEqual(["ardia", link]);
+				fs.rmdirSync(marker());
+				mark("0\n");
+				fs.chmodSync(marker(), 0o200);
+				expect(await open(link)).toEqual(["ardia", link]);
+				fs.rmSync(path.dirname(marker()), { recursive: true });
+				fs.writeFileSync(path.dirname(marker()), "");
 				expect(await open(link)).toEqual(["ardia", link]);
 			});
 
