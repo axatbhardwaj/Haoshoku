@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Keep fewer workspaces on the bar: 5 on the left monitor, 7 on the middle one
+  and 5 on the right. A single monitor, and the primary of two, also shows 7
+  instead of 10. Slots above that still open on demand.
 - Keep overlays open when the pointer moves to another monitor while a
   fullscreen game sits underneath. Mouse border resizing is off while any
   special workspace is showing, because its hitbox reached past the monitor
