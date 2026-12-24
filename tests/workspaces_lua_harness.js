@@ -30,7 +30,7 @@ function require(name)
 end
 
 clock = 1000
-os.time = function() return clock end
+os.time = function() return math.floor(clock) end
 
 monitors, windows, active_monitor, active_workspace, visible_special = {}, {}, nil, nil, {}
 active_window = nil
@@ -61,7 +61,7 @@ hl = {
     return nil
   end,
   on = function(name, fn) events[name] = events[name] or {}; table.insert(events[name], fn) end,
-  timer = function(fn, options) table.insert(timers, { fn = fn, options = options }) end,
+  timer = function(fn, options) table.insert(timers, { fn = fn, options = options, due = clock + options.timeout / 1000 }) end,
   exec_cmd = function(command) table.insert(obs.exec, command) end,
   -- Hyprland 0.57 merges a registration into the enabled rule with the same
   -- selector string and returns that shared handle (WorkspaceRuleManager).
@@ -121,8 +121,9 @@ local function block_id(monitor, slot)
 end
 
 -- Omarchy's own number key action: it only switches workspace.
+-- Like Omarchy, it keeps an expression for every action it hands out.
 local function stock_focus(slot)
-  return function()
+  local function focus()
     table.insert(obs.stock, slot)
     local monitor = find_monitor(active_monitor)
     if monitor then
@@ -130,6 +131,8 @@ local function stock_focus(slot)
       emit("workspace.active", active_workspace)
     end
   end
+  o.bind_expressions[focus] = "o.workspaces.focus(" .. slot .. ")"
+  return focus
 end
 
 o = {
@@ -168,6 +171,16 @@ function fire_timers()
   local pending = timers
   timers = {}
   for _, timer in ipairs(pending) do timer.fn() end
+end
+
+-- Let time pass, firing only the timers that come due.
+function advance(seconds)
+  clock = clock + seconds
+  local pending = timers
+  timers = {}
+  for _, timer in ipairs(pending) do
+    if timer.due <= clock then timer.fn() else table.insert(timers, timer) end
+  end
 end
 
 function pending_timers() return #timers end
