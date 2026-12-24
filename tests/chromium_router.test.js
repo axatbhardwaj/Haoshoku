@@ -646,6 +646,10 @@ printf '%s\\0' notion-desktop "$@" > "$ROUTER_CALL"
 				`WWW.Notion.SO/Plan-${id}?source=copy_link`,
 				`www.notion.so/Plan-${id}?ref=(chat)`,
 				`www.notion.so/${uuid.replace("473e", "833e")}`,
+				`www.notion.so/${uuid.replace("9c2d", "bc2d")}`,
+				`notion.so/p/acme/Plan-${id}`,
+				`notion.so/p/${uuid}`,
+				"notion.so/p/acme/ENG-123",
 			]) {
 				it(`opens ${link} in the app and leaves the browser alone`, async () => {
 					expect(await open(`https://${link}`)).toEqual([
@@ -691,6 +695,8 @@ printf '%s\\0' notion-desktop "$@" > "$ROUTER_CALL"
 					"p/12345678-1234-1234-1234-123456789abc",
 					`p/${uuid.replace("473e", "843e")}`,
 					`p/${uuid.replace("473e", "173e")}`,
+					`p/${uuid.replace("9c2d", "7c2d")}`,
+					`p/${uuid}0`,
 				].map((route) => `https://www.notion.so/${route}`),
 				`https://app.notion.com/${id}`,
 				`https://app.notion.com/chat/acme-${id}`,
@@ -792,6 +798,21 @@ printf '%s\\0' notion-desktop "$@" > "$ROUTER_CALL"
 					expect(fs.existsSync(marker())).toBe(false);
 				});
 			}
+
+			it("uses the browser when the app and marker cleanup both fail", async () => {
+				fs.writeFileSync(
+					path.join(directory, "notion-desktop"),
+					"#!/missing/interpreter\n",
+				);
+				const link = `https://www.notion.so/${id}`;
+				mark("0\n");
+				fs.chmodSync(path.dirname(marker()), 0o500);
+				const env = { HYPR_DISPATCH_LOG: log, XDG_RUNTIME_DIR: directory };
+				const result = await run("[]", [link], { env });
+				fs.chmodSync(path.dirname(marker()), 0o700);
+				expect(result.exitCode).toBe(0);
+				expect(forwardedArguments()).toEqual(["ardia", link]);
+			});
 
 			it("does not open the browser when the app itself exits with an error", async () => {
 				fs.writeFileSync(
