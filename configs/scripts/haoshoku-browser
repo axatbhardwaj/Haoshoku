@@ -27,6 +27,37 @@ for argument in "$@"; do
 	args+=("$argument")
 done
 
+# The desktop picks an app by scheme, so https Notion links land here. Only a
+# lone page link goes to the native app: sign-in, OAuth and public site links
+# need the browser, and flags such as --incognito ask for it.
+notion_page_id() {
+	local LC_ALL=C
+	local host='(www\.notion\.so|notion\.so|app\.notion\.com)'
+	local id='([0-9a-f]{32}|[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12})'
+	local pattern="^https://$host/([A-Za-z0-9._~%-]+/)*([A-Za-z0-9._~%-]*-)?$id([?#][A-Za-z0-9._~%=&+:/?#@!,;-]*)?\$"
+	[[ "$1" =~ $pattern ]] && printf '%s' "${BASH_REMATCH[4]//-/}"
+}
+
+# Notion can send a page back out as an https link, and launchers hide which
+# app sent it. A page that returns within 5 seconds goes to the browser, so it
+# never loops. If the page cannot be recorded, use the browser too.
+claim_notion_page() {
+	local marker="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/haoshoku-notion-link"
+	local last_id="" last_time=""
+	if [[ -f "$marker" ]]; then
+		read -r last_id last_time <"$marker" || true
+	fi
+	if [[ "$last_id" == "$1" && "$last_time" =~ ^[0-9]{1,12}$ ]] && ((EPOCHSECONDS - 10#$last_time <= 5)); then
+		return 1
+	fi
+	{ printf '%s %s\n' "$1" "$EPOCHSECONDS" >"$marker"; } 2>/dev/null
+}
+
+if [[ ${#args[@]} -eq 1 ]] && command -v notion-desktop >/dev/null 2>&1 &&
+	page_id="$(notion_page_id "${args[0]}")" && claim_notion_page "$page_id"; then
+	exec notion-desktop "notion://${args[0]#https://}"
+fi
+
 if command -v ardia >/dev/null 2>&1; then
 	class=ardia
 	browser=(ardia)
