@@ -3,9 +3,9 @@
 ## Unreleased
 
 - Open Notion page links from other apps in the native Notion app when it is
-  installed. Sign-in, chat, workspace, public site and private-window links stay
-  in the browser.
-  Opening the same page again within 5 seconds uses the browser.
+  installed. Older `notion.so/workspace/Title-ID` links and links that are not
+  pages stay in the browser. Opening the same page again within 5 seconds uses
+  the browser.
 - Keep overlays open when the pointer moves to another monitor while a
   fullscreen game sits underneath. Mouse border resizing is off while any
   special workspace is showing, because its hitbox reached past the monitor
