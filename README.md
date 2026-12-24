@@ -322,9 +322,11 @@ which Notion copies today, and `notion.so/Title-ID`. Older
 and agent links look the same. So do sign-in, public site and private-window
 links, and links clicked inside Ardia.
 
-Once a page has been handed to the app, opening it again within 5 seconds uses
-the browser, which also stops a link that Notion sends straight back from
-bouncing between the two. Two opens at the same instant can both reach the app.
+Once a link has been handed to the app, opening the same page or task ID again
+within 5 seconds uses the browser, which also stops a link that Notion sends
+straight back from bouncing between the two. If Notion sends a task such as
+`ENG-123` back under its page ID, it can open in the app once more. Two opens at
+the same instant can both reach the app.
 
 `haoshoku --ardia` runs only that install and then the link setting on an
 Arch-family host; elsewhere it exits 2. It never syncs pacman's databases:
