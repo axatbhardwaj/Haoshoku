@@ -16,9 +16,9 @@ through `o.workspaces.workspace_id(monitor, slot)`.
 
 | Monitors | Leftmost | Middle | Rightmost |
 | --- | --- | --- | --- |
-| 3 or more | 1 Notion, 2 Ghostty | 1 T3 Code, 2 Zed, 3 free, 4 Gaming | 1 Vesktop, 2 Teams, 3 Telegram |
-| 2 | 1 Notion, 2 Ghostty | — | second monitor: 1 T3 Code, 2 Zed, 4 Gaming, 5 Vesktop, 6 Teams, 7 Telegram |
-| 1 | — | 1 T3 Code, 2 Zed, 3 Ghostty, 4 Gaming, 5 Vesktop, 6 Teams, 7 Telegram, 8 Notion | — |
+| 3 or more | 1 Notion, 2 Ghostty | 1 T3 Code, 2 Gaming, 3 Zed | 1 Vesktop, 2 Teams |
+| 2 | 1 T3 Code, 2 Gaming, 3 Zed, 4 Ghostty | — | 1 Vesktop, 2 Teams, 3 Notion |
+| 1 | — | 1 T3 Code, 2 Gaming, 3 Zed, 4 Ghostty, 5 Vesktop, 6 Teams, 7 Notion | — |
 
 With four or more monitors, the middle role goes to monitor `ceil(n / 2)`.
 
@@ -28,7 +28,10 @@ With four or more monitors, the middle role goes to monitor `ceil(n / 2)`.
   `com.mitchellh.ghostty` terminals stay where they open.
 - **Moves:** a placed window moves silently when it maps, without taking focus.
   With native workspaces disabled, or no monitor, windows are left alone.
-- **Rules:** app slots get persistent rules pinned to their monitor. A monitor
+- **Always on the bar:** 5 workspaces on the leftmost monitor, 7 on the middle
+  and 5 on the rightmost. Two monitors keep 7 and 5; a single one keeps 7.
+  Higher slots, up to 10, open when used and go away once empty.
+- **Rules:** those slots get persistent rules pinned to their monitor. A monitor
   on its side (odd `transform`: 1, 3, 5 or 7) gets the `haoshoku-portrait-rows`
   layout on slots 1–10 through one rule for its range on that monitor
   (`r[first-last] m[monitor]`). Its empty slots are not made persistent.

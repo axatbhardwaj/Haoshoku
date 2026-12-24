@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Keep fewer workspaces on the bar: 5 on the left monitor, 7 on the middle one
+  and 5 on the right. A single monitor, and the primary of two, also shows 7
+  instead of 10. Slots above that still open on demand.
 - Open Notion page links from other apps in the native Notion app when it is
   installed. Older `notion.so/workspace/Title-ID` links and links that are not
   pages stay in the browser. Once a link is handed to the app, opening the same

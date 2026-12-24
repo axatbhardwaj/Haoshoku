@@ -11,7 +11,7 @@ local M = {}
 local PORTRAIT_LAYOUT = "haoshoku-portrait-rows"
 local GAMING_SLOT = 2
 local T3_PORTRAIT_SLOT = 3
-local PRIMARY_SLOTS = 10
+local PRIMARY_SLOTS = 7
 local SIDE_SLOTS = 5
 local LAUNCH_GUARD_SECONDS = 10
 -- T3 Code ships as an AppImage with this launcher entry and no t3code
@@ -32,7 +32,7 @@ local ROLES = {
   teams = { "teams-for-linux" },
 }
 
--- Local slots per monitor role. Primary monitor pins 1-10; side monitors pin 1-5.
+-- Local slots per monitor role. Primary monitor pins 1-7; side monitors pin 1-5.
 local LEFT = { notion = 1, ghostty = 2 }
 local MIDDLE = { t3code = 1, gaming = GAMING_SLOT, zed = 3 }
 local RIGHT = { vesktop = 1, teams = 2 }
@@ -66,7 +66,7 @@ function M.monitors(gone)
 end
 
 -- Which slots each monitor owns. Three or more monitors use the leftmost,
--- middle (primary, 1-10) and rightmost; two monitors use primary (1-10) + secondary (1-5).
+-- middle (primary, 1-7) and rightmost; two monitors use primary (1-7) + secondary (1-5).
 function M.assignments(monitors)
   local count = #monitors
   if count == 0 then
