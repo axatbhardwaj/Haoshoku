@@ -614,6 +614,7 @@ printf '%s\\0' notion-desktop "$@" >> "$ROUTER_CALL"
 						HYPR_MONITORS: JSON.stringify([
 							{ focused: true, specialWorkspace: { name: "" } },
 						]),
+						LC_ALL: "C.UTF-8",
 						XDG_RUNTIME_DIR: directory,
 					},
 				});
@@ -645,6 +646,7 @@ printf '%s\\0' notion-desktop "$@" >> "$ROUTER_CALL"
 				"www.notion.so/p/eng-123",
 				`WWW.Notion.SO/Plan-${id}?source=copy_link`,
 				`www.notion.so/Plan-${id}?ref=(chat)`,
+				`www.notion.so/Plan-${id}/`,
 				`www.notion.so/${uuid.replace("473e", "833e")}`,
 				`www.notion.so/${uuid.replace("9c2d", "bc2d")}`,
 				`www.notion.so/${uuid.replace("9c2d", "bc2d").toUpperCase()}`,
@@ -710,6 +712,10 @@ printf '%s\\0' notion-desktop "$@" >> "$ROUTER_CALL"
 				`https://evil.test/?next=https://www.notion.so/${id}`,
 				`https://www.notion.so/a\\b-${id}`,
 				`https://www.notion.so/a b-${id}`,
+				`https://www.notion.so/${id}?q=a b`,
+				`https://www.notion.so/${id}?q=\u00e9`,
+				`https://www.notion.so/${id}#\u00e9`,
+				`https://www.notion.so/\u00e9-${id}`,
 				`https://www.notion.so/a(b/${id}`,
 				`https://www.notion.so/p/a+b/${id}`,
 				`https://www.notion.so@evil.test/${id}`,
@@ -783,6 +789,21 @@ printf '%s\\0' notion-desktop "$@" >> "$ROUTER_CALL"
 				expect(await at(10000)).toEqual(["ardia", link]);
 				expect(await at(10005)).toEqual(["ardia", link]);
 				expect(await at(10006)).toEqual(inApp(link));
+			});
+
+			it("reads a marker with leading zeros as a decimal number", async () => {
+				const link = `https://www.notion.so/${id}`;
+				mark("000000000008\n");
+				const env = { HYPR_DISPATCH_LOG: log, XDG_RUNTIME_DIR: directory };
+				const result = await run("[]", [link], { clock: 10, env });
+				expect(result).toEqual({ exitCode: 0, stderr: "" });
+				expect(forwardedArguments()).toEqual(["ardia", link]);
+			});
+
+			it("opens the app when Ardia is not installed", async () => {
+				fs.rmSync(path.join(directory, "ardia"));
+				const link = `https://www.notion.so/${id}`;
+				expect(await open(link)).toEqual(inApp(link));
 			});
 
 			it("accepts an uppercase scheme", async () => {
@@ -867,7 +888,11 @@ printf '%s\\0' notion-desktop "$@" >> "$ROUTER_CALL"
 
 			for (const [name, change] of [
 				["missing", () => {}],
-				["not executable", (app) => fs.writeFileSync(app, "", { mode: 0o644 })],
+				[
+					"not executable",
+					(app) =>
+						fs.writeFileSync(app, "#!/usr/bin/env bash\n", { mode: 0o644 }),
+				],
 				["a directory", (app) => fs.mkdirSync(app)],
 				["empty", (app) => fs.writeFileSync(app, "", { mode: 0o755 })],
 			]) {
