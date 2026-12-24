@@ -397,11 +397,11 @@ press("SUPER + M")
 visible_special["special:music"] = "DP-2"
 press("SUPER + M")
 visible_special["special:music"] = nil
-clock = clock + 3
+advance(3)
 press("SUPER + M")
 report(obs)
 reset()
-clock = clock + 30
+advance(30)
 press("SUPER + M")
 report(obs.exec)`);
 		const [burst, later] = result.reports;
@@ -1027,13 +1027,62 @@ report(obs.exec)`);
 load_workspaces()
 press("SUPER + code:12")
 press("SUPER + code:12")
-clock = clock + 9
+advance(9)
 press("SUPER + code:12")
 report(#obs.exec)
-clock = clock + 1
+advance(1)
 press("SUPER + code:12")
 report(#obs.exec)`);
 		expect(result.reports).toEqual([1, 2]);
+	});
+
+	luaIt("holds a second launch for the full ten seconds", () => {
+		const result = run(`${threeMonitors}
+clock = 1000.88
+load_workspaces()
+press("SUPER + code:12")
+advance(9.25)
+press("SUPER + code:12")
+report(#obs.exec)
+advance(0.75)
+press("SUPER + code:12")
+report(#obs.exec)`);
+		expect(result.reports).toEqual([1, 2]);
+	});
+
+	luaIt("times each launch on its own", () => {
+		const result = run(`${threeMonitors}
+load_workspaces()
+press("SUPER + code:12")
+advance(6)
+open("dev.zed.Zed", "0xzed")
+windows = {}
+press("SUPER + code:12")
+advance(6)
+press("SUPER + code:12")
+report(#obs.exec)`);
+		expect(result.reports).toEqual([2]);
+	});
+
+	luaIt("keeps no more actions however often a number is used", () => {
+		const result = run(`${oneMonitor}
+require("hypr.haoshoku.workspaces")
+local function kept()
+  local count = 0
+  for _ in pairs(o.bind_expressions) do count = count + 1 end
+  return count
+end
+local function use()
+  for code = 10, 16 do
+    press("SUPER + code:" .. code)
+    replay("SUPER + code:" .. code)
+  end
+end
+use()
+local before = kept()
+for _ = 1, 20 do use() end
+report(kept() - before)`);
+		expect(result.reports).toEqual([0]);
 	});
 
 	luaIt("opens an app again once its window has come and gone", () => {
@@ -1053,7 +1102,7 @@ load_workspaces()
 emit("hyprland.start")
 for code = 10, 16 do press("SUPER + code:" .. code) end
 report(obs.exec)
-clock = clock + 10
+advance(10)
 reset()
 for code = 10, 16 do press("SUPER + code:" .. code) end
 report(obs.exec)`);
