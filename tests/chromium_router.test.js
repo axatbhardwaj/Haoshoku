@@ -622,15 +622,19 @@ printf '%s\\0' notion-desktop "$@" > "$ROUTER_CALL"
 			};
 			const now = () => Math.floor(Date.now() / 1000);
 
+			const uuid = "28ffdd08-3dc3-473e-9c2d-a6ec011b58ac";
 			for (const link of [
 				`www.notion.so/${id}`,
-				`notion.so/team/Some-Page-${id}`,
+				`notion.so/Some-Page-${id}`,
+				`www.notion.so/${uuid}`,
+				`www.notion.so/${uuid.replace("28", "a8").toUpperCase()}`,
+				`www.notion.so/p/acme/Plan-${id}`,
 				`app.notion.com/p/${id}`,
-				`app.notion.com/p/team/Plan-${id}?v=${id}&pvs=4#${id}`,
-				"www.notion.so/28ffdd08-3dc3-473e-9c2d-a6ec011b58ac",
-				`www.notion.so/p/team/Plan-${id}`,
-				`app.notion.com/p/team-Plan-${id}/`,
-				`WWW.Notion.SO/team/Plan-${id}?source=copy_link`,
+				`app.notion.com/p/acme/Plan-${id}?v=${id}&pvs=4#${id}`,
+				`app.notion.com/p/acme-Plan-${id}/`,
+				"app.notion.com/p/acme/ENG-123",
+				"www.notion.so/p/eng-123",
+				`WWW.Notion.SO/Plan-${id}?source=copy_link`,
 				`www.notion.so/Plan-${id}?ref=(chat)`,
 			]) {
 				it(`opens ${link} in the app and leaves the browser alone`, async () => {
@@ -650,12 +654,34 @@ printf '%s\\0' notion-desktop "$@" > "$ROUTER_CALL"
 				"https://app.notion.com/install-integration?client_id=x",
 				`https://www.notion.so/login?next=${id}`,
 				`https://www.notion.com/help/${id}`,
-				`https://app.notion.com/space/${id}`,
-				`https://app.notion.com/chat/team-${id}`,
-				`https://www.notion.so/space/${id}`,
-				`https://www.notion.so/chat/team-${id}`,
-				`https://www.notion.so/native/Plan-${id}`,
-				`https://www.notion.so/a/b/Plan-${id}`,
+				// A route and a workspace look the same without /p/.
+				...[
+					`acme/Roadmap-${id}`,
+					`acme/${id}`,
+					"acme/ENG-123",
+					"ENG-123",
+					`team/${id}`,
+					`space/${id}`,
+					`invoice/${uuid}`,
+					`profiles/${uuid}`,
+					`ebd/${id}`,
+					`ebd/Plan-${id}`,
+					`__export/${id}`,
+					`chat/acme-${id}`,
+					`agent/acme-${id}`,
+					`code/acme-${id}`,
+					`collection/acme-${id}`,
+					`native/Plan-${id}`,
+					`p/../${id}`,
+					`p/%2e%2e/${id}`,
+					`p//${id}`,
+					`p/a/b/${id}`,
+					`p/Plan-${uuid}`,
+					`p/${id.toUpperCase()}`,
+					"p/12345678-1234-1234-1234-123456789abc",
+				].map((route) => `https://www.notion.so/${route}`),
+				`https://app.notion.com/${id}`,
+				`https://app.notion.com/chat/acme-${id}`,
 				`https://www.notion.so:8443/${id}`,
 				`https://team.notion.site/${id}`,
 				`https://www.notion.so.evil.test/${id}`,
@@ -701,6 +727,28 @@ printf '%s\\0' notion-desktop "$@" > "$ROUTER_CALL"
 				expect(await open(b)).toEqual(["ardia", b]);
 			});
 
+			it("knows a page by any spelling of its ID", async () => {
+				const first = `https://www.notion.so/${uuid.toUpperCase()}`;
+				const returned = `https://app.notion.com/p/Plan-${id}`;
+				expect(await open(first)).toEqual(inApp(first));
+				expect(await open(returned)).toEqual(["ardia", returned]);
+			});
+
+			it("keeps the same task number apart in two workspaces", async () => {
+				const a = "https://app.notion.com/p/acme/ENG-123";
+				const b = "https://app.notion.com/p/beta/ENG-123";
+				const returned = "https://www.notion.so/p/acme/eng-123";
+				expect(await open(a)).toEqual(inApp(a));
+				expect(await open(b)).toEqual(inApp(b));
+				expect(await open(returned)).toEqual(["ardia", returned]);
+			});
+
+			it("still uses the browser 3 seconds after opening the app", async () => {
+				const link = `https://www.notion.so/${id}`;
+				mark(`${now() - 3}\n`);
+				expect(await open(link)).toEqual(["ardia", link]);
+			});
+
 			for (const [name, content] of [
 				["older than 5 seconds", () => `${now() - 6}\n`],
 				["in the future after a clock change", () => `${now() + 3600}\n`],
@@ -729,11 +777,20 @@ printf '%s\\0' notion-desktop "$@" > "$ROUTER_CALL"
 				expect(await open(link)).toEqual(["ardia", link]);
 			});
 
-			it("uses the browser when the app is not installed", async () => {
-				fs.rmSync(path.join(directory, "notion-desktop"));
-				const link = `https://www.notion.so/${id}`;
-				expect(await open(link)).toEqual(["ardia", link]);
-			});
+			for (const [name, change] of [
+				["missing", () => {}],
+				["not executable", (app) => fs.writeFileSync(app, "", { mode: 0o644 })],
+				["a directory", (app) => fs.mkdirSync(app)],
+			]) {
+				it(`uses the browser when the app is ${name}`, async () => {
+					const app = path.join(directory, "notion-desktop");
+					fs.rmSync(app);
+					change(app);
+					const link = `https://www.notion.so/${id}`;
+					expect(await open(link)).toEqual(["ardia", link]);
+					expect(fs.existsSync(marker())).toBe(false);
+				});
+			}
 		});
 
 		it("launches Ardia with no arguments", async () => {
