@@ -66,6 +66,7 @@ describe("haoshoku-browser Ardia routing and Brave Origin fallback", () => {
 			"jq",
 			"ls",
 			"mkdir",
+			"rm",
 			"touch",
 		]) {
 			fs.symlinkSync(Bun.which(tool), path.join(directory, tool));
@@ -119,7 +120,7 @@ printf '%s\\0' flux-wrapper "$@" > "$ROUTER_CALL"
 	async function run(
 		clients,
 		urls,
-		{ chromiumProfiles, env: extraEnv = {}, dropEnv = [] } = {},
+		{ chromiumProfiles, clock, env: extraEnv = {}, dropEnv = [] } = {},
 	) {
 		if (chromiumProfiles !== undefined) {
 			fs.writeFileSync(
@@ -140,7 +141,15 @@ printf '%s\\0' flux-wrapper "$@" > "$ROUTER_CALL"
 		for (const key of dropEnv) {
 			delete env[key];
 		}
-		const proc = Bun.spawn(["bash", browserRouter, ...urls], {
+		// A fixed clock keeps second boundaries out of time limit checks.
+		const command = clock
+			? [
+					"-c",
+					`unset EPOCHSECONDS; EPOCHSECONDS=${clock}; source "$0" "$@"`,
+					browserRouter,
+				]
+			: [browserRouter];
+		const proc = Bun.spawn(["bash", ...command, ...urls], {
 			env,
 			stdout: "pipe",
 			stderr: "pipe",
@@ -636,6 +645,7 @@ printf '%s\\0' notion-desktop "$@" > "$ROUTER_CALL"
 				"www.notion.so/p/eng-123",
 				`WWW.Notion.SO/Plan-${id}?source=copy_link`,
 				`www.notion.so/Plan-${id}?ref=(chat)`,
+				`www.notion.so/${uuid.replace("473e", "833e")}`,
 			]) {
 				it(`opens ${link} in the app and leaves the browser alone`, async () => {
 					expect(await open(`https://${link}`)).toEqual([
@@ -679,6 +689,8 @@ printf '%s\\0' notion-desktop "$@" > "$ROUTER_CALL"
 					`p/Plan-${uuid}`,
 					`p/${id.toUpperCase()}`,
 					"p/12345678-1234-1234-1234-123456789abc",
+					`p/${uuid.replace("473e", "843e")}`,
+					`p/${uuid.replace("473e", "173e")}`,
 				].map((route) => `https://www.notion.so/${route}`),
 				`https://app.notion.com/${id}`,
 				`https://app.notion.com/chat/acme-${id}`,
@@ -743,10 +755,55 @@ printf '%s\\0' notion-desktop "$@" > "$ROUTER_CALL"
 				expect(await open(returned)).toEqual(["ardia", returned]);
 			});
 
-			it("still uses the browser 3 seconds after opening the app", async () => {
+			it("uses the browser for exactly 5 seconds after opening the app", async () => {
 				const link = `https://www.notion.so/${id}`;
-				mark(`${now() - 3}\n`);
-				expect(await open(link)).toEqual(["ardia", link]);
+				const at = async (clock) => {
+					fs.rmSync(call, { force: true });
+					mark("10000\n");
+					const env = { HYPR_DISPATCH_LOG: log, XDG_RUNTIME_DIR: directory };
+					const result = await run("[]", [link], { clock, env });
+					expect(result).toEqual({ exitCode: 0, stderr: "" });
+					return forwardedArguments();
+				};
+				expect(await at(9999)).toEqual(inApp(link));
+				expect(await at(10000)).toEqual(["ardia", link]);
+				expect(await at(10005)).toEqual(["ardia", link]);
+				expect(await at(10006)).toEqual(inApp(link));
+			});
+
+			it("accepts an uppercase scheme", async () => {
+				const link = `HTTPS://www.notion.so/${id}`;
+				expect(await open(link)).toEqual(inApp(link));
+			});
+
+			// Mutation caught: exec replaces the router, so a half-installed app
+			// would swallow the click.
+			for (const [name, script] of [
+				["interpreter", "#!/missing/interpreter\n"],
+				["program", "#!/usr/bin/env bash\nexec /missing/Notion\n"],
+			]) {
+				it(`uses the browser when the app's ${name} is missing`, async () => {
+					fs.writeFileSync(path.join(directory, "notion-desktop"), script);
+					const link = `https://www.notion.so/${id}`;
+					const env = { HYPR_DISPATCH_LOG: log, XDG_RUNTIME_DIR: directory };
+					const result = await run("[]", [link], { env });
+					expect(result.exitCode).toBe(0);
+					expect(forwardedArguments()).toEqual(["ardia", link]);
+					expect(fs.existsSync(marker())).toBe(false);
+				});
+			}
+
+			it("does not open the browser when the app itself exits with an error", async () => {
+				fs.writeFileSync(
+					path.join(directory, "notion-desktop"),
+					"#!/usr/bin/env bash\nexit 3\n",
+				);
+				const env = { HYPR_DISPATCH_LOG: log, XDG_RUNTIME_DIR: directory };
+				const result = await run("[]", [`https://www.notion.so/${id}`], {
+					env,
+				});
+				expect(result.exitCode).toBe(3);
+				expect(fs.existsSync(call)).toBe(false);
 			});
 
 			for (const [name, content] of [
@@ -770,8 +827,10 @@ printf '%s\\0' notion-desktop "$@" > "$ROUTER_CALL"
 				expect(await open(link)).toEqual(["ardia", link]);
 				fs.rmdirSync(marker());
 				mark("0\n");
-				fs.chmodSync(marker(), 0o200);
-				expect(await open(link)).toEqual(["ardia", link]);
+				for (const mode of [0o200, 0o400]) {
+					fs.chmodSync(marker(), mode);
+					expect(await open(link)).toEqual(["ardia", link]);
+				}
 				fs.rmSync(path.dirname(marker()), { recursive: true });
 				fs.writeFileSync(path.dirname(marker()), "");
 				expect(await open(link)).toEqual(["ardia", link]);
