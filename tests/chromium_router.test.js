@@ -179,7 +179,7 @@ printf '%s\\0' flux-wrapper "$@" > "$ROUTER_CALL"
 				path.join(directory, "ardia"),
 				`#!/usr/bin/env bash
 printf '%s\\n' "ardia \${HYPRLAND_INSTANCE_SIGNATURE:-none}" >> "$HYPR_DISPATCH_LOG"
-printf '%s\\0' ardia "$@" > "$ROUTER_CALL"
+printf '%s\\0' ardia "$@" >> "$ROUTER_CALL"
 `,
 				{ mode: 0o755 },
 			);
@@ -592,7 +592,7 @@ printf '%s\\0' ardia "$@" > "$ROUTER_CALL"
 				fs.writeFileSync(
 					path.join(directory, "notion-desktop"),
 					`#!/usr/bin/env bash
-printf '%s\\0' notion-desktop "$@" > "$ROUTER_CALL"
+printf '%s\\0' notion-desktop "$@" >> "$ROUTER_CALL"
 `,
 					{ mode: 0o755 },
 				);
@@ -869,6 +869,7 @@ printf '%s\\0' notion-desktop "$@" > "$ROUTER_CALL"
 				["missing", () => {}],
 				["not executable", (app) => fs.writeFileSync(app, "", { mode: 0o644 })],
 				["a directory", (app) => fs.mkdirSync(app)],
+				["empty", (app) => fs.writeFileSync(app, "", { mode: 0o755 })],
 			]) {
 				it(`uses the browser when the app is ${name}`, async () => {
 					const app = path.join(directory, "notion-desktop");
