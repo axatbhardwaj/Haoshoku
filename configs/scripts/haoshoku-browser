@@ -28,34 +28,50 @@ for argument in "$@"; do
 done
 
 # The desktop picks an app by scheme, so https Notion links land here. Only a
-# lone page link goes to the native app: sign-in, OAuth and public site links
-# need the browser, and flags such as --incognito ask for it.
+# lone page link goes to the native app: sign-in, chat, workspace and public site
+# links stay in the browser, and flags such as --incognito ask for it.
 notion_page_id() {
 	local LC_ALL=C
-	local host='(www\.notion\.so|notion\.so|app\.notion\.com)'
-	local id='([0-9a-f]{32}|[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12})'
-	local pattern="^https://$host/([A-Za-z0-9._~%-]+/)*([A-Za-z0-9._~%-]*-)?$id([?#][A-Za-z0-9._~%=&+:/?#@!,;-]*)?\$"
-	[[ "$1" =~ $pattern ]] && printf '%s' "${BASH_REMATCH[4]//-/}"
+	[[ "$1" =~ ^[Hh][Tt][Tt][Pp][Ss]://([A-Za-z.]+)(/[A-Za-z0-9._~%/-]+)([?#][[:graph:]]*)?$ ]] || return 1
+	local host="${BASH_REMATCH[1],,}" path="${BASH_REMATCH[2]}"
+	local name='[A-Za-z0-9._~%-]+'
+	local page="($name-)?([0-9a-f]{32}|[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12})/?\$"
+	# Notion routes whose last part can be an ID that is not a page.
+	local other='^/(agent|api|bot|chat|code|collection|desktop|ds|images?|invite|login|meet|native|nativetab|new|server|signed|space)/'
+	if [[ "$path" =~ ^/p/($name/)?$page ]]; then
+		[[ "$host" == app.notion.com || "$host" == www.notion.so || "$host" == notion.so ]] || return 1
+	elif [[ ! "$path" =~ $other && "$path" =~ ^/($name/)?$page ]]; then
+		[[ "$host" == www.notion.so || "$host" == notion.so ]] || return 1
+	else
+		return 1
+	fi
+	printf '%s' "${BASH_REMATCH[3]//-/}"
 }
 
 # Notion can send a page back out as an https link, and launchers hide which
-# app sent it. A page that returns within 5 seconds goes to the browser, so it
-# never loops. If the page cannot be recorded, use the browser too.
+# app sent it. A page that returns within 5 seconds goes to the browser, which
+# breaks the loop. Each page has its own marker, so pages opened together do not
+# reset each other. If a marker cannot be read or written, use the browser too.
 claim_notion_page() {
-	local marker="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/haoshoku-notion-link"
-	local last_id="" last_time=""
-	if [[ -f "$marker" ]]; then
-		read -r last_id last_time <"$marker" || true
+	local markers="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/haoshoku-notion"
+	local marker="$markers/$1" opened="" age
+	mkdir -p -- "$markers" 2>/dev/null || return 1
+	if [[ -e "$marker" ]]; then
+		[[ -f "$marker" && -r "$marker" ]] || return 1
+		read -r opened <"$marker" || true
+		if [[ "$opened" =~ ^[0-9]{1,12}$ ]]; then
+			age=$((EPOCHSECONDS - 10#$opened))
+			if ((age >= 0 && age <= 5)); then
+				return 1
+			fi
+		fi
 	fi
-	if [[ "$last_id" == "$1" && "$last_time" =~ ^[0-9]{1,12}$ ]] && ((EPOCHSECONDS - 10#$last_time <= 5)); then
-		return 1
-	fi
-	{ printf '%s %s\n' "$1" "$EPOCHSECONDS" >"$marker"; } 2>/dev/null
+	{ printf '%s\n' "$EPOCHSECONDS" >"$marker"; } 2>/dev/null
 }
 
 if [[ ${#args[@]} -eq 1 ]] && command -v notion-desktop >/dev/null 2>&1 &&
 	page_id="$(notion_page_id "${args[0]}")" && claim_notion_page "$page_id"; then
-	exec notion-desktop "notion://${args[0]#https://}"
+	exec notion-desktop "notion://${args[0]#*://}"
 fi
 
 if command -v ardia >/dev/null 2>&1; then
