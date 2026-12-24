@@ -96,7 +96,7 @@ if [[ ${#args[@]} -eq 1 ]] && page_key="$(notion_page_key "${args[0]}")"; then
 		if ((status != 126 && status != 127)); then
 			exit "$status"
 		fi
-		rm -f -- "$marker"
+		rm -f -- "$marker" 2>/dev/null || true
 	fi
 fi
 
