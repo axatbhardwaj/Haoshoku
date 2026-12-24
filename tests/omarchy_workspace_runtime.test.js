@@ -2,7 +2,12 @@ import { describe, expect, it } from "bun:test";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { lua, runWorkspacesLua } from "./workspaces_lua_harness.js";
+import { OMAKADE_AUTOSTART_LINE } from "../src/helpers/configure_gaming.js";
+import {
+	lua,
+	runWorkspacesLua,
+	workspacesModule,
+} from "./workspaces_lua_harness.js";
 
 const luaIt = lua ? it : it.skip;
 
@@ -822,6 +827,360 @@ report(rows)`);
 			[330, 300],
 			[630, 300],
 		]);
+	});
+});
+
+const numberKeys = Array.from(
+	{ length: 7 },
+	(_, index) => `SUPER + code:${index + 10}`,
+);
+const oneMonitor =
+	'monitors = { { name = "eDP-1", x = 0, block = 0 } }\nactive_monitor = "eDP-1"';
+const twoMonitors = `monitors = {
+  { name = "eDP-1", x = 0, block = 1 },
+  { name = "DP-9", x = 2560, block = 5 },
+}`;
+
+// `at` puts a window on a workspace, a negative id being an overlay.
+const numberKeyHelpers = `
+function at(class, address, id, extra)
+  local window = { class = class, address = address, workspace = { id = id, name = tostring(id) } }
+  if id < 0 then window.workspace.special = true end
+  for key, value in pairs(extra or {}) do window[key] = value end
+  table.insert(windows, window)
+  return window
+end
+function outcome()
+  return { stock = obs.stock, moves = obs.moves, focus = obs.focus, exec = obs.exec }
+end
+`;
+
+describe("workspaces.lua number keys", () => {
+	const nothing = { exec: {}, focus: {}, moves: {} };
+
+	function launchesOn(setup) {
+		return run(`${setup}
+load_workspaces()
+local launched = {}
+for slot = 1, 7 do
+  reset()
+  press("SUPER + code:" .. (slot + 9))
+  assert(#obs.stock == 1 and obs.stock[1] == slot, "stock action")
+  assert(#obs.exec <= 1, "one launch")
+  launched[slot] = obs.exec[1] or ""
+end
+report(launched)`).reports[0];
+	}
+	const t3code = "uwsm-app -- t3code.desktop";
+	const omakade = "uwsm-app -- omakade";
+	const zed = "uwsm-app -- zeditor";
+	const ghostty = "uwsm-app -- ghostty --class=com.haoshoku.ws7";
+	const vesktop = "uwsm-app -- vesktop";
+	const teams = "uwsm-app -- teams-for-linux";
+	const notion = "uwsm-app -- notion-desktop";
+
+	for (const [name, setup, expected] of [
+		[
+			"leftmost of three",
+			`${threeMonitors}\nactive_monitor = "DP-2"`,
+			[notion, ghostty, "", "", "", "", ""],
+		],
+		["middle of three", threeMonitors, [t3code, omakade, zed, "", "", "", ""]],
+		[
+			"rightmost of three",
+			`${threeMonitors}\nactive_monitor = "HDMI-A-1"`,
+			[vesktop, teams, "", "", "", "", ""],
+		],
+		[
+			"left of two",
+			`${twoMonitors}\nactive_monitor = "eDP-1"`,
+			[t3code, omakade, zed, ghostty, "", "", ""],
+		],
+		[
+			"right of two",
+			`${twoMonitors}\nactive_monitor = "DP-9"`,
+			[vesktop, teams, notion, "", "", "", ""],
+		],
+		[
+			"the only one",
+			oneMonitor,
+			[t3code, omakade, zed, ghostty, vesktop, teams, notion],
+		],
+	]) {
+		luaIt(`opens the app of each closed slot on the monitor ${name}`, () => {
+			expect(launchesOn(setup)).toEqual(expected);
+		});
+	}
+
+	luaIt("opens a closed app beside another window", () => {
+		const result = run(`${threeMonitors}${numberKeyHelpers}
+load_workspaces()
+at("com.mitchellh.ghostty", "0xterm", 33)
+press("SUPER + code:12")
+report(outcome())`);
+		expect(result.reports[0]).toEqual({ ...nothing, exec: [zed], stock: [3] });
+	});
+
+	luaIt("brings every window from other workspaces and overlays", () => {
+		const result = run(`${threeMonitors}${numberKeyHelpers}
+load_workspaces()
+at("dev.zed.Zed", "0xolder", 35, { focus_history_id = 4 })
+at("dev.zed.Zed", "0xstashed", -98, { focus_history_id = 2 })
+at("com.mitchellh.ghostty", "0xterm", 35, { focus_history_id = 1 })
+press("SUPER + code:12")
+report(outcome())`);
+		expect(result.reports[0]).toEqual({
+			exec: {},
+			focus: [{ window: "address:0xstashed" }],
+			moves: [
+				{ follow: false, window: "address:0xolder", workspace: "33" },
+				{ follow: false, window: "address:0xstashed", workspace: "33" },
+			],
+			stock: [3],
+		});
+	});
+
+	luaIt("focuses an app already there and leaves its other windows", () => {
+		const result = run(`${threeMonitors}${numberKeyHelpers}
+load_workspaces()
+at("dev.zed.Zed", "0xaway", 35, { focus_history_id = 0 })
+at("dev.zed.Zed", "0xolder", 33, { focus_history_id = 5 })
+at("dev.zed.Zed", "0xhome", 33, { focus_history_id = 3 })
+press("SUPER + code:12")
+report(outcome())`);
+		expect(result.reports[0]).toEqual({
+			...nothing,
+			focus: [{ window: "address:0xhome" }],
+			stock: [3],
+		});
+	});
+
+	luaIt("keeps focus on a window of the app that already has it", () => {
+		const result = run(`${threeMonitors}${numberKeyHelpers}
+load_workspaces()
+at("dev.zed.Zed", "0xother", 33, { focus_history_id = 1 })
+active_window = at("dev.zed.Zed", "0xactive", 33, { focus_history_id = 0 })
+press("SUPER + code:12")
+report(outcome())`);
+		expect(result.reports[0]).toEqual({ ...nothing, stock: [3] });
+	});
+
+	luaIt("counts only the dedicated Ghostty window", () => {
+		const result = run(`${threeMonitors}${numberKeyHelpers}
+active_monitor = "DP-2"
+load_workspaces()
+at("com.mitchellh.ghostty", "0xterm", 42)
+press("SUPER + code:11")
+report(outcome())`);
+		expect(result.reports[0]).toEqual({
+			...nothing,
+			exec: [ghostty],
+			stock: [2],
+		});
+	});
+
+	luaIt("only switches while a game is on the gaming workspace", () => {
+		const result = run(`${threeMonitors}${numberKeyHelpers}
+load_workspaces()
+local game = at("steam_app_620", "0xgame", 32)
+press("SUPER + code:11")
+report(outcome())
+at("io.github.tsouth89.Omakade", "0xomakade", 35)
+reset()
+press("SUPER + code:11")
+report(outcome())
+game.class, game.tags = "retro", { "game" }
+reset()
+press("SUPER + code:11")
+report(outcome())
+game.workspace.id = 34
+reset()
+press("SUPER + code:11")
+report(outcome())`);
+		const switched = { ...nothing, stock: [2] };
+		expect(result.reports).toEqual([
+			switched,
+			switched,
+			switched,
+			{
+				exec: {},
+				focus: [{ window: "address:0xomakade" }],
+				moves: [
+					{ follow: false, window: "address:0xomakade", workspace: "32" },
+				],
+				stock: [2],
+			},
+		]);
+	});
+
+	luaIt("a game on another app's workspace does not block that app", () => {
+		const result = run(`${threeMonitors}${numberKeyHelpers}
+load_workspaces()
+at("steam_app_620", "0xgame", 33)
+press("SUPER + code:12")
+report(obs.exec)`);
+		expect(result.reports[0]).toEqual([zed]);
+	});
+
+	luaIt("launches once for ten seconds, then tries again", () => {
+		const result = run(`${threeMonitors}
+load_workspaces()
+press("SUPER + code:12")
+press("SUPER + code:12")
+clock = clock + 9
+press("SUPER + code:12")
+report(#obs.exec)
+clock = clock + 1
+press("SUPER + code:12")
+report(#obs.exec)`);
+		expect(result.reports).toEqual([1, 2]);
+	});
+
+	luaIt("opens an app again once its window has come and gone", () => {
+		const result = run(`${threeMonitors}
+load_workspaces()
+press("SUPER + code:12")
+open("dev.zed.Zed", "0xzed")
+windows = {}
+press("SUPER + code:12")
+report(#obs.exec)`);
+		expect(result.reports).toEqual([2]);
+	});
+
+	luaIt("waits ten seconds for the apps that start at login", () => {
+		const result = run(`${oneMonitor}
+load_workspaces()
+emit("hyprland.start")
+for code = 10, 16 do press("SUPER + code:" .. code) end
+report(obs.exec)
+clock = clock + 10
+reset()
+for code = 10, 16 do press("SUPER + code:" .. code) end
+report(obs.exec)`);
+		expect(result.reports).toEqual([
+			[omakade, zed],
+			[t3code, omakade, zed, ghostty, vesktop, teams, notion],
+		]);
+	});
+
+	luaIt("also waits for Omakade when its login autostart is enabled", () => {
+		const directory = fs.mkdtempSync(path.join(os.tmpdir(), "haoshoku-ws-"));
+		try {
+			const source = fs.readFileSync(workspacesModule, "utf8");
+			const patched = path.join(directory, "workspaces.lua");
+			fs.writeFileSync(
+				patched,
+				source.replace(
+					"o.launch_on_start(T3_LAUNCH)\n",
+					`${OMAKADE_AUTOSTART_LINE}\n$&`,
+				),
+			);
+			const result = run(`${threeMonitors}
+local stock = o.launch_on_start
+dofile(${JSON.stringify(patched)})
+emit("hyprland.start")
+press("SUPER + code:11")
+report(obs.exec)
+report(o.launch_on_start == stock)
+report(obs.start)`);
+			expect(result.reports[0]).toEqual({});
+			expect(result.reports[1]).toBe(true);
+			expect(result.reports[2]).toContain(omakade);
+		} finally {
+			fs.rmSync(directory, { recursive: true, force: true });
+		}
+	});
+
+	luaIt("brings T3 Code to a portrait slot 3 but never opens it there", () => {
+		const result = run(`${threeMonitors}${numberKeyHelpers}
+active_monitor = "DP-2"
+load_workspaces()
+press("SUPER + code:12")
+report(outcome())
+at("com.t3tools.T3Code", "0xt3", 31)
+reset()
+press("SUPER + code:12")
+report(outcome())`);
+		expect(result.reports).toEqual([
+			{ ...nothing, stock: [3] },
+			{
+				...nothing,
+				moves: [{ follow: false, window: "address:0xt3", workspace: "43" }],
+				stock: [3],
+			},
+		]);
+	});
+
+	luaIt("is the stock action alone with native workspaces off", () => {
+		const result = run(`${threeMonitors}${numberKeyHelpers}
+load_workspaces()
+at("dev.zed.Zed", "0xzed", 35)
+o.workspaces.enabled = false
+for code = 10, 16 do press("SUPER + code:" .. code) end
+report(outcome())`);
+		expect(result.reports[0]).toEqual({
+			...nothing,
+			stock: [1, 2, 3, 4, 5, 6, 7],
+		});
+	});
+
+	luaIt("does nothing more on a mirror or a monitor without app slots", () => {
+		const result = run(`monitors = {
+  { name = "A", x = 0, block = 0 }, { name = "B", x = 1, block = 1 },
+  { name = "C", x = 2, block = 2 }, { name = "D", x = 3, block = 3 },
+  { name = "M", x = 4, block = 4, is_mirror = true },
+}${numberKeyHelpers}
+load_workspaces()
+active_monitor = "C"
+press("SUPER + code:10")
+active_monitor = "M"
+press("SUPER + code:10")
+report(outcome())`);
+		expect(result.reports[0]).toEqual({ ...nothing, stock: [1, 1] });
+	});
+
+	luaIt("launches nothing when the workspace changes any other way", () => {
+		const result = run(`${threeMonitors}
+load_workspaces()
+for id = 31, 37 do emit("workspace.active", { id = id }) end
+report(obs.exec)`);
+		expect(result.reports[0]).toEqual({});
+	});
+
+	luaIt("takes over exactly the seven plain number keys", () => {
+		const result = run(`${threeMonitors}
+load_workspaces()
+report(obs.unbinds)
+for code = 17, 19 do press("SUPER + code:" .. code) end
+report({ stock = obs.stock, exec = obs.exec })`);
+		expect(result.reports[0].filter((keys) => keys.includes("code:"))).toEqual(
+			numberKeys,
+		);
+		expect(result.reports[1]).toEqual({ exec: {}, stock: [8, 9, 10] });
+	});
+
+	luaIt("does the same from the keybindings menu as from the key", () => {
+		const result = run(`${oneMonitor}${numberKeyHelpers}
+require("hypr.haoshoku.workspaces")
+for code = 10, 16 do
+  reset()
+  replay("SUPER + code:" .. code)
+  report(outcome())
+end
+reset()
+press("SUPER + code:12")
+report(obs.exec)`);
+		expect(result.reports.slice(0, 7)).toEqual(
+			[t3code, omakade, zed, ghostty, vesktop, teams, notion].map(
+				(command, index) => ({
+					...nothing,
+					exec: [command],
+					stock: [index + 1],
+				}),
+			),
+		);
+		// The menu and the key share one launch guard.
+		expect(result.reports[7]).toEqual({});
 	});
 });
 
