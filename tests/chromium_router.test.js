@@ -707,7 +707,7 @@ printf '%s\\0' notion-desktop "$@" > "$ROUTER_CALL"
 				`https://team.notion.site/${id}`,
 				`https://www.notion.so.evil.test/${id}`,
 				`https://evil.test/www.notion.so/${id}`,
-				`https://evil.test/https://www.notion.so/${id}`,
+				`https://evil.test/?next=https://www.notion.so/${id}`,
 				`https://www.notion.so/a\\b-${id}`,
 				`https://www.notion.so/a b-${id}`,
 				`https://www.notion.so/a(b/${id}`,
