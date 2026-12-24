@@ -125,6 +125,69 @@
 			"reason": "reclaimed_by_overlay"
 		},
 		{
+			"config_file": "configs/omarchy/haoshoku/workspaces.lua",
+			"key_combination_taken": "SUPER, code:10",
+			"hl_unbind": "hl.unbind(\"SUPER + code:10\")",
+			"previous_binding": "o.bind(\"SUPER + \" .. key, \"Switch to workspace \" .. workspace, o.workspaces.focus(workspace))",
+			"moved_from_dispatcher": "workspace",
+			"moved_from_arg": "1",
+			"reason": "reclaimed_by_overlay"
+		},
+		{
+			"config_file": "configs/omarchy/haoshoku/workspaces.lua",
+			"key_combination_taken": "SUPER, code:11",
+			"hl_unbind": "hl.unbind(\"SUPER + code:11\")",
+			"previous_binding": "o.bind(\"SUPER + \" .. key, \"Switch to workspace \" .. workspace, o.workspaces.focus(workspace))",
+			"moved_from_dispatcher": "workspace",
+			"moved_from_arg": "2",
+			"reason": "reclaimed_by_overlay"
+		},
+		{
+			"config_file": "configs/omarchy/haoshoku/workspaces.lua",
+			"key_combination_taken": "SUPER, code:12",
+			"hl_unbind": "hl.unbind(\"SUPER + code:12\")",
+			"previous_binding": "o.bind(\"SUPER + \" .. key, \"Switch to workspace \" .. workspace, o.workspaces.focus(workspace))",
+			"moved_from_dispatcher": "workspace",
+			"moved_from_arg": "3",
+			"reason": "reclaimed_by_overlay"
+		},
+		{
+			"config_file": "configs/omarchy/haoshoku/workspaces.lua",
+			"key_combination_taken": "SUPER, code:13",
+			"hl_unbind": "hl.unbind(\"SUPER + code:13\")",
+			"previous_binding": "o.bind(\"SUPER + \" .. key, \"Switch to workspace \" .. workspace, o.workspaces.focus(workspace))",
+			"moved_from_dispatcher": "workspace",
+			"moved_from_arg": "4",
+			"reason": "reclaimed_by_overlay"
+		},
+		{
+			"config_file": "configs/omarchy/haoshoku/workspaces.lua",
+			"key_combination_taken": "SUPER, code:14",
+			"hl_unbind": "hl.unbind(\"SUPER + code:14\")",
+			"previous_binding": "o.bind(\"SUPER + \" .. key, \"Switch to workspace \" .. workspace, o.workspaces.focus(workspace))",
+			"moved_from_dispatcher": "workspace",
+			"moved_from_arg": "5",
+			"reason": "reclaimed_by_overlay"
+		},
+		{
+			"config_file": "configs/omarchy/haoshoku/workspaces.lua",
+			"key_combination_taken": "SUPER, code:15",
+			"hl_unbind": "hl.unbind(\"SUPER + code:15\")",
+			"previous_binding": "o.bind(\"SUPER + \" .. key, \"Switch to workspace \" .. workspace, o.workspaces.focus(workspace))",
+			"moved_from_dispatcher": "workspace",
+			"moved_from_arg": "6",
+			"reason": "reclaimed_by_overlay"
+		},
+		{
+			"config_file": "configs/omarchy/haoshoku/workspaces.lua",
+			"key_combination_taken": "SUPER, code:16",
+			"hl_unbind": "hl.unbind(\"SUPER + code:16\")",
+			"previous_binding": "o.bind(\"SUPER + \" .. key, \"Switch to workspace \" .. workspace, o.workspaces.focus(workspace))",
+			"moved_from_dispatcher": "workspace",
+			"moved_from_arg": "7",
+			"reason": "reclaimed_by_overlay"
+		},
+		{
 			"config_file": "configs/omarchy/haoshoku/bindings.lua",
 			"key_combination_taken": "SUPER, T",
 			"hl_unbind": "hl.unbind(\"SUPER + T\")",
