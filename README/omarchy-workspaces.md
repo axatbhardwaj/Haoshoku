@@ -16,9 +16,9 @@ through `o.workspaces.workspace_id(monitor, slot)`.
 
 | Monitors | Leftmost | Middle | Rightmost |
 | --- | --- | --- | --- |
-| 3 or more | 1 Notion, 2 Ghostty | 1 T3 Code, 2 Zed, 3 free, 4 Gaming | 1 Vesktop, 2 Teams, 3 Telegram |
-| 2 | 1 Notion, 2 Ghostty | — | second monitor: 1 T3 Code, 2 Zed, 4 Gaming, 5 Vesktop, 6 Teams, 7 Telegram |
-| 1 | — | 1 T3 Code, 2 Zed, 3 Ghostty, 4 Gaming, 5 Vesktop, 6 Teams, 7 Telegram, 8 Notion | — |
+| 3 or more | 1 Notion, 2 Ghostty | 1 T3 Code, 2 Gaming, 3 Zed | 1 Vesktop, 2 Teams |
+| 2 | 1 T3 Code, 2 Gaming, 3 Zed, 4 Ghostty | — | 1 Vesktop, 2 Teams, 3 Notion |
+| 1 | — | 1 T3 Code, 2 Gaming, 3 Zed, 4 Ghostty, 5 Vesktop, 6 Teams, 7 Notion | — |
 
 With four or more monitors, the middle role goes to monitor `ceil(n / 2)`.
 
