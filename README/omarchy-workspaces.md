@@ -107,22 +107,22 @@ Retired shortcuts and workspaces:
 
 ### Gaming slot
 
-Gaming is slot 4 of the middle monitor. `haoshoku-gaming-workspace` resolves it
+Gaming is slot 2 of the middle monitor. `haoshoku-gaming-workspace` resolves it
 from `${XDG_STATE_HOME:-~/.local/state}/omarchy/monitors/workspaces` and
 `hyprctl monitors -j`. It sorts and picks monitors exactly as `workspaces.lua`
 does, and refuses rather than guess when the monitor has no unique block.
 
 - `toggle` launches Omakade only when going into the slot and Omakade is not
-  open. An Omakade open on another workspace (such as the old slot 2) is moved
+  open. An Omakade open on another workspace is moved
   in instead. Going out returns to the previous workspace and launches nothing.
 - Steam games keep `haoshoku-gaming-workspace place -- %command%` as their
   launch option.
-- The script switches to slot 4 only when the running compositor's binds
-  (`hyprctl binds -j`) include the 4.6 overlay's `Toggle gaming slot 4`
+- The script picks the monitor this way only when the running compositor's binds
+  (`hyprctl binds -j`) include the 4.6 overlay's `Toggle gaming slot 2`
   description. Until then, with a pre-4.6 overlay still live or a reload
-  deferred, it resolves slot 2 from the old role map
+  deferred, it takes the monitor for slot 2 from the old role map
   (`~/.config/haoshoku/workspace-monitors`) exactly as the old overlay does.
-  Omakade and wrapped games then move to slot 4 together. Parsing the staged
+  Omakade and wrapped games then move together. Parsing the staged
   file, for example with `Hyprland --verify-config`, changes nothing.
 - `--gaming-omakade-autostart` writes `o.launch_on_start("omakade")`. It
   replaces the old slot-2 login line.
@@ -180,7 +180,7 @@ Run these from the io desktop session, not over SSH, after the PR merges:
 7. Press `Super+O`, `M`, `G` and `S` twice each. The first press gathers and
    shows the overlay, the second hides it, and no app opens twice. A file
    upload dialog from WhatsApp stays visible over the overlay.
-8. `Super+Shift+G` goes to middle slot 4. Steam games started with
+8. `Super+Shift+G` goes to middle slot 2. Steam games started with
    `place -- %command%` land there as well.
 9. Rotate the left monitor in Omarchy's monitor settings: its slots get
    portrait rows. Rotate it back: they go away. `Super+L` is a no-op only on
