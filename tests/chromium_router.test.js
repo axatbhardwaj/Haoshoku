@@ -568,6 +568,114 @@ printf '%s\\0' ardia "$@" > "$ROUTER_CALL"
 			expect(forwardedArguments()).toEqual(["ardia", ...normalizedPrivate]);
 		});
 
+		describe("with the native Notion app on PATH", () => {
+			const id = "28ffdd083dc3473e9c2da6ec011b58ac";
+			beforeEach(() => {
+				fs.writeFileSync(
+					path.join(directory, "notion-desktop"),
+					`#!/usr/bin/env bash
+printf '%s\\0' notion-desktop "$@" > "$ROUTER_CALL"
+`,
+					{ mode: 0o755 },
+				);
+			});
+			const open = async (...args) => {
+				const result = await run("[]", args, {
+					env: { HYPR_DISPATCH_LOG: log, XDG_RUNTIME_DIR: directory },
+				});
+				expect(result.exitCode).toBe(0);
+				return forwardedArguments();
+			};
+			const marker = () => path.join(directory, "haoshoku-notion-link");
+
+			for (const link of [
+				`www.notion.so/${id}`,
+				`notion.so/team/Some-Page-${id}`,
+				`app.notion.com/p/${id}`,
+				`app.notion.com/p/team/Plan-${id}?v=${id}&pvs=4#${id}`,
+				"www.notion.so/28ffdd08-3dc3-473e-9c2d-a6ec011b58ac",
+			]) {
+				it(`opens ${link} in the app and leaves the browser alone`, async () => {
+					expect(await open(`https://${link}`)).toEqual([
+						"notion-desktop",
+						`notion://${link}`,
+					]);
+					// No overlay reveal or browser focus for a link it never gets.
+					expect(fs.existsSync(log)).toBe(false);
+				});
+			}
+
+			// Mutation caught: a loose host or path match sends sign-in, public
+			// site or lookalike links to an app that cannot open them.
+			for (const url of [
+				"https://www.notion.so/login",
+				"https://app.notion.com/install-integration?client_id=x",
+				`https://www.notion.so/login?next=${id}`,
+				`https://www.notion.com/help/${id}`,
+				`https://team.notion.site/${id}`,
+				`https://www.notion.so.evil.test/${id}`,
+				`https://evil.test/www.notion.so/${id}`,
+				`https://www.notion.so@evil.test/${id}`,
+				`http://www.notion.so/${id}`,
+				`https://www.notion.so/${id}0`,
+				`https://www.notion.so/${id} --flag`,
+				`https://www.notion.so/${id}\n--flag`,
+			]) {
+				it(`keeps ${JSON.stringify(url)} in the browser`, async () => {
+					expect(await open(url)).toEqual(["ardia", url]);
+				});
+			}
+
+			it("keeps a private or multi-link request in the browser", async () => {
+				const link = `https://www.notion.so/${id}`;
+				expect(await open("--incognito", link)).toEqual([
+					"ardia",
+					"--incognito",
+					link,
+				]);
+				expect(await open(link, link)).toEqual(["ardia", link, link]);
+			});
+
+			// Mutation caught: Notion can send a page back out as an https link,
+			// which would bounce between the app and this script forever.
+			it("sends a page that comes straight back to the browser", async () => {
+				const link = `https://app.notion.com/p/Plan-${id}`;
+				const returned = `https://www.notion.so/28ffdd08-3dc3-473e-9c2d-a6ec011b58ac?pvs=4`;
+				expect((await open(link))[0]).toBe("notion-desktop");
+				expect(await open(returned)).toEqual(["ardia", returned]);
+			});
+
+			it("opens another page, or the same page later, in the app", async () => {
+				const link = `https://www.notion.so/${id}`;
+				const other = `https://www.notion.so/${id.replace("28", "39")}`;
+				expect((await open(link))[0]).toBe("notion-desktop");
+				expect((await open(other))[0]).toBe("notion-desktop");
+				const old = Math.floor(Date.now() / 1000) - 6;
+				fs.writeFileSync(marker(), `${id} ${old}\n`);
+				expect((await open(link))[0]).toBe("notion-desktop");
+			});
+
+			it("ignores a malformed marker without evaluating it", async () => {
+				const evaluated = path.join(directory, "evaluated-marker");
+				fs.writeFileSync(marker(), `${id} a[$(touch ${evaluated})]\n`);
+				const link = `https://www.notion.so/${id}`;
+				expect((await open(link))[0]).toBe("notion-desktop");
+				expect(fs.existsSync(evaluated)).toBe(false);
+			});
+
+			it("uses the browser when it cannot record the page", async () => {
+				fs.mkdirSync(marker());
+				const link = `https://www.notion.so/${id}`;
+				expect(await open(link)).toEqual(["ardia", link]);
+			});
+
+			it("uses the browser when the app is not installed", async () => {
+				fs.rmSync(path.join(directory, "notion-desktop"));
+				const link = `https://www.notion.so/${id}`;
+				expect(await open(link)).toEqual(["ardia", link]);
+			});
+		});
+
 		it("launches Ardia with no arguments", async () => {
 			const result = await run("[]", [], {
 				env: { HYPR_DISPATCH_LOG: log, HYPR_MONITORS: "[]" },
