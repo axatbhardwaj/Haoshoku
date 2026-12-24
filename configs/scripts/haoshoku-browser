@@ -70,9 +70,8 @@ notion_page_key() {
 # trip first. If a marker cannot be read or written, use the browser too.
 claim_notion_page() {
 	local LC_ALL=C
-	local markers="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/haoshoku-notion"
-	local marker="$markers/$1" opened="" age
-	mkdir -p -- "$markers" 2>/dev/null || return 1
+	local marker="$1" opened="" age
+	mkdir -p -- "${marker%/*}" 2>/dev/null || return 1
 	if [[ -e "$marker" ]]; then
 		[[ -f "$marker" && -r "$marker" ]] || return 1
 		read -r opened <"$marker" || true
@@ -88,8 +87,16 @@ claim_notion_page() {
 
 if [[ ${#args[@]} -eq 1 ]] && page_key="$(notion_page_key "${args[0]}")"; then
 	notion_app="$(type -P notion-desktop || true)"
-	if [[ -f "$notion_app" && -x "$notion_app" ]] && claim_notion_page "$page_key"; then
-		exec "$notion_app" "notion://${args[0]#*://}"
+	marker="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/haoshoku-notion/$page_key"
+	if [[ -f "$notion_app" && -x "$notion_app" ]] && claim_notion_page "$marker"; then
+		# Not exec: 126 and 127 mean a half-installed app never started, so the
+		# browser takes the link. Any other status is the app's own exit.
+		status=0
+		"$notion_app" "notion://${args[0]#*://}" || status=$?
+		if ((status != 126 && status != 127)); then
+			exit "$status"
+		fi
+		rm -f -- "$marker"
 	fi
 fi
 
