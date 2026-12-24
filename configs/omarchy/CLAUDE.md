@@ -87,7 +87,11 @@ such as `SUPER + F`, uses `displaced_by_workspace_toggle` instead.
 Haoshoku NEVER writes `monitors.lua` or a leftover `hyprmoncfg-monitors.lua`.
 Since Omarchy 4.6, monitor discovery, layout and `GDK_SCALE` belong to
 Omarchy's native monitor settings; Haoshoku no longer installs or feeds
-hyprmoncfg. Omarchy owns workspace numbering and number-key navigation. The
+hyprmoncfg. Omarchy owns workspace numbering and switching. `workspaces.lua`
+reclaims only `SUPER + code:10` to `code:16` (1 to 7): each runs Omarchy's own
+`o.workspaces.focus` first, then opens or brings that slot's app through
+`M.go_to`. Keep the literal `o.rebind` lines, one registry entry each, and never
+launch from a workspace change, because scrolling and Tab must only switch. The
 overlays never set `GDK_SCALE`; display scaling belongs to Omarchy's native
 monitor settings. The overlays must not set scaling environment
 variables: a global `GDK_SCALE` forces every GTK and XWayland client to one fixed
