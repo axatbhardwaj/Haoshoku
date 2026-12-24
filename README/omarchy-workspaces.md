@@ -1,7 +1,8 @@
 ## Omarchy workspace policy
 
-Omarchy 4.6 owns workspace IDs, focused-monitor number navigation and its stock
-workspace widget. Every monitor has its own workspaces 1–10: a monitor in native
+Omarchy 4.6 owns workspace IDs, switching and its stock workspace widget.
+Haoshoku adds one thing to the number keys: 1 to 7 also open or bring the app of
+that workspace. Every monitor has its own workspaces 1–10: a monitor in native
 block B owns IDs `B * 10 + slot`. Omarchy also owns display geometry natively
 through its monitor settings UI and `omarchy-hyprland-monitor-*`. Haoshoku
 never edits `monitors.lua`, a leftover `hyprmoncfg-monitors.lua`, or Omarchy's
@@ -51,6 +52,7 @@ With four or more monitors, the middle role goes to monitor `ceil(n / 2)`.
 
 | Keys | Action |
 | --- | --- |
+| `Super+1` to `Super+7` | Switch to that workspace of the focused monitor, then open or bring its app |
 | `Super+O` | 1Password overlay (pop-out moves to `Super+Ctrl+Shift+O`) |
 | `Super+M` | Music overlay: Spotify |
 | `Super+G` | Communication overlay: Signal and WhatsApp (grouping moves to `Super+Ctrl+Shift+G`) |
@@ -60,6 +62,21 @@ With four or more monitors, the middle role goes to monitor `ceil(n / 2)`.
 | `Super+Shift+G` | Gaming slot toggle |
 | `Super+Ctrl+F1/F2/F3` | Focus the leftmost, middle or rightmost monitor |
 | `Super+L` | Stock layout cycle, except on portrait workspaces |
+
+Number key behavior:
+
+- The app is the one in the table above for the focused monitor. A slot without
+  an app, `Super+8` to `Super+0`, and every other way to change workspace only
+  switch.
+- A closed app opens, even beside other windows. An app open only on other
+  workspaces or in an overlay moves over with all its windows, and one gets
+  focus. An app already there gets focus, and its other windows stay put.
+- While a game is on the gaming workspace, its number only switches.
+- A second press within ten seconds of a launch, or of login for the apps that
+  start then, does not start another copy. A config reload clears that memory.
+- On a portrait monitor without an app in slot 3, `Super+3` brings an open T3
+  Code over, as any switch to that slot does. It does not launch it.
+- The keybindings menu runs the same action as the key.
 
 Overlay behavior:
 
