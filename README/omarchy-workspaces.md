@@ -1,7 +1,8 @@
 ## Omarchy workspace policy
 
-Omarchy 4.6 owns workspace IDs, focused-monitor number navigation and its stock
-workspace widget. Every monitor has its own workspaces 1–10: a monitor in native
+Omarchy 4.6 owns workspace IDs, switching and its stock workspace widget.
+Haoshoku adds one thing to the number keys: 1 to 7 also open or bring the app of
+that workspace. Every monitor has its own workspaces 1–10: a monitor in native
 block B owns IDs `B * 10 + slot`. Omarchy also owns display geometry natively
 through its monitor settings UI and `omarchy-hyprland-monitor-*`. Haoshoku
 never edits `monitors.lua`, a leftover `hyprmoncfg-monitors.lua`, or Omarchy's
@@ -51,6 +52,7 @@ With four or more monitors, the middle role goes to monitor `ceil(n / 2)`.
 
 | Keys | Action |
 | --- | --- |
+| `Super+1` to `Super+7` | Switch to that workspace of the focused monitor, then open or bring its app |
 | `Super+O` | 1Password overlay (pop-out moves to `Super+Ctrl+Shift+O`) |
 | `Super+M` | Music overlay: Spotify |
 | `Super+G` | Communication overlay: Signal and WhatsApp (grouping moves to `Super+Ctrl+Shift+G`) |
@@ -60,6 +62,21 @@ With four or more monitors, the middle role goes to monitor `ceil(n / 2)`.
 | `Super+Shift+G` | Gaming slot toggle |
 | `Super+Ctrl+F1/F2/F3` | Focus the leftmost, middle or rightmost monitor |
 | `Super+L` | Stock layout cycle, except on portrait workspaces |
+
+Number key behavior:
+
+- The app is the one in the table above for the focused monitor. A slot without
+  an app, `Super+8` to `Super+0`, and every other way to change workspace only
+  switch.
+- A closed app opens, even beside other windows. An app open only on other
+  workspaces or in an overlay moves over with all its windows, and one gets
+  focus. An app already there gets focus, and its other windows stay put.
+- While a game is on the gaming workspace, its number only switches.
+- A second press within ten seconds of a launch, or of login for the apps that
+  start then, does not start another copy. A config reload clears that memory.
+- On a portrait monitor without an app in slot 3, `Super+3` brings an open T3
+  Code over, as any switch to that slot does. It does not launch it.
+- The keybindings menu runs the same action as the key.
 
 Overlay behavior:
 
@@ -90,22 +107,22 @@ Retired shortcuts and workspaces:
 
 ### Gaming slot
 
-Gaming is slot 4 of the middle monitor. `haoshoku-gaming-workspace` resolves it
+Gaming is slot 2 of the middle monitor. `haoshoku-gaming-workspace` resolves it
 from `${XDG_STATE_HOME:-~/.local/state}/omarchy/monitors/workspaces` and
 `hyprctl monitors -j`. It sorts and picks monitors exactly as `workspaces.lua`
 does, and refuses rather than guess when the monitor has no unique block.
 
 - `toggle` launches Omakade only when going into the slot and Omakade is not
-  open. An Omakade open on another workspace (such as the old slot 2) is moved
+  open. An Omakade open on another workspace is moved
   in instead. Going out returns to the previous workspace and launches nothing.
 - Steam games keep `haoshoku-gaming-workspace place -- %command%` as their
   launch option.
-- The script switches to slot 4 only when the running compositor's binds
-  (`hyprctl binds -j`) include the 4.6 overlay's `Toggle gaming slot 4`
+- The script picks the monitor this way only when the running compositor's binds
+  (`hyprctl binds -j`) include the 4.6 overlay's `Toggle gaming slot 2`
   description. Until then, with a pre-4.6 overlay still live or a reload
-  deferred, it resolves slot 2 from the old role map
+  deferred, it takes the monitor for slot 2 from the old role map
   (`~/.config/haoshoku/workspace-monitors`) exactly as the old overlay does.
-  Omakade and wrapped games then move to slot 4 together. Parsing the staged
+  Omakade and wrapped games then move together. Parsing the staged
   file, for example with `Hyprland --verify-config`, changes nothing.
 - `--gaming-omakade-autostart` writes `o.launch_on_start("omakade")`. It
   replaces the old slot-2 login line.
@@ -163,7 +180,7 @@ Run these from the io desktop session, not over SSH, after the PR merges:
 7. Press `Super+O`, `M`, `G` and `S` twice each. The first press gathers and
    shows the overlay, the second hides it, and no app opens twice. A file
    upload dialog from WhatsApp stays visible over the overlay.
-8. `Super+Shift+G` goes to middle slot 4. Steam games started with
+8. `Super+Shift+G` goes to middle slot 2. Steam games started with
    `place -- %command%` land there as well.
 9. Rotate the left monitor in Omarchy's monitor settings: its slots get
    portrait rows. Rotate it back: they go away. `Super+L` is a no-op only on

@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Open or bring a workspace's app with its number: `SUPER+1` to `SUPER+7` switch
+  as before, then open the app assigned to that workspace on the focused
+  monitor, or move it over if it is open elsewhere. A running game on the gaming
+  workspace is left alone.
 - Keep fewer workspaces on the bar: 5 on the left monitor, 7 on the middle one
   and 5 on the right. A single monitor, and the primary of two, also shows 7
   instead of 10. Slots above that still open on demand.

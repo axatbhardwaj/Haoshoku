@@ -30,14 +30,15 @@ function require(name)
 end
 
 clock = 1000
-os.time = function() return clock end
+os.time = function() return math.floor(clock) end
 
 monitors, windows, active_monitor, active_workspace, visible_special = {}, {}, nil, nil, {}
+active_window = nil
 resize_on_border = true
 local events, timers, handles, binds = {}, {}, {}, {}
 obs = {
   moves = {}, toggles = {}, focus = {}, exec = {}, window_rules = {},
-  start = {}, unbinds = {}, layouts = {}, other = {}, configs = {},
+  start = {}, unbinds = {}, layouts = {}, other = {}, configs = {}, stock = {},
 }
 
 local function action(kind, value) return { kind = kind, value = value } end
@@ -53,13 +54,14 @@ hl = {
   get_windows = function() return windows end,
   get_active_monitor = function() return find_monitor(active_monitor) end,
   get_active_workspace = function() return active_workspace end,
+  get_active_window = function() return active_window end,
   get_workspace = function(name)
     local shown = visible_special[name]
     if shown then return { name = name, visible = true, monitor = find_monitor(shown) } end
     return nil
   end,
   on = function(name, fn) events[name] = events[name] or {}; table.insert(events[name], fn) end,
-  timer = function(fn, options) table.insert(timers, { fn = fn, options = options }) end,
+  timer = function(fn, options) table.insert(timers, { fn = fn, options = options, due = clock + options.timeout / 1000 }) end,
   exec_cmd = function(command) table.insert(obs.exec, command) end,
   -- Hyprland 0.57 merges a registration into the enabled rule with the same
   -- selector string and returns that shared handle (WorkspaceRuleManager).
@@ -92,6 +94,7 @@ hl = {
   end,
   layout = { register = function(name, provider) obs.layouts[name] = provider end },
   dispatch = function(dispatched)
+    if type(dispatched) == "function" then return dispatched() end
     if dispatched.kind == "move" then table.insert(obs.moves, dispatched.value)
     elseif dispatched.kind == "toggle_special" then table.insert(obs.toggles, dispatched.value)
     elseif dispatched.kind == "focus" then table.insert(obs.focus, dispatched.value)
@@ -117,8 +120,30 @@ local function block_id(monitor, slot)
   return monitor.block * 10 + slot
 end
 
+-- Omarchy's own number key action: it only switches workspace.
+-- Like Omarchy, it keeps an expression for every action it hands out.
+local function stock_focus(slot)
+  local function focus()
+    table.insert(obs.stock, slot)
+    local monitor = find_monitor(active_monitor)
+    if monitor then
+      active_workspace = { id = block_id(monitor, slot) }
+      emit("workspace.active", active_workspace)
+    end
+  end
+  o.bind_expressions[focus] = "o.workspaces.focus(" .. slot .. ")"
+  return focus
+end
+
 o = {
-  workspaces = { workspace_id = block_id },
+  workspaces = { workspace_id = block_id, focus = stock_focus },
+  bind_expressions = {},
+  has_tag = function(window, name)
+    for _, tag in ipairs(window.tags or {}) do
+      if tag == name then return true end
+    end
+    return false
+  end,
   launch = function(command) return "uwsm-app -- " .. command end,
   launch_sole = function(match, command) return "omarchy-launch-or-focus " .. match .. " " .. command end,
   bind = function(keys, description, dispatcher)
@@ -133,6 +158,10 @@ o = {
   exec_on_start = function(command) table.insert(obs.start, command) end,
 }
 o.launch_on_start = function(command) o.exec_on_start(o.launch(command)) end
+-- tiling.lua binds the number keys before any overlay loads.
+for slot = 1, 10 do
+  o.bind("SUPER + code:" .. (slot + 9), "Switch to workspace " .. slot, stock_focus(slot))
+end
 
 function emit(name, ...)
   for _, fn in ipairs(events[name] or {}) do fn(...) end
@@ -142,6 +171,16 @@ function fire_timers()
   local pending = timers
   timers = {}
   for _, timer in ipairs(pending) do timer.fn() end
+end
+
+-- Let time pass, firing only the timers that come due.
+function advance(seconds)
+  clock = clock + seconds
+  local pending = timers
+  timers = {}
+  for _, timer in ipairs(pending) do
+    if timer.due <= clock then timer.fn() else table.insert(timers, timer) end
+  end
 end
 
 function pending_timers() return #timers end
@@ -163,6 +202,14 @@ end
 
 function bound(keys) return binds[keys] ~= nil end
 
+-- What the keybindings menu does with a function bind: evaluate the expression
+-- registered for it and dispatch the result.
+function replay(keys)
+  local expression = o.bind_expressions[binds[keys]]
+  assert(expression, "no menu expression for " .. keys)
+  hl.dispatch(assert(load("return " .. expression))())
+end
+
 function active_rules()
   local rules = {}
   for _, handle in ipairs(handles) do
@@ -172,7 +219,7 @@ function active_rules()
 end
 
 function reset()
-  obs.moves, obs.toggles, obs.focus, obs.exec = {}, {}, {}, {}
+  obs.moves, obs.toggles, obs.focus, obs.exec, obs.stock = {}, {}, {}, {}, {}
 end
 
 local function quote(text)

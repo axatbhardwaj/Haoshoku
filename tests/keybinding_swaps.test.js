@@ -247,7 +247,7 @@ describe("Omarchy keybinding swaps", () => {
 		expect(JSON.stringify(swaps)).not.toContain("nautilus");
 	});
 
-	it("keeps restored overlay chords out of bindings.lua and drops code: entries", () => {
+	it("keeps restored overlay chords out of bindings.lua and registers only the seven number keys", () => {
 		const registered = swaps.map((swap) =>
 			canonicalChord(swap.hl_unbind.match(/^hl\.unbind\("([^"]+)"\)$/)[1]),
 		);
@@ -267,7 +267,34 @@ describe("Omarchy keybinding swaps", () => {
 		]) {
 			expect(bindings, chord).not.toContain(canonicalChord(chord));
 		}
-		expect(registered.filter((chord) => chord.includes("code:"))).toEqual([]);
+		expect(registered.filter((chord) => /code:/i.test(chord)).sort()).toEqual(
+			Array.from({ length: 7 }, (_, index) =>
+				canonicalChord(`SUPER + code:${index + 10}`),
+			),
+		);
+	});
+
+	it("records each number key with Omarchy's stock loop line", () => {
+		const workspaces = sourceFor("configs/omarchy/haoshoku/workspaces.lua");
+		for (let slot = 1; slot <= 7; slot++) {
+			const chord = `SUPER + code:${slot + 9}`;
+			expect(
+				swaps.filter((entry) => entry.hl_unbind === `hl.unbind("${chord}")`),
+				chord,
+			).toEqual([
+				{
+					config_file: "configs/omarchy/haoshoku/workspaces.lua",
+					key_combination_taken: `SUPER, code:${slot + 9}`,
+					hl_unbind: `hl.unbind("${chord}")`,
+					previous_binding:
+						'o.bind("SUPER + " .. key, "Switch to workspace " .. workspace, o.workspaces.focus(workspace))',
+					moved_from_dispatcher: "workspace",
+					moved_from_arg: String(slot),
+					reason: "reclaimed_by_overlay",
+				},
+			]);
+			expect(workspaces, chord).toContain(`o.rebind("${chord}"`);
+		}
 	});
 
 	it("records retired stock web app chords in bindings.lua and redacts New email", () => {
