@@ -32,6 +32,26 @@ local ROLES = {
   teams = { "teams-for-linux" },
 }
 
+-- What a number key launches when a role has no window. Apps that also start
+-- at login use the same command there, which is how the guard knows them.
+local LAUNCHES = {
+  notion = "notion-desktop",
+  ghostty = "ghostty --class=com.haoshoku.ws7",
+  t3code = T3_LAUNCH,
+  zed = "zeditor",
+  gaming = "omakade",
+  vesktop = "vesktop",
+  teams = "teams-for-linux",
+}
+
+-- When each app was last launched, by role or overlay member, so a second
+-- press while it is still starting up does not start another copy.
+local launched = {}
+
+local function starting(key)
+  return launched[key] ~= nil and os.time() - launched[key] < LAUNCH_GUARD_SECONDS
+end
+
 -- Local slots per monitor role. Primary monitor pins 1-7; side monitors pin 1-5.
 local LEFT = { notion = 1, ghostty = 2 }
 local MIDDLE = { t3code = 1, gaming = GAMING_SLOT, zed = 3 }
@@ -112,7 +132,12 @@ end
 -- Resolved when the window maps, so hotplug never leaves a stale target.
 -- `follow = false` moves it without stealing focus.
 hl.on("window.open", function(window)
-  local id = window and M.target(role_of(window.class))
+  local role = window and role_of(window.class)
+  if not role then
+    return
+  end
+  launched[role] = nil
+  local id = M.target(role)
   if id then
     hl.dispatch(hl.dsp.window.move({ workspace = tostring(id), window = "address:" .. window.address, follow = false }))
   end
@@ -298,10 +323,6 @@ local OVERLAYS = {
   stash = {},
 }
 
--- When each member was last launched, so a second press while the first
--- launch is still starting up does not start another copy.
-local launched = {}
-
 local function is_member(member, class)
   for _, candidate in ipairs(member.classes) do
     if candidate == class then
@@ -408,8 +429,7 @@ function M.overlay(name, options)
       end
 
       local key = name .. ":" .. index
-      local in_flight = launched[key] and os.time() - launched[key] < LAUNCH_GUARD_SECONDS
-      if not mapped and not in_flight then
+      if not mapped and not starting(key) then
         launched[key] = os.time()
         hl.exec_cmd("[workspace " .. target .. " silent] " .. o.launch(member.command))
       end
@@ -704,11 +724,102 @@ end
 
 o.bind("SUPER + T", "T3 Code", o.launch_sole("^com\\.t3tools\\.T3Code$", T3_LAUNCH))
 o.bind("SUPER + ALT + T", "Toggle T3 Code on portrait monitor", toggle_t3_portrait)
+
+-- The role whose app lives in a slot of this monitor, if any.
+local function role_in_slot(monitor, slot)
+  for _, assignment in ipairs(M.assignments(M.monitors())) do
+    if assignment.monitor.name == monitor.name then
+      for role, role_slot in pairs(assignment.slots) do
+        if role_slot == slot then
+          return role
+        end
+      end
+    end
+  end
+end
+
+local function most_recent(windows)
+  local recent
+  for _, window in ipairs(windows) do
+    if not recent or (window.focus_history_id or math.huge) < (recent.focus_history_id or math.huge) then
+      recent = window
+    end
+  end
+  return recent
+end
+
+-- Make sure the app of a role is on its workspace: focus it there, or bring
+-- its windows over, or launch it. A running game keeps the gaming workspace.
+local function open_or_bring(role, id)
+  local here, away = {}, {}
+  for _, window in ipairs(hl.get_windows()) do
+    local on_workspace = window.workspace ~= nil and window.workspace.id == id
+    if role == "gaming" and on_workspace and is_game_window(window) then
+      return
+    end
+    if role_of(window.class) == role then
+      table.insert(on_workspace and here or away, window)
+    end
+  end
+
+  if #here > 0 then
+    local active = hl.get_active_window()
+    if not (active and active.workspace and active.workspace.id == id and role_of(active.class) == role) then
+      hl.dispatch(hl.dsp.focus({ window = "address:" .. most_recent(here).address }))
+    end
+  elseif #away > 0 then
+    local recent = most_recent(away).address
+    for _, window in ipairs(away) do
+      hl.dispatch(hl.dsp.window.move({ workspace = tostring(id), window = "address:" .. window.address, follow = false }))
+    end
+    hl.dispatch(hl.dsp.focus({ window = "address:" .. recent }))
+  elseif not starting(role) then
+    launched[role] = os.time()
+    hl.exec_cmd(o.launch(LAUNCHES[role]))
+  end
+end
+
+-- A number key: Omarchy's own switch first, then the app of that slot on the
+-- focused monitor. Only a deliberate press does this; scrolling, Tab and bar
+-- clicks just switch. The keybindings menu replays the bind by its expression.
+function M.go_to(slot)
+  local function go()
+    o.workspaces.focus(slot)()
+    local monitor = enabled() and hl.get_active_monitor()
+    local role = monitor and role_in_slot(monitor, slot)
+    if role then
+      open_or_bring(role, o.workspaces.workspace_id(monitor, slot))
+    end
+  end
+  o.bind_expressions[go] = 'require("hypr.haoshoku.workspaces").go_to(' .. slot .. ")"
+  return go
+end
+
+o.rebind("SUPER + code:10", "Switch to workspace 1 and its app", M.go_to(1))
+o.rebind("SUPER + code:11", "Switch to workspace 2 and its app", M.go_to(2))
+o.rebind("SUPER + code:12", "Switch to workspace 3 and its app", M.go_to(3))
+o.rebind("SUPER + code:13", "Switch to workspace 4 and its app", M.go_to(4))
+o.rebind("SUPER + code:14", "Switch to workspace 5 and its app", M.go_to(5))
+o.rebind("SUPER + code:15", "Switch to workspace 6 and its app", M.go_to(6))
+o.rebind("SUPER + code:16", "Switch to workspace 7 and its app", M.go_to(7))
+
 -- bindings.lua unbinds SUPER + SHIFT + G; hyprland.lua requires it first, so
 -- this later bind owns the chord.
 -- The description doubles as the cutover signal: haoshoku-gaming-workspace
 -- reads the live binds and uses slot 2 only once this module is loaded.
 o.bind("SUPER + SHIFT + G", "Toggle gaming slot 2", "haoshoku-gaming-workspace toggle")
+
+-- Until the end of this file, an app launched at login also starts its guard,
+-- including the Omakade line that --gaming-omakade-autostart inserts below.
+local launch_on_start = o.launch_on_start
+o.launch_on_start = function(command)
+  launch_on_start(command)
+  for role, launch in pairs(LAUNCHES) do
+    if launch == command then
+      hl.on("hyprland.start", function() launched[role] = os.time() end)
+    end
+  end
+end
 
 o.exec_on_start("haoshoku-default-browser")
 -- Hyprland does not process XDG autostart, so
@@ -718,9 +829,10 @@ o.exec_on_start("/usr/bin/kdeconnectd")
 -- Steam lives in special:steam (SUPER + S) and autostarts silently there at login; Omakade opens on gaming slot 2 (SUPER + SHIFT + G).
 o.exec_on_start("[workspace special:steam silent] uwsm-app -- steam")
 o.launch_on_start(T3_LAUNCH)
-o.launch_on_start("vesktop")
-o.launch_on_start("teams-for-linux")
-o.launch_on_start("notion-desktop")
-o.launch_on_start("ghostty --class=com.haoshoku.ws7")
+o.launch_on_start(LAUNCHES.vesktop)
+o.launch_on_start(LAUNCHES.teams)
+o.launch_on_start(LAUNCHES.notion)
+o.launch_on_start(LAUNCHES.ghostty)
+o.launch_on_start = launch_on_start
 
 return M
