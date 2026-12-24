@@ -3,7 +3,8 @@
 ## Unreleased
 
 - Open Notion page links from other apps in the native Notion app when it is
-  installed. Sign-in, public site and private-window links stay in the browser.
+  installed. Sign-in, chat, workspace, public site and private-window links stay
+  in the browser.
   Opening the same page again within 5 seconds uses the browser.
 - Keep overlays open when the pointer moves to another monitor while a
   fullscreen game sits underneath. Mouse border resizing is off while any
