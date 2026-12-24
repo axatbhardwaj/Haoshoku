@@ -34,7 +34,9 @@ done
 # the same and the app does not send those back. Prints a key for the page.
 notion_page_key() {
 	local LC_ALL=C
-	[[ "$1" =~ ^[Hh][Tt][Tt][Pp][Ss]://([A-Za-z.]+)(/[A-Za-z0-9._~%/-]+)([?#][[:graph:]]*)?$ ]] || return 1
+	# Every character a URL path may hold, so titles like Plan-(Q4) match.
+	local path_chars="[A-Za-z0-9._~%!\$&'()*+,;=:@/-]"
+	[[ "$1" =~ ^[Hh][Tt][Tt][Pp][Ss]://([A-Za-z.]+)(/$path_chars+)([?#][[:graph:]]*)?$ ]] || return 1
 	local host="${BASH_REMATCH[1],,}" path="${BASH_REMATCH[2]}"
 	local prefixed=false workspace="" page key
 	case "$host" in
@@ -67,7 +69,9 @@ notion_page_key() {
 # app sent it. A page that returns within 5 seconds goes to the browser, which
 # breaks the loop. Each page has its own marker, so pages opened together do not
 # reset each other. A task link that returns under its page ID makes one extra
-# trip first. If a marker cannot be read or written, use the browser too.
+# trip first. Two opens at the same instant may both reach the app, which cannot
+# loop, so there is no lock. If a marker cannot be read or written, use the
+# browser too.
 claim_notion_page() {
 	local LC_ALL=C
 	local marker="$1" opened="" age
