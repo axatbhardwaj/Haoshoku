@@ -92,7 +92,7 @@ claim_notion_page() {
 if [[ ${#args[@]} -eq 1 ]] && page_key="$(notion_page_key "${args[0]}")"; then
 	notion_app="$(type -P notion-desktop || true)"
 	marker="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/haoshoku-notion/$page_key"
-	if [[ -f "$notion_app" && -x "$notion_app" ]] && claim_notion_page "$marker"; then
+	if [[ -f "$notion_app" && -s "$notion_app" && -x "$notion_app" ]] && claim_notion_page "$marker"; then
 		# Not exec: 126 and 127 mean a half-installed app never started, so the
 		# browser takes the link. Any other status is the app's own exit.
 		status=0
