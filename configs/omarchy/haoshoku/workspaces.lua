@@ -13,7 +13,7 @@ local GAMING_SLOT = 2
 local T3_PORTRAIT_SLOT = 3
 local PRIMARY_SLOTS = 7
 local SIDE_SLOTS = 5
-local LAUNCH_GUARD_SECONDS = 10
+local LAUNCH_GUARD_MS = 10000
 -- T3 Code ships as an AppImage with this launcher entry and no t3code
 -- command on PATH; uwsm-app launches entries by their .desktop ID.
 local T3_LAUNCH = "t3code.desktop"
@@ -44,12 +44,19 @@ local LAUNCHES = {
   teams = "teams-for-linux",
 }
 
--- When each app was last launched, by role or overlay member, so a second
--- press while it is still starting up does not start another copy.
+-- Launches still starting up, by role or overlay member, so a second press
+-- does not start another copy. Each lasts ten seconds unless a window of the
+-- role opens first; a timer only ends the launch it was set for.
 local launched = {}
 
-local function starting(key)
-  return launched[key] ~= nil and os.time() - launched[key] < LAUNCH_GUARD_SECONDS
+local function mark_launched(key)
+  local launch = {}
+  launched[key] = launch
+  hl.timer(function()
+    if launched[key] == launch then
+      launched[key] = nil
+    end
+  end, { type = "oneshot", timeout = LAUNCH_GUARD_MS })
 end
 
 -- Local slots per monitor role. Primary monitor pins 1-7; side monitors pin 1-5.
@@ -429,8 +436,8 @@ function M.overlay(name, options)
       end
 
       local key = name .. ":" .. index
-      if not mapped and not starting(key) then
-        launched[key] = os.time()
+      if not mapped and not launched[key] then
+        mark_launched(key)
         hl.exec_cmd("[workspace " .. target .. " silent] " .. o.launch(member.command))
       end
     end
@@ -773,8 +780,8 @@ local function open_or_bring(role, id)
       hl.dispatch(hl.dsp.window.move({ workspace = tostring(id), window = "address:" .. window.address, follow = false }))
     end
     hl.dispatch(hl.dsp.focus({ window = "address:" .. recent }))
-  elseif not starting(role) then
-    launched[role] = os.time()
+  elseif not launched[role] then
+    mark_launched(role)
     hl.exec_cmd(o.launch(LAUNCHES[role]))
   end
 end
@@ -782,9 +789,17 @@ end
 -- A number key: Omarchy's own switch first, then the app of that slot on the
 -- focused monitor. Only a deliberate press does this; scrolling, Tab and bar
 -- clicks just switch. The keybindings menu replays the bind by its expression.
+-- Omarchy keeps every action it hands out, so each slot reuses one of each.
+local number_actions = {}
+
 function M.go_to(slot)
+  if number_actions[slot] then
+    return number_actions[slot]
+  end
+  local switch
   local function go()
-    o.workspaces.focus(slot)()
+    switch = switch or o.workspaces.focus(slot)
+    switch()
     local monitor = enabled() and hl.get_active_monitor()
     local role = monitor and role_in_slot(monitor, slot)
     if role then
@@ -792,6 +807,7 @@ function M.go_to(slot)
     end
   end
   o.bind_expressions[go] = 'require("hypr.haoshoku.workspaces").go_to(' .. slot .. ")"
+  number_actions[slot] = go
   return go
 end
 
@@ -816,7 +832,7 @@ o.launch_on_start = function(command)
   launch_on_start(command)
   for role, launch in pairs(LAUNCHES) do
     if launch == command then
-      hl.on("hyprland.start", function() launched[role] = os.time() end)
+      hl.on("hyprland.start", function() mark_launched(role) end)
     end
   end
 end
