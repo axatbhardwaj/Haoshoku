@@ -955,6 +955,16 @@ report(outcome())`);
 		});
 	});
 
+	luaIt("prefers the last used window to one never focused", () => {
+		const result = run(`${threeMonitors}${numberKeyHelpers}
+load_workspaces()
+at("dev.zed.Zed", "0xnever", 33, { focus_history_id = -1 })
+at("dev.zed.Zed", "0xused", 33, { focus_history_id = 2 })
+press("SUPER + code:12")
+report(obs.focus)`);
+		expect(result.reports[0]).toEqual([{ window: "address:0xused" }]);
+	});
+
 	luaIt("keeps focus on a window of the app that already has it", () => {
 		const result = run(`${threeMonitors}${numberKeyHelpers}
 load_workspaces()
