@@ -28,7 +28,10 @@ With four or more monitors, the middle role goes to monitor `ceil(n / 2)`.
   `com.mitchellh.ghostty` terminals stay where they open.
 - **Moves:** a placed window moves silently when it maps, without taking focus.
   With native workspaces disabled, or no monitor, windows are left alone.
-- **Rules:** app slots get persistent rules pinned to their monitor. A monitor
+- **Always on the bar:** 5 workspaces on the leftmost monitor, 7 on the middle
+  and 5 on the rightmost. Two monitors keep 7 and 5; a single one keeps 7.
+  Higher slots, up to 10, open when used and go away once empty.
+- **Rules:** those slots get persistent rules pinned to their monitor. A monitor
   on its side (odd `transform`: 1, 3, 5 or 7) gets the `haoshoku-portrait-rows`
   layout on slots 1–10 through one rule for its range on that monitor
   (`r[first-last] m[monitor]`). Its empty slots are not made persistent.
