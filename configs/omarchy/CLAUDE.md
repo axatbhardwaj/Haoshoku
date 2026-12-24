@@ -164,9 +164,9 @@ PWAs are retired; use Ardia tabs or Top Apps for those sites.
 Steam stays in `special:steam`. Only the main window (`title = "^Steam$"`)
 tiles, overriding Omarchy’s stock floating rule; secondary Steam windows float
 without centering, so menus and hover tooltips stay at the pointer. Game windows use the process-tree watcher in
-`haoshoku-gaming-workspace place`, not class rules. Gaming is middle slot 4;
-the script keeps the legacy role map's slot 2 until the live compositor's binds
-show the `Toggle gaming slot 4` description (`CUTOVER_BIND_DESCRIPTION` in the
+`haoshoku-gaming-workspace place`, not class rules. Gaming is middle slot 2;
+the script keeps the legacy role map's monitor until the live compositor's binds
+show the `Toggle gaming slot 2` description (`CUTOVER_BIND_DESCRIPTION` in the
 script). Keep both strings identical. `workspaces.lua` writes no files while
 parsed. Numeric workspace rules may be shared with stock or user rules: never
 disable them, only merge `persistent = false`. Login policy lives in
