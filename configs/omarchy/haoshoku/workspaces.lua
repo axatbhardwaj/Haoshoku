@@ -745,11 +745,16 @@ local function role_in_slot(monitor, slot)
   end
 end
 
+-- The last used window has the lowest focus_history_id; one never focused has -1.
 local function most_recent(windows)
-  local recent
+  local recent, lowest
   for _, window in ipairs(windows) do
-    if not recent or (window.focus_history_id or math.huge) < (recent.focus_history_id or math.huge) then
-      recent = window
+    local rank = window.focus_history_id or -1
+    if rank < 0 then
+      rank = math.huge
+    end
+    if not recent or rank < lowest then
+      recent, lowest = window, rank
     end
   end
   return recent
