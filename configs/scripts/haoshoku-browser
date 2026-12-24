@@ -27,6 +27,83 @@ for argument in "$@"; do
 	args+=("$argument")
 done
 
+# The desktop picks an app by scheme, so https Notion links land here. Only a
+# lone link that can be nothing but a page goes to the native app: anything
+# under /p/, or an ID directly under notion.so. Older /workspace/Title-ID links
+# stay in the browser on purpose, because /chat/, /agent/ and other routes look
+# the same and the app does not send those back. Prints a key for the page.
+notion_page_key() {
+	local LC_ALL=C
+	# Every character a URL path may hold, so titles like Plan-(Q4) match.
+	local path_chars="[A-Za-z0-9._~%!\$&'()*+,;=:@/-]"
+	[[ "$1" =~ ^[Hh][Tt][Tt][Pp][Ss]://([A-Za-z.]+)(/$path_chars+)([?#][[:graph:]]*)?$ ]] || return 1
+	local host="${BASH_REMATCH[1],,}" path="${BASH_REMATCH[2]}"
+	local prefixed=false workspace="" page key
+	case "$host" in
+	app.notion.com | www.notion.so | notion.so) ;;
+	*) return 1 ;;
+	esac
+	if [[ "$path" =~ ^/p/(([A-Za-z0-9][A-Za-z0-9_-]*)/)?([^/]+)/?$ ]]; then
+		prefixed=true workspace="${BASH_REMATCH[2]}" page="${BASH_REMATCH[3]}"
+	elif [[ "$host" != app.notion.com && "$path" =~ ^/([^/]+)/?$ ]]; then
+		page="${BASH_REMATCH[1]}"
+	else
+		return 1
+	fi
+	# The ID forms Notion accepts: Title-ID, a dashed UUID or a task like ENG-123.
+	local x='[0-9A-Fa-f]'
+	local uuid="^$x{8}-$x{4}-(4$x{3}|8[0-3]$x{2})-[89ABab]$x{3}-$x{12}\$"
+	if [[ "$page" =~ ^(.+-)?([0-9a-f]{32})$ ]]; then
+		key="${BASH_REMATCH[2]}"
+	elif [[ "$page" =~ $uuid ]]; then
+		key="${page//-/}"
+	elif [[ "$prefixed" == true && "$page" =~ ^[A-Za-z][A-Za-z0-9-]{1,9}-[0-9]+$ ]]; then
+		key="$workspace.$page"
+	else
+		return 1
+	fi
+	printf '%s' "${key,,}"
+}
+
+# Notion can send a page back out as an https link, and launchers hide which
+# app sent it. A page that returns within 5 seconds goes to the browser, which
+# breaks the loop. Each page has its own marker, so pages opened together do not
+# reset each other. A task link that returns under its page ID makes one extra
+# trip first. Two opens at the same instant may both reach the app, which cannot
+# loop, so there is no lock. If a marker cannot be read or written, use the
+# browser too.
+claim_notion_page() {
+	local LC_ALL=C
+	local marker="$1" opened="" age
+	mkdir -p -- "${marker%/*}" 2>/dev/null || return 1
+	if [[ -e "$marker" ]]; then
+		[[ -f "$marker" && -r "$marker" ]] || return 1
+		read -r opened <"$marker" || true
+		if [[ "$opened" =~ ^[0-9]{1,12}$ ]]; then
+			age=$((EPOCHSECONDS - 10#$opened))
+			if ((age >= 0 && age <= 5)); then
+				return 1
+			fi
+		fi
+	fi
+	{ printf '%s\n' "$EPOCHSECONDS" >"$marker"; } 2>/dev/null
+}
+
+if [[ ${#args[@]} -eq 1 ]] && page_key="$(notion_page_key "${args[0]}")"; then
+	notion_app="$(type -P notion-desktop || true)"
+	marker="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/haoshoku-notion/$page_key"
+	if [[ -f "$notion_app" && -s "$notion_app" && -x "$notion_app" ]] && claim_notion_page "$marker"; then
+		# Not exec: 126 and 127 mean a half-installed app never started, so the
+		# browser takes the link. Any other status is the app's own exit.
+		status=0
+		"$notion_app" "notion://${args[0]#*://}" || status=$?
+		if ((status != 126 && status != 127)); then
+			exit "$status"
+		fi
+		rm -f -- "$marker" 2>/dev/null || true
+	fi
+fi
+
 if command -v ardia >/dev/null 2>&1; then
 	class=ardia
 	browser=(ardia)
