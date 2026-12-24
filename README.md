@@ -315,6 +315,12 @@ across refreshes. A worker switches its default only when `ardia` or
 An existing `~/.config/hyprland-mimeapps.list` keeps `omarchy-browser.desktop`
 but has any other browser default routed to `haoshoku-browser.desktop`.
 
+When `notion-desktop` is installed, a Notion page link opened from another app
+goes to the native Notion app instead of Ardia. Sign-in, public site and
+private-window links stay in the browser, and so do links clicked inside Ardia.
+Opening the same page again within 5 seconds uses the browser, which also stops
+a link bouncing between Notion and this router.
+
 `haoshoku --ardia` runs only that install and then the link setting on an
 Arch-family host; elsewhere it exits 2. It never syncs pacman's databases:
 when `[ardia]` is missing or not synced yet it exits 1 untouched. Run full
