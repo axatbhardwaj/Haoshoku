@@ -10,7 +10,7 @@ local M = {}
 
 local PORTRAIT_LAYOUT = "haoshoku-portrait-rows"
 local GAMING_SLOT = 2
-local T3_LEFT_SLOT = 3
+local T3_SIDE_SLOT = 3
 local PRIMARY_SLOTS = 7
 local SIDE_SLOTS = 5
 local LAUNCH_GUARD_MS = 10000
@@ -48,6 +48,10 @@ local LAUNCHES = {
 -- does not start another copy. Each lasts ten seconds unless a window of the
 -- role opens first; a timer only ends the launch it was set for.
 local launched = {}
+
+-- Where a launched role was asked to open, as a function finding the workspace.
+-- Kept until its window opens, however long the app takes to start.
+local requested = {}
 
 local function mark_launched(key)
   local launch = {}
@@ -143,9 +147,9 @@ hl.on("window.open", function(window)
   if not role then
     return
   end
-  local launch = launched[role]
-  launched[role] = nil
-  local id = (launch and launch.target and launch.target()) or M.target(role)
+  local target = requested[role]
+  launched[role], requested[role] = nil, nil
+  local id = (target and target()) or M.target(role)
   if id then
     hl.dispatch(hl.dsp.window.move({ workspace = tostring(id), window = "address:" .. window.address, follow = false }))
   end
@@ -672,15 +676,10 @@ o.bind("SUPER + CTRL + F1", "Focus leftmost monitor", function() focus_monitor(1
 o.bind("SUPER + CTRL + F2", "Focus middle monitor", function() focus_monitor(2) end)
 o.bind("SUPER + CTRL + F3", "Focus rightmost monitor", function() focus_monitor(3) end)
 
--- T3 Code's own workspace, and its second one on the leftmost of three or more
--- monitors. With fewer monitors the leftmost already is T3 Code's own.
-local function t3_destinations()
-  if not enabled() then
-    return nil, nil
-  end
-  local monitors = M.monitors()
-  local left_id = #monitors >= 3 and o.workspaces.workspace_id(monitors[1], T3_LEFT_SLOT) or nil
-  return M.target("t3code"), left_id
+-- T3 Code's side workspace on a monitor, unless that is its own workspace.
+local function t3_side(monitor)
+  local id = monitor and o.workspaces.workspace_id(monitor, T3_SIDE_SLOT)
+  return id ~= M.target("t3code") and id or nil
 end
 
 local function summon_t3(target_id)
@@ -695,11 +694,11 @@ local function summon_t3(target_id)
 end
 
 hl.on("workspace.active", function(workspace)
-  if not workspace or workspace.id == nil then
+  if not workspace or workspace.id == nil or not enabled() then
     return
   end
-  local primary_id, left_id = t3_destinations()
-  if left_id and (workspace.id == left_id or workspace.id == primary_id) then
+  local portrait_id = t3_side(portrait_monitor())
+  if portrait_id and (workspace.id == portrait_id or workspace.id == M.target("t3code")) then
     summon_t3(workspace.id)
   end
 end)
@@ -764,7 +763,7 @@ local function open_or_bring(role, id, target)
       mark_launched(role)
       hl.exec_cmd(o.launch(LAUNCHES[role]))
     end
-    launched[role].target = target
+    requested[role] = target
   end
 end
 
@@ -816,10 +815,11 @@ local function t3_action(name, target)
   return bring
 end
 
-M.t3_middle = t3_action("t3_middle", function() return (t3_destinations()) end)
+M.t3_middle = t3_action("t3_middle", function() return M.target("t3code") end)
+-- With fewer than three monitors the leftmost already is T3 Code's own.
 M.t3_left = t3_action("t3_left", function()
-  local primary_id, left_id = t3_destinations()
-  return left_id or primary_id
+  local monitors = enabled() and M.monitors() or {}
+  return #monitors >= 3 and t3_side(monitors[1]) or M.target("t3code")
 end)
 
 o.bind("SUPER + T", "T3 Code on the middle monitor", M.t3_middle)
