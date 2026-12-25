@@ -19,8 +19,9 @@ The Arch setup:
   still-uninstalled packages individually when a batch fails;
 - installs only JetBrains Mono Nerd Font when neither its full nor Omarchy's
   `ttf-jetbrains-mono-nerd-basic` package is installed; keeps either existing package;
-- binds `Super+T` to launch or focus T3 Code stable with `t3code.desktop`,
-  matching only the anchored `^com\.t3tools\.T3Code$` window class;
+- binds `Super+T` to bring T3 Code stable to the middle monitor and
+  `Super+Alt+T` to the leftmost one, launching `t3code.desktop` when it is
+  closed and matching only the exact `com.t3tools.T3Code` window class;
 - installs Tailscale, enables `tailscaled.service`, and configures the T3 user
   service for tailnet HTTPS phone access after T3 is installed. Logged-out nodes
   print a browser login URL and wait; logged-in nodes skip login. Matching
