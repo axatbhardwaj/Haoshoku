@@ -701,6 +701,37 @@ report(obs.moves)`);
 		]);
 	});
 
+	luaIt("remembers the monitor asked for when T3 Code starts slowly", () => {
+		const result = run(`${threeMonitors}
+load_workspaces()
+press("SUPER + ALT + T")
+advance(11)
+local window = open("com.t3tools.T3Code", "0xt3", { id = 21, name = "21" })
+report(obs.moves)
+reset()
+windows = {}
+emit("window.open", window)
+report(obs.moves)`);
+		const move = { follow: false, window: "address:0xt3" };
+		expect(result.reports).toEqual([
+			[{ ...move, workspace: "43" }],
+			[{ ...move, workspace: "31" }],
+		]);
+	});
+
+	luaIt(
+		"only switches to slot 3 of a leftmost monitor that is not rotated",
+		() => {
+			const result = run(`${threeMonitors}
+monitors[2].transform = 0
+load_workspaces()
+windows = { ${t3Window(31)} }
+emit("workspace.active", { id = 43 })
+report(obs.moves)`);
+			expect(result.reports[0]).toEqual({});
+		},
+	);
+
 	luaIt("picks the leftmost monitor by position, not rotation", () => {
 		const result = run(`${threeMonitors}
 monitors[1].transform, monitors[2].transform = 1, 0
