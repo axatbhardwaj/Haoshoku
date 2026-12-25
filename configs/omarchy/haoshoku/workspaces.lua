@@ -10,7 +10,7 @@ local M = {}
 
 local PORTRAIT_LAYOUT = "haoshoku-portrait-rows"
 local GAMING_SLOT = 2
-local T3_PORTRAIT_SLOT = 3
+local T3_SIDE_SLOT = 3
 local PRIMARY_SLOTS = 7
 local SIDE_SLOTS = 5
 local LAUNCH_GUARD_MS = 10000
@@ -48,6 +48,10 @@ local LAUNCHES = {
 -- does not start another copy. Each lasts ten seconds unless a window of the
 -- role opens first; a timer only ends the launch it was set for.
 local launched = {}
+
+-- Where a launched role was asked to open, as a function finding the workspace.
+-- Kept until its window opens, however long the app takes to start.
+local requested = {}
 
 local function mark_launched(key)
   local launch = {}
@@ -143,8 +147,9 @@ hl.on("window.open", function(window)
   if not role then
     return
   end
-  launched[role] = nil
-  local id = M.target(role)
+  local target = requested[role]
+  launched[role], requested[role] = nil, nil
+  local id = (target and target()) or M.target(role)
   if id then
     hl.dispatch(hl.dsp.window.move({ workspace = tostring(id), window = "address:" .. window.address, follow = false }))
   end
@@ -671,66 +676,32 @@ o.bind("SUPER + CTRL + F1", "Focus leftmost monitor", function() focus_monitor(1
 o.bind("SUPER + CTRL + F2", "Focus middle monitor", function() focus_monitor(2) end)
 o.bind("SUPER + CTRL + F3", "Focus rightmost monitor", function() focus_monitor(3) end)
 
-local function t3_destinations()
-  if not enabled() then
-    return nil, nil
-  end
-  local primary_id = M.target("t3code")
-  local portrait_mon = portrait_monitor()
-  local portrait_id = portrait_mon and o.workspaces.workspace_id(portrait_mon, T3_PORTRAIT_SLOT) or nil
-  if portrait_id == primary_id then
-    portrait_id = nil
-  end
-  return primary_id, portrait_id
+-- T3 Code's side workspace on a monitor, unless that is its own workspace.
+local function t3_side(monitor)
+  local id = monitor and o.workspaces.workspace_id(monitor, T3_SIDE_SLOT)
+  return id ~= M.target("t3code") and id or nil
 end
 
 local function summon_t3(target_id)
   local target_str = tostring(target_id)
-  local moved = false
   for _, window in ipairs(hl.get_windows()) do
     if window.class == "com.t3tools.T3Code" then
-      moved = true
       if not (window.workspace and tostring(window.workspace.id) == target_str) then
         hl.dispatch(hl.dsp.window.move({ workspace = target_str, window = "address:" .. window.address, follow = false }))
       end
     end
   end
-  return moved
 end
 
 hl.on("workspace.active", function(workspace)
-  if not workspace or workspace.id == nil then
+  if not workspace or workspace.id == nil or not enabled() then
     return
   end
-  local primary_id, portrait_id = t3_destinations()
-  if portrait_id and (workspace.id == portrait_id or workspace.id == primary_id) then
+  local portrait_id = t3_side(portrait_monitor())
+  if portrait_id and (workspace.id == portrait_id or workspace.id == M.target("t3code")) then
     summon_t3(workspace.id)
   end
 end)
-
-local function toggle_t3_portrait()
-  local primary_id, portrait_id = t3_destinations()
-  local target_id = portrait_id or primary_id
-  if not target_id then
-    return
-  end
-  if portrait_id and primary_id then
-    for _, window in ipairs(hl.get_windows()) do
-      if window.class == "com.t3tools.T3Code" and window.workspace and window.workspace.id == portrait_id then
-        target_id = primary_id
-        break
-      end
-    end
-  end
-  local found = summon_t3(target_id)
-  if not found then
-    hl.exec_cmd("[workspace " .. tostring(target_id) .. " silent] " .. o.launch(T3_LAUNCH))
-  end
-  hl.dispatch(hl.dsp.focus({ workspace = tostring(target_id) }))
-end
-
-o.bind("SUPER + T", "T3 Code", o.launch_sole("^com\\.t3tools\\.T3Code$", T3_LAUNCH))
-o.bind("SUPER + ALT + T", "Toggle T3 Code on portrait monitor", toggle_t3_portrait)
 
 -- The role whose app lives in a slot of this monitor, if any.
 local function role_in_slot(monitor, slot)
@@ -762,7 +733,9 @@ end
 
 -- Make sure the app of a role is on its workspace: focus it there, or bring
 -- its windows over, or launch it. A running game keeps the gaming workspace.
-local function open_or_bring(role, id)
+-- `target` finds the workspace again once a launched window opens; without it
+-- the window goes to the role's own.
+local function open_or_bring(role, id, target)
   local here, away = {}, {}
   for _, window in ipairs(hl.get_windows()) do
     local on_workspace = window.workspace ~= nil and window.workspace.id == id
@@ -785,9 +758,12 @@ local function open_or_bring(role, id)
       hl.dispatch(hl.dsp.window.move({ workspace = tostring(id), window = "address:" .. window.address, follow = false }))
     end
     hl.dispatch(hl.dsp.focus({ window = "address:" .. recent }))
-  elseif not launched[role] then
-    mark_launched(role)
-    hl.exec_cmd(o.launch(LAUNCHES[role]))
+  else
+    if not launched[role] then
+      mark_launched(role)
+      hl.exec_cmd(o.launch(LAUNCHES[role]))
+    end
+    requested[role] = target
   end
 end
 
@@ -823,6 +799,31 @@ o.rebind("SUPER + code:13", "Switch to workspace 4 and its app", M.go_to(4))
 o.rebind("SUPER + code:14", "Switch to workspace 5 and its app", M.go_to(5))
 o.rebind("SUPER + code:15", "Switch to workspace 6 and its app", M.go_to(6))
 o.rebind("SUPER + code:16", "Switch to workspace 7 and its app", M.go_to(7))
+
+-- Bring T3 Code to the middle monitor, or to the leftmost one.
+local function t3_action(name, target)
+  local function bring()
+    local id = target()
+    if not id then
+      hl.exec_cmd(o.launch_sole("^com\\.t3tools\\.T3Code$", T3_LAUNCH))
+      return
+    end
+    hl.dispatch(hl.dsp.focus({ workspace = tostring(id) }))
+    open_or_bring("t3code", id, target)
+  end
+  o.bind_expressions[bring] = 'require("hypr.haoshoku.workspaces").' .. name
+  return bring
+end
+
+M.t3_middle = t3_action("t3_middle", function() return M.target("t3code") end)
+-- With fewer than three monitors the leftmost already is T3 Code's own.
+M.t3_left = t3_action("t3_left", function()
+  local monitors = enabled() and M.monitors() or {}
+  return #monitors >= 3 and t3_side(monitors[1]) or M.target("t3code")
+end)
+
+o.bind("SUPER + T", "T3 Code on the middle monitor", M.t3_middle)
+o.bind("SUPER + ALT + T", "T3 Code on the leftmost monitor", M.t3_left)
 
 -- bindings.lua unbinds SUPER + SHIFT + G; hyprland.lua requires it first, so
 -- this later bind owns the chord.

@@ -58,7 +58,8 @@ With four or more monitors, the middle role goes to monitor `ceil(n / 2)`.
 | `Super+G` | Communication overlay: Signal and WhatsApp (grouping moves to `Super+Ctrl+Shift+G`) |
 | `Super+S` | Steam overlay (scratchpad moves to `Super+Ctrl+Shift+S`) |
 | `Super+Alt+S` / `Super+Shift+S` | Show the stash / stash the focused window |
-| `Super+T` | T3 Code |
+| `Super+T` | Bring T3 Code to the middle monitor, or open it there |
+| `Super+Alt+T` | Bring T3 Code to slot 3 of the leftmost monitor, or open it there |
 | `Super+Shift+G` | Gaming slot toggle |
 | `Super+Ctrl+F1/F2/F3` | Focus the leftmost, middle or rightmost monitor |
 | `Super+L` | Stock layout cycle, except on portrait workspaces |
@@ -76,6 +77,8 @@ Number key behavior:
   start then, does not start another copy. A config reload clears that memory.
 - On a portrait monitor without an app in slot 3, `Super+3` brings an open T3
   Code over, as any switch to that slot does. It does not launch it.
+- With one or two monitors, `Super+T` and `Super+Alt+T` both use T3 Code's own
+  slot 1.
 - The keybindings menu runs the same action as the key.
 
 Overlay behavior:

@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Give T3 Code one key per monitor: `SUPER+T` always brings it to the middle
+  monitor and `SUPER+ALT+T` always brings it to the leftmost one, instead of
+  toggling. A closed T3 Code opens on the monitor asked for.
 - Open or bring a workspace's app with its number: `SUPER+1` to `SUPER+7` switch
   as before, then open the app assigned to that workspace on the focused
   monitor, or move it over if it is open elsewhere. A running game on the gaming
