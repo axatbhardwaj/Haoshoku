@@ -75,7 +75,7 @@ Number key behavior:
 - While a game is on the gaming workspace, its number only switches.
 - A second press within ten seconds of a launch, or of login for the apps that
   start then, does not start another copy. A config reload clears that memory.
-- With three or more monitors, `Super+3` on the leftmost one brings an open T3
+- On a portrait monitor without an app in slot 3, `Super+3` brings an open T3
   Code over, as any switch to that slot does. It does not launch it.
 - With one or two monitors, `Super+T` and `Super+Alt+T` both use T3 Code's own
   slot 1.
