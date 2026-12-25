@@ -641,60 +641,116 @@ report(obs.focus)`);
 		expect(result.reports[0]).toEqual([{ monitor: "DP-2" }]);
 	});
 
-	luaIt(
-		"launches T3 Code through its desktop entry when no window exists",
-		() => {
+	const t3Window = (id) =>
+		`{ class = "com.t3tools.T3Code", address = "0xt3", workspace = { id = ${id}, name = "${id}" } }`;
+
+	luaIt.each([
+		["SUPER + T", 43, 31],
+		["SUPER + ALT + T", 31, 43],
+	])(
+		"%s brings T3 Code over and a second press keeps it there",
+		(keys, from, to) => {
 			const result = run(`${threeMonitors}
 load_workspaces()
-windows = {}
-press("SUPER + ALT + T")
-report(obs.exec)`);
-			expect(result.reports[0]).toEqual([
-				"[workspace 43 silent] uwsm-app -- t3code.desktop",
-			]);
+windows = { ${t3Window(from)} }
+press("${keys}")
+report({ moves = obs.moves, focus = obs.focus, exec = obs.exec })
+reset()
+windows[1].workspace = { id = ${to}, name = "${to}" }
+press("${keys}")
+report({ moves = obs.moves, focus = obs.focus, exec = obs.exec })`);
+			const [first, second] = result.reports;
+			const focus = [{ workspace: `${to}` }, { window: "address:0xt3" }];
+			expect(first).toEqual({
+				moves: [{ follow: false, window: "address:0xt3", workspace: `${to}` }],
+				focus,
+				exec: {},
+			});
+			expect(second).toEqual({ moves: {}, focus, exec: {} });
 		},
 	);
 
-	luaIt(
-		"shifts T3 Code between Primary slot 1 and Portrait slot 3 via Meta+Alt+T or workspace click",
-		() => {
-			const result = run(`${threeMonitors}
+	luaIt.each([
+		["SUPER + T", 31],
+		["SUPER + ALT + T", 43],
+	])("%s launches T3 Code once, on its own monitor", (keys, to) => {
+		const result = run(`${threeMonitors}
 load_workspaces()
-windows = {
-  { class = "com.t3tools.T3Code", address = "0xt3", workspace = { id = 31, name = "31" } },
-}
+press("${keys}")
+press("${keys}")
+report(obs.exec)
+open("com.t3tools.T3Code", "0xt3", { id = 21, name = "21" })
+report(obs.moves)`);
+		expect(result.reports).toEqual([
+			["uwsm-app -- t3code.desktop"],
+			[{ follow: false, window: "address:0xt3", workspace: `${to}` }],
+		]);
+	});
+
+	luaIt("sends a T3 Code still starting to the monitor asked for last", () => {
+		const result = run(`${threeMonitors}
+load_workspaces()
+press("SUPER + T")
 press("SUPER + ALT + T")
-report({ moves = obs.moves, focus = obs.focus })
-reset()
-windows[1].workspace = { id = 43, name = "43" }
+report(obs.exec)
+open("com.t3tools.T3Code", "0xt3", { id = 21, name = "21" })
+report(obs.moves)`);
+		expect(result.reports).toEqual([
+			["uwsm-app -- t3code.desktop"],
+			[{ follow: false, window: "address:0xt3", workspace: "43" }],
+		]);
+	});
+
+	luaIt("picks the leftmost monitor by position, not rotation", () => {
+		const result = run(`${threeMonitors}
+monitors[1].transform, monitors[2].transform = 1, 0
+load_workspaces()
+windows = { ${t3Window(31)} }
 press("SUPER + ALT + T")
-report({ moves = obs.moves, focus = obs.focus })
-reset()
-windows[1].workspace = { id = 31, name = "31" }
+report(obs.moves)`);
+		expect(result.reports[0]).toEqual([
+			{ follow: false, window: "address:0xt3", workspace: "43" },
+		]);
+	});
+
+	luaIt("keeps T3 Code in its own slot with fewer than three monitors", () => {
+		const result = run(`${threeMonitors}
+table.remove(monitors, 1)
+load_workspaces()
+windows = { ${t3Window(33)} }
+press("SUPER + ALT + T")
+report(obs.moves)`);
+		expect(result.reports[0]).toEqual([
+			{ follow: false, window: "address:0xt3", workspace: "41" },
+		]);
+	});
+
+	luaIt("runs both T3 Code keys from the keybindings menu", () => {
+		const result = run(`${threeMonitors}
+load_workspaces()
+windows = { ${t3Window(21)} }
+replay("SUPER + T")
+replay("SUPER + ALT + T")
+report(obs.moves)`);
+		expect(result.reports[0]).toEqual([
+			{ follow: false, window: "address:0xt3", workspace: "31" },
+			{ follow: false, window: "address:0xt3", workspace: "43" },
+		]);
+	});
+
+	luaIt("brings T3 Code along when either of its workspaces is opened", () => {
+		const result = run(`${threeMonitors}
+load_workspaces()
+windows = { ${t3Window(31)} }
 emit("workspace.active", { id = 43 })
-report(obs.moves)
-reset()
 windows[1].workspace = { id = 43, name = "43" }
 emit("workspace.active", { id = 31 })
 report(obs.moves)`);
-			const [toPortrait, toPrimary, clickPortrait, clickPrimary] =
-				result.reports;
-			expect(toPortrait).toEqual({
-				moves: [{ follow: false, window: "address:0xt3", workspace: "43" }],
-				focus: [{ workspace: "43" }],
-			});
-			expect(toPrimary).toEqual({
-				moves: [{ follow: false, window: "address:0xt3", workspace: "31" }],
-				focus: [{ workspace: "31" }],
-			});
-			expect(clickPortrait).toEqual([
-				{ follow: false, window: "address:0xt3", workspace: "43" },
-			]);
-			expect(clickPrimary).toEqual([
-				{ follow: false, window: "address:0xt3", workspace: "31" },
-			]);
-		},
-	);
+		expect(result.reports[0]).toEqual([
+			{ follow: false, window: "address:0xt3", workspace: "43" },
+			{ follow: false, window: "address:0xt3", workspace: "31" },
+		]);
+	});
 });
 
 describe("workspaces.lua runtime essentials", () => {
@@ -743,7 +799,7 @@ end
 report({ start = obs.start, exec = obs.exec, retired = still_bound })`);
 			expect(result.reports[0]).toEqual({
 				exec: [
-					"omarchy-launch-or-focus ^com\\.t3tools\\.T3Code$ t3code.desktop",
+					"uwsm-app -- t3code.desktop",
 					"haoshoku-gaming-workspace toggle",
 				],
 				retired: {},
