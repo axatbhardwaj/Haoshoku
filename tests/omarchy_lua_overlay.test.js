@@ -12,6 +12,7 @@ const overlayDirectory = path.join(repoRoot, "configs", "omarchy", "haoshoku");
 const overlayPaths = [
 	path.join(overlayDirectory, "bindings.lua"),
 	path.join(overlayDirectory, "workspaces.lua"),
+	path.join(overlayDirectory, "launcher.lua"),
 ];
 const swapsPath = path.join(
 	repoRoot,
@@ -292,7 +293,7 @@ describe("Omarchy v4 Lua overlay", () => {
 			const active = stockBindChords(omarchyDefaultHyprDirectory, { keyMap });
 			const collisions = [];
 			// hyprland.lua loads bindings.lua before workspaces.lua.
-			for (const file of [bindingsPath, workspacesPath]) {
+			for (const file of overlayPaths) {
 				for (const operation of parseBindOperations(readSource(file), {
 					keyMap,
 				})) {
@@ -311,7 +312,7 @@ describe("Omarchy v4 Lua overlay", () => {
 	it("never binds one chord twice across the overlays without an unbind between", () => {
 		const bound = new Set();
 		const duplicates = [];
-		for (const file of [bindingsPath, workspacesPath]) {
+		for (const file of overlayPaths) {
 			for (const operation of parseBindOperations(readSource(file))) {
 				if (operation.type === "unbind") bound.delete(operation.chord);
 				else if (bound.has(operation.chord)) duplicates.push(operation.chord);
@@ -505,7 +506,9 @@ describe("Omarchy v4 Lua overlay", () => {
 	it("loads bindings before every workspace-overlay reclaim", () => {
 		const bindingsSource = fs.readFileSync(overlayPaths[0], "utf8");
 
-		for (const workspacePath of overlayPaths.slice(1)) {
+		for (const workspacePath of overlayPaths.filter((file) =>
+			path.basename(file).startsWith("workspace"),
+		)) {
 			const workspaceSource = readSource(workspacePath);
 			const bindingsOperations = luaBindingOperations(
 				bindingsSource,
@@ -714,6 +717,15 @@ describe("Omarchy v4 Lua overlay", () => {
 			"bindings.lua": {
 				unbind: 20,
 				bind: 5,
+				rebind: 2,
+				window: 0,
+				workspace: 0,
+				execOnStart: 0,
+				env: 0,
+			},
+			"launcher.lua": {
+				unbind: 0,
+				bind: 0,
 				rebind: 2,
 				window: 0,
 				workspace: 0,
