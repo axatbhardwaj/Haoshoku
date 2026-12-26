@@ -1,0 +1,46 @@
+{
+	"telemetry": {
+		"system_info": false
+	},
+	"input_server": {
+		"enabled": false
+	},
+	"providers": {
+		"clipboard": {
+			"preferences": {
+				"monitoring": false
+			}
+		},
+		"files": {
+			"preferences": {
+				"autoIndexing": false,
+				"indexingPaths": []
+			}
+		}
+	},
+	"global_shortcuts": {
+		"toggle": ""
+	},
+	"favicon_service": "none",
+	"favorites": [],
+	"fallbacks": [],
+	"font": {
+		"normal": {
+			"family": "JetBrainsMono Nerd Font"
+		}
+	},
+	"launcher_window": {
+		"opacity": 0.91,
+		"layer_shell": {
+			"layer": "overlay"
+		}
+	},
+	"theme": {
+		"dark": {
+			"name": "haoshoku-omarchy"
+		},
+		"light": {
+			"name": "haoshoku-omarchy"
+		}
+	}
+}
