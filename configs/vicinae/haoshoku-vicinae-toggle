@@ -1,0 +1,6 @@
+#!/bin/bash
+
+if timeout 3 "$HOME/.local/bin/vicinae" toggle; then
+  exit 0
+fi
+exec omarchy-menu toggle root
