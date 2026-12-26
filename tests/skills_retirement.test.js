@@ -334,6 +334,7 @@ describe("selected integration retirement", () => {
 						configureBraveOriginFlagsImpl: async () => {},
 						configureBraveManagedPoliciesImpl: noop,
 						configureOmarchyWorkspacesImpl: noop, configureOmarchyPluginsImpl: noop,
+						configureOmarchyLauncherImpl: async () => {},
 						configureOmarchyDictationImpl: noop, configureKdeConnectCommandsImpl: noop,
 						configureOmarchyBarImpl: noop, configureOmazedImpl: noop, configureOmarchyAppearanceImpl: noop,
 						configureUserAppsImpl: (options) => configureUserApps({
