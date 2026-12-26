@@ -1,6 +1,10 @@
 import { describe, expect, it } from "bun:test";
 import { log } from "../../src/common/utils.js";
-import { installArchPackageBatch, installSystemPackages, runCachyOSSetup } from "../../src/os_scripts/cachyos.js";
+import {
+	installArchPackageBatch,
+	installSystemPackages,
+	runCachyOSSetup,
+} from "../../src/os_scripts/cachyos.js";
 
 describe("stable T3 package transaction safety", () => {
 	it.each([
@@ -16,25 +20,46 @@ describe("stable T3 package transaction safety", () => {
 		try {
 			const result = await installArchPackageBatch(["chromium", "t3code-bin"], {
 				aurHelper: "paru",
-				getInstalledPackagesImpl: async () => new Set(origin === "nightly-package" ? ["t3code-nightly-bin"] : []),
-				whichImpl: (name) => (origin === "unmanaged-cli" && name === "t3") || (origin === "unmanaged-desktop" && name === "t3code") ? "/custom/t3" : null,
-				packageInRepositoryImpl: async (pkg) => { queries.push(pkg); return true; },
-				runCommandImpl: async (command) => { commands.push(command); return true; },
+				getInstalledPackagesImpl: async () =>
+					new Set(origin === "nightly-package" ? ["t3code-nightly-bin"] : []),
+				whichImpl: (name) =>
+					(origin === "unmanaged-cli" && name === "t3") ||
+					(origin === "unmanaged-desktop" && name === "t3code")
+						? "/custom/t3"
+						: null,
+				packageInRepositoryImpl: async (pkg) => {
+					queries.push(pkg);
+					return true;
+				},
+				runCommandImpl: async (command) => {
+					commands.push(command);
+					return true;
+				},
 			});
 			expect(result.held).toEqual(["t3code-bin"]);
 			expect(result.installed).toEqual(["chromium"]);
 			expect(queries).toEqual(["chromium"]);
-			expect(commands).toEqual(["sudo -n pacman -S --needed --noconfirm chromium"]);
+			expect(commands).toEqual([
+				"sudo -n pacman -S --needed --noconfirm chromium",
+			]);
 			expect(warnings.join(" ")).toContain("T3 stable migration held");
-		} finally { log.warning = original; }
+		} finally {
+			log.warning = original;
+		}
 	});
 });
 
-
 describe("bounded T3 package hold in full Arch setup", () => {
-	it.each(["pc", "laptop", "iobox"])("continues unrelated work and keeps the existing %s T3 failure policy", async (deviceType) => {
-		const events = [], warnings = [], errors = [];
-		const originalWarning = log.warning, originalError = log.error;
+	it.each([
+		"pc",
+		"laptop",
+		"iobox",
+	])("continues unrelated work and keeps the existing %s T3 failure policy", async (deviceType) => {
+		const events = [],
+			warnings = [],
+			errors = [];
+		const originalWarning = log.warning,
+			originalError = log.error;
 		log.warning = (message) => warnings.push(message);
 		log.error = (message) => errors.push(message);
 		const noop = async () => {};
@@ -48,28 +73,42 @@ describe("bounded T3 package hold in full Arch setup", () => {
 				ensureAurHelperImpl: async () => "paru",
 				installDevToolsImpl: noop,
 				commandExistsImpl: async () => true,
-				installSystemPackagesImpl: (aurHelper, isOmarchy, options) => installSystemPackages(aurHelper, isOmarchy, {
-					...options,
-					configureArdiaRepoImpl: noop,
-					readFileImpl: () => "chromium\nt3code-bin\n",
-					getInstalledPackagesImpl: async () => new Set(["ttf-jetbrains-mono-nerd", "t3code-nightly-bin"]),
-					installArchPackageBatchImpl: (packages, batch) => installArchPackageBatch(packages, {
-						...batch,
-						getInstalledPackagesImpl: async () => new Set(["t3code-nightly-bin"]),
-						whichImpl: () => null,
-						packageInRepositoryImpl: async () => true,
-						runCommandImpl: async (command) => { events.push(command); return true; },
+				installSystemPackagesImpl: (aurHelper, isOmarchy, options) =>
+					installSystemPackages(aurHelper, isOmarchy, {
+						...options,
+						configureArdiaRepoImpl: noop,
+						readFileImpl: () => "chromium\nt3code-bin\n",
+						getInstalledPackagesImpl: async () =>
+							new Set(["ttf-jetbrains-mono-nerd", "t3code-nightly-bin"]),
+						installArchPackageBatchImpl: (packages, batch) =>
+							installArchPackageBatch(packages, {
+								...batch,
+								getInstalledPackagesImpl: async () =>
+									new Set(["t3code-nightly-bin"]),
+								whichImpl: () => null,
+								packageInRepositoryImpl: async () => true,
+								runCommandImpl: async (command) => {
+									events.push(command);
+									return true;
+								},
+							}),
+						promptUserImpl: async () => false,
 					}),
-					promptUserImpl: async () => false,
-				}),
 				installFlatpakAppsImpl: async () => events.push("flatpaks"),
 				configureUserAppsImpl: async () => events.push("user-apps"),
-				configureTailscaleT3Impl: async () => { events.push("tailscale-t3"); return false; },
-				configureFleetSshImpl: async () => { events.push("fleet-ssh"); return true; },
+				configureTailscaleT3Impl: async () => {
+					events.push("tailscale-t3");
+					return false;
+				},
+				configureFleetSshImpl: async () => {
+					events.push("fleet-ssh");
+					return true;
+				},
 				configureBraveOriginFlagsImpl: async () => {},
 				configureBraveManagedPoliciesImpl: noop,
 				configureOmarchyWorkspacesImpl: async () => events.push("workspaces"),
 				configureOmarchyPluginsImpl: noop,
+				configureOmarchyLauncherImpl: async () => {},
 				configureOmarchyDictationImpl: noop,
 				configureKdeConnectCommandsImpl: noop,
 				configureOmarchyBarImpl: noop,
@@ -80,13 +119,17 @@ describe("bounded T3 package hold in full Arch setup", () => {
 			expect(events).toEqual([
 				"sudo -n pacman -S --needed --noconfirm chromium",
 				...(deviceType === "iobox" ? [] : ["flatpaks"]),
-				"user-apps", "tailscale-t3",
+				"user-apps",
+				"tailscale-t3",
 				...(deviceType === "iobox" ? [] : ["fleet-ssh", "workspaces"]),
 				"sudo-stop",
 			]);
 			expect(warnings.join(" ")).toContain("T3 stable migration held");
 			expect(errors.join(" ")).toContain("haoshoku --tailscale-t3");
-		} finally { log.warning = originalWarning; log.error = originalError; }
+		} finally {
+			log.warning = originalWarning;
+			log.error = originalError;
+		}
 	});
 });
 
