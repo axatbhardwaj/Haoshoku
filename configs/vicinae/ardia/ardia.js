@@ -116,11 +116,12 @@ function createArdiaClient({
 		return profile.id;
 	}
 
-	async function revealOverlay() {
+	async function revealOverlay(signal) {
 		if (!hyprland) return;
 		try {
 			const clients = await runJson(hyprctl, ["-j", "clients"], {
 				timeout: 1000,
+				signal,
 			});
 			if (
 				!clients.some(
@@ -132,6 +133,7 @@ function createArdiaClient({
 				return;
 			const monitors = await runJson(hyprctl, ["-j", "monitors"], {
 				timeout: 1000,
+				signal,
 			});
 			const shownOverlays = monitors.map((monitor) =>
 				workspaceAddress(monitor?.specialWorkspace),
@@ -145,7 +147,7 @@ function createArdiaClient({
 				await exec(
 					hyprctl,
 					["dispatch", 'hl.dsp.workspace.toggle_special("browser-flux")'],
-					{ timeout: 1000 },
+					{ timeout: 1000, signal },
 				);
 			}
 		} catch {
@@ -153,16 +155,27 @@ function createArdiaClient({
 		}
 	}
 
-	async function focus(profile, id) {
-		const tab = await call("tabs.get", { tab: id });
+	async function focus(profile, id, signal) {
+		const tab = await call("tabs.get", { tab: id }, signal);
 		if (!eligibleTab(tab, profile) || tab.id !== id || !webUrl(tab.url)) {
 			throw new Error("That tab is no longer available in this profile.");
 		}
-		await revealOverlay();
-		const result = await call("tabs.focus", { tab: id });
+		await revealOverlay(signal);
+		signal?.throwIfAborted();
+		const result = await call("tabs.focus", { tab: id }, signal);
 		if (result?.ok !== true || result.focused !== true) {
 			throw new Error("Ardia could not confirm focus on that tab.");
 		}
+	}
+
+	async function openTab(profile, url, { activate = false, signal, failure }) {
+		signal?.throwIfAborted();
+		const args = ["tabs", "open", "--profile", profile];
+		if (activate) args.push("--activate");
+		const result = await ardia([...args, url], signal);
+		const id = result?.results?.[0]?.tabs?.[0];
+		if (result?.ok !== true || !safeId(id)) throw new Error(failure);
+		await focus(profile, id, signal);
 	}
 
 	return {
@@ -205,19 +218,17 @@ function createArdiaClient({
 			const url = webUrl(item.url);
 			if (!url)
 				throw new Error("That bookmark needs an HTTP or HTTPS address.");
-			const result = await ardia([
-				"tabs",
-				"open",
-				"--profile",
-				profile,
-				"--activate",
-				url.href,
-			]);
-			const id = result?.results?.[0]?.tabs?.[0];
-			if (result?.ok !== true || !safeId(id)) {
-				throw new Error("Ardia could not confirm that the bookmark opened.");
-			}
-			await focus(profile, id);
+			await openTab(profile, url.href, {
+				activate: true,
+				failure: "Ardia could not confirm that the bookmark opened.",
+			});
+		},
+		async openGemini(signal) {
+			const { id: profile } = await resolveProfile("Personal", signal);
+			await openTab(profile, "https://gemini.google.com/app", {
+				signal,
+				failure: "Ardia could not confirm that Gemini opened.",
+			});
 		},
 	};
 }
