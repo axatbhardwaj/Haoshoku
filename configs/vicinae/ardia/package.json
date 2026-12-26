@@ -1,0 +1,45 @@
+{
+	"name": "haoshoku-ardia",
+	"title": "Ardia",
+	"description": "Search Ardia tabs and bookmarks by profile",
+	"author": "axatbhardwaj",
+	"type": "commonjs",
+	"commands": [
+		{
+			"name": "personal-tabs",
+			"title": "Search Personal Tabs",
+			"description": "Focus an open tab in Ardia Personal",
+			"keywords": [
+				"Ardia"
+			],
+			"mode": "view"
+		},
+		{
+			"name": "work-tabs",
+			"title": "Search Work Tabs",
+			"description": "Focus an open tab in Ardia Work",
+			"keywords": [
+				"Ardia"
+			],
+			"mode": "view"
+		},
+		{
+			"name": "personal-bookmarks",
+			"title": "Search Personal Bookmarks",
+			"description": "Open a bookmark in Ardia Personal",
+			"keywords": [
+				"Ardia"
+			],
+			"mode": "view"
+		},
+		{
+			"name": "work-bookmarks",
+			"title": "Search Work Bookmarks",
+			"description": "Open a bookmark in Ardia Work",
+			"keywords": [
+				"Ardia"
+			],
+			"mode": "view"
+		}
+	]
+}
