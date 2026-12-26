@@ -40,6 +40,12 @@
 				"Ardia"
 			],
 			"mode": "view"
+		},
+		{
+			"name": "ask-gemini",
+			"title": "Ask Gemini",
+			"description": "Copy a question and open Gemini in Ardia Personal",
+			"mode": "view"
 		}
 	]
 }
