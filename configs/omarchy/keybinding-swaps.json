@@ -8,7 +8,10 @@
 			"previous_binding": "o.bind(\"SUPER + SPACE\", \"Omarchy menu\", { menu = \"root\" })",
 			"moved_from_dispatcher": "menu",
 			"moved_from_arg": "root",
-			"reason": "moved_to_super_alt_space"
+			"moved_to": "SUPER ALT, SPACE",
+			"moved_to_dispatcher": "menu",
+			"moved_to_arg": "root",
+			"reason": "displaced_by_app_launcher"
 		},
 		{
 			"config_file": "configs/omarchy/haoshoku/launcher.lua",
@@ -17,7 +20,7 @@
 			"previous_binding": "o.bind(\"SUPER + ALT + SPACE\", \"Apps\", { ipc = \"omarchy.dock.apps\" })",
 			"moved_from_dispatcher": "ipc",
 			"moved_from_arg": "omarchy.dock.apps",
-			"reason": "replaced_by_omarchy_menu"
+			"reason": "displaced_by_app_launcher"
 		},
 		{
 			"config_file": "configs/omarchy/haoshoku/workspaces.lua",
