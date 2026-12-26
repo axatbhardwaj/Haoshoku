@@ -263,6 +263,7 @@ describe("Arch full setup always-on failures", () => {
 				configureBraveManagedPoliciesImpl: async () => {},
 				configureOmarchyWorkspacesImpl: async () => {},
 				configureOmarchyPluginsImpl: async () => {},
+				configureOmarchyLauncherImpl: async () => {},
 				configureOmarchyDictationImpl: async () => {},
 				configureKdeConnectCommandsImpl: async () => {},
 				configureOmarchyBarImpl: async () => {},
