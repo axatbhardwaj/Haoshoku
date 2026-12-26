@@ -73,6 +73,7 @@ describe("Omarchy deviceType routing", () => {
 				configureOmarchyWorkspaces({ home, ...v4Dependencies }),
 			configureOmarchyBarImpl: async () => {},
 			configureOmarchyPluginsImpl: async () => {},
+			configureOmarchyLauncherImpl: async () => {},
 			configureOmarchyDictationImpl: async () => {},
 			configureKdeConnectCommandsImpl: async () => {},
 			configureOmazedImpl: async () => {},
