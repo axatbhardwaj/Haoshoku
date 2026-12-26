@@ -1,0 +1,76 @@
+{
+	"encrypt_sensitive_data": true,
+	"favicon_service": "none",
+	"input_server": {
+		"enabled": false
+	},
+	"global_shortcuts": {
+		"toggle": ""
+	},
+	"font": {
+		"normal": {
+			"family": "JetBrainsMono Nerd Font"
+		}
+	},
+	"theme": {
+		"light": {
+			"name": "omarchy"
+		},
+		"dark": {
+			"name": "omarchy"
+		}
+	},
+	"telemetry": {
+		"system_info": false
+	},
+	"launcher_window": {
+		"opacity": 0.91,
+		"layer_shell": {
+			"layer": "overlay"
+		}
+	},
+	"favorites": ["ai:quick"],
+	"fallbacks": ["files:search", "ai:quick"],
+	"providers": {
+		"ai": {
+			"entrypoints": {
+				"chat": {
+					"enabled": false
+				},
+				"conversations": {
+					"enabled": false
+				},
+				"create-command": {
+					"enabled": false
+				},
+				"last-chat": {
+					"enabled": false
+				},
+				"manage-commands": {
+					"enabled": false
+				}
+			},
+			"preferences": {
+				"enableTools": false,
+				"providers": {
+					"opencode": {
+						"type": "opencode",
+						"fields": {}
+					}
+				},
+				"defaultModel": "opencode:opencode/deepseek-v4.1-flash-free"
+			}
+		},
+		"clipboard": {
+			"preferences": {
+				"monitoring": false
+			}
+		},
+		"files": {
+			"preferences": {
+				"autoIndexing": false,
+				"indexingPaths": []
+			}
+		}
+	}
+}

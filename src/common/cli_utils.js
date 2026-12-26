@@ -39,6 +39,7 @@ export const MODE_FLAGS = [
 	"omarchyBarBackup",
 	"omarchyAppearance",
 	"omarchyDoctor",
+	"vicinae",
 	"iconTheme",
 	"discordTheme",
 	"34Migrate",

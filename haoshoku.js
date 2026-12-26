@@ -66,6 +66,7 @@ import { configureOmarchyWorkspaces } from "./src/helpers/configure_omarchy_work
 import { configureSplitLockSudoers } from "./src/helpers/configure_split_lock_sudoers.js";
 import { configureT3CodeServer } from "./src/helpers/configure_t3_code_server.js";
 import { configureTailscaleT3 } from "./src/helpers/configure_tailscale_t3.js";
+import { configureVicinae } from "./src/helpers/configure_vicinae.js";
 import {
 	backupWorktreeCleanup,
 	syncWorktreeCleanup,
@@ -279,6 +280,7 @@ program
 		"--omarchy-doctor",
 		"Read-only check that classifies Omarchy 4.6 drift (broken, schema-drift, personal, unverified); exits 1 only when something is broken",
 	)
+	.option("--vicinae", "Restore missing Vicinae files on an Omarchy desktop")
 	.option("--icon-theme <name>", "Set the current user's GTK icon theme")
 	.option(
 		"--discord-theme",
@@ -354,7 +356,7 @@ const standaloneAxstack =
 	optionArgs.length === 1 &&
 	["--axstack", "--axstack-check"].includes(optionArgs[0]);
 const runLog =
-	informational || standaloneAxstack
+	informational || standaloneAxstack || optionArgs.includes("--vicinae")
 		? null
 		: startRunLog({
 				version: program.version(),
@@ -398,6 +400,11 @@ async function runAction(options) {
 			`Device-routed workspace and audio commands are not supported on ${readConfiguredDeviceType(homedir())}.`,
 		);
 		process.exitCode = 1;
+		return;
+	}
+
+	if (options.vicinae) {
+		configureVicinae();
 		return;
 	}
 

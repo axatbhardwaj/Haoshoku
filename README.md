@@ -43,6 +43,54 @@ haoshoku --os arch
 `bun haoshoku.js --os arch` works without creating a global link. The legacy
 `--os cachyos` spelling is accepted with a deprecation warning.
 
+### Restore Vicinae on an Omarchy desktop
+
+Install [stock Vicinae](https://docs.vicinae.com) at `~/.local/bin/vicinae`.
+An executable symlink to an extracted AppImage works too. With `omarchy` on
+PATH, run `haoshoku --vicinae` as your desktop user. This opt-in command skips
+existing files and refuses symlinked destinations, engineering workers and
+the fleet server. It never runs Vicinae or OpenCode, downloads software
+or starts services.
+
+The restore fills missing settings, the Omarchy theme template, the systemd
+user unit and the application launcher. All four launcher actions use the
+current home directory. For compatibility with Bun and desktop launchers,
+the command refuses home paths containing control characters, backslashes,
+`%` or `=` before writing any files. Spaces, quotes, dollar signs and
+backticks are supported. To replace a customized file, back it up and
+move it aside before rerunning.
+
+- [Portable settings](configs/vicinae/iobook.json) configure no AI provider.
+- Only a host named `io` with `opencode` already on PATH selects
+  [Quick AI](configs/vicinae/io.json). No credentials, conversations,
+  extensions or databases are included.
+
+Finish the setup manually using the default Omarchy paths.
+
+1. Reapply your theme from the Omarchy menu to render
+   `~/.config/omarchy/themed/vicinae.toml.tpl`. Link the generated file so
+   future palette changes follow Omarchy. If a link or file already exists,
+   inspect it before changing it.
+
+   ```bash
+   theme="$HOME/.local/state/omarchy/current/theme/vicinae.toml"
+   mkdir -p "$HOME/.local/share/vicinae/themes"
+   test -f "$theme" && ln -sT "$theme" "$HOME/.local/share/vicinae/themes/omarchy.toml"
+   ```
+
+2. Merge the [two shortcut lines](configs/vicinae/vicinae-shortcuts.lua)
+   into your existing Hyprland Lua bindings where Omarchy's `o` is in scope.
+   **Super + Space** toggles Vicinae and **Super + Alt + Space** opens the
+   Omarchy menu. Haoshoku leaves your bindings untouched.
+
+3. After reviewing `~/.config/systemd/user/vicinae.service`, enable it in
+   your graphical session.
+
+   ```bash
+   systemctl --user daemon-reload
+   systemctl --user enable --now vicinae.service
+   ```
+
 ### Axstack package
 
 Run `haoshoku --axstack` with Bun >= 1.3.14 on PATH to install or update
