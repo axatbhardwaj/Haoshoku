@@ -7,12 +7,8 @@ import { PROJECT_ROOT } from "../common/paths.js";
 import { log, readConfiguredDeviceType } from "../common/utils.js";
 
 function renderDesktop(template, executable) {
-	// Exec quoting is decoded after desktop string escapes. Double percent
-	// signs separately so a home directory cannot introduce field codes.
-	const quoted = executable
-		.replace(/["$`\\]/g, "\\$&")
-		.replaceAll("\\", "\\\\")
-		.replaceAll("%", "%%");
+	// Desktop string decoding consumes one layer of Exec escaping.
+	const quoted = executable.replace(/["$`]/g, "\\\\$&");
 	return template.replaceAll("@HOME@/.local/bin/vicinae", () => `"${quoted}"`);
 }
 
@@ -37,7 +33,7 @@ export function configureVicinae() {
 	if (
 		!path.isAbsolute(home) ||
 		home === "/" ||
-		/\p{Cc}/u.test(home) ||
+		/[\p{Cc}\\%=]/u.test(home) ||
 		fs.realpathSync(home) !== home
 	) {
 		throw new Error("Invalid home directory for Vicinae");
