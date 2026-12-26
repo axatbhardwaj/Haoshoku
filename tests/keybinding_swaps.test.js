@@ -27,6 +27,7 @@ const allowedReasons = new Set([
 const overlaySources = new Map(
 	[
 		"configs/omarchy/haoshoku/bindings.lua",
+		"configs/omarchy/haoshoku/launcher.lua",
 		"configs/omarchy/haoshoku/workspaces.lua",
 	].map((configFile) => [configFile, sourceFor(configFile)]),
 );
@@ -64,6 +65,7 @@ function relocationBlock(source, chord) {
 }
 
 const dispatcherSemantics = {
+	menu: (block, swap) => block.includes(`{ menu = "${swap.moved_to_arg}" }`),
 	exec: (block, swap) => block.includes(swap.moved_to_arg),
 	fullscreen: (block) => block.includes("hl.dsp.window.fullscreen"),
 	layoutmsg: (block, swap) =>
@@ -78,10 +80,7 @@ const dispatcherSemantics = {
 
 describe("Omarchy keybinding swaps", () => {
 	it("routes every registry entry to a shipped Lua overlay", () => {
-		const allowed = new Set([
-			"configs/omarchy/haoshoku/bindings.lua",
-			"configs/omarchy/haoshoku/workspaces.lua",
-		]);
+		const allowed = new Set(overlaySources.keys());
 
 		for (const swap of swaps) {
 			expect(allowed.has(swap.config_file), swap.key_combination_taken).toBe(
@@ -89,6 +88,20 @@ describe("Omarchy keybinding swaps", () => {
 			);
 			expect(fs.existsSync(path.join(repoRoot, swap.config_file))).toBe(true);
 		}
+	});
+
+	it("moves the stock root menu to the former Apps shortcut", () => {
+		const menu = swaps.find(
+			(swap) => swap.key_combination_taken === "SUPER, SPACE",
+		);
+		expect(menu).toMatchObject({
+			moved_from_dispatcher: "menu",
+			moved_from_arg: "root",
+			moved_to: "SUPER ALT, SPACE",
+			moved_to_dispatcher: "menu",
+			moved_to_arg: "root",
+			reason: "displaced_by_app_launcher",
+		});
 	});
 
 	it("keeps every recorded unbind in its owner Lua source", () => {
