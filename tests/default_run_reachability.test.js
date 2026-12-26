@@ -58,6 +58,8 @@ function deployModeFeaturesFromCli() {
 		"--discord-theme",
 		// The doctor is a read-only diagnostic; setup never runs it.
 		"--omarchy-doctor",
+		// Only restore a preinstalled launcher on explicit request.
+		"--vicinae",
 	]);
 
 	return optionUsages
@@ -167,6 +169,7 @@ function runArchDefaultPath({ isOmarchy = true, gitAnswer = true } = {}) {
 			const calls = [];
 			mock.module(${JSON.stringify(path.resolve(import.meta.dir, "..", "src/helpers/configure_executor_server.js"))}, () => ({ configureExecutorServer: async () => { calls.push("serverExecutor"); return true; } }));
 			const prompts = [];
+			mock.module(${JSON.stringify(path.resolve(import.meta.dir, "..", "src/helpers/configure_vicinae.js"))}, () => ({ configureVicinae: () => calls.push("vicinae") }));
 			const record = (feature, result) => async () => {
 				calls.push(feature);
 				return result;
@@ -278,6 +281,7 @@ function runDebianDefaultPath() {
 			import { mock } from "bun:test";
 				const calls = [];
 			mock.module(${JSON.stringify(path.resolve(import.meta.dir, "..", "src/helpers/configure_executor_server.js"))}, () => ({ configureExecutorServer: async () => { calls.push("serverExecutor"); return true; } }));
+			mock.module(${JSON.stringify(path.resolve(import.meta.dir, "..", "src/helpers/configure_vicinae.js"))}, () => ({ configureVicinae: () => calls.push("vicinae") }));
 			const record = (feature, result) => async () => {
 				calls.push(feature);
 				return result;
@@ -399,8 +403,9 @@ describe("default-run reachability", () => {
 	it.each([
 		"arch",
 		"debian-server",
-	])("keeps Executor provisioning opt-in on %s", (pathName) => {
+	])("keeps Executor and Vicinae opt-in on %s", (pathName) => {
 		expect(defaultCallsByPath.get(pathName).has("serverExecutor")).toBe(false);
+		expect(defaultCallsByPath.get(pathName).has("vicinae")).toBe(false);
 	});
 
 	it.each([
