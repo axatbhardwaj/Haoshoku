@@ -1,0 +1,14 @@
+[Unit]
+Description=Haoshoku Vicinae launcher
+After=graphical-session-pre.target
+PartOf=graphical-session.target
+ConditionEnvironment=WAYLAND_DISPLAY
+ConditionPathExists=%E/vicinae/settings.json
+
+[Service]
+ExecStart="%h/.local/bin/vicinae" server
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=graphical-session.target
