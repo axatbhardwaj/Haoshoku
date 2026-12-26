@@ -711,6 +711,7 @@ describe("Arch setup bar outcome", () => {
 				configureBraveManagedPoliciesImpl: noop,
 				configureOmarchyWorkspacesImpl: noop,
 				configureOmarchyPluginsImpl: noop,
+				configureOmarchyLauncherImpl: async () => {},
 				configureOmarchyDictationImpl: noop,
 				configureKdeConnectCommandsImpl: noop,
 				configureOmarchyBarImpl: async () => barOutcome,
@@ -1000,6 +1001,7 @@ describe("Omarchy 4.6 setter and plugin availability edge cases", () => {
 				configureBraveManagedPoliciesImpl: noop,
 				configureOmarchyWorkspacesImpl: noop,
 				configureOmarchyPluginsImpl: noop,
+				configureOmarchyLauncherImpl: async () => {},
 				configureOmarchyDictationImpl: noop,
 				configureKdeConnectCommandsImpl: noop,
 				configureOmarchyBarImpl: async () => ({
