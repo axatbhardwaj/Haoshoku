@@ -152,7 +152,7 @@ function installFixture({
 	fs.rmSync(fixtureBundle, { force: true, recursive: true });
 	writeFixture(
 		path.join(fixtureBundle, "package.json"),
-		'{"name":"haoshoku-ardia"}',
+		'{"name":"haoshoku-ardia","commands":[{"name":"tabs"}]}',
 	);
 	writeFixture(path.join(fixtureBundle, "tabs.js"), "export default 1");
 	writeFixture(
@@ -250,6 +250,27 @@ afterEach(() => {
 });
 
 describe("Vicinae launcher installer", () => {
+	it("stages the checked-in Ardia bundle as shipped", async () => {
+		const fixture = installFixture({ assertExtension: false });
+		expect(await fixture.run({ projectRoot: root })).toEqual({
+			status: "applied",
+		});
+		const source = path.join(root, "configs", "vicinae", "ardia");
+		const target = path.join(
+			fixture.data,
+			"vicinae",
+			"extensions",
+			"haoshoku-ardia",
+		);
+		const files = fs.readdirSync(source).sort();
+		expect(fs.readdirSync(target).sort()).toEqual(files);
+		for (const file of files) {
+			expect(fs.readFileSync(path.join(target, file))).toEqual(
+				fs.readFileSync(path.join(source, file)),
+			);
+		}
+	});
+
 	it("installs before rebinding and preserves user edits on rerun", async () => {
 		const fixture = installFixture();
 		expect(await fixture.run()).toEqual({ status: "applied" });
@@ -336,6 +357,27 @@ describe("Vicinae launcher installer", () => {
 		expect(await fixture.run()).toMatchObject({ status: "refused" });
 		expect(fixture.log.join("\n")).toContain("Ardia extension");
 		expect(fixture.records.some(([tool]) => tool === "curl")).toBe(false);
+		expect(fs.readFileSync(fixture.main, "utf8")).toBe(stockMain);
+	});
+
+	it("refuses a missing command entry point before checking the service", async () => {
+		const fixture = installFixture();
+		const manifest = path.join(
+			fixture.home,
+			"repo",
+			"configs",
+			"vicinae",
+			"ardia",
+			"package.json",
+		);
+		fs.writeFileSync(
+			manifest,
+			JSON.stringify({ commands: [{ name: "tabs" }, { name: "bookmarks" }] }),
+		);
+		expect(await fixture.run()).toMatchObject({ status: "refused" });
+		expect(fixture.log.join("\n")).toContain("bookmarks.js");
+		expect(fixture.records).toEqual([["omarchy", "version"]]);
+		expect(fs.existsSync(fixture.settings)).toBe(false);
 		expect(fs.readFileSync(fixture.main, "utf8")).toBe(stockMain);
 	});
 
