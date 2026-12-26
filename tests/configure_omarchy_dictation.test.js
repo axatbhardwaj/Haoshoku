@@ -321,6 +321,7 @@ it("reports a retirement failure once while completing worker setup", async () =
 			configureBraveManagedPoliciesImpl: noop,
 			configureOmarchyWorkspacesImpl: noop,
 			configureOmarchyPluginsImpl: noop,
+			configureOmarchyLauncherImpl: async () => {},
 			configureOmarchyDictationImpl: ({ deviceType }) =>
 				configureOmarchyDictation({ ...options, deviceType }),
 			configureKdeConnectCommandsImpl: noop,
