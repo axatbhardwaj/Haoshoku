@@ -44,7 +44,9 @@ describe("iobox full setup", () => {
 			configureBraveManagedPoliciesImpl: record("brave-policies"),
 			configureOmarchyWorkspacesImpl: record("workspaces"),
 			configureOmarchyPluginsImpl: record("plugins"),
-			configureOmarchyDictationImpl: async (options) => calls.push(["dictation", options]),
+			configureOmarchyLauncherImpl: async () => {},
+			configureOmarchyDictationImpl: async (options) =>
+				calls.push(["dictation", options]),
 			configureKdeConnectCommandsImpl: record("kde-connect"),
 			configureOmarchyBarImpl: record("bar"),
 			configureOmazedImpl: record("omazed"),
@@ -245,6 +247,7 @@ it.each([
 				configureBraveManagedPoliciesImpl: async () => {},
 				configureOmarchyWorkspacesImpl: async () => {},
 				configureOmarchyPluginsImpl: async () => {},
+				configureOmarchyLauncherImpl: async () => {},
 				configureOmarchyDictationImpl: async () => {},
 				configureKdeConnectCommandsImpl: async () => {},
 				configureOmarchyBarImpl: async () => {},
