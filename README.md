@@ -54,8 +54,11 @@ or starts services.
 
 The restore fills missing settings, the Omarchy theme template, the systemd
 user unit and the application launcher. All four launcher actions use the
-current home directory. To replace a customized file, back it up and move
-it aside before rerunning.
+current home directory. For compatibility with Bun and desktop launchers,
+the command refuses home paths containing control characters, backslashes,
+`%` or `=` before writing any files. Spaces, quotes, dollar signs and
+backticks are supported. To replace a customized file, back it up and
+move it aside before rerunning.
 
 - [Portable settings](configs/vicinae/iobook.json) configure no AI provider.
 - Only a host named `io` with `opencode` already on PATH selects
