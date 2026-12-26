@@ -116,14 +116,24 @@ function verifyExtensionBundle(source) {
 	if (!existing(source)?.isDirectory()) {
 		throw new Error("The built Ardia extension bundle is missing.");
 	}
-	const files = fs.readdirSync(source, { withFileTypes: true });
-	if (
-		!files.some((entry) => entry.isFile() && entry.name === "package.json") ||
-		!files.some((entry) => entry.isFile() && entry.name.endsWith(".js"))
-	) {
-		throw new Error(
-			"The Ardia extension needs its built package.json and JavaScript.",
-		);
+	const manifest = path.join(source, "package.json");
+	if (!existing(manifest)?.isFile()) {
+		throw new Error("The Ardia extension needs its built package.json.");
+	}
+	const commands = JSON.parse(fs.readFileSync(manifest, "utf8"))?.commands;
+	if (!Array.isArray(commands) || commands.length === 0) {
+		throw new Error("The Ardia extension manifest needs at least one command.");
+	}
+	for (const command of commands) {
+		const name = command?.name;
+		if (typeof name !== "string" || !/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(name)) {
+			throw new Error(
+				"The Ardia extension manifest has an invalid command name.",
+			);
+		}
+		if (!existing(path.join(source, `${name}.js`))?.isFile()) {
+			throw new Error(`The Ardia extension entry point ${name}.js is missing.`);
+		}
 	}
 }
 
