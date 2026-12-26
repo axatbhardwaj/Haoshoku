@@ -7,28 +7,30 @@ import { configureOmarchyLauncher } from "../src/helpers/configure_omarchy_launc
 import { runCachyOSSetup } from "../src/os_scripts/cachyos.js";
 
 const noop = async () => {};
-const setupOptions = {
-	prepareArchPackageManagerImpl: async () => true,
-	ensureRustToolchainImpl: noop,
-	ensureAurHelperImpl: async () => "paru",
-	installDevToolsImpl: noop,
-	installSystemPackagesImpl: noop,
-	installFlatpakAppsImpl: noop,
-	configureUserAppsImpl: noop,
-	configureTailscaleT3Impl: async () => true,
-	configureFleetSshImpl: async () => true,
-	promptDeviceTypeImpl: noop,
-	configureBraveManagedPoliciesImpl: noop,
-	configureBraveOriginFlagsImpl: noop,
-	configureOmarchyWorkspacesImpl: noop,
-	configureOmarchyPluginsImpl: noop,
-	configureOmarchyDictationImpl: noop,
-	configureKdeConnectCommandsImpl: noop,
-	configureOmarchyBarImpl: noop,
-	configureOmazedImpl: noop,
-	configureOmarchyAppearanceImpl: noop,
-	startSudoSessionImpl: async () => () => {},
-};
+function setupOptions() {
+	return {
+		prepareArchPackageManagerImpl: async () => true,
+		ensureRustToolchainImpl: noop,
+		ensureAurHelperImpl: async () => "paru",
+		installDevToolsImpl: noop,
+		installSystemPackagesImpl: noop,
+		installFlatpakAppsImpl: noop,
+		configureUserAppsImpl: noop,
+		configureTailscaleT3Impl: async () => true,
+		configureFleetSshImpl: async () => true,
+		promptDeviceTypeImpl: noop,
+		configureBraveManagedPoliciesImpl: noop,
+		configureBraveOriginFlagsImpl: noop,
+		configureOmarchyWorkspacesImpl: noop,
+		configureOmarchyPluginsImpl: noop,
+		configureOmarchyDictationImpl: noop,
+		configureKdeConnectCommandsImpl: noop,
+		configureOmarchyBarImpl: noop,
+		configureOmazedImpl: noop,
+		configureOmarchyAppearanceImpl: noop,
+		startSudoSessionImpl: async () => () => {},
+	};
+}
 
 describe("Omarchy launcher routing", () => {
 	it.each([
@@ -45,7 +47,7 @@ describe("Omarchy launcher routing", () => {
 		const installs = [];
 		expect(
 			await runCachyOSSetup({
-				...setupOptions,
+				...setupOptions(),
 				commandExistsImpl: async (name) => name === "omarchy" && omarchy,
 				readDeviceTypeImpl: () => device,
 				configureOmarchyLauncherImpl: async ({ deviceType }) =>
