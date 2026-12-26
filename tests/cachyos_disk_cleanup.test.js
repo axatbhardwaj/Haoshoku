@@ -52,6 +52,7 @@ describe("Arch daily disk cleanup", () => {
 				configureBraveManagedPoliciesImpl: noop,
 				configureOmarchyWorkspacesImpl: noop,
 				configureOmarchyPluginsImpl: noop,
+				configureOmarchyLauncherImpl: async () => {},
 				configureOmarchyDictationImpl: noop,
 				configureKdeConnectCommandsImpl: noop,
 				configureOmarchyBarImpl: noop,
