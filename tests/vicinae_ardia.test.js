@@ -9,11 +9,12 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
+import { runInNewContext } from "node:vm";
 import { createArdiaClient } from "../configs/vicinae/ardia/ardia.js";
 
 const extension = new URL("../configs/vicinae/ardia/", import.meta.url);
 
-test("Vicinae discovers separate Personal and Work tab and bookmark views", () => {
+test("Vicinae discovers four separate Ardia searches and Ask Gemini", () => {
 	const manifestPath = new URL("package.json", extension);
 	const commands = existsSync(manifestPath)
 		? JSON.parse(readFileSync(manifestPath, "utf8")).commands
@@ -23,6 +24,7 @@ test("Vicinae discovers separate Personal and Work tab and bookmark views", () =
 		["work-tabs", "view"],
 		["personal-bookmarks", "view"],
 		["work-bookmarks", "view"],
+		["ask-gemini", "view"],
 	]);
 	for (const { name } of commands) {
 		expect(existsSync(new URL(`${name}.js`, extension))).toBe(true);
@@ -285,4 +287,173 @@ test("CLI refusals and invalid UTF-8 surface without browser data", async () => 
 	await expect(client.listTabs("Work")).rejects.toThrow(
 		/^Ardia did not respond\./,
 	);
+});
+
+const geminiUrl = "https://gemini.google.com/app";
+const geminiTab = { ...workTab, profile: "p-personal", url: geminiUrl };
+const geminiReplies = {
+	"profiles.list": [
+		{ name: "Personal", id: geminiTab.profile, sharesDataWith: ["p-work"] },
+		profiles[1],
+	],
+	"tabs.get": geminiTab,
+};
+const openGemini = [
+	"tabs",
+	"open",
+	"--profile",
+	geminiTab.profile,
+	geminiUrl,
+	"--json",
+];
+const question = '  Explain "$USER" & $(literal)\nQué significa? 🤔  ';
+
+function geminiView() {
+	const entry = new URL("ask-gemini.js", extension);
+	expect(existsSync(entry)).toBe(true);
+	const exports = {};
+	const events = [];
+	const refs = [];
+	let fieldValue;
+	let refIndex;
+	let cleanup;
+	const react = {
+		createElement: (type, props, ...children) => ({ type, props, children }),
+		useState: (initial) => [
+			fieldValue ?? initial,
+			(value) => {
+				fieldValue = value;
+			},
+		],
+		useRef(initial) {
+			refs[refIndex] ??= { current: initial };
+			return refs[refIndex++];
+		},
+		useEffect: (mount) => {
+			cleanup ??= mount();
+		},
+	};
+	const modules = {
+		react,
+		"./ardia.js": { createArdiaClient: () => client },
+		"@vicinae/api": {
+			Action: Object.assign(() => {}, { SubmitForm: "SubmitForm" }),
+			ActionPanel: "ActionPanel",
+			Form: { TextArea: "TextArea", Description: "Description" },
+			Clipboard: {
+				copy: async (text, options) =>
+					events.push(["copy", text, options, calls()]),
+			},
+			Toast: { Style: { Failure: "failure" } },
+			showToast: async ({ title }) => events.push(["toast", title]),
+			closeMainWindow: async () => events.push(["close"]),
+		},
+	};
+	runInNewContext(readFileSync(entry, "utf8"), {
+		AbortController,
+		exports,
+		require(name) {
+			if (!(name in modules)) throw new Error(`Unexpected import ${name}`);
+			return modules[name];
+		},
+	});
+
+	const render = () => {
+		refIndex = 0;
+		return exports.default();
+	};
+	const actions = () => render().props.actions.children;
+	return {
+		render,
+		events,
+		unmount: () => cleanup?.(),
+		type: (text) => render().children[0].props.onChange(text),
+		submit: () => actions()[0].props.onSubmit(),
+		cancel: () => actions()[1].props.onAction(),
+	};
+}
+
+test("Ask Gemini copies exactly the submitted text after a verified Personal tab focus", async () => {
+	replies(geminiReplies);
+	const view = geminiView();
+	const form = view.render();
+	expect(form.props.enableDrafts).toBe(false);
+	expect(form.children[0].props.storeValue).toBe(false);
+	expect(form.children[1].props.text).toContain("Ctrl+V");
+	expect(form.children[1].props.text).toContain("Enter");
+	expect(form.props.actions.children[0].props.title).toBe(
+		"Copy Question & Open Gemini",
+	);
+	view.type(question);
+	expect(calls()).toEqual([]);
+	expect(view.events).toEqual([]);
+
+	await view.submit();
+
+	const expected = [
+		call("profiles.list"),
+		openGemini,
+		call("tabs.get", { tab: geminiTab.id }),
+		call("tabs.focus", { tab: geminiTab.id }),
+	];
+	expect(calls()).toEqual(expected);
+	expect(view.events).toEqual([
+		["copy", question, { concealed: true }, expected],
+		["close"],
+	]);
+	expect(view.render().children[0].props.value).toBe("");
+});
+
+test("Ask Gemini leaves the clipboard and browser alone on blank input or cancellation", async () => {
+	const view = geminiView();
+	view.type(" \t\n ");
+	await view.submit();
+	expect(view.events).toEqual([["toast", "Enter a question."]]);
+	view.type(question);
+	await view.cancel();
+	expect(view.events).toEqual([["toast", "Enter a question."], ["close"]]);
+	expect(view.render().children[0].props.value).toBe("");
+	expect(calls()).toEqual([]);
+});
+
+test("unmounting Ask Gemini during an action prevents any clipboard write", async () => {
+	replies(geminiReplies);
+	const view = geminiView();
+	view.type(question);
+	const pending = view.submit();
+	view.unmount();
+	await pending;
+	expect(view.events).toEqual([]);
+});
+
+test.each([
+	["the launch failed", { "tabs.open": { ok: false } }, []],
+	[
+		"tabs.get returned Work",
+		{ "tabs.get": workTab },
+		[call("tabs.get", { tab: geminiTab.id })],
+	],
+	[
+		"tabs.get returned a container",
+		{ "tabs.get": { ...geminiTab, container: "another" } },
+		[call("tabs.get", { tab: geminiTab.id })],
+	],
+	[
+		"focus failed",
+		{ "tabs.focus": { ok: true, focused: false } },
+		[
+			call("tabs.get", { tab: geminiTab.id }),
+			call("tabs.focus", { tab: geminiTab.id }),
+		],
+	],
+])("Ask Gemini keeps the question local when %s", async (_reason, overrides, followup) => {
+	replies({ ...geminiReplies, ...overrides });
+	const view = geminiView();
+	view.type(question);
+	await view.submit();
+	expect(calls()).toEqual([call("profiles.list"), openGemini, ...followup]);
+	expect(view.events).toEqual([
+		["toast", "Could not open Gemini or copy the question."],
+	]);
+	expect(view.render().children[0].props.value).toBe(question);
 });
