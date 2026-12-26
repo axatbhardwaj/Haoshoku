@@ -4,7 +4,10 @@ import os from "node:os";
 import path from "node:path";
 import { log } from "../../src/common/utils.js";
 import { configureBraveOriginFlags } from "../../src/helpers/configure_brave_origin_flags.js";
-import { prepareArchPackageManager, runCachyOSSetup } from "../../src/os_scripts/cachyos.js";
+import {
+	prepareArchPackageManager,
+	runCachyOSSetup,
+} from "../../src/os_scripts/cachyos.js";
 
 describe("Arch package-manager preflight", () => {
 	it("stops before package setup when sudo authentication fails", async () => {
@@ -39,6 +42,7 @@ describe("Arch package-manager preflight", () => {
 			configureBraveManagedPoliciesImpl: unreachable,
 			configureOmarchyWorkspacesImpl: unreachable,
 			configureOmarchyPluginsImpl: unreachable,
+			configureOmarchyLauncherImpl: async () => {},
 			configureOmarchyDictationImpl: async () => {},
 			configureKdeConnectCommandsImpl: unreachable,
 			configureOmarchyBarImpl: unreachable,
@@ -84,6 +88,7 @@ describe("Arch package-manager preflight", () => {
 			configureBraveManagedPoliciesImpl: unreachable,
 			configureOmarchyWorkspacesImpl: unreachable,
 			configureOmarchyPluginsImpl: unreachable,
+			configureOmarchyLauncherImpl: async () => {},
 			configureOmarchyDictationImpl: async () => {},
 			configureKdeConnectCommandsImpl: unreachable,
 			configureOmarchyBarImpl: unreachable,
@@ -126,6 +131,7 @@ describe("Arch package-manager preflight", () => {
 			configureBraveManagedPoliciesImpl: unreachable,
 			configureOmarchyWorkspacesImpl: unreachable,
 			configureOmarchyPluginsImpl: unreachable,
+			configureOmarchyLauncherImpl: async () => {},
 			configureOmarchyDictationImpl: async () => {},
 			configureKdeConnectCommandsImpl: unreachable,
 			configureOmarchyBarImpl: unreachable,
@@ -227,6 +233,7 @@ describe("Arch package-manager preflight", () => {
 			configureBraveManagedPoliciesImpl: unreachable,
 			configureOmarchyWorkspacesImpl: unreachable,
 			configureOmarchyPluginsImpl: unreachable,
+			configureOmarchyLauncherImpl: async () => {},
 			configureOmarchyDictationImpl: async () => {},
 			configureKdeConnectCommandsImpl: unreachable,
 			configureOmarchyBarImpl: unreachable,
@@ -270,6 +277,7 @@ describe("Arch package-manager preflight", () => {
 			configureBraveManagedPoliciesImpl: unreachable,
 			configureOmarchyWorkspacesImpl: unreachable,
 			configureOmarchyPluginsImpl: unreachable,
+			configureOmarchyLauncherImpl: async () => {},
 			configureOmarchyDictationImpl: async () => {},
 			configureKdeConnectCommandsImpl: unreachable,
 			configureOmarchyBarImpl: unreachable,
@@ -314,6 +322,7 @@ describe("Arch package-manager preflight", () => {
 				configureHyprmoncfgImpl: record("hyprmoncfg"),
 				configureOmarchyWorkspacesImpl: record("workspaces"),
 				configureOmarchyPluginsImpl: record("plugins"),
+				configureOmarchyLauncherImpl: async () => {},
 				configureOmarchyDictationImpl: async () => {},
 				configureKdeConnectCommandsImpl: record("kde-connect-commands"),
 				configureOmarchyBarImpl: record("bar"),
@@ -384,6 +393,7 @@ describe("Arch package-manager preflight", () => {
 			configureBraveManagedPoliciesImpl: async () => {},
 			configureOmarchyWorkspacesImpl: async () => {},
 			configureOmarchyPluginsImpl: record("plugins"),
+			configureOmarchyLauncherImpl: async () => {},
 			configureOmarchyDictationImpl: async () => {},
 			configureKdeConnectCommandsImpl: record("kde-connect-commands"),
 			configureOmarchyBarImpl: record("bar"),
@@ -433,6 +443,7 @@ describe("Arch package-manager preflight", () => {
 					configureHyprmoncfgImpl: async () => events.push("hyprmoncfg"),
 					configureOmarchyWorkspacesImpl: async () => events.push("workspaces"),
 					configureOmarchyPluginsImpl: async () => events.push("plugins"),
+					configureOmarchyLauncherImpl: async () => {},
 					configureOmarchyDictationImpl: async () => {},
 					configureKdeConnectCommandsImpl: async () =>
 						events.push("kde-connect-commands"),
@@ -486,6 +497,7 @@ describe("Arch package-manager preflight", () => {
 			configureBraveManagedPoliciesImpl: async () => true,
 			configureOmarchyWorkspacesImpl: async () => {},
 			configureOmarchyPluginsImpl: async () => {},
+			configureOmarchyLauncherImpl: async () => {},
 			configureOmarchyDictationImpl: async () => {},
 			configureKdeConnectCommandsImpl: async () => {},
 			configureOmarchyBarImpl: async () => {},
@@ -695,6 +707,7 @@ describe("Arch package-manager preflight", () => {
 					configureHyprmoncfgImpl: step("hyprmoncfg"),
 					configureOmarchyWorkspacesImpl: step("workspaces"),
 					configureOmarchyPluginsImpl: step("plugins"),
+					configureOmarchyLauncherImpl: async () => {},
 					configureOmarchyDictationImpl: async () => {},
 					configureKdeConnectCommandsImpl: step("kde-connect-commands"),
 					configureOmarchyBarImpl: step("bar"),
@@ -749,6 +762,7 @@ describe("Arch T3 phone access integration", () => {
 				configureBraveManagedPoliciesImpl: async () => {},
 				configureOmarchyWorkspacesImpl: async () => {},
 				configureOmarchyPluginsImpl: async () => {},
+				configureOmarchyLauncherImpl: async () => {},
 				configureOmarchyDictationImpl: async () => {},
 				configureKdeConnectCommandsImpl: async () => {},
 				configureOmarchyBarImpl: async () => {},
