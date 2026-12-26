@@ -338,7 +338,8 @@ export async function configureOmarchyLauncher({
 			minor: 6,
 			env: sessionEnv,
 			logImpl,
-			captureCommandImpl: () => run(["omarchy", "version"]),
+			captureCommandImpl: async (_command, options) =>
+				await runCommandImpl(["omarchy", "version"], options),
 		});
 		if (!version.ok) return version;
 
