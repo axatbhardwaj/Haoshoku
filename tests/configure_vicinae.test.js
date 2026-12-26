@@ -41,7 +41,12 @@ function run(host = "iobook", ...args) {
 			...args,
 		],
 		{
-			env: { HOME: home, PATH: file(".local/bin"), TEST_HOST: host },
+			env: {
+				BUN_RUNTIME_TRANSPILER_CACHE_PATH: "0",
+				HOME: home,
+				PATH: file(".local/bin"),
+				TEST_HOST: host,
+			},
 		},
 	);
 	return {
@@ -82,10 +87,10 @@ test("restores only stock files and quotes every action for this home", () => {
 
 test("escapes desktop string and Exec quoting separately", () => {
 	const old = home;
-	home += ' "$`\\%f';
+	home += ' "$`';
 	fs.renameSync(old, home);
 	expect(run()).toMatchObject({ code: 0 });
-	const escaped = `${old} ${['"', "$", "`"].map((c) => `\\\\${c}`).join("")}\\\\\\\\%%f`;
+	const escaped = `${old} ${['"', "$", "`"].map((c) => `\\\\${c}`).join("")}`;
 	expect(read(desktop)).toContain(
 		`Exec="${escaped}/.local/bin/vicinae" toggle`,
 	);
@@ -169,12 +174,21 @@ test.each([
 	expect(fs.existsSync(file(service))).toBe(false);
 });
 
-test("refuses a newline in HOME before writing", () => {
+test.each([
+	"\n",
+	"\\",
+	"%",
+	"%f",
+	"=",
+])("refuses %j in HOME before writing", (suffix) => {
 	const old = home;
-	home += "\nExec=unexpected";
+	home += `${suffix}user`;
 	fs.renameSync(old, home);
-	expect(run().output).toContain("Invalid home");
-	expect(fs.existsSync(file(".config"))).toBe(false);
+	const before = fs.readdirSync(home, { recursive: true }).sort();
+	const result = run();
+	expect(result.output).toContain("Invalid home");
+	expect(result.code).toBe(1);
+	expect(fs.readdirSync(home, { recursive: true }).sort()).toEqual(before);
 });
 
 test("uses the stable launcher symlink without running or resolving it in Exec", () => {
