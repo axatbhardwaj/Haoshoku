@@ -398,6 +398,7 @@ describe("Arch full setup T3 failure summary", () => {
 				configureBraveManagedPoliciesImpl: async () => {},
 				configureOmarchyWorkspacesImpl: async () => {},
 				configureOmarchyPluginsImpl: async () => {},
+				configureOmarchyLauncherImpl: async () => {},
 				configureOmarchyDictationImpl: async () => {},
 				configureKdeConnectCommandsImpl: async () => {},
 				configureOmarchyBarImpl: async () => {},
