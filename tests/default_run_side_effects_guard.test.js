@@ -26,6 +26,7 @@ const EXPECTED_OPTIONS = [
 	"configureOmarchyWorkspacesImpl",
 	"configureOmarchyPluginsImpl",
 	"configureOmarchyDictationImpl",
+	"configureOmarchyLauncherImpl",
 	"configureKdeConnectCommandsImpl",
 	"configureOmarchyBarImpl",
 	"configureOmazedImpl",
@@ -55,6 +56,7 @@ const EXPECTED_AWAITED_STEPS = [
 	"configureOmarchyBar",
 	"configureOmazed",
 	"configureOmarchyAppearance",
+	"configureOmarchyLauncherImpl",
 ];
 
 const TEST_CALLER_CONTRACTS = new Map([
@@ -244,6 +246,7 @@ it("keeps the default Omarchy run behind explicit injectable side-effect seams",
 		configureOmarchyWorkspacesImpl: record("workspaces"),
 		configureOmarchyPluginsImpl: record("plugins"),
 		configureOmarchyDictationImpl: async () => {},
+		configureOmarchyLauncherImpl: record("launcher"),
 		configureKdeConnectCommandsImpl: record("kdeConnectCommands"),
 		configureOmarchyBarImpl: record("bar"),
 		configureOmazedImpl: record("omazed"),
@@ -272,6 +275,7 @@ it("keeps the default Omarchy run behind explicit injectable side-effect seams",
 		"bar",
 		"omazed",
 		"appearance",
+		"launcher",
 		"sudoStop",
 	]);
 });
