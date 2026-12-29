@@ -1,0 +1,5 @@
+Package {
+    name: "haoshoku_files"
+    caps: [.Fs, .Process, .Clock]
+    test_caps: [.Env]
+}
