@@ -1,0 +1,25 @@
+namespace haoshoku_arguments
+
+// Match only the name before the first '='. Never interpolate a supplied value.
+priv fn retirement(flag: str) -> Option<Decision> {
+    if flag == "--agents" || flag == "--agents-backup" {
+        return .Some(refuse(2, "$flag has been retired. Manage shared instructions through Axstack context. Existing files are unchanged.", .Off))
+    }
+    let guidance = match flag {
+        "--axstack" | "--axstack-check" =>
+            "Manage Axstack separately. Existing installations are left untouched.",
+        "--claude" | "--claude-backup" | "--claude-update" | "--codex" | "--codex-backup" =>
+            "Use Axstack for Claude and Codex settings. Existing files are unchanged.",
+        "--executor-clients" | "--executor-targets" =>
+            "Use your client's native MCP registration or t3_mcp_server_update for T3. Existing opt-ins are unchanged.",
+        "--monitors" | "--hyprmoncfg-backup" =>
+            "Omarchy 4.6 manages monitors natively: use the Omarchy monitor settings UI or omarchy-hyprland-monitor-* (omarchy hyprland monitor ...). Existing hyprmoncfg installs are left untouched; see README/omarchy-workspaces.md to retire them.",
+        "--claude-remote-control" | "--claude-remote-control-backup" | "--claude-stay-awake" |
+        "--claude-stay-awake-backup" | "--pr-watch" | "--pr-watch-backup" =>
+            "Manage existing services and watchers separately; existing installations are left untouched.",
+        "--skills" | "--skills-update" | "--skills-list" | "--agent-skills" | "--explainer-theme" =>
+            "Manage independent skills separately; existing skills are left untouched.",
+        _ => return .None,
+    }
+    .Some(refuse(2, "$flag has been retired from Haoshoku. $guidance", .Off))
+}

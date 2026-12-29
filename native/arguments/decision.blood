@@ -1,0 +1,157 @@
+namespace haoshoku_arguments
+
+@derive(Copy, Eq)
+pub enum Os { Unknown, Arch, Debian }
+
+/// Feed checks back to decide in order. Failed carries a safe probe diagnostic.
+pub enum Fleet { Unchecked, Outside, Member, Failed(str), Ready }
+
+@derive(Copy, Eq)
+pub enum Reply { Pending, Selected(Os), Confirmed, Declined, Cancelled }
+
+pub struct Host {
+    pub reply: Reply = .Pending
+    pub os: Os = .Unknown
+    pub linux: bool = true
+    pub tty: bool = false
+    pub fleet: Fleet = .Unchecked
+    // None means unread. Use Some("") when no device is configured.
+    pub device: Option<str> = .None
+}
+
+/// Executor logs must replace the entire argument list with
+/// ["--server-executor", "[executor-origin]"].
+@derive(Copy, Eq)
+pub enum Log { Off, Normal, Executor }
+
+@derive(Copy, Eq)
+pub enum Mode {
+    Refused, Cancelled, Help, Version,
+    CheckFleetHost, CheckFleetStatus, CheckDevice,
+    SelectOS, ConfirmSetup, Setup,
+    FleetSsh, ServerT3Code, TailscaleT3, ServerHermesRelay, ServerExecutor,
+    GhStack, Audio, AudioBackup, Mimeapps, MimeappsBackup, Ardia, Darkline,
+    WorktreeCleanup, WorktreeCleanupBackup, DeviceType, Scripts, Workspaces,
+    Gaming, GamingSplitLock, GamingSteamAutostart, GamingOmakadeAutostart,
+    OmarchyPlugins, KdeConnectCommands, OmarchyBar, OmarchyBarBackup,
+    OmarchyAppearance, OmarchyDoctor, Vicinae, IconTheme, DiscordTheme,
+    Migrate, BraveManagedPolicies, ShareLog
+}
+
+/// Only Setup authorizes full setup. Prompt and check modes require a response.
+/// value carries the selected mode's operand, never diagnostic text.
+pub struct Decision {
+    pub mode: Mode
+    pub code: u8 = 0
+    pub message: str = ""
+    pub log: Log = .Off
+    pub value: str = ""
+    pub target: Os = .Unknown
+    pub allow_db_refresh: bool = false
+    pub default_yes: bool = false
+    pub cli_only: bool = false
+}
+
+priv fn refuse(code: u8, move message: str, log: Log) -> Decision {
+    Decision { mode: .Refused, code, message, log }
+}
+
+/// Supply empty text if /etc/os-release could not be read.
+pub fn detectOS(text: str) -> Os {
+    let id = ""
+    let like = ""
+    for line in text.split("\n") {
+        let fields = line.split("=")
+        if fields.len() < 2 || fields[1].is_empty() { continue }
+        let value = std.text.ascii_lower_str(fields[1].replace("\"", ""))
+        if fields[0] == "ID" { id = value }
+        else if fields[0] == "ID_LIKE" { like = value }
+    }
+    if id.contains("cachyos") || id.contains("arch") || like.contains("arch") { return .Arch }
+    if id.contains("debian") || like.contains("debian") { return .Debian }
+    .Unknown
+}
+
+priv fn unsupported_os(log: Log) -> Decision {
+    refuse(1, "Unsupported OS. Use --os arch or --os debian-server.", log)
+}
+
+priv fn setup(os: str, host: Host, log: Log) -> Decision {
+    if os == "arch" || os == "cachyos" {
+        let warning = if os == "arch" { "" } else { "--os cachyos is deprecated; use --os arch." }
+        return Decision { mode: .Setup, target: .Arch, message: warning, log }
+    }
+    if os == "debian-server" { return Decision { mode: .Setup, target: .Debian, log } }
+    if !os.is_empty() { return unsupported_os(log) }
+    if host.os == .Unknown {
+        if host.tty {
+            if host.reply is .Selected(target) && target != .Unknown {
+                return Decision { mode: .Setup, target, log }
+            }
+            if host.reply != .Pending { return refuse(1, "No OS selected. Exiting.", log) }
+            return Decision { mode: .SelectOS, message: "Select the target operating system:", log }
+        }
+        return refuse(1, "Interactive OS selection unavailable; declining setup. Re-run with --os arch or --os debian-server.", log)
+    }
+    let name = if host.os == .Arch { "arch" } else { "debian-server" }
+    let prompt = "Detected $name — run the full $name setup now?"
+    if !host.tty {
+        return Decision {
+            mode: .Cancelled, log,
+            message: "Interactive confirmation unavailable; declining \"$prompt\".\nSetup cancelled. Exiting."
+        }
+    }
+    match host.reply {
+        .Pending => Decision {
+            mode: .ConfirmSetup, target: host.os, message: prompt, default_yes: true, log
+        },
+        .Confirmed => Decision { mode: .Setup, target: host.os, log },
+        .Cancelled => refuse(130, "Cancelled — aborting.", log),
+        _ => Decision { mode: .Cancelled, message: "Setup cancelled. Exiting.", log },
+    }
+}
+
+priv fn check_fleet(host: Host) -> Option<Decision> {
+    if host.os != .Arch || host.fleet is .Outside {
+        return .Some(refuse(1, "--fleet-ssh requires an Arch fleet host.", .Off))
+    }
+    match host.fleet {
+        .Unchecked => .Some(Decision { mode: .CheckFleetHost }),
+        .Member => .Some(Decision { mode: .CheckFleetStatus }),
+        .Failed(reason) => .Some(refuse(1, "Tailscale SSH failed: $reason.", .Off)),
+        _ => .None,
+    }
+}
+
+priv fn validate(move d: Decision, flag: str, host: Host) -> Decision {
+    let mode = d.mode
+    if mode == .Workspaces || mode == .Audio || mode == .AudioBackup {
+        let .Some(device) = host.device else { return Decision { mode: .CheckDevice } }
+        if device == "iobox" || device == "iosatellite" {
+            return refuse(1, "Device-routed workspace and audio commands are not supported on $device.", d.log)
+        }
+    }
+    if (mode == .Ardia || mode == .TailscaleT3) && host.os != .Arch {
+        return refuse(2, "$flag requires an Arch-family host.", d.log)
+    }
+    if (mode == .ServerT3Code || mode == .ServerHermesRelay) && host.os != .Debian {
+        return refuse(2, "$flag requires a Debian-family host.", d.log)
+    }
+    if mode == .Darkline {
+        if !host.linux { return refuse(2, "--darkline requires Linux.", d.log) }
+        d.cli_only = host.os == .Debian
+    }
+    if mode == .DeviceType {
+        let devices: Vec<str> = ["pc", "laptop", "iobox", "iosatellite"]
+        if !devices.contains(d.value) {
+            return refuse(2, "Device type must be pc, laptop, iobox or iosatellite.", d.log)
+        }
+    }
+    if mode == .GamingSteamAutostart || mode == .GamingOmakadeAutostart {
+        if d.value != "enabled" && d.value != "disabled" {
+            let app = if mode == .GamingSteamAutostart { "Steam" } else { "Omakade" }
+            return refuse(1, "$app autostart must be enabled or disabled.", d.log)
+        }
+    }
+    d
+}

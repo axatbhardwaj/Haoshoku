@@ -1,0 +1,300 @@
+namespace haoshoku_arguments
+
+test "retirement outranks setup, help, malformed Executor and delimiter" {
+    let retired: Vec<str> = [
+        "--claude", "--claude-backup", "--claude-update", "--codex", "--codex-backup",
+        "--executor-clients", "--executor-targets", "--agents", "--agents-backup",
+        "--skills", "--skills-update", "--skills-list", "--agent-skills", "--explainer-theme",
+        "--claude-remote-control", "--claude-remote-control-backup", "--claude-stay-awake",
+        "--claude-stay-awake-backup", "--pr-watch", "--pr-watch-backup", "--monitors",
+        "--hyprmoncfg-backup", "--axstack", "--axstack-check"
+    ]
+    for flag in retired {
+        let refusal = decide(["--scripts", "--server-executor=bad", "--", "$flag=private"], Host {})
+        assert refusal.mode == Mode.Refused
+        assert refusal.code == 2
+        assert refusal.log == Log.Off
+        assert refusal.message.starts_with("$flag has been retired")
+        assert !refusal.message.contains("private")
+        assert !refusal.message.contains("haoshoku --axstack")
+        assert decide(["--help", flag.clone()], Host {}).code == 2
+    }
+}
+
+priv fn arch() -> Host {
+    Host { os: .Arch, device: .Some("pc"), fleet: .Ready, tty: true }
+}
+
+priv fn debian() -> Host { Host { os: .Debian } }
+
+priv fn expect_mode(flag: str, mode: Mode) {
+    assert decide([flag.clone()], arch()).mode == mode
+}
+
+test "all standalone switches dispatch without entering setup" {
+    expect_mode("--fleet-ssh", .FleetSsh)
+    expect_mode("--tailscale-t3", .TailscaleT3)
+    expect_mode("--gh-stack", .GhStack)
+    expect_mode("--audio", .Audio)
+    expect_mode("--audio-backup", .AudioBackup)
+    expect_mode("--mimeapps", .Mimeapps)
+    expect_mode("--mimeapps-backup", .MimeappsBackup)
+    expect_mode("--ardia", .Ardia)
+    expect_mode("--darkline", .Darkline)
+    expect_mode("--worktree-cleanup", .WorktreeCleanup)
+    expect_mode("--worktree-cleanup-backup", .WorktreeCleanupBackup)
+    expect_mode("--scripts", .Scripts)
+    expect_mode("--workspaces", .Workspaces)
+    expect_mode("--gaming", .Gaming)
+    expect_mode("--gaming-split-lock", .GamingSplitLock)
+    expect_mode("--omarchy-plugins", .OmarchyPlugins)
+    expect_mode("--kde-connect-commands", .KdeConnectCommands)
+    expect_mode("--omarchy-bar", .OmarchyBar)
+    expect_mode("--omarchy-bar-backup", .OmarchyBarBackup)
+    expect_mode("--omarchy-appearance", .OmarchyAppearance)
+    expect_mode("--omarchy-doctor", .OmarchyDoctor)
+    expect_mode("--vicinae", .Vicinae)
+    expect_mode("--discord-theme", .DiscordTheme)
+    expect_mode("--3-4-migrate", .Migrate)
+    expect_mode("--brave-managed-policies", .BraveManagedPolicies)
+    expect_mode("--share-log", .ShareLog)
+    assert decide(["--server-t3-code"], debian()).mode == Mode.ServerT3Code
+    assert decide(["--server-hermes-relay"], debian()).mode == Mode.ServerHermesRelay
+    assert decide(["--darkline"], debian()).cli_only
+    assert decide(["--darkline"], Host { linux: false }).code == 2
+}
+
+test "values, repeated modes and the Ardia modifier" {
+    let devices: Vec<str> = ["pc", "laptop", "iobox", "iosatellite"]
+    for device in devices {
+        let d = decide(["--device-type=$device"], arch())
+        assert d.mode == Mode.DeviceType && d.value == device
+    }
+    assert decide(["--device-type="], arch()).code == 2
+    assert decide(["--device-type"], arch()).code == 1
+    let icon = decide(["--icon-theme", "first", "--icon-theme=a=b"], arch())
+    assert icon.mode == Mode.IconTheme && icon.value == "a=b"
+    let steam = decide(["--gaming-steam-autostart=enabled"], arch())
+    assert steam.mode == Mode.GamingSteamAutostart && steam.value == "enabled"
+    let omakade = decide(["--gaming-omakade-autostart", "disabled"], arch())
+    assert omakade.mode == Mode.GamingOmakadeAutostart && omakade.value == "disabled"
+    assert decide(["--gaming-omakade-autostart=on"], arch()).code == 1
+    assert decide(["--gaming-steam-autostart="], arch()).code == 1
+    assert decide(["--allow-db-refresh"], arch()).code == 2
+    assert decide(["--scripts", "--allow-db-refresh"], arch()).code == 2
+    let db = decide(["--allow-db-refresh", "--ardia"], arch())
+    assert db.mode == Mode.Ardia && db.allow_db_refresh
+    assert decide(["--scripts", "--scripts"], arch()).mode == Mode.Scripts
+}
+
+test "help and version are requests, never setup" {
+    expect_mode("--help", .Help)
+    expect_mode("-h", .Help)
+    expect_mode("--version", .Version)
+    expect_mode("-V", .Version)
+    assert decide(["--help", "--version"], arch()).mode == Mode.Version
+    assert decide(["--help", "--server-executor=bad"], arch()).mode == Mode.Help
+    assert decide(["--server-executor=bad", "-h"], arch()).code == 2
+    assert decide(["--bogus", "--help"], arch()).mode == Mode.Help
+    assert decide(["--help", "--os"], arch()).code == 1
+    assert decide(["--share-log", "my file"], arch()).value == "my file"
+    assert decide(["--share-log=/tmp/a"], arch()).log == Log.Off
+    assert decide(["--vicinae"], arch()).log == Log.Off
+    assert decide(["--scripts"], arch()).log == Log.Normal
+}
+
+test "unknown flags, operands and conflicts never dispatch" {
+    let bad = decide(["--unknown=private", "--scripts"], arch())
+    assert bad.code == 1 && bad.message == "error: unknown option '--unknown'"
+    assert decide(["--scripts=true"], arch()).code == 1
+    assert decide(["--os", "arch", "--", "--omarchy-doctor"], arch()).code == 1
+    assert decide(["--", "--scripts"], arch()).mode == Mode.Refused
+    let conflict = decide(["--scripts", "--audio-backup", "--gh-stack"], arch())
+    assert conflict.code == 2 && conflict.log == Log.Normal
+    assert conflict.message == "--ghStack and --audioBackup are mutually exclusive — pass exactly one mode flag"
+    assert decide(["--share-log", "--scripts"], arch()).code == 2
+    assert decide(["--device-type=", "--workspaces"], arch()).code == 2
+}
+
+test "doctor bypasses action and logging only before the delimiter" {
+    let report = decide(["--omarchy-doctor", "--allow-db-refresh"], arch())
+    assert report.mode == Mode.OmarchyDoctor && report.log == Log.Off
+    let bad: Vec<str> = ["--omarchy-doctor=private", "--bogus", "extra"]
+    for arg in bad {
+        let d = decide(["--omarchy-doctor", arg.clone()], arch())
+        assert d.code == 1 && d.log == Log.Off
+        assert !d.message.contains("private")
+    }
+    let conflict = decide(["--omarchy-doctor", "--scripts"], arch())
+    assert conflict.code == 2 && conflict.log == Log.Off
+    assert decide(["--omarchy-doctor", "--help"], arch()).mode == Mode.Help
+}
+
+test "fleet checks must complete before logging or dispatch" {
+    let conflict = decide(["--fleet-ssh", "--scripts"], Host {})
+    assert conflict.code == 2 && conflict.log == Log.Off
+    let wrong = decide(["--fleet-ssh", "--os", "arch"], debian())
+    assert wrong.code == 1 && wrong.log == Log.Off
+    let check = decide(["--fleet-ssh"], Host { os: .Arch })
+    assert check.mode == Mode.CheckFleetHost && check.log == Log.Off
+    let probe = decide(["--fleet-ssh"], Host { os: .Arch, fleet: .Member })
+    assert probe.mode == Mode.CheckFleetStatus && probe.log == Log.Off
+    let failed = decide(["--fleet-ssh"], Host { os: .Arch, fleet: .Failed("identity") })
+    assert failed.message == "Tailscale SSH failed: identity." && failed.log == Log.Off
+    assert decide(["--fleet-ssh"], Host { os: .Arch, fleet: .Outside }).code == 1
+    assert decide(["--fleet-ssh"], arch()).log == Log.Normal
+}
+
+test "actual host gates are independent of target overrides" {
+    assert decide(["--ardia", "--os=arch"], debian()).code == 2
+    assert decide(["--tailscale-t3"], debian()).code == 2
+    assert decide(["--server-t3-code", "--os=debian-server"], arch()).code == 2
+    assert decide(["--server-hermes-relay"], arch()).code == 2
+    let guarded: Vec<str> = ["--audio", "--audio-backup", "--workspaces"]
+    for flag in guarded {
+        assert decide([flag.clone()], Host {}).mode == Mode.CheckDevice
+        assert decide([flag.clone()], Host { device: .Some("iobox") }).code == 1
+        assert decide([flag.clone()], Host { device: .Some("iosatellite") }).code == 1
+    }
+}
+
+test "OS detection and full setup boundaries" {
+    assert detectOS("ID=arch") == Os.Arch
+    assert detectOS("ID=\"CachyOS\"\n") == Os.Arch
+    assert detectOS("ID=ubuntu\nID_LIKE=\"Debian\"") == Os.Debian
+    assert detectOS("ID=Debian\nID_LIKE=arch") == Os.Arch
+    assert detectOS("ID=fedora") == Os.Unknown
+    assert detectOS("") == Os.Unknown
+    assert decide([], arch()).mode == Mode.ConfirmSetup
+    assert decide([], debian()).mode == Mode.Cancelled
+    assert decide([], Host {}).code == 1
+    assert decide([], Host { tty: true }).mode == Mode.SelectOS
+    let setup = decide(["--os=debian-server"], arch())
+    assert setup.mode == Mode.Setup && setup.target == Os.Debian
+    let alias = decide(["--os", "cachyos"], debian())
+    assert alias.mode == Mode.Setup && alias.target == Os.Arch
+    assert alias.message == "--os cachyos is deprecated; use --os arch."
+    assert decide(["--os=other"], arch()).code == 1
+    assert decide(["--os=other", "--scripts"], arch()).mode == Mode.Scripts
+}
+
+test "empty log paths cannot authorize sharing or default setup" {
+    let empty = decide(["--share-log="], arch())
+    assert empty.mode == Mode.Refused && empty.log == Log.Off
+}
+
+test "removed modes remain unknown and cannot override a supported mode" {
+    let removed: Vec<str> = [
+        "--server-paseo", "--agent-skills-backup", "--paseo-profiles", "--paseo-profiles-backup",
+        "--paseo-tasks", "--paseo-schedules", "--paseo-schedules-check", "--paseo-schedules-apply",
+        "--paseo-tasks-enabled", "--paseo-task-cleanup", "--paseo-task-renaming"
+    ]
+    for flag in removed {
+        let d = decide(["--scripts", flag.clone()], arch())
+        assert d.mode == Mode.Refused && d.code == 1
+        assert d.message == "error: unknown option '$flag'"
+    }
+}
+
+test "full setup requires an explicit selection or positive confirmation" {
+    let host = arch()
+    assert decide([], host).default_yes
+    host.reply = .Declined
+    let declined = decide([], host)
+    assert declined.mode == Mode.Cancelled && declined.code == 0
+    host.reply = .Cancelled
+    assert decide([], host).code == 130
+    host.reply = .Confirmed
+    let accepted = decide([], host)
+    assert accepted.mode == Mode.Setup && accepted.target == Os.Arch
+    host.os = .Unknown
+    host.reply = .Cancelled
+    assert decide([], host).message == "No OS selected. Exiting."
+    host.reply = .Selected(.Debian)
+    let selected = decide([], host)
+    assert selected.mode == Mode.Setup && selected.target == Os.Debian
+}
+
+test "consumed help or share flags do not bypass fleet validation" {
+    assert decide(["--os", "--help", "--fleet-ssh"], debian()).code == 1
+    assert decide(["--os", "--share-log", "--fleet-ssh"], Host { os: .Arch }).mode == Mode.CheckFleetHost
+    assert decide(["--share-log", ""], arch()).mode == Mode.Refused
+}
+
+test "typo hints use only the nearest public spellings" {
+    let typo = decide(["--script=private"], arch())
+    assert typo.mode == Mode.Refused && typo.code == 1
+    assert typo.message == "error: unknown option '--script'\n(Did you mean --scripts?)"
+    assert decide(["--scrpits"], arch()).message.ends_with("(Did you mean --scripts?)")
+    assert decide(["--hel"], arch()).message.ends_with("(Did you mean --help?)")
+    let tie = decide(["--audia"], arch())
+    assert tie.message.ends_with("(Did you mean one of --ardia, --audio?)")
+    assert decide(["--scriptsxyz"], arch()).message.ends_with("(Did you mean --scripts?)")
+    assert !decide(["--scriptsxyza"], arch()).message.contains("Did you mean")
+    assert !decide(["--axstac"], arch()).message.contains("--axstack")
+    assert !decide(["--scripts=private"], arch()).message.contains("Did you mean")
+}
+
+test "malformed OS and informational options do not reflect values" {
+    let bad = decide(["--os", "--bogus=priv"], arch())
+    assert bad.code == 1 && bad.mode == Mode.Refused
+    assert bad.message.contains("Unsupported OS") && !bad.message.contains("priv")
+    let flags: Vec<str> = ["--help", "--version"]
+    for flag in flags {
+        let d = decide(["$flag=secret"], arch())
+        assert d.mode == Mode.Refused && d.code == 1
+        assert d.message == "error: unknown option '$flag'"
+    }
+    let missing = decide(["--server-executor=https://host", "--os"], debian())
+    assert missing.mode == Mode.Refused && missing.code == 1 && missing.log == Log.Executor
+    assert missing.message == "error: option '--os <type>' argument missing"
+}
+
+test "optional paths follow Commander negative number syntax" {
+    let invalid: Vec<str> = ["-1.", "-1E5", "-.e2", "-1e", "-1e+", "-.5.", "-1.0x"]
+    for arg in invalid {
+        let d = decide(["--share-log", arg.clone()], arch())
+        assert d.mode == Mode.Refused && d.code == 1 && d.log == Log.Off
+        assert d.message == "error: unknown option '$arg'"
+    }
+    let numbers: Vec<str> = ["-1", "-0.5", "-.2", "-12e+3", "-.1e-5", "-1e9999", "-"]
+    for arg in numbers {
+        let d = decide(["--share-log", arg.clone()], arch())
+        assert d.mode == Mode.ShareLog && d.value == arg && d.log == Log.Off
+    }
+}
+
+test "help after a delimiter belongs to the unknown tail only" {
+    assert decide(["--bogus", "--", "--help"], arch()).mode == Mode.Help
+    assert decide(["--bogus", "--", "-h"], arch()).mode == Mode.Help
+    assert decide(["--bogus", "--", "--version"], arch()).code == 1
+    assert decide(["--scripts", "--", "--help"], arch()).mode == Mode.Refused
+    assert decide(["--bogus", "--", "--help", "--axstack"], arch()).code == 2
+    assert decide(["--server-executor", "--help"], debian()).code == 2
+    assert decide(["--os", "--version", "--omarchy-doctor"], arch()).code == 1
+    let bundle = decide(["-Vx"], arch())
+    assert bundle.mode == Mode.Version && bundle.code == 0 && bundle.log == Log.Normal
+}
+
+test "logging boundaries for setup and prompts" {
+    let explicit = decide(["--os=arch"], debian())
+    assert explicit.mode == Mode.Setup && explicit.code == 0 && explicit.log == Log.Normal
+    let confirm = decide([], arch())
+    assert confirm.mode == Mode.ConfirmSetup && confirm.code == 0 && confirm.log == Log.Normal
+    let select = decide([], Host { tty: true })
+    assert select.mode == Mode.SelectOS && select.code == 0 && select.log == Log.Normal
+    let cancelled = decide([], debian())
+    assert cancelled.mode == Mode.Cancelled && cancelled.code == 0 && cancelled.log == Log.Normal
+    let declined = decide([], Host {})
+    assert declined.mode == Mode.Refused && declined.code == 1 && declined.log == Log.Normal
+}
+
+test "logging boundaries for early fleet errors and delimited operands" {
+    let fleet = decide(["--fleet-ssh", "--os"], arch())
+    assert fleet.mode == Mode.Refused && fleet.code == 1 && fleet.log == Log.Off
+    let operands: Vec<str> = ["--vicinae", "--omarchy-doctor"]
+    for flag in operands {
+        let d = decide(["--os", "arch", "--", flag.clone()], arch())
+        assert d.mode == Mode.Refused && d.code == 1 && d.log == Log.Normal
+    }
+}

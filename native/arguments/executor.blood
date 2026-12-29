@@ -1,0 +1,122 @@
+namespace haoshoku_arguments
+
+priv fn digits(s: str, hex: bool) -> bool {
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if !std.text.is_ascii_digit(b) && !(hex && std.text.is_ascii_hexdigit(b)) { return false }
+    }
+    true
+}
+
+// URL hosts ending in a number must parse as IPv4. The last part can
+// occupy multiple octets, and legacy hexadecimal and octal forms normalize.
+priv fn domain(host: str) -> Option<str> {
+    if host.is_empty() { return .None }
+    for i in 0..host.len() {
+        let b = host.byte(i)
+        if !std.text.is_ascii_alnum(b) && b != 46 && b != 45 { return .None }
+    }
+    if host.contains("xn--") {
+        let options = std.url.IdnaOptions { verify_dns_length: false, check_hyphens: false }
+        if (try std.url.domain_to_ascii_with(host, options)).is_err() { return .None }
+    }
+    let parts = host.split(".")
+    let n = parts.len()
+    if host.ends_with(".") { n -= 1 }
+    if n == 0 { return .None }
+    let end = parts[n - 1].clone()
+    let hex = end.starts_with("0x") && digits(end[2..end.len()].clone(), true)
+    if end.is_empty() || (!digits(end, false) && !hex) { return .Some(host.clone()) }
+    if n > 4 { return .None }
+    let addr: u64 = 0
+    let scale: u64 = 16777216
+    for i in 0..n {
+        let part = parts[i].clone()
+        if part.is_empty() { return .None }
+        let number = if part == "0x" { 0 }
+            else if part.starts_with("0x") { std.num.parse_u64_radix(part[2..part.len()].clone(), 16) ?? 4294967296 }
+            else if part.starts_with("0") { std.num.parse_u64_radix(part, 8) ?? 4294967296 }
+            else { std.num.parse_u64(part) ?? 4294967296 }
+        if i == n - 1 {
+            if number >= scale * 256 { return .None }
+            addr += number
+        } else {
+            if number > 255 { return .None }
+            addr += number * scale
+            scale /= 256
+        }
+    }
+    .Some("${addr / 16777216}.${addr / 65536 % 256}.${addr / 256 % 256}.${addr % 256}")
+}
+
+/// Validate the raw authority first. Normalizing a URL before this check
+/// would erase dot paths and could discard empty query or fragment markers.
+pub fn parseExecutorOrigin(value: str) -> Option<str> {
+    if !value.starts_with("https://") || value.len() <= 8 { return .None }
+    let end = value.len()
+    if value.ends_with("/") { end -= 1 }
+    let authority = std.text.ascii_lower_str(value[8..end].clone())
+    let host = ""
+    let suffix = ""
+    if authority.starts_with("[") {
+        let close = authority.find("]") ?? 0
+        if close < 2 { return .None }
+        let ip = try std.sys.Ipv6Addr.parse(authority[1..close].clone())
+        let .Ok(addr) = ip else { return .None }
+        // The socket formatter uses dotted decimal for mapped addresses.
+        // URL origins use hexadecimal groups even for the final 32 bits.
+        if addr.hi == 0 && addr.lo / 4294967296 == 65535 {
+            let high = std.text.fmt_hex_u64(addr.lo / 65536 % 65536, 0)
+            let low = std.text.fmt_hex_u64(addr.lo % 65536, 0)
+            host = "[::ffff:$high:$low]"
+        } else {
+            host = "[${addr.text()}]"
+        }
+        suffix = authority[close + 1..authority.len()].clone()
+    } else {
+        let colon = authority.find(":") ?? authority.len()
+        let .Some(name) = domain(authority[0..colon].clone()) else { return .None }
+        host = name
+        suffix = authority[colon..authority.len()].clone()
+    }
+    if suffix.is_empty() || suffix == ":" { return .Some("https://$host") }
+    if !suffix.starts_with(":") { return .None }
+    let port = suffix[1..suffix.len()].clone()
+    if !digits(port, false) { return .None }
+    let number = std.num.parse_u64(port) ?? 65536
+    if number > 65535 { return .None }
+    if number == 443 { return .Some("https://$host") }
+    .Some("https://$host:$number")
+}
+
+priv fn usage() -> Decision {
+    refuse(2, "Usage: haoshoku --server-executor <https-origin>. Supply HTTPS, a host and optional port only; no credentials, paths, query or fragment.", .Off)
+}
+
+// This pass precedes normal parsing, even for an Executor token after --.
+// Only literal --help skips it, matching the original raw argument check.
+priv fn preflight(args: Vec<str>, index: u64, host: Host) -> Decision {
+    let token = args[index].clone()
+    let separate = token == "--server-executor"
+    let value = if separate { args.get_cloned(index + 1) ?? "" }
+        else { token[18..token.len()].clone() }
+    let .Some(origin) = parseExecutorOrigin(value) else { return usage() }
+    let inline_os: Option<str> = .None
+    let os: Option<str> = .None
+    for i in 0..args.len() {
+        let arg = args[i].clone()
+        if i != index && !(separate && i == index + 1) && !arg.starts_with("-") {
+            if i == 0 || args[i - 1] != "--os" { return usage() }
+        }
+        if i != index && name_of(arg) == "--server-executor" { return usage() }
+        if arg.starts_with("--os=") && inline_os.is_none() {
+            inline_os = .Some(arg[5..arg.len()].clone())
+        }
+        if arg == "--os" && os.is_none() { os = args.get_cloned(i + 1) }
+    }
+    let explicit = inline_os ?? (os ?? "debian-server")
+    if host.os != .Debian || explicit != "debian-server" {
+        return refuse(2, "--server-executor requires a Debian-family host; configure external DNS/TLS/nginx first.", .Off)
+    }
+    Decision { mode: .ServerExecutor, value: origin, log: .Executor }
+}

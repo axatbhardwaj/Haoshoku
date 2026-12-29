@@ -1,0 +1,51 @@
+namespace haoshoku_arguments
+
+test "canonical HTTPS origins and redacted Executor logging" {
+    let d = decide(["--server-executor=https://Gateway.Example:443/"], debian())
+    assert d.mode == Mode.ServerExecutor && d.value == "https://gateway.example"
+    assert d.log == Log.Executor
+    let port = decide(["--server-executor", "https://a.example:08444/", "--os", "debian-server"], debian())
+    assert port.value == "https://a.example:8444"
+    assert parseExecutorOrigin("https://[0:0::1]:443") == .Some("https://[::1]")
+    assert parseExecutorOrigin("https://127.1") == .Some("https://127.0.0.1")
+    assert parseExecutorOrigin("https://127.0.0.1:8000") == .Some("https://127.0.0.1:8000")
+}
+
+test "raw Executor validation refuses private or malformed origins before host checks" {
+    let invalid: Vec<str> = [
+        "", "https://", "http://host", "HTTPS://host", "https://user:secret@host",
+        "https://host/path", "https://host/?secret", "https://host/#secret", "https://host/?",
+        "https://host/#", "https://host/../", "https://host\\evil", "https://*.example",
+        "https://host:65536", "https://host:-1", "https://host:secret", "https://host//",
+        "https://[:::", "https://[]", "https://[bad]", "https://a b", "https://999.1.1.1",
+        "https://host\n", "https://%61", "https://host:80:90", "https://.example:1/path"
+    ]
+    for value in invalid {
+        let d = decide(["--server-executor", value.clone()], arch())
+        assert d.code == 2 && d.log == Log.Off
+        assert d.message.starts_with("Usage: haoshoku --server-executor")
+        assert !d.message.contains("secret")
+    }
+    assert decide(["--server-executor"], debian()).code == 2
+    assert decide(["--server-executor=https://host", "extra"], debian()).code == 2
+    assert decide(["--server-executor=https://host", "--server-executor=https://host"], debian()).code == 2
+    assert decide(["--server-executor=https://host", "--os=arch"], debian()).code == 2
+    assert decide(["--server-executor=https://host", "--os=debian-server"], arch()).code == 2
+    let conflict = decide(["--server-executor=https://host", "--scripts"], debian())
+    assert conflict.code == 2 && conflict.log == Log.Executor
+    assert !conflict.message.contains("host")
+}
+
+test "special hosts and ports follow URL origin normalization" {
+    assert parseExecutorOrigin("https://0x7f.01:") == .Some("https://127.0.0.1")
+    assert parseExecutorOrigin("https://[::ffff:192.0.2.1]/") == .Some("https://[::ffff:c000:201]")
+    assert parseExecutorOrigin("https://xn--bcher-kva.example") == .Some("https://xn--bcher-kva.example")
+    assert parseExecutorOrigin("https://xn--a.example").is_none()
+    assert parseExecutorOrigin("https://[fe80::1%25eth0]").is_none()
+    assert parseExecutorOrigin("https://[::1]extra").is_none()
+    assert parseExecutorOrigin("https://host:0/") == .Some("https://host:0")
+    assert parseExecutorOrigin("https://host:65535") == .Some("https://host:65535")
+    assert parseExecutorOrigin("https://host.123").is_none()
+    assert parseExecutorOrigin("https://09").is_none()
+    assert parseExecutorOrigin("https://4294967296").is_none()
+}
