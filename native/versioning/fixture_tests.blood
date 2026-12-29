@@ -72,6 +72,10 @@ priv fn archive(arch: str, fault: str) -> Archive needs { std.sys.Fs } {
             asset.expected_sha256 = "garbage"
         }
         if fault == "wrong build" { asset.build.id = 41 }
+        if fault == "changed after promotion" && get("latest") == draft.tag.name {
+            asset.downloaded_sha256 = "d".repeat(64)
+            asset.expected_sha256 = "d".repeat(64)
+        }
     }
     asset
 }
