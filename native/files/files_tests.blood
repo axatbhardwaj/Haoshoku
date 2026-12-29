@@ -134,8 +134,15 @@ test "failed rename to a directory clears the owned temporary only" {
         let dst = tmp.join("live")?
         std.sys.Fs.make_dir_all(dst)?
         fixture("$dst/keep", "original", 0o600)?
-        let result = try replaceAtomic(dst, b"new", 0o600) {}
-        assert result.is_err()
+        let failed = try {
+            replaceAtomic(dst, b"new", 0o600) {
+                assert std.sys.Fs.list(tmp.path())?.len() == 2
+            }?
+            false
+        } catch {
+            std.sys.IoError { kind, .. } => kind is .IsDir
+        }
+        assert failed
         assert std.sys.Fs.read_text("$dst/keep")? == "original"
         assert std.sys.Fs.list(tmp.path())?.len() == 1
     }
