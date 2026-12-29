@@ -106,7 +106,8 @@ test "direct deploy follows a live link while atomic deploy replaces it" {
 }
 
 test "portable prose changes only the exact home prefix" {
-    assert portabilizeHome("/home/me/a /home/me2/a /home/me/b", "/home/me/") == "~/a /home/me2/a ~/b"
+    let prose = "/home/me/a /home/me2/a /home/me/b"
+    assert portabilizeHome(prose, "/home/me/") == "~/a /home/me2/a ~/b"
 }
 
 test "revalidation rejects a concurrent edit and leaves no staged file" {
@@ -178,5 +179,46 @@ test "revalidation never publishes or deletes a substituted temporary" {
         let entries = std.sys.Fs.list(tmp.path())?
         assert entries.len() == 1
         assert std.sys.Fs.read_text(tmp.join(entries[0].name)?)? == "unrelated"
+    }
+}
+
+test "atomic revalidation detects a link substituted with identical bytes and mode" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let src = tmp.join("source")?
+        let dst = tmp.join("live")?
+        fixture(src, "bundle", 0o755)?
+        fixture(dst, "user", 0o600)?
+        let result = try guardedCopyFile(src, dst, CopyOptions { atomic: true }) { staged =>
+            if staged {
+                std.sys.Fs.rename(dst, tmp.join("personal")?)?
+                std.sys.Fs.symlink("personal", dst)?
+            }
+        }
+        assert result.is_err()
+        assert std.sys.Fs.read_link(dst)? == "personal"
+        assert std.sys.Fs.read_text(dst)? == "user"
+    }
+}
+
+test "old backup alone never replaces live first capture, even after revert" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let src = tmp.join("source")?
+        let dst = tmp.join("live")?
+        fixture(src, "new", 0o600)?
+        fixture(dst, "personal", 0o600)?
+        fixture("${dst}.bak", "older", 0o644)?
+        assert safeCopyFile(src, dst, CopyOptions { timestamp: .Some(1) })?
+        fixture(src, "personal", 0o600)?
+        assert safeCopyFile(src, dst, CopyOptions { timestamp: .Some(2) })?
+        assert std.sys.Fs.read_text("${dst}.bak")? == "older"
+        assert std.sys.Fs.read_text("${dst}.bak.1")? == "personal"
+        assert std.sys.Fs.read_text("${dst}.bak.2")? == "new"
+        assert std.sys.Fs.read_text("${dst}.haoshoku-first-capture")? == "personal"
+        assert !safeCopyFile(src, dst, CopyOptions {})?
+        assert std.sys.Fs.list(tmp.path())?.len() == 6
     }
 }
