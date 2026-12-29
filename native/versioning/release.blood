@@ -8,11 +8,16 @@ pub struct Outcome {
 
 /// Retain this receipt across retries, including a lost promotion response.
 pub struct Receipt {
+    // A zero id means only the original annotated tag is known.
     draft: Draft,
+    push_uncertain: bool = false,
     x64: str = "",
     arm64: str = "",
 }
 
+/// Return patch, minor, major or custom for BumpType. Re-prompt on an
+/// invalid x.y.z for Version. Confirm defaults to yes and returns "yes"
+/// only on acceptance. Cancellation at any prompt returns None.
 pub enum Prompt { BumpType, Version, Confirm(str) }
 
 pub struct Change { path: str, before: str, after: str }
@@ -49,8 +54,11 @@ pub struct Snapshot {
     latest: bool,
 }
 
-/// Implementations must reject lightweight tags and return the remote tag
-/// object and peeled commit. Zero IDs or absent observations indicate failure.
+/// Only authoritative absence is Missing. An inaccessible or ambiguous
+/// result (including multiple drafts or a lightweight tag) is Unknown.
+@derive(Copy)
+pub enum Lookup<T> { Missing, Unknown, Found(T) }
+
 pub service Release {
     fn tty() -> bool;
     fn prompt(question: Prompt) -> Option<str>;
@@ -59,7 +67,16 @@ pub service Release {
     // Compare all originals and replace the three files together.
     fn apply(changes: Vec<Change>) -> bool;
     fn git(args: Vec<str>) -> ProcessResult;
-    fn remote(name: str) -> Option<Tag>;
+    // Atomically push only the original commit and annotated tag to the
+    // configured upstream, without force. Refuse changed local refs.
+    fn push(tag: Tag) -> bool;
+    // Read the remote annotated object and its peeled commit.
+    fn remote(name: str) -> Lookup<Tag>;
+    // Include published releases. Never treat a tag conflict as absence.
+    fn lookup(name: str) -> Lookup<Draft>;
+    // Atomically ensure a single unpublished, non-latest draft with
+    // generated notes for this exact tag. Reuse an identical concurrent
+    // creation. Return zero on conflict, failure or lost response.
     fn create(tag: Tag) -> u64;
     fn inspect(id: u64) -> Option<Snapshot>;
     // Idempotently ensure this draft's builds are running or complete.
@@ -74,19 +91,20 @@ priv fn problem(message: str) -> Outcome {
 }
 
 priv fn blocked(receipt: Receipt, reason: str) -> Outcome {
-    Outcome { code: 1, message: reason.clone(), retry: .Some(receipt.clone()) }
+    let message = "$reason Keep the receipt and resume after checking state. Do not bump again."
+    Outcome { code: 1, message, retry: .Some(receipt.clone()) }
 }
 
 priv fn hex_id(s: str, length: u64) -> bool {
     if s.len() != length { return false }
     for i in 0..length {
-        if !std.text.is_ascii_hexdigit(s.byte(i)) { return false }
+        if !std.text.is_ascii_hexdigit(s.byte(i)) || std.text.is_ascii_upper(s.byte(i)) { return false }
     }
     s != "0".repeat(length)
 }
 
 priv fn matches_remote(tag: Tag) -> bool needs { Release } {
-    if Release.remote(tag.name) is .Some(actual) { return actual == tag }
+    if Release.remote(tag.name) is .Found(actual) { return actual == tag }
     false
 }
 
@@ -132,37 +150,78 @@ priv fn published(snapshot: Snapshot, receipt: Receipt) -> Outcome needs { Relea
     Outcome { code: 0, message: "Release ${draft.tag.name} completed successfully!" }
 }
 
-/// Resume only with the original trusted receipt, never a new bump.
-/// Dispatch and promotion must be conditional on the supplied identity.
+priv fn push_tag(tag: Tag) -> Outcome needs { Release } {
+    let draft = Draft { id: 0, tag: tag.clone() }
+    if !Release.push(tag) {
+        return blocked(Receipt { draft, push_uncertain: true }, "Push failed or response lost.")
+    }
+    resume(Receipt { draft })
+}
+
+priv fn recover_draft(tag: Tag) -> Outcome needs { Release } {
+    let pending = Receipt { draft: Draft { id: 0, tag: tag.clone() } }
+    let id = match Release.lookup(tag.name) {
+        .Unknown => return blocked(pending, "Cannot identify a unique draft."),
+        .Found(existing) => {
+            if existing.tag != tag { return blocked(pending, "Draft belongs to another tag.") }
+            existing.id
+        },
+        .Missing => Release.create(tag),
+    }
+    if id == 0 { return blocked(pending, "Cannot confirm draft creation.") }
+    resume(Receipt { draft: Draft { id, tag: tag.clone() } })
+}
+
+/// Supply the latest trusted receipt. Never infer absence from a failed
+/// lookup or recreate a previously identified draft.
 pub fn resume(receipt: Receipt) -> Outcome needs { Release } {
     let draft = receipt.draft
     let tag = draft.tag
-    if draft.id == 0 || !valid_version(tag.name.strip_prefix("v") ?? "") ||
-        !hex_id(tag.object, 40) || !hex_id(tag.commit, 40) || !matches_remote(tag) {
-        return blocked(receipt, "Cannot verify pushed annotated tag.")
+    if !valid_version(tag.name.strip_prefix("v") ?? "") || tag.object == tag.commit ||
+        !hex_id(tag.object, 40) || !hex_id(tag.commit, 40) {
+        return blocked(receipt, "Invalid annotated tag identity.")
     }
-    let initial = Release.inspect(draft.id)
-    if initial is .Some(state) {
-        if state.draft != draft { return blocked(receipt, "Draft identity changed.") }
-        if state.published { return published(state, receipt) }
-        if state.latest { return blocked(receipt, "Inconsistent draft state.") }
-    } else {
+    match Release.remote(tag.name) {
+        .Missing if draft.id == 0 && receipt.push_uncertain => return push_tag(tag),
+        .Found(actual) if actual == tag => {},
+        _ => return blocked(receipt, "Cannot verify pushed annotated tag."),
+    }
+    if draft.id == 0 { return recover_draft(tag) }
+    let .Some(state) = Release.inspect(draft.id) else {
         return blocked(receipt, "Cannot inspect draft.")
     }
-    if !Release.dispatch(draft) { return blocked(receipt, "Build dispatch failed.") }
-    if Release.inspect(draft.id) is .Some(candidate) {
-        if candidate.draft != draft || !verified(candidate) || !matches_remote(tag) {
-            return blocked(receipt, "Draft or Linux archives failed verification.")
-        }
-        if candidate.published { return published(candidate, receipt) }
-        if candidate.latest { return blocked(receipt, "Inconsistent draft state.") }
-        let pinned = pin(candidate)
-        if !same_pair(receipt, pinned) {
-            return blocked(receipt, "Downloads changed since the previous promotion attempt.")
-        }
-        Release.promote(candidate)
-        if Release.inspect(draft.id) is .Some(actual) { return published(actual, pinned) }
-        return blocked(pinned, "Cannot verify promotion. Retry with the same receipt.")
+    if state.draft != draft { return blocked(receipt, "Draft identity changed.") }
+    if state.published { return published(state, receipt) }
+    if state.latest { return blocked(receipt, "Inconsistent draft state.") }
+    if verified(state) { return promote(state, receipt) }
+    if receipt.x64 != "" || receipt.arm64 != "" {
+        return blocked(receipt, "Previously verified downloads are no longer available.")
     }
-    blocked(receipt, "Cannot verify release state. Retry with the same draft.")
+    if !Release.dispatch(draft) { return blocked(receipt, "Build dispatch failed.") }
+    let .Some(candidate) = Release.inspect(draft.id) else {
+        return blocked(receipt, "Cannot verify release state.")
+    }
+    if candidate.draft != draft { return blocked(receipt, "Draft identity changed.") }
+    if candidate.published { return published(candidate, receipt) }
+    if candidate.latest { return blocked(receipt, "Inconsistent draft state.") }
+    if candidate.archives.len() == 0 { return blocked(receipt, "Build or upload pending.") }
+    for asset in candidate.archives {
+        if asset.built is .Pending || asset.uploaded is .Pending {
+            return blocked(receipt, "Build or upload pending.")
+        }
+    }
+    if !verified(candidate) { return blocked(receipt, "Linux archives failed verification.") }
+    promote(candidate, receipt)
+}
+
+// Both paths check the same pins immediately before conditional promotion.
+priv fn promote(candidate: Snapshot, receipt: Receipt) -> Outcome needs { Release } {
+    let pinned = pin(candidate)
+    if !same_pair(receipt, pinned) {
+        return blocked(receipt, "Downloads changed since the previous promotion attempt.")
+    }
+    if !matches_remote(candidate.draft.tag) { return blocked(receipt, "Remote tag changed.") }
+    Release.promote(candidate)
+    if Release.inspect(candidate.draft.id) is .Some(actual) { return published(actual, pinned) }
+    blocked(pinned, "Cannot verify promotion.")
 }
