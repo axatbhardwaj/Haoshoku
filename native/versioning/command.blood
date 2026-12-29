@@ -59,7 +59,7 @@ priv fn push_release(name: str) -> Outcome needs { Release } {
     if !matches_remote(tag) { return problem("Pushed tag does not match local tag and commit.") }
     let id = Release.create(tag)
     if id == 0 { return problem("Cannot create draft. Inspect the pushed tag before retrying.") }
-    resume(Draft { id, tag })
+    resume(Receipt { draft: Draft { id, tag } })
 }
 
 pub fn run(args: Vec<str>) -> Outcome needs { Release } {
