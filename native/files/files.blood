@@ -17,23 +17,63 @@ pub fn guardedCopyFile(src: str, dest: str, options: CopyOptions,
     needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, E } {
     guard(false)?
     let bytes = std.sys.Fs.read(src)?
-    let exists = liveFile(dest)?
+    let original = inspect(dest)?
     // A competing direct writer can otherwise capture the empty interval
     // between truncation and write. Lock the existing inode without creating
     // a sidecar or changing an unchanged destination.
-    if exists && !options.atomic {
+    if original.target.is_some() && !options.atomic {
         let lock = std.sys.Fs.open(dest, .Read)?
         defer std.sys.Fs.close(move lock)?
-        std.sys.Fs.lock(lock, .Exclusive)?
-        return deploy(src, dest, bytes, exists, options, guard)?
+        lockWithin(lock, dest)?
+        validateTarget(dest, original, lock)?
+        return deploy(src, dest, bytes, original, options, guard)?
     }
-    deploy(src, dest, bytes, exists, options, guard)?
+    deploy(src, dest, bytes, original, options, guard)?
 }
 
-priv fn deploy(src: str, dest: str, bytes: Vec<u8>, exists: bool,
+@derive(Copy, Eq)
+priv struct Destination {
+    entry: Option<std.sys.FileId>
+    target: Option<std.sys.FileId>
+}
+
+priv fn inspect(path: str) -> Destination needs { std.sys.Fs } fails { std.sys.IoError } {
+    let entry = entryId(path)?
+    Destination { entry: entry, target: fileTarget(path)? }
+}
+
+priv fn validateTarget(path: str, expected: Destination, fd: std.os.Fd)
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    if inspect(path)? != expected || expected.target != .Some(identity(std.sys.Fs.stat_fd(fd)?)) {
+        fail std.sys.IoError { kind: .WouldBlock, path: path.clone() }
+    }
+}
+
+// One second of backoff at most, even with a non-advancing test clock.
+priv fn lockWithin(fd: std.os.Fd, dest: str)
+    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    for attempt in 0..=100 {
+        let acquired = try {
+            std.sys.Fs.lock(fd, .ExclusiveNonBlocking)?
+            true
+        } catch {
+            std.sys.IoError { kind, .. } => {
+                if !(kind is .WouldBlock) {
+                    fail std.sys.IoError { kind: kind, path: dest.clone() }
+                }
+                false
+            }
+        }
+        if acquired { return }
+        if attempt < 100 { std.sys.Clock.sleep(std.time.Duration { ns: 10000000 }) }
+    }
+    fail std.sys.IoError { kind: .TimedOut, path: dest.clone() }
+}
+
+priv fn deploy(src: str, dest: str, bytes: Vec<u8>, original: Destination,
     options: CopyOptions, guard: bool -> () fails E) -> bool
     needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, E } {
-    let original = entryId(dest)?
+    let exists = original.target.is_some()
     let previous = if exists { std.sys.Fs.read(dest)? } else { [] }
     if exists && previous == bytes { return false }
     let mode = permissions(if exists { dest } else { src })?
@@ -44,31 +84,50 @@ priv fn deploy(src: str, dest: str, bytes: Vec<u8>, exists: bool,
     if options.atomic {
         replaceAtomic(dest, bytes, mode) {
             guard(true)?
-            if entryId(dest)? != original || liveFile(dest)? != exists ||
+            if inspect(dest)? != original ||
                 (exists && (permissions(dest)? != mode || std.sys.Fs.read(dest)? != previous)) {
-                fail std.sys.IoError { kind: .Invalid, path: dest.clone() }
+                fail std.sys.IoError { kind: .WouldBlock, path: dest.clone() }
             }
         }?
     } else {
         // SystemFs.copy_file rejects a destination link. Direct copies
         // follow it and inherit source permissions, as copyFileSync does.
         let sourceMode = permissions(src)?
-        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(dest), .Truncate, 0o600)?
-        writeAndClose(move fd, bytes, sourceMode)?
+        let how: std.sys.OpenHow = if exists {
+            .WriteOnly
+        } else if original.entry.is_none() {
+            .CreateNew
+        } else {
+            .Truncate
+        }
+        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(dest), how, 0o600)?
+        defer std.sys.Fs.close(move fd)?
+        if exists {
+            validateTarget(dest, original, fd)?
+            std.sys.Fs.truncate(fd, 0)?
+        }
+        std.sys.Fs.write_all(fd, bytes)?
+        std.sys.set_file_mode(fd, sourceMode)?
     }
     true
 }
 
 // SystemFs.stat and exists inspect the link itself. Only a live target
 // participates in byte comparisons, backup selection and mode inheritance.
-priv fn liveFile(path: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+priv fn fileTarget(path: str) -> Option<std.sys.FileId>
+    needs { std.sys.Fs } fails { std.sys.IoError } {
     let stat = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) catch {
         std.sys.IoError { kind, .. } => {
-            if kind is .NotFound { return false }
+            if kind is .NotFound { return .None }
+            // A looping final link has no live bytes to back up. An atomic
+            // rename can replace it, while a direct open still fails.
+            if kind is .Other(code) {
+                if code == std.os.ELOOP { return .None }
+            }
             fail std.sys.IoError { kind: kind, path: path.clone() }
         }
     }
-    if stat.kind is .File { return true }
+    if stat.kind is .File { return .Some(identity(stat)) }
     fail std.sys.IoError { kind: .Invalid, path: path.clone() }
 }
 
@@ -81,7 +140,7 @@ priv fn backups(dest: str, previous: Vec<u8>, mode: u32, stamp: i64)
     let capture = "${dest}.haoshoku-first-capture"
     if entryId(capture)?.is_none() {
         let orig = "${dest}.orig"
-        if liveFile(orig)? {
+        if fileTarget(orig)?.is_some() {
             let _ = reserve(capture, std.sys.Fs.read(orig)?, mode)?
         } else {
             let _ = reserve(capture, previous, mode)?
@@ -152,7 +211,7 @@ priv fn writeOwned(path: std.path.OsPath, move fd: std.os.Fd, bytes: [u8], mode:
 priv fn sameFile(path: std.path.OsPath, owned: std.sys.Stat) -> bool
     needs { std.sys.Fs } fails { std.sys.IoError } {
     let current = std.sys.Fs.stat_os(path)?
-    current.kind is .File && current.dev == owned.dev && current.inode == owned.inode
+    current.kind is .File && identity(current) == identity(owned)
 }
 
 priv fn removeOwned(path: std.path.OsPath, owned: std.sys.Stat) needs { std.sys.Fs } {
