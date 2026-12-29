@@ -72,13 +72,17 @@ pub fn detectOS(text: str) -> Os {
     .Unknown
 }
 
+priv fn unsupported_os(log: Log) -> Decision {
+    refuse(1, "Unsupported OS. Use --os arch or --os debian-server.", log)
+}
+
 priv fn setup(os: str, host: Host, log: Log) -> Decision {
     if os == "arch" || os == "cachyos" {
         let warning = if os == "arch" { "" } else { "--os cachyos is deprecated; use --os arch." }
         return Decision { mode: .Setup, target: .Arch, message: warning, log }
     }
     if os == "debian-server" { return Decision { mode: .Setup, target: .Debian, log } }
-    if !os.is_empty() { return refuse(1, "Unsupported OS: $os", log) }
+    if !os.is_empty() { return unsupported_os(log) }
     if host.os == .Unknown {
         if host.tty {
             if host.reply is .Selected(target) && target != .Unknown {
