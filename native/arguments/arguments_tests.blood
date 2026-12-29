@@ -220,3 +220,81 @@ test "consumed help or share flags do not bypass fleet validation" {
     assert decide(["--os", "--share-log", "--fleet-ssh"], Host { os: .Arch }).mode == Mode.CheckFleetHost
     assert decide(["--share-log", ""], arch()).mode == Mode.Refused
 }
+
+test "typo hints use only the nearest public spellings" {
+    let typo = decide(["--script=private"], arch())
+    assert typo.mode == Mode.Refused && typo.code == 1
+    assert typo.message == "error: unknown option '--script'\n(Did you mean --scripts?)"
+    assert decide(["--scrpits"], arch()).message.ends_with("(Did you mean --scripts?)")
+    assert decide(["--hel"], arch()).message.ends_with("(Did you mean --help?)")
+    let tie = decide(["--audia"], arch())
+    assert tie.message.ends_with("(Did you mean one of --ardia, --audio?)")
+    assert decide(["--scriptsxyz"], arch()).message.ends_with("(Did you mean --scripts?)")
+    assert !decide(["--scriptsxyza"], arch()).message.contains("Did you mean")
+    assert !decide(["--axstac"], arch()).message.contains("--axstack")
+    assert !decide(["--scripts=private"], arch()).message.contains("Did you mean")
+}
+
+test "malformed OS and informational options do not reflect values" {
+    let bad = decide(["--os", "--bogus=priv"], arch())
+    assert bad.code == 1 && bad.mode == Mode.Refused
+    assert bad.message.contains("Unsupported OS") && !bad.message.contains("priv")
+    let flags: Vec<str> = ["--help", "--version"]
+    for flag in flags {
+        let d = decide(["$flag=secret"], arch())
+        assert d.mode == Mode.Refused && d.code == 1
+        assert d.message == "error: unknown option '$flag'"
+    }
+    let missing = decide(["--server-executor=https://host", "--os"], debian())
+    assert missing.mode == Mode.Refused && missing.code == 1 && missing.log == Log.Executor
+    assert missing.message == "error: option '--os <type>' argument missing"
+}
+
+test "optional paths follow Commander negative number syntax" {
+    let invalid: Vec<str> = ["-1.", "-1E5", "-.e2", "-1e", "-1e+", "-.5.", "-1.0x"]
+    for arg in invalid {
+        let d = decide(["--share-log", arg.clone()], arch())
+        assert d.mode == Mode.Refused && d.code == 1 && d.log == Log.Off
+        assert d.message == "error: unknown option '$arg'"
+    }
+    let numbers: Vec<str> = ["-1", "-0.5", "-.2", "-12e+3", "-.1e-5", "-1e9999", "-"]
+    for arg in numbers {
+        let d = decide(["--share-log", arg.clone()], arch())
+        assert d.mode == Mode.ShareLog && d.value == arg && d.log == Log.Off
+    }
+}
+
+test "help after a delimiter belongs to the unknown tail only" {
+    assert decide(["--bogus", "--", "--help"], arch()).mode == Mode.Help
+    assert decide(["--bogus", "--", "-h"], arch()).mode == Mode.Help
+    assert decide(["--bogus", "--", "--version"], arch()).code == 1
+    assert decide(["--scripts", "--", "--help"], arch()).mode == Mode.Refused
+    assert decide(["--bogus", "--", "--help", "--axstack"], arch()).code == 2
+    assert decide(["--server-executor", "--help"], debian()).code == 2
+    assert decide(["--os", "--version", "--omarchy-doctor"], arch()).code == 1
+    let bundle = decide(["-Vx"], arch())
+    assert bundle.mode == Mode.Version && bundle.code == 0 && bundle.log == Log.Normal
+}
+
+test "logging boundaries for setup and prompts" {
+    let explicit = decide(["--os=arch"], debian())
+    assert explicit.mode == Mode.Setup && explicit.code == 0 && explicit.log == Log.Normal
+    let confirm = decide([], arch())
+    assert confirm.mode == Mode.ConfirmSetup && confirm.code == 0 && confirm.log == Log.Normal
+    let select = decide([], Host { tty: true })
+    assert select.mode == Mode.SelectOS && select.code == 0 && select.log == Log.Normal
+    let cancelled = decide([], debian())
+    assert cancelled.mode == Mode.Cancelled && cancelled.code == 0 && cancelled.log == Log.Normal
+    let declined = decide([], Host {})
+    assert declined.mode == Mode.Refused && declined.code == 1 && declined.log == Log.Normal
+}
+
+test "logging boundaries for early fleet errors and delimited operands" {
+    let fleet = decide(["--fleet-ssh", "--os"], arch())
+    assert fleet.mode == Mode.Refused && fleet.code == 1 && fleet.log == Log.Off
+    let operands: Vec<str> = ["--vicinae", "--omarchy-doctor"]
+    for flag in operands {
+        let d = decide(["--os", "arch", "--", flag.clone()], arch())
+        assert d.mode == Mode.Refused && d.code == 1 && d.log == Log.Normal
+    }
+}
