@@ -1,0 +1,152 @@
+namespace haoshoku_versioning
+
+test "contradictory inputs never reach release effects" {
+    for args in [
+        ["--bump=patch", "--version=14.0.0", "-y"],
+        ["--version=14.0.0", "--bump=minor", "-y"],
+        ["--bump=major", "--version=14.0.0", "-y"],
+        ["--version=14.0.0", "--version=15.0.0", "-y"],
+        ["--bump=major", "--bump=patch", "-y"],
+    ] {
+        provide { std.sys.MemFs, Release.Fake } {
+            setup()
+            assert run([args[0].clone(), args[1].clone(), "-y"]).code == 2
+            assert get("trace") == ""
+        }
+    }
+}
+
+test "minor and major select the corresponding command path" {
+    for name in ["minor", "major"] {
+        provide { std.sys.MemFs, Release.Fake } {
+            setup()
+            let kind: Bump = if name == "minor" { .Minor } else { .Major }
+            assert run(["--bump=$name", "-y"]).code == 0
+            assert get("latest") == "v${next_version(currentVersion(), kind)}"
+        }
+    }
+    provide { std.sys.MemFs, Release.Fake } {
+        setup()
+        assert run(["--version=${currentVersion()}", "-y"]).code == 2
+        assert get("trace") == "status --porcelain\n"
+    }
+}
+
+test "duplicate and trailing manifest data stop before prompting" {
+    let v = currentVersion()
+    for bad in ["{\"version\":\"$v\",\"version\":\"1.2.3\"}", "{\"version\":\"$v\"} garbage"] {
+        provide { std.sys.MemFs, Release.Fake } {
+            setup()
+            put("tty", "true")
+            put("package.json", bad)
+            assert run(["--bump=minor"]).code == 1
+            assert get("prompt") == ""
+        }
+    }
+}
+
+test "push, remote and creation failures resume the original release exactly once" {
+    for fault in ["push --follow-tags", "lost push", "remote", "create", "lost create", "lookup"] {
+        provide { std.sys.MemFs, Release.Fake } {
+            setup()
+            put("fault", fault)
+            let result = run(["--bump=patch", "-y"])
+            assert result.code == 1
+            assert get("latest") == "v${currentVersion()}"
+            assert !get("trace").contains("dispatch")
+            let .Some(receipt) = result.retry else { assert false; return }
+            put("fault", "")
+            assert resume(receipt).code == 0
+            assert resume(receipt).code == 0
+            assert get("latest") == "v${patch_version()}"
+            let trace = get("trace")
+            for event in ["apply\n", "commit -m", "tag -a", "dispatch\n", "promote\n"] {
+                assert trace.split(event).len() == 2
+            }
+            assert get("created") == "1"
+            let pushes = if fault == "push --follow-tags" { 2u64 } else { 1u64 }
+            assert trace.split("push --follow-tags\n").len() == pushes + 1
+        }
+    }
+}
+
+test "unverified tag or draft never triggers a retry write" {
+    for fault in ["tag", "commit", "remote", "unannotated", "lookup", "wrong draft tag"] {
+        provide { std.sys.MemFs, Release.Fake } {
+            setup()
+            put("fault", "lost create")
+            let first = run(["--bump=patch", "-y"])
+            let .Some(receipt) = first.retry else { assert false; return }
+            put("trace", "")
+            put("fault", fault)
+            assert resume(receipt).code == 1
+            for event in ["push", "create", "dispatch", "promote"] {
+                assert !get("trace").contains(event)
+            }
+        }
+    }
+}
+
+test "refuse lightweight identity both before push and on resume" {
+    provide { std.sys.MemFs, Release.Fake } {
+        setup()
+        put("fault", "lightweight")
+        assert run(["--bump=patch", "-y"]).code == 1
+        assert !get("trace").contains("push")
+        let draft = identity()
+        draft.tag.object = draft.tag.commit.clone()
+        put("trace", "")
+        assert resume(Receipt { draft }).code == 1
+        assert get("trace") == ""
+    }
+}
+
+test "latest must be false on draft and true after promotion" {
+    for fault in ["initial latest", "candidate latest", "published not latest"] {
+        provide { std.sys.MemFs, Release.Fake } {
+            setup()
+            put("fault", fault)
+            assert run(["--bump=patch", "-y"]).code == 1
+            if fault == "initial latest" { assert !get("trace").contains("dispatch") }
+            if fault != "published not latest" { assert !get("trace").contains("promote") }
+        }
+    }
+}
+
+test "pinned retry refuses a swapped pair without dispatch or promotion" {
+    provide { std.sys.MemFs, Release.Fake } {
+        setup()
+        put("fault", "promotion failed")
+        let first = run(["--bump=patch", "-y"])
+        let .Some(receipt) = first.retry else { assert false; return }
+        put("trace", "")
+        put("fault", "swapped pair")
+        assert resume(receipt).code == 1
+        assert !get("trace").contains("promote")
+        assert !get("trace").contains("dispatch")
+        put("fault", "")
+        assert resume(receipt).code == 0
+        assert !get("trace").contains("dispatch")
+    }
+}
+
+test "failures after edits give recovery guidance and pending is distinct" {
+    for event in expected_trace().split("\n") {
+        if event == "push --follow-tags" { break }
+        if event == "status --porcelain" || event == "apply" { continue }
+        provide { std.sys.MemFs, Release.Fake } {
+            setup()
+            put("fault", event)
+            let result = run(["--bump=patch", "-y"])
+            assert result.code == 1
+            assert result.message.contains("revert")
+        }
+    }
+    provide { std.sys.MemFs, Release.Fake } {
+        setup()
+        put("fault", "upload delayed")
+        let result = run(["--bump=patch", "-y"])
+        assert result.code == 1
+        assert result.message.contains("pending")
+    }
+}
