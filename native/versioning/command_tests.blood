@@ -158,3 +158,20 @@ test "reject a changed digest pair even if readback claims to be internally cons
         assert !result.message.contains("completed")
     }
 }
+
+test "reject inconsistent version sources before asking for confirmation" {
+    provide { std.sys.MemFs, Release.Fake } {
+        setup()
+        put("tty", "true")
+        put("package.json", r#"{"version":"88.9.9"}"#)
+        assert run(["--bump=patch"]).code == 1
+        assert get("prompt") == ""
+        assert get("trace") == "status --porcelain\n"
+    }
+}
+
+test "accept a CRLF changelog and preserve its line endings" {
+    let source = "# Changelog\r\n\r\n## Unreleased\r\n"
+    assert changelog(source, "8.0.1", "2026-12-30") == "# Changelog\r\n\r\n## 8.0.1 - 2026-12-30\r\n"
+    assert changelog("## Unreleased\n## Unreleased", "8.0.1", "2026-12-30") == ""
+}
