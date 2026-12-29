@@ -1,0 +1,168 @@
+namespace haoshoku_versioning
+
+priv fn get(key: str) -> str needs { std.sys.Fs } {
+    std.sys.Fs.read_text("/$key") ?? ""
+}
+
+priv fn put(key: str, value: str) needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.write("/$key", value.clone().into_bytes().into_vec())?
+    } catch { _ => { assert false } }
+}
+
+priv fn record(event: str) needs { std.sys.Fs } {
+    put("trace", "${get("trace")}$event\n")
+}
+
+priv fn setup() needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.make_dir_all("/native/versioning")?
+    } catch { _ => { assert false } }
+    put("package.json", r#"{"version":"13.5.0"}"#)
+    put("native/versioning/version.blood", version_source(currentVersion()))
+    put("CHANGELOG.md", "# Changelog\n\n## Unreleased\n")
+    put("latest", "v13.5.0")
+    put("downloads", "old x64 arm64")
+}
+
+priv fn expected_trace() -> str {
+    let trace = "status --porcelain\napply\nadd package.json native/versioning/version.blood CHANGELOG.md\n"
+    trace.push("commit -m chore: release v13.5.1\nrev-parse HEAD\n")
+    trace.push("tag -a v13.5.1 -m Release v13.5.1 ${"c".repeat(40)}\n")
+    trace.push("rev-parse refs/tags/v13.5.1\npush --follow-tags\nremote\ncreate\nremote\n")
+    trace.push("inspect\ndispatch\ninspect\nremote\npromote\ninspect\nremote\n")
+    trace
+}
+
+priv fn identity() -> Draft needs { std.sys.Fs } {
+    Draft {
+        id: 42,
+        tag: Tag { name: get("tag"), object: "a".repeat(40), commit: "c".repeat(40) },
+    }
+}
+
+priv fn archive(arch: str, fault: str) -> Archive needs { std.sys.Fs } {
+    let draft = identity()
+    let digest = if arch == "x64" { "1".repeat(64) } else { "2".repeat(64) }
+    let asset = Archive {
+        name: "haoshoku-linux-$arch.tar.gz",
+        build: draft.clone(),
+        built: .Complete,
+        uploaded: .Complete,
+        expected_sha256: digest.clone(),
+        downloaded_sha256: digest,
+        architecture: arch.clone(),
+        version: draft.tag.name.strip_prefix("v") ?? "",
+        resources_verified: true,
+    }
+    if fault == "delay $arch" { asset.built = .Pending }
+    if fault == "fail $arch" { asset.built = .Failed }
+    if fault == "interrupt $arch" { asset.built = .Interrupted }
+    if arch == "arm64" {
+        if fault == "upload delayed" { asset.uploaded = .Pending }
+        if fault == "upload failed" { asset.uploaded = .Failed }
+        if fault == "upload interrupted" { asset.uploaded = .Interrupted }
+        if fault == "arch" { asset.architecture = "x64" }
+        if fault == "version" { asset.version = "0.0.0" }
+        if fault == "name" { asset.name = "other.tar.gz" }
+        if fault == "resources" { asset.resources_verified = false }
+        if fault == "digest" { asset.downloaded_sha256 = "b".repeat(64) }
+        if fault == "invalid digest" {
+            asset.downloaded_sha256 = "garbage"
+            asset.expected_sha256 = "garbage"
+        }
+        if fault == "wrong build" { asset.build.id = 41 }
+    }
+    asset
+}
+
+pub layer Release.Fake: Release needs { std.sys.Fs } {
+    fn tty() -> bool { get("tty") == "true" }
+
+    fn prompt(question: Prompt) -> Option<str> {
+        let answer = match question {
+            .BumpType => get("bump"),
+            .Version => get("version"),
+            .Confirm(text) => { put("prompt", text); get("confirm") },
+        }
+        if answer == "" { .None } else { .Some(answer) }
+    }
+
+    fn date() -> str { "2026-12-30" }
+    fn read(path: str) -> str { get(path) }
+
+    fn apply(changes: Vec<Change>) -> bool {
+        record("apply")
+        if get("fault") == "write" { return false }
+        for change in changes {
+            if get(change.path) != change.before { return false }
+        }
+        for change in changes { put(change.path, change.after) }
+        true
+    }
+
+    fn git(args: Vec<str>) -> ProcessResult {
+        let line = std.text.join(args, " ")
+        record(line)
+        if get("fault") == line { return ProcessResult { code: 32 } }
+        if args[0] == "tag" { put("tag", args[2]) }
+        let output = if args[0] == "status" { get("status") }
+            else if line == "rev-parse HEAD" { "c".repeat(40) }
+            else if args[0] == "rev-parse" { "a".repeat(40) }
+            else { "" }
+        ProcessResult { code: 0, output }
+    }
+
+    fn remote(name: str) -> Option<Tag> {
+        record("remote")
+        let fault = get("fault")
+        if fault == "unannotated" || name != get("tag") { return .None }
+        let tag = identity().tag
+        if fault == "commit" { tag.commit = "d".repeat(40) }
+        if fault == "tag" || (fault == "moved" && get("built") != "") {
+            tag.object = "b".repeat(40)
+        }
+        .Some(tag)
+    }
+
+    fn create(tag: Tag) -> u64 {
+        record("create")
+        if tag != identity().tag || get("fault") == "create" { return 0 }
+        42
+    }
+
+    fn inspect(id: u64) -> Option<Snapshot> {
+        record("inspect")
+        let fault = get("fault")
+        let draft = identity()
+        let live = get("latest") == draft.tag.name
+        if id != draft.id || fault == "inspect" || (live && fault == "lost readback") {
+            return .None
+        }
+        let assets: Vec<Archive> = []
+        if fault == "draft" { draft.id = 40 }
+        if get("built") != "" {
+            if fault == "replaced draft" { draft.id = 41 }
+            assets.push(archive("x64", fault))
+            if fault != "missing" { assets.push(archive("arm64", fault)) }
+            if fault == "duplicate" { assets[1] = archive("x64", fault) }
+            if fault == "extra" { assets.push(archive("arm64", fault)) }
+        }
+        .Some(Snapshot { draft, archives: assets, published: live, latest: live })
+    }
+
+    fn dispatch(draft: Draft) -> bool {
+        record("dispatch")
+        if draft != identity() || get("fault") == "dispatch" { return false }
+        put("built", "yes")
+        true
+    }
+
+    fn promote(verified: Snapshot) {
+        record("promote")
+        if get("fault") != "promotion failed" && verified.draft == identity() {
+            put("latest", verified.draft.tag.name)
+            put("downloads", "x64 arm64")
+        }
+    }
+}
