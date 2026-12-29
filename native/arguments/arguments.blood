@@ -83,12 +83,50 @@ priv struct Parsed {
     help: bool = false
 }
 
+// Commander accepts a negative decimal with an optional lowercase e
+// exponent as an operand. A decimal point must precede at least one digit.
 priv fn option_like(arg: str) -> bool {
     if !arg.starts_with("-") || arg.len() < 2 { return false }
-    if arg.len() > 1 && (std.text.is_ascii_digit(arg.byte(1)) || arg.byte(1) == 46) {
-        if (try std.num.parse_f64(arg)).is_ok() { return false }
+    let i = std.text.skip_bytes(arg, 1, std.text.is_ascii_digit)
+    if std.text.matches_at(arg, i, ".") {
+        let start = i + 1
+        i = std.text.skip_bytes(arg, start, std.text.is_ascii_digit)
+        if i == start { return true }
+    } else if i == 1 { return true }
+    if i == arg.len() { return false }
+    if !std.text.matches_at(arg, i, "e") { return true }
+    i += 1
+    if std.text.matches_at(arg, i, "+") || std.text.matches_at(arg, i, "-") { i += 1 }
+    i == arg.len() || std.text.skip_bytes(arg, i, std.text.is_ascii_digit) != arg.len()
+}
+
+// Match only the sanitized name against active public options. As in
+// Commander, keep nearest ties within three edits and over 40% similarity.
+priv fn suggestion(name: str, table: Vec<Switch>) -> str {
+    if !name.starts_with("--") { return "" }
+    let word = name[2..name.len()].clone()
+    let candidates: Vec<str> = ["--help", "--version", "--os", "--allow-db-refresh"]
+    for entry in table { candidates.push(entry.flag.clone()) }
+    let best: u64 = 3
+    let matches: Vec<str> = []
+    for flag in candidates {
+        if flag == name { return "" }
+        let length = std.num.max(word.len(), flag.len() - 2)
+        if length > flag.len() - 2 + best { continue }
+        let candidate = flag[2..flag.len()].clone()
+        let .Some(distance) = std.text.damerau_levenshtein(word, candidate, best) else { continue }
+        if distance * 5 >= length * 3 { continue }
+        if distance < best {
+            matches.clear()
+            best = distance
+        }
+        matches.push(flag.clone())
     }
-    true
+    if matches.is_empty() { return "" }
+    if matches.len() == 1 { return "\n(Did you mean ${matches[0]}?)" }
+    matches.sort()
+    let names = std.text.join(matches, ", ")
+    "\n(Did you mean one of $names?)"
 }
 
 priv fn parse(args: Vec<str>, table: Vec<Switch>, mut p: Parsed, log: Log) -> Option<Decision> {
@@ -97,11 +135,18 @@ priv fn parse(args: Vec<str>, table: Vec<Switch>, mut p: Parsed, log: Log) -> Op
         let arg = args[i].clone()
         i += 1
         if arg == "--" {
+            // After an unknown option, Commander keeps the remaining
+            // operands in its unknown list, where help is still recognized.
+            if !p.unknown.is_empty() {
+                for j in i..args.len() {
+                    if args[j] == "--help" || args[j] == "-h" { p.help = true }
+                }
+            }
             p.operands += args.len() - i
             break
         }
         if arg == "--version" || arg.starts_with("-V") {
-            return .Some(Decision { mode: .Version })
+            return .Some(Decision { mode: .Version, log })
         }
         if arg == "--help" || arg == "-h" {
             p.help = true
@@ -196,7 +241,10 @@ pub fn decide(args: Vec<str>, host: Host) -> Decision {
         if p.active.len() > 1 { return conflict(p, table, true, log) }
         if check_fleet(host) is .Some(check) { return check }
     }
-    if !p.unknown.is_empty() { return refuse(1, "error: unknown option '${p.unknown}'", log) }
+    if !p.unknown.is_empty() {
+        let hint = if doctor { "" } else { suggestion(p.unknown, table) }
+        return refuse(1, "error: unknown option '${p.unknown}'$hint", log)
+    }
     if p.operands > 0 {
         if doctor { return refuse(1, "error: --omarchy-doctor takes no arguments", .Off) }
         return refuse(1, "error: too many arguments. Expected 0 arguments but got ${p.operands}.", log)
@@ -210,7 +258,11 @@ pub fn decide(args: Vec<str>, host: Host) -> Decision {
     if p.active.is_empty() { return setup(p.os, host, log) }
     let selected = table[p.active[0]].clone()
     // A raw informational token may have been consumed as another option's
-    // operand. An actual fleet dispatch still requires both host checks.
+    // operand. Reject an invalid OS here without entering full setup, and
+    // require both fleet checks even if the early pass was skipped.
+    if selected.mode == .OmarchyDoctor && p.os.starts_with("-") {
+        return unsupported_os(log)
+    }
     if selected.mode == .FleetSsh && !fleet {
         if check_fleet(host) is .Some(check) { return check }
     }
