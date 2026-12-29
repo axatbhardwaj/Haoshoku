@@ -774,7 +774,10 @@ describe("seeded configs/audio/ (in-tree static configs)", () => {
 	});
 
 	it("documents that unset, other, and laptop do not fall back to the PC lossless rule", () => {
-		const docs = fs.readFileSync(path.join(CONFIGS_AUDIO_DIR, "CLAUDE.md"), "utf8");
+		const docs = fs.readFileSync(
+			path.join(CONFIGS_AUDIO_DIR, "AGENTS.md"),
+			"utf8",
+		);
 		expect(docs).not.toMatch(/falls back to the PC variant/i);
 		expect(docs).toMatch(/laptop[^.\n]*no WirePlumber rule/i);
 		expect(docs).toMatch(/unset[^.\n]*skip/i);
