@@ -23,3 +23,17 @@ test "replace just the Unreleased heading and refuse a second release" {
     assert changelog(before, "7.3.0", "2026-08-06") == after
     assert changelog(after, "9.0.1", "2099-01-01") == ""
 }
+
+test "edit only the top-level version and reject ambiguous input" {
+    let source = r#"{"nested":{"version":"1.0.0"}, "version": "1.0.0"}"#
+    let edited = r#"{"nested":{"version":"1.0.0"}, "version": "1.1.0"}"#
+    assert package_edit(source, "1.0.0", "1.1.0")? == edited
+    for bad in [
+        r#"{"version":"1.0.0","version":"1.0.0"}"#,
+        r#"{"version":"1.0.0"} null"#,
+        r#"{"nested":{"version":"1.0.0"}}"#,
+        r#"{"version": "0.9.9"}"#,
+    ] {
+        assert (package_edit(bad, "1.0.0", "1.1.0") ?? "") == ""
+    }
+}
