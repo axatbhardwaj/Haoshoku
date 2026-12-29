@@ -15,7 +15,12 @@ priv fn copyTree(src: str, dest: str, skip: bool, mut skipped: Vec<str>)
         fail std.sys.IoError { kind: .Invalid, path: src.clone() }
     }
     std.sys.Fs.make_dir_all(dest)?
-    if targetId(src)? == targetId(dest)? { return }
+    // make_dir_all accepts any existing symlink, even for an empty tree.
+    let directory = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(dest))?
+    if !(directory.kind is .Dir) {
+        fail std.sys.IoError { kind: .NotDir, path: dest.clone() }
+    }
+    if targetId(src)? == identity(directory) { return }
     for entry in listing.entries {
         let from = std.path.join(src, entry.name)
         let to = std.path.join(dest, entry.name)
@@ -45,9 +50,11 @@ priv fn copyTree(src: str, dest: str, skip: bool, mut skipped: Vec<str>)
 // Unlike Fs.copy_file, copyFileSync writes through destination links and
 // retains the inode. Read before truncation, including for aliased paths.
 priv fn copyTreeFile(src: str, dest: str) needs { std.sys.Fs } fails { std.sys.IoError } {
-    if fileTarget(dest)? == .Some(targetId(src)?) { return }
+    let target = fileTarget(dest)?
+    if target == .Some(targetId(src)?) { return }
     let bytes = std.sys.Fs.read(src)?
     let mode = permissions(src)?
     let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(dest), .Truncate, 0o600)?
-    writeAndClose(move fd, bytes, mode)?
+    defer std.sys.Fs.close(move fd)?
+    writeDirect(fd, bytes, mode, target.is_some())?
 }
