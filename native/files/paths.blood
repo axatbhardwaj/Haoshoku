@@ -22,5 +22,14 @@ priv fn entryId(path: str) -> Option<std.sys.FileId>
             fail std.sys.IoError { kind: kind, path: path.clone() }
         }
     }
-    .Some(std.sys.FileId { dev: stat.dev, low: stat.inode, high: stat.inode_hi })
+    .Some(identity(stat))
+}
+
+priv fn targetId(path: str) -> std.sys.FileId needs { std.sys.Fs } fails { std.sys.IoError } {
+    let stat = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?
+    identity(stat)
+}
+
+priv fn identity(stat: std.sys.Stat) -> std.sys.FileId {
+    std.sys.FileId { dev: stat.dev, low: stat.inode, high: stat.inode_hi }
 }
