@@ -1,0 +1,223 @@
+namespace haoshoku_arguments
+
+priv struct Switch {
+    flag: str
+    mode: Mode
+    operand: str = ""
+}
+
+// Declaration order also selects the two names in conflict diagnostics.
+priv fn switches() -> Vec<Switch> {
+    [
+        Switch { flag: "--fleet-ssh", mode: .FleetSsh },
+        Switch { flag: "--server-t3-code", mode: .ServerT3Code },
+        Switch { flag: "--tailscale-t3", mode: .TailscaleT3 },
+        Switch { flag: "--server-hermes-relay", mode: .ServerHermesRelay },
+        Switch { flag: "--server-executor", mode: .ServerExecutor, operand: "<https-origin>" },
+        Switch { flag: "--gh-stack", mode: .GhStack },
+        Switch { flag: "--audio", mode: .Audio },
+        Switch { flag: "--audio-backup", mode: .AudioBackup },
+        Switch { flag: "--mimeapps", mode: .Mimeapps },
+        Switch { flag: "--mimeapps-backup", mode: .MimeappsBackup },
+        Switch { flag: "--ardia", mode: .Ardia },
+        Switch { flag: "--darkline", mode: .Darkline },
+        Switch { flag: "--worktree-cleanup", mode: .WorktreeCleanup },
+        Switch { flag: "--worktree-cleanup-backup", mode: .WorktreeCleanupBackup },
+        Switch { flag: "--device-type", mode: .DeviceType, operand: "<type>" },
+        Switch { flag: "--scripts", mode: .Scripts },
+        Switch { flag: "--workspaces", mode: .Workspaces },
+        Switch { flag: "--gaming", mode: .Gaming },
+        Switch { flag: "--gaming-split-lock", mode: .GamingSplitLock },
+        Switch { flag: "--gaming-steam-autostart", mode: .GamingSteamAutostart, operand: "<state>" },
+        Switch { flag: "--gaming-omakade-autostart", mode: .GamingOmakadeAutostart, operand: "<state>" },
+        Switch { flag: "--omarchy-plugins", mode: .OmarchyPlugins },
+        Switch { flag: "--kde-connect-commands", mode: .KdeConnectCommands },
+        Switch { flag: "--omarchy-bar", mode: .OmarchyBar },
+        Switch { flag: "--omarchy-bar-backup", mode: .OmarchyBarBackup },
+        Switch { flag: "--omarchy-appearance", mode: .OmarchyAppearance },
+        Switch { flag: "--omarchy-doctor", mode: .OmarchyDoctor },
+        Switch { flag: "--vicinae", mode: .Vicinae },
+        Switch { flag: "--icon-theme", mode: .IconTheme, operand: "<name>" },
+        Switch { flag: "--discord-theme", mode: .DiscordTheme },
+        Switch { flag: "--3-4-migrate", mode: .Migrate },
+        Switch { flag: "--brave-managed-policies", mode: .BraveManagedPolicies },
+        Switch { flag: "--share-log", mode: .ShareLog, operand: "[path]" }
+    ]
+}
+
+priv fn name_of(arg: str) -> str {
+    let end = arg.find("=") ?? arg.len()
+    arg[0..end].clone()
+}
+
+priv fn key(flag: str) -> str {
+    let stem: str = flag[2..flag.len()].clone()
+    let words = stem.split("-")
+    let result = words[0].clone()
+    for i in 1..words.len() {
+        let w = words[i].clone()
+        let first: str = w[0..1].clone()
+        result.push(std.text.ascii_upper_str(first))
+        result.push(w[1..w.len()].clone())
+    }
+    result
+}
+
+@derive(Copy)
+priv struct Raw {
+    doctor: bool = false
+    fleet: bool = false
+    info: bool = false
+    vicinae: bool = false
+    executor: Option<u64> = .None
+}
+
+priv struct Parsed {
+    os: str = ""
+    refresh: bool = false
+    empty_path: bool = false
+    active: Vec<u64> = []
+    value: str = ""
+    unknown: str = ""
+    operands: u64 = 0
+    help: bool = false
+}
+
+priv fn option_like(arg: str) -> bool {
+    if !arg.starts_with("-") || arg.len() < 2 { return false }
+    if arg.len() > 1 && (std.text.is_ascii_digit(arg.byte(1)) || arg.byte(1) == 46) {
+        if (try std.num.parse_f64(arg)).is_ok() { return false }
+    }
+    true
+}
+
+priv fn parse(args: Vec<str>, table: Vec<Switch>, mut p: Parsed, log: Log) -> Option<Decision> {
+    let i: u64 = 0
+    while i < args.len() {
+        let arg = args[i].clone()
+        i += 1
+        if arg == "--" {
+            p.operands += args.len() - i
+            break
+        }
+        if arg == "--version" || arg.starts_with("-V") {
+            return .Some(Decision { mode: .Version })
+        }
+        if arg == "--help" || arg == "-h" {
+            p.help = true
+            continue
+        }
+        if arg == "--allow-db-refresh" {
+            p.refresh = true
+            continue
+        }
+        if !option_like(arg) {
+            p.operands += 1
+            continue
+        }
+        let name = name_of(arg)
+        let attached = arg.len() > name.len()
+        let operand = ""
+        if name == "--os" { operand = "<type>" }
+        else {
+            let index: u64 = 0
+            while index < table.len() && table[index].flag != name { index += 1 }
+            if index == table.len() || (attached && table[index].operand.is_empty()) {
+                if p.unknown.is_empty() { p.unknown = name }
+                continue
+            }
+            if !p.active.contains(index) { p.active.push(index) }
+            operand = table[index].operand.clone()
+        }
+        if operand.is_empty() { continue }
+        let value = ""
+        let omitted = operand == "[path]" && !attached && (i == args.len() || option_like(args[i]))
+        if attached {
+            value = arg[name.len() + 1..arg.len()].clone()
+        } else if omitted {
+            value = ""
+        } else if i == args.len() {
+            return .Some(refuse(1, "error: option '$name $operand' argument missing", log))
+        } else {
+            value = args[i].clone()
+            i += 1
+        }
+        if name == "--share-log" { p.empty_path = !omitted && value.is_empty() }
+        if name == "--os" { p.os = value }
+        else { p.value = value }
+    }
+    if p.help { return .Some(Decision { mode: .Help }) }
+    .None
+}
+
+priv fn conflict(p: Parsed, table: Vec<Switch>, early: bool, log: Log) -> Decision {
+    if early {
+        return refuse(2, "Mode flags are mutually exclusive — pass exactly one mode flag.", .Off)
+    }
+    let a = key(table[p.active[0]].flag)
+    let b = key(table[p.active[1]].flag)
+    refuse(2, "--$a and --$b are mutually exclusive — pass exactly one mode flag", log)
+}
+
+/// Parse argv excluding the executable. No host capabilities are required.
+/// Resolve any Check mode and call again with the same argv and updated Host.
+pub fn decide(args: Vec<str>, host: Host) -> Decision {
+    let raw = Raw {}
+    let options = true
+    for i in 0..args.len() {
+        let arg = args[i].clone()
+        let name = name_of(arg)
+        if retirement(name) is .Some(d) { return d }
+        if arg == "--" { options = false }
+        if options && name == "--omarchy-doctor" { raw.doctor = true }
+        if options && arg == "--vicinae" { raw.vicinae = true }
+        if arg == "--fleet-ssh" { raw.fleet = true }
+        if name == "--server-executor" && raw.executor.is_none() { raw.executor = .Some(i) }
+        if arg == "--help" || arg == "-h" || arg == "--version" || arg == "-V" || name == "--share-log" {
+            raw.info = true
+        }
+    }
+    let origin = ""
+    if raw.executor is .Some(index) && !args.contains("--help") {
+        let checked = preflight(args, index, host)
+        if checked.mode == .Refused { return checked }
+        origin = checked.value
+    }
+    let doctor = raw.doctor && !raw.info
+    let fleet = raw.fleet && !raw.info && !doctor
+    let log: Log = if raw.info || raw.vicinae || doctor { .Off }
+        else if raw.executor.is_some() { .Executor } else { .Normal }
+    let p = Parsed {}
+    let table = switches()
+    let early_log = if fleet { Log.Off } else { log }
+    if parse(args, table, mut p, early_log) is .Some(result) { return result }
+    p.active.sort()
+    if fleet {
+        if p.active.len() > 1 { return conflict(p, table, true, log) }
+        if check_fleet(host) is .Some(check) { return check }
+    }
+    if !p.unknown.is_empty() { return refuse(1, "error: unknown option '${p.unknown}'", log) }
+    if p.operands > 0 {
+        if doctor { return refuse(1, "error: --omarchy-doctor takes no arguments", .Off) }
+        return refuse(1, "error: too many arguments. Expected 0 arguments but got ${p.operands}.", log)
+    }
+    if p.active.len() > 1 { return conflict(p, table, doctor, log) }
+    if doctor { return Decision { mode: .OmarchyDoctor } }
+    if p.refresh && (p.active.is_empty() || table[p.active[0]].mode != .Ardia) {
+        return refuse(2, "--allow-db-refresh only applies with --ardia.", log)
+    }
+    if p.empty_path { return refuse(1, "error: --share-log requires a nonempty path when specified.", .Off) }
+    if p.active.is_empty() { return setup(p.os, host, log) }
+    let selected = table[p.active[0]].clone()
+    // A raw informational token may have been consumed as another option's
+    // operand. An actual fleet dispatch still requires both host checks.
+    if selected.mode == .FleetSsh && !fleet {
+        if check_fleet(host) is .Some(check) { return check }
+    }
+    if selected.mode == .ServerExecutor {
+        if origin.is_empty() { return usage() }
+        p.value = origin
+    }
+    let d = Decision { mode: selected.mode, value: p.value, allow_db_refresh: p.refresh, log }
+    validate(move d, selected.flag, host)
+}
