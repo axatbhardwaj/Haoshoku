@@ -29,7 +29,8 @@ priv fn expected_trace() -> str {
     let trace = "status --porcelain\napply\nadd package.json native/versioning/version.blood CHANGELOG.md\n"
     trace.push("commit -m chore: release v${patch_version()}\nrev-parse HEAD\n")
     trace.push("tag -a v${patch_version()} -m Release v${patch_version()} ${"c".repeat(40)}\n")
-    trace.push("rev-parse refs/tags/v${patch_version()}\npush --follow-tags\nremote\ncreate\nremote\n")
+    trace.push("rev-parse refs/tags/v${patch_version()}^{tag}\n")
+    trace.push("rev-parse ${"a".repeat(40)}^{commit}\npush\nremote\nlookup\ncreate\nremote\n")
     trace.push("inspect\ndispatch\ninspect\nremote\npromote\ninspect\nremote\n")
     trace
 }
@@ -77,7 +78,8 @@ priv fn archive(arch: str, fault: str) -> Archive needs { std.sys.Fs } {
             asset.expected_sha256 = "garbage"
         }
         if fault == "wrong build" { asset.build.id = 41 }
-        if fault == "changed after promotion" && get("latest") == draft.tag.name {
+        if fault == "swapped pair" ||
+            (fault == "changed after promotion" && get("latest") == draft.tag.name) {
             asset.downloaded_sha256 = "d".repeat(64)
             asset.expected_sha256 = "d".repeat(64)
         }
@@ -117,27 +119,48 @@ pub layer Release.Fake: Release needs { std.sys.Fs } {
         if args[0] == "tag" { put("tag", args[2]) }
         let output = if args[0] == "status" { get("status") }
             else if line == "rev-parse HEAD" { "c".repeat(40) }
+            else if line.ends_with("^{commit}") && get("fault") == "wrong peel" { "e".repeat(40) }
+            else if line.ends_with("^{commit}") || get("fault") == "lightweight" { "c".repeat(40) }
             else if args[0] == "rev-parse" { "a".repeat(40) }
             else { "" }
         ProcessResult { code: 0, output }
     }
 
-    fn remote(name: str) -> Option<Tag> {
+    fn push(tag: Tag) -> bool {
+        record("push")
+        if get("fault") == "push" || get("fault") == "changed local" || tag != identity().tag { return false }
+        put("pushed", tag.name)
+        get("fault") != "lost push"
+    }
+
+    fn remote(name: str) -> Lookup<Tag> {
         record("remote")
         let fault = get("fault")
-        if fault == "unannotated" || name != get("tag") { return .None }
+        if fault == "unannotated" || fault == "remote" || name != get("tag") { return .Unknown }
+        if get("pushed") == "" || fault == "absent" { return .Missing }
         let tag = identity().tag
         if fault == "commit" { tag.commit = "d".repeat(40) }
         if fault == "tag" || (fault == "moved" && get("built") != "") {
             tag.object = "b".repeat(40)
         }
-        .Some(tag)
+        if fault == "lightweight" { tag.object = tag.commit.clone() }
+        .Found(tag)
+    }
+
+    fn lookup(name: str) -> Lookup<Draft> {
+        record("lookup")
+        if get("fault") == "lookup" || name != get("tag") { return .Unknown }
+        if get("created") == "" { return .Missing }
+        let draft = identity()
+        if get("fault") == "wrong draft tag" { draft.tag.commit = "d".repeat(40) }
+        .Found(draft)
     }
 
     fn create(tag: Tag) -> u64 {
         record("create")
         if tag != identity().tag || get("fault") == "create" { return 0 }
-        42
+        put("created", "${get("created")}1")
+        if get("fault") == "lost create" { 0 } else { 42 }
     }
 
     fn inspect(id: u64) -> Option<Snapshot> {
@@ -150,14 +173,17 @@ pub layer Release.Fake: Release needs { std.sys.Fs } {
         }
         let assets: Vec<Archive> = []
         if fault == "draft" { draft.id = 40 }
-        if get("built") != "" {
+        if get("built") != "" && fault != "empty queue" {
             if fault == "replaced draft" { draft.id = 41 }
             assets.push(archive("x64", fault))
             if fault != "missing" { assets.push(archive("arm64", fault)) }
             if fault == "duplicate" { assets[1] = archive("x64", fault) }
             if fault == "extra" { assets.push(archive("arm64", fault)) }
         }
-        .Some(Snapshot { draft, archives: assets, published: live, latest: live })
+        let latest = (live && fault != "published not latest") ||
+            (fault == "initial latest" && get("built") == "") ||
+            (fault == "candidate latest" && get("built") != "")
+        .Some(Snapshot { draft, archives: assets, published: live, latest })
     }
 
     fn dispatch(draft: Draft) -> bool {
