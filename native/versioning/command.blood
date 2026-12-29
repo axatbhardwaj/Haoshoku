@@ -22,9 +22,8 @@ priv fn bump_type(name: str, custom: str) -> Bump {
     }
 }
 
-priv fn manifest_version(manifest: str) -> str fails { std.json.Bad } {
-    let root = std.json.Cursor.new(manifest)
-    root.field("version")?.as_str()?
+priv fn interrupted(reason: str) -> Outcome {
+    problem("$reason Inspect local release files, commit and tag. You may need to revert changes.")
 }
 
 priv fn edit(manifest: str, native: str, next: str) -> bool needs { Release } {
@@ -43,26 +42,28 @@ priv fn edit(manifest: str, native: str, next: str) -> bool needs { Release } {
 
 priv fn push_release(name: str) -> Outcome needs { Release } {
     if Release.git(["add", "package.json", "native/versioning/version.blood", "CHANGELOG.md"]).code != 0 {
-        return problem("Git staging failed.")
+        return interrupted("Git staging failed.")
     }
     if Release.git(["commit", "-m", "chore: release $name"]).code != 0 {
-        return problem("Git commit failed.")
+        return interrupted("Git commit failed.")
     }
     let head = Release.git(["rev-parse", "HEAD"])
     let commit = head.output.trim()
-    if head.code != 0 || !hex_id(commit, 40) { return problem("Cannot identify release commit.") }
+    if head.code != 0 || !hex_id(commit, 40) { return interrupted("Cannot identify release commit.") }
     if Release.git(["tag", "-a", name.clone(), "-m", "Release $name", commit.clone()]).code != 0 {
-        return problem("Annotated tag creation failed.")
+        return interrupted("Annotated tag creation failed.")
     }
-    let local = Release.git(["rev-parse", "refs/tags/$name"])
+    let local = Release.git(["rev-parse", "refs/tags/$name^{tag}"])
     let object = local.output.trim()
-    if local.code != 0 || !hex_id(object, 40) { return problem("Cannot identify release tag.") }
-    if Release.git(["push", "--follow-tags"]).code != 0 { return problem("Git push failed.") }
+    if local.code != 0 || !hex_id(object, 40) || object == commit {
+        return interrupted("Cannot identify annotated release tag.")
+    }
+    let peeled = Release.git(["rev-parse", "$object^{commit}"])
+    if peeled.code != 0 || peeled.output.trim() != commit {
+        return interrupted("Tag does not point to the release commit.")
+    }
     let tag = Tag { name: name.clone(), object, commit }
-    if !matches_remote(tag) { return problem("Pushed tag does not match local tag and commit.") }
-    let id = Release.create(tag)
-    if id == 0 { return problem("Cannot create draft. Inspect the pushed tag before retrying.") }
-    resume(Receipt { draft: Draft { id, tag } })
+    push_tag(tag)
 }
 
 pub fn run(args: Vec<str>) -> Outcome needs { Release } {
@@ -74,15 +75,20 @@ pub fn run(args: Vec<str>) -> Outcome needs { Release } {
         if arg == "--help" || arg == "-h" { help = true }
         else if arg == "--yes" || arg == "-y" { yes = true }
         else if arg.starts_with("--bump=") {
+            if name != "" { return invalid("Specify --bump only once.") }
             name = arg.strip_prefix("--bump=") ?? ""
             if name == "" { return invalid("Missing bump type.") }
         } else if arg.starts_with("--version=") {
+            if custom != "" { return invalid("Specify --version only once.") }
             custom = arg.strip_prefix("--version=") ?? ""
             if custom == "" { return invalid("Missing version.") }
         } else { return invalid("Unknown argument. ${usage()}") }
     }
     if help { return Outcome { code: 0, message: usage() } }
     if custom != "" && name == "" { name = "custom" }
+    if custom != "" && name != "custom" {
+        return invalid("--version cannot be combined with a non-custom bump.")
+    }
     if name != "" && name != "custom" && name != "major" && name != "minor" && name != "patch" {
         return invalid("Invalid --bump. Expected patch, minor, major or custom.")
     }
@@ -94,7 +100,10 @@ pub fn run(args: Vec<str>) -> Outcome needs { Release } {
     if status.code != 0 { return problem("Git status failed. Cannot verify clean tree.") }
     if status.output.trim() != "" { return problem("Commit or stash changes before releasing.") }
     let manifest = Release.read("package.json")
-    let current = manifest_version(manifest) ?? ""
+    let .Some(parsed) = (parse_manifest(manifest) ?? .None) else {
+        return problem("Expected one version in a valid package.json.")
+    }
+    let current = parsed.version
     let native = Release.read("native/versioning/version.blood")
     if !valid_version(current) || current != currentVersion() || native != version_source(current) {
         return problem("Check package.json and the native version source before releasing.")
@@ -102,6 +111,9 @@ pub fn run(args: Vec<str>) -> Outcome needs { Release } {
     if name == "" {
         name = Release.prompt(.BumpType) ?? ""
         if name == "" { return cancelled() }
+        if name != "custom" && name != "patch" && name != "minor" && name != "major" {
+            return invalid("Invalid bump selection.")
+        }
     }
     if name == "custom" && custom == "" {
         custom = Release.prompt(.Version) ?? ""
