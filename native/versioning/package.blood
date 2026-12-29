@@ -1,4 +1,5 @@
 Package {
     name: "haoshoku_versioning"
     caps: []
+    test_caps: [.Fs]
 }
