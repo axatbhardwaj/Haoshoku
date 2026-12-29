@@ -108,6 +108,7 @@ test "direct deploy follows a live link while atomic deploy replaces it" {
 test "portable prose changes only the exact home prefix" {
     let prose = "/home/me/a /home/me2/a /home/me/b"
     assert portabilizeHome(prose, "/home/me/") == "~/a /home/me2/a ~/b"
+    assert portabilizeHome(prose, "/home/me") == "~/a /home/me2/a ~/b"
 }
 
 test "revalidation rejects a concurrent edit and leaves no staged file" {
@@ -227,5 +228,90 @@ test "old backup alone never replaces live first capture, even after revert" {
         assert std.sys.Fs.read_text("${dst}.haoshoku-first-capture")? == "personal"
         assert !safeCopyFile(src, dst, CopyOptions {})?
         assert std.sys.Fs.list(tmp.path())?.len() == 6
+    }
+}
+
+test "tree replay follows live and dangling destination links in both modes" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let src = tmp.join("source")?
+        let dst = tmp.join("dest")?
+        std.sys.Fs.make_dir_all(src)?
+        std.sys.Fs.make_dir_all(dst)?
+        fixture("$src/file", "new", 0o751)?
+        std.sys.Fs.symlink("../target", "$dst/file")?
+        for skip in [false, true] {
+            for _ in 0..2 {
+                assert copyDirRecursive(src, dst, skip)?.is_empty()
+                assert std.sys.Fs.read_link("$dst/file")? == "../target"
+                assert std.sys.Fs.read_text(tmp.join("target")?)? == "new"
+                assert permissions(tmp.join("target")?)? == 0o751
+                fixture(tmp.join("target")?, "old", 0o600)?
+            }
+            std.sys.Fs.remove(tmp.join("target")?)?
+        }
+    }
+}
+
+test "a tree link cannot displace an empty directory or erase itself" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let src = tmp.join("source")?
+        let dst = tmp.join("dest")?
+        std.sys.Fs.make_dir_all(src)?
+        std.sys.Fs.make_dir_all("$dst/link")?
+        std.sys.Fs.symlink("target", "$src/link")?
+        let result = try copyDirRecursive(src, dst, false)
+        assert result.is_err()
+        assert std.sys.Fs.lstat("$dst/link")?.kind is .Dir
+        fixture("$src/target", "keep", 0o600)?
+        let _ = copyDirRecursive(src, src, false)?
+        assert std.sys.Fs.read_link("$src/link")? == "target"
+        assert std.sys.Fs.read_text("$src/target")? == "keep"
+    }
+}
+
+test "invalid filename bytes fail the tree copy explicitly" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let src = tmp.join("source")?
+        std.sys.Fs.make_dir_all(src)?
+        let raw: Vec<u8> = [97, 255, 98]
+        let bad = std.path.OsPath.from_str(src).join(raw)
+        std.sys.Fs.write_os(bad, b"personal")?
+        defer std.sys.Fs.remove_os(bad)?
+        let rejected = try {
+            let _ = copyDirRecursive(src, tmp.join("dest")?, false)?
+            false
+        } catch {
+            std.sys.IoError { kind, .. } => kind is .Invalid
+        }
+        assert rejected
+    }
+}
+
+test "a contended direct copy times out before creating backups" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let src = tmp.join("source")?
+        let dst = tmp.join("live")?
+        fixture(src, "new", 0o755)?
+        fixture(dst, "user", 0o600)?
+        let lock = std.sys.Fs.open(dst, .Read)?
+        defer std.sys.Fs.close(move lock)?
+        std.sys.Fs.lock(lock, .Exclusive)?
+        let timedOut = try {
+            let _ = safeCopyFile(src, dst, CopyOptions {})?
+            false
+        } catch {
+            std.sys.IoError { kind, path } => kind is .TimedOut && path == dst
+        }
+        assert timedOut
+        assert std.sys.Fs.read_text(dst)? == "user"
+        assert std.sys.Fs.list(tmp.path())?.len() == 2
     }
 }
