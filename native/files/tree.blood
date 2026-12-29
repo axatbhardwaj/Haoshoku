@@ -45,7 +45,7 @@ priv fn copyTree(src: str, dest: str, skip: bool, mut skipped: Vec<str>)
 // Unlike Fs.copy_file, copyFileSync writes through destination links and
 // retains the inode. Read before truncation, including for aliased paths.
 priv fn copyTreeFile(src: str, dest: str) needs { std.sys.Fs } fails { std.sys.IoError } {
-    if liveFile(dest)? && targetId(src)? == targetId(dest)? { return }
+    if fileTarget(dest)? == .Some(targetId(src)?) { return }
     let bytes = std.sys.Fs.read(src)?
     let mode = permissions(src)?
     let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(dest), .Truncate, 0o600)?
