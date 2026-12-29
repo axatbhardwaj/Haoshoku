@@ -1,6 +1,6 @@
 namespace haoshoku_versioning
 
-pub enum Bump { Patch, Minor, Major, Custom(str) }
+priv enum Bump { Patch, Minor, Major, Custom(str) }
 
 priv fn decimal(s: str) -> bool {
     if s.len() == 0 { return false }
@@ -51,24 +51,33 @@ priv fn changelog(content: str, version: str, date: str) -> str {
     if found { std.text.join(lines, "\n") } else { "" }
 }
 
-// Inspect only the root object. Keep unrelated keys and formatting byte-identical.
-priv fn package_edit(source: str, current: str, next: str) -> str fails { std.json.Bad } {
+priv struct Manifest { version: str, prefix: str, suffix: str }
+
+// Use the same strict, single root version for prompting and editing.
+priv fn parse_manifest(source: str) -> Option<Manifest> fails { std.json.Bad } {
     let document = std.json.Cursor.new(source)
     let fields = document
     document.skip_value()?
-    if !document.at_end() { return "" }
-    let edited = ""
+    if !document.at_end() { return .None }
+    let result: Option<Manifest> = .None
     while fields.next_field()? is .Some(field) {
         if field.key_eq("version") {
-            if edited != "" || field.value.as_str()? != current { return "" }
+            if result is .Some(_) { return .None }
+            let version = field.value.as_str()?
             let end = fields.offset()
             let start = end - field.value.raw()?.len()
-            let prefix = source.get_view(0, start) ?? ""
-            let suffix = source.get_view(end, source.len()) ?? ""
-            edited = "$prefix\"$next\"$suffix"
+            let .Some(prefix) = source.get_view(0, start) else { return .None }
+            let .Some(suffix) = source.get_view(end, source.len()) else { return .None }
+            result = .Some(Manifest { version, prefix: prefix.to_owned(), suffix: suffix.to_owned() })
         }
     }
-    edited
+    result
+}
+
+priv fn package_edit(source: str, current: str, next: str) -> str fails { std.json.Bad } {
+    let .Some(parsed) = parse_manifest(source)? else { return "" }
+    if parsed.version != current { return "" }
+    "${parsed.prefix}\"$next\"${parsed.suffix}"
 }
 
 priv fn version_source(version: str) -> str {
