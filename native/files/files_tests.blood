@@ -353,3 +353,72 @@ test "atomic replacement of a looping link treats it as missing" {
         assert std.sys.Fs.list(tmp.path())?.len() == 2
     }
 }
+
+test "empty tree destinations must resolve to directories at every depth" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let src = tmp.join("source")?
+        let dst = tmp.join("dest")?
+        let personal = tmp.join("personal")?
+        let real = tmp.join("real")?
+        std.sys.Fs.make_dir_all("$src/sub")?
+        std.sys.Fs.make_dir_all(dst)?
+        std.sys.Fs.make_dir_all(real)?
+        fixture(personal, "keep", 0o600)?
+        for target in [personal.clone(), tmp.join("missing")?, "$dst/sub"] {
+            std.sys.Fs.symlink(target, "$dst/sub")?
+            let nested = try copyDirRecursive(src, dst, false)
+            assert nested.is_err()
+            let top = try copyDirRecursive("$src/sub", "$dst/sub", true)
+            assert top.is_err()
+            assert std.sys.Fs.read_link("$dst/sub")? == target
+            std.sys.Fs.remove("$dst/sub")?
+        }
+        assert std.sys.Fs.read_text(personal)? == "keep"
+        std.sys.Fs.symlink(real, "$dst/sub")?
+        assert copyDirRecursive(src, dst, false)?.is_empty()
+        fixture("$src/sub/file", "new", 0o751)?
+        assert copyDirRecursive(src, dst, true)?.is_empty()
+        assert std.sys.Fs.read_text("$real/file")? == "new"
+        assert std.sys.Fs.read_link("$dst/sub")? == real
+    }
+}
+
+test "direct copies apply source mode on creation and in-place updates" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let src = tmp.join("source")?
+        let dst = tmp.join("dest")?
+        fixture(src, "first", 0o751)?
+        assert safeCopyFile(src, dst, CopyOptions {})?
+        assert permissions(dst)? == 0o751
+        fixture(src, "second", 0o640)?
+        assert safeCopyFile(src, dst, CopyOptions {})?
+        assert permissions(dst)? == 0o640
+        assert std.sys.Fs.read_text(dst)? == "second"
+        assert permissions("${dst}.bak")? == 0o640
+    }
+}
+
+test "the acquired lock must still protect the inspected target" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let dst = tmp.join("live")?
+        let file = tmp.join("file")?
+        fixture(file, "first", 0o600)?
+        std.sys.Fs.symlink("file", dst)?
+        let original = inspect(dst)?
+        std.sys.Fs.rename(file, tmp.join("saved")?)?
+        fixture(file, "personal", 0o600)?
+        let stale = try withLockedTarget(dst, original) { true }
+        assert stale.is_err()
+        assert std.sys.Fs.read_text(dst)? == "personal"
+        std.sys.Fs.remove(file)?
+        let _ = std.sys.Process.run(std.sys.argv_command(["mkfifo", file.clone()]))?
+        let fifo = try withLockedTarget(dst, original) { true }
+        assert fifo.is_err()
+    }
+}
