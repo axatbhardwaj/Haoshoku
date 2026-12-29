@@ -1,0 +1,110 @@
+namespace haoshoku_files
+
+priv fn fixture(path: str, data: str, mode: u32) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Truncate)?
+    defer std.sys.Fs.close(move fd)?
+    std.sys.Fs.write_all(fd, data)?
+    std.sys.set_file_mode(fd, mode)?
+}
+
+test "atomic deploy inherits original and preserves private live edits through collisions" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let src = tmp.join("source")?
+        let dst = tmp.join("live")?
+        fixture(src, "bundle", 0o755)?
+        fixture(dst, "user", 0o700)?
+        fixture("${dst}.orig", "original", 0o644)?
+        fixture("${dst}.bak", "", 0o644)?
+        assert safeCopyFile(src, dst, CopyOptions { atomic: true, timestamp: .Some(42) })?
+        assert std.sys.Fs.read_text(dst)? == "bundle"
+        assert std.sys.Fs.read_text("${dst}.haoshoku-first-capture")? == "original"
+        assert std.sys.Fs.read_text("${dst}.bak")? == ""
+        assert std.sys.Fs.read_text("${dst}.bak.42")? == "user"
+        assert (std.sys.Fs.stat(dst)?.mode & 0o777) == 0o700
+        assert (std.sys.Fs.stat("${dst}.bak.42")?.mode & 0o777) == 0o600
+        assert (std.sys.Fs.stat("${dst}.haoshoku-first-capture")?.mode & 0o777) == 0o600
+        let live = std.sys.Fs.stat(dst)?
+        assert !safeCopyFile(src, dst, CopyOptions { atomic: true, timestamp: .Some(42) })?
+        assert std.sys.Fs.stat(dst)?.inode == live.inode
+        assert !std.sys.Fs.exists("${dst}.bak.42.1")?
+        for n in 1..=11 {
+            fixture(dst, "edit $n", 0o700)?
+            assert safeCopyFile(src, dst, CopyOptions { atomic: true, timestamp: .Some(42) })?
+            assert std.sys.Fs.read_text("${dst}.bak.42.$n")? == "edit $n"
+        }
+        assert std.sys.Fs.read_text("${dst}.bak.42")? == "user"
+        assert std.sys.Fs.read_text("${dst}.haoshoku-first-capture")? == "original"
+    }
+}
+
+test "tree replay recreates relative and dangling links or removes stale entries" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let src = tmp.join("source")?
+        let dst = tmp.join("out")?
+        std.sys.Fs.make_dir_all("$src/sub")?
+        fixture("$src/sub/file", "hello", 0o755)?
+        std.sys.Fs.symlink("sub", "$src/dir")?
+        std.sys.Fs.symlink("sub/file", "$src/link")?
+        std.sys.Fs.symlink("missing", "$src/gone")?
+        for _ in 0..2 {
+            assert copyDirRecursive(src, dst, false)?.is_empty()
+            assert std.sys.Fs.read_link("$dst/dir")? == "sub"
+            assert std.sys.Fs.read_link("$dst/link")? == "sub/file"
+            assert std.sys.Fs.read_link("$dst/gone")? == "missing"
+        }
+        let skipped = copyDirRecursive(src, dst, true)?
+        assert skipped.len() == 3 && skipped.contains("$src/gone")
+        assert std.sys.Fs.list(dst)?.len() == 1
+        assert std.sys.Fs.read_text("$dst/sub/file")? == "hello"
+        assert (std.sys.Fs.stat("$dst/sub/file")?.mode & 0o777) == 0o755
+    }
+}
+
+test "fresh atomic binary deploy inherits source permissions without backups" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let src = tmp.join("binary")?
+        let dst = tmp.join("live")?
+        fixture(src, "", 0o755)?
+        let bytes: Vec<u8> = [0, 255, 254]
+        std.sys.Fs.write(src, bytes)?
+        assert safeCopyFile(src, dst, CopyOptions { atomic: true })?
+        assert std.sys.Fs.read(dst)? == bytes
+        assert (std.sys.Fs.stat(dst)?.mode & 0o777) == 0o755
+        assert std.sys.Fs.list(tmp.path())?.len() == 2
+    }
+}
+
+test "direct deploy follows a live link while atomic deploy replaces it" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let src = tmp.join("source")?
+        let dst = tmp.join("live")?
+        let target = tmp.join("target")?
+        fixture(src, "direct", 0o755)?
+        fixture(target, "before", 0o644)?
+        std.sys.Fs.symlink("target", dst)?
+        assert safeCopyFile(src, dst, CopyOptions { timestamp: .Some(1) })?
+        assert std.sys.Fs.read_link(dst)? == "target"
+        assert std.sys.Fs.read_text(target)? == "direct"
+        assert std.sys.Fs.read_text("${dst}.bak")? == "before"
+        assert (std.sys.Fs.stat("${dst}.bak")?.mode & 0o777) == 0o644
+        assert std.sys.Fs.read_text("${dst}.haoshoku-first-capture")? == "before"
+        fixture(src, "atomic", 0o600)?
+        assert safeCopyFile(src, dst, CopyOptions { atomic: true, timestamp: .Some(2) })?
+        assert std.sys.Fs.lstat(dst)?.kind is .File
+        assert std.sys.Fs.read_text(target)? == "direct"
+        assert std.sys.Fs.read_text(dst)? == "atomic"
+        assert std.sys.Fs.read_text("${dst}.bak.2")? == "direct"
+    }
+}
+
+test "portable prose changes only the exact home prefix" {
+    assert portabilizeHome("/home/me/a /home/me2/a /home/me/b", "/home/me/") == "~/a /home/me2/a ~/b"
+}
