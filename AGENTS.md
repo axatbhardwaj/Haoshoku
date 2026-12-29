@@ -21,7 +21,7 @@ never Linear. If the right GitHub location is unclear, ask me before creating a 
 | `bun.lock`      | Dependency lockfile (Bun)         | Checking exact dependency versions              |
 | `bunfig.toml`   | Test preload that isolates HOME   | Debugging test isolation                        |
 | `install.sh`    | No-Bun Linux binary installer     | Changing install locations or release downloads |
-| `AGENTS.md`     | Codex copy of this file; keep both in sync | Editing repo guidance for either harness |
+| `AGENTS.md`     | Shared project guidance for Claude Code and Codex | Editing repo guidance for either harness |
 | `biome.json`    | Lint/format config and fixture excludes | Changing lint rules or excluded fixtures |
 | `BRANCH-NOTES.md` | Dated log of branch outcomes and test counts | Checking what a past branch delivered |
 
