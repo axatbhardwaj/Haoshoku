@@ -1,5 +1,9 @@
 namespace haoshoku_versioning
 
+priv fn patch_version() -> str {
+    next_version(currentVersion(), .Patch)
+}
+
 test "help and invalid arguments never reach Git" {
     provide { std.sys.MemFs, Release.Fake } {
         for help in ["--help", "-h"] {
@@ -20,12 +24,12 @@ test "clean checkout releases exactly one annotated tag and two downloads" {
         setup()
         let result = run(["--bump=patch", "--yes"])
         assert result.code == 0
-        assert result.message.contains("v13.5.1")
-        assert get("package.json") == r#"{"version":"13.5.1"}"#
-        assert get("native/versioning/version.blood") == version_source("13.5.1")
-        assert get("CHANGELOG.md") == "# Changelog\n\n## 13.5.1 - 2026-12-30\n"
+        assert result.message.contains("v${patch_version()}")
+        assert get("package.json") == "{\"version\":\"${patch_version()}\"}"
+        assert get("native/versioning/version.blood") == version_source(patch_version())
+        assert get("CHANGELOG.md") == "# Changelog\n\n## ${patch_version()} - 2026-12-30\n"
         assert get("trace") == expected_trace()
-        assert get("latest") == "v13.5.1"
+        assert get("latest") == "v${patch_version()}"
         assert get("downloads") == "x64 arm64"
     }
 }
@@ -34,7 +38,8 @@ test "failed or partial builds and uploads leave previous downloads in place" {
     for fault in [
         "delay x64", "delay arm64", "fail x64", "fail arm64",
         "interrupt x64", "interrupt arm64", "upload delayed", "upload failed",
-        "upload interrupted", "missing", "duplicate", "extra", "name", "digest",
+        "upload interrupted", "x64 delayed", "x64 failed", "x64 interrupted",
+        "missing", "duplicate", "extra", "name", "digest",
         "invalid digest", "version", "arch", "resources", "commit", "tag", "draft",
         "unannotated", "moved", "wrong build", "replaced draft",
     ] {
@@ -44,7 +49,7 @@ test "failed or partial builds and uploads leave previous downloads in place" {
             let result = run(["--bump=patch", "-y"])
             assert result.code == 1
             assert !result.message.contains("completed")
-            assert get("latest") == "v13.5.0"
+            assert get("latest") == "v${currentVersion()}"
             assert get("downloads") == "old x64 arm64"
             assert !get("trace").contains("promote")
         }
@@ -115,7 +120,7 @@ test "a failed file, process or draft action stops the sequence immediately" {
             put("fault", if event == "apply" { "write" } else { event.clone() })
             assert run(["--bump=patch", "-y"]).code == 1
             assert get("trace") == prefix
-            assert get("latest") == "v13.5.0"
+            assert get("latest") == "v${currentVersion()}"
         }
         if event == "dispatch" { break }
     }
@@ -129,9 +134,9 @@ test "retry uses the same draft and reconciles ambiguous promotion without repub
             let result = run(["--bump=patch", "-y"])
             assert result.code == 1
             if fault == "lost readback" {
-                assert get("latest") == "v13.5.1"
+                assert get("latest") == "v${patch_version()}"
             } else {
-                assert get("latest") == "v13.5.0"
+                assert get("latest") == "v${currentVersion()}"
             }
             put("fault", "")
             if result.retry is .Some(receipt) {
