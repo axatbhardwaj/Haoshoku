@@ -46,7 +46,7 @@ test "duplicate and trailing manifest data stop before prompting" {
 }
 
 test "push, remote and creation failures resume the original release exactly once" {
-    for fault in ["push --follow-tags", "lost push", "remote", "create", "lost create", "lookup"] {
+    for fault in ["push", "lost push", "remote", "create", "lost create", "lookup"] {
         provide { std.sys.MemFs, Release.Fake } {
             setup()
             put("fault", fault)
@@ -64,14 +64,14 @@ test "push, remote and creation failures resume the original release exactly onc
                 assert trace.split(event).len() == 2
             }
             assert get("created") == "1"
-            let pushes = if fault == "push --follow-tags" { 2u64 } else { 1u64 }
-            assert trace.split("push --follow-tags\n").len() == pushes + 1
+            let pushes = if fault == "push" { 2u64 } else { 1u64 }
+            assert trace.split("push\n").len() == pushes + 1
         }
     }
 }
 
 test "unverified tag or draft never triggers a retry write" {
-    for fault in ["tag", "commit", "remote", "unannotated", "lookup", "wrong draft tag"] {
+    for fault in ["tag", "commit", "remote", "unannotated", "absent", "lookup", "wrong draft tag"] {
         provide { std.sys.MemFs, Release.Fake } {
             setup()
             put("fault", "lost create")
@@ -132,7 +132,7 @@ test "pinned retry refuses a swapped pair without dispatch or promotion" {
 
 test "failures after edits give recovery guidance and pending is distinct" {
     for event in expected_trace().split("\n") {
-        if event == "push --follow-tags" { break }
+        if event == "push" { break }
         if event == "status --porcelain" || event == "apply" { continue }
         provide { std.sys.MemFs, Release.Fake } {
             setup()
@@ -148,5 +148,55 @@ test "failures after edits give recovery guidance and pending is distinct" {
         let result = run(["--bump=patch", "-y"])
         assert result.code == 1
         assert result.message.contains("pending")
+    }
+}
+
+test "failed push retries require authoritative absence and unchanged local identity" {
+    provide { std.sys.MemFs, Release.Fake } {
+        setup()
+        put("fault", "push")
+        let first = run(["--bump=patch", "-y"])
+        let .Some(receipt) = first.retry else { assert false; return }
+        put("trace", "")
+        put("fault", "remote")
+        assert resume(receipt).code == 1
+        assert get("trace") == "remote\n"
+        put("fault", "changed local")
+        assert resume(receipt).code == 1
+        assert get("pushed") == ""
+        assert get("created") == ""
+    }
+}
+
+test "wrong peeled commit never reaches push" {
+    provide { std.sys.MemFs, Release.Fake } {
+        setup()
+        put("fault", "wrong peel")
+        assert run(["--bump=patch", "-y"]).code == 1
+        assert !get("trace").contains("push")
+    }
+}
+
+test "missing pinned draft is never replaced" {
+    provide { std.sys.MemFs, Release.Fake } {
+        setup()
+        put("fault", "dispatch")
+        let first = run(["--bump=patch", "-y"])
+        let .Some(receipt) = first.retry else { assert false; return }
+        put("trace", "")
+        put("fault", "inspect")
+        assert resume(receipt).code == 1
+        assert get("trace") == "remote\ninspect\n"
+    }
+}
+
+test "empty build queue reports pending without premature promotion" {
+    provide { std.sys.MemFs, Release.Fake } {
+        setup()
+        put("fault", "empty queue")
+        let result = run(["--bump=patch", "-y"])
+        assert result.code == 1
+        assert result.message.contains("pending")
+        assert !get("trace").contains("promote")
     }
 }
