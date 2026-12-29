@@ -18,18 +18,18 @@ priv fn setup() needs { std.sys.Fs } {
     try {
         std.sys.Fs.make_dir_all("/native/versioning")?
     } catch { _ => { assert false } }
-    put("package.json", r#"{"version":"13.5.0"}"#)
+    put("package.json", "{\"version\":\"${currentVersion()}\"}")
     put("native/versioning/version.blood", version_source(currentVersion()))
     put("CHANGELOG.md", "# Changelog\n\n## Unreleased\n")
-    put("latest", "v13.5.0")
+    put("latest", "v${currentVersion()}")
     put("downloads", "old x64 arm64")
 }
 
 priv fn expected_trace() -> str {
     let trace = "status --porcelain\napply\nadd package.json native/versioning/version.blood CHANGELOG.md\n"
-    trace.push("commit -m chore: release v13.5.1\nrev-parse HEAD\n")
-    trace.push("tag -a v13.5.1 -m Release v13.5.1 ${"c".repeat(40)}\n")
-    trace.push("rev-parse refs/tags/v13.5.1\npush --follow-tags\nremote\ncreate\nremote\n")
+    trace.push("commit -m chore: release v${patch_version()}\nrev-parse HEAD\n")
+    trace.push("tag -a v${patch_version()} -m Release v${patch_version()} ${"c".repeat(40)}\n")
+    trace.push("rev-parse refs/tags/v${patch_version()}\npush --follow-tags\nremote\ncreate\nremote\n")
     trace.push("inspect\ndispatch\ninspect\nremote\npromote\ninspect\nremote\n")
     trace
 }
@@ -58,6 +58,11 @@ priv fn archive(arch: str, fault: str) -> Archive needs { std.sys.Fs } {
     if fault == "delay $arch" { asset.built = .Pending }
     if fault == "fail $arch" { asset.built = .Failed }
     if fault == "interrupt $arch" { asset.built = .Interrupted }
+    if arch == "x64" {
+        if fault == "x64 delayed" { asset.uploaded = .Pending }
+        if fault == "x64 failed" { asset.uploaded = .Failed }
+        if fault == "x64 interrupted" { asset.uploaded = .Interrupted }
+    }
     if arch == "arm64" {
         if fault == "upload delayed" { asset.uploaded = .Pending }
         if fault == "upload failed" { asset.uploaded = .Failed }
