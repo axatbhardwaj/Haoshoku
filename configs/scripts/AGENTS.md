@@ -60,7 +60,7 @@ binary acts as a PATH-shadow wrapper for that binary.
   the sites with:
 
   ```bash
-  grep -RIn --exclude='CLAUDE.md' -- 'brave-haoshoku/flux' .
+  grep -RIn --exclude='AGENTS.md' -- 'brave-haoshoku/flux' .
   ```
 
 - Profile window-class decision: retain `chromium-flux`
