@@ -148,3 +148,13 @@ test "retry uses the same draft and reconciles ambiguous promotion without repub
         }
     }
 }
+
+test "reject a changed digest pair even if readback claims to be internally consistent" {
+    provide { std.sys.MemFs, Release.Fake } {
+        setup()
+        put("fault", "changed after promotion")
+        let result = run(["--bump=patch", "-y"])
+        assert result.code == 1
+        assert !result.message.contains("completed")
+    }
+}
