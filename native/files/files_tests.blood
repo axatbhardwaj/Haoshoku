@@ -108,3 +108,34 @@ test "direct deploy follows a live link while atomic deploy replaces it" {
 test "portable prose changes only the exact home prefix" {
     assert portabilizeHome("/home/me/a /home/me2/a /home/me/b", "/home/me/") == "~/a /home/me2/a ~/b"
 }
+
+test "revalidation rejects a concurrent edit and leaves no staged file" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let src = tmp.join("source")?
+        let dst = tmp.join("live")?
+        fixture(src, "bundle", 0o755)?
+        fixture(dst, "user", 0o600)?
+        let result = try guardedCopyFile(src, dst, CopyOptions { atomic: true }) { staged =>
+            if staged { fixture(dst, "changed", 0o600)? }
+        }
+        assert result.is_err()
+        assert std.sys.Fs.read_text(dst)? == "changed"
+        assert std.sys.Fs.list(tmp.path())?.len() == 5
+    }
+}
+
+test "failed rename to a directory clears the owned temporary only" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let dst = tmp.join("live")?
+        std.sys.Fs.make_dir_all(dst)?
+        fixture("$dst/keep", "original", 0o600)?
+        let result = try replaceAtomic(dst, b"new", 0o600) {}
+        assert result.is_err()
+        assert std.sys.Fs.read_text("$dst/keep")? == "original"
+        assert std.sys.Fs.list(tmp.path())?.len() == 1
+    }
+}
