@@ -50,3 +50,101 @@ test "failed or partial builds and uploads leave previous downloads in place" {
         }
     }
 }
+
+test "cancel or decline at any prompt without writing files" {
+    for cancel in ["bump", "version", "confirmation", "decline"] {
+        provide { std.sys.MemFs, Release.Fake } {
+            setup()
+            put("tty", "true")
+            if cancel != "bump" { put("bump", "custom") }
+            if cancel != "version" { put("version", "77.8.9") }
+            if cancel == "decline" { put("confirm", "no") }
+            let result = run([])
+            assert result.code == 0
+            assert result.message.contains("cancelled")
+            assert get("trace") == "status --porcelain\n"
+            assert get("CHANGELOG.md").contains("Unreleased")
+        }
+    }
+}
+
+test "interactive and explicit versions reach the same release" {
+    for mode in ["interactive", "explicit", "custom"] {
+        provide { std.sys.MemFs, Release.Fake } {
+            setup()
+            let args: Vec<str> = []
+            if mode == "interactive" {
+                put("tty", "true")
+                put("bump", "custom")
+                put("version", "77.8.9")
+                put("confirm", "yes")
+            } else {
+                args = ["--version=77.8.9", "-y"]
+                if mode == "custom" { args.push("--bump=custom") }
+            }
+            assert run(args).code == 0
+            assert get("latest") == "v77.8.9"
+            if mode == "interactive" { assert get("prompt") == "Ready to release v77.8.9?" }
+        }
+    }
+}
+
+test "dirty tree, stale versions and missing headings never write" {
+    for fault in ["dirty", "package.json", "native/versioning/version.blood", "CHANGELOG.md"] {
+        provide { std.sys.MemFs, Release.Fake } {
+            setup()
+            if fault == "dirty" { put("status", "?? new-file\n") }
+            if fault == "package.json" { put(fault, r#"{"version":"88.9.9"}"#) }
+            if fault == "native/versioning/version.blood" { put(fault, version_source("88.9.9")) }
+            if fault == "CHANGELOG.md" { put(fault, "## 8.6.1 - 2026-08-15\n") }
+            assert run(["--bump=patch", "-y"]).code == 1
+            assert get("trace") == "status --porcelain\n"
+        }
+    }
+}
+
+test "a failed file, process or draft action stops the sequence immediately" {
+    let events = expected_trace().split("\n")
+    let prefix = ""
+    for event in events {
+        if event == "promote" { break }
+        prefix.push("$event\n")
+        if event == "remote" { continue }
+        provide { std.sys.MemFs, Release.Fake } {
+            setup()
+            put("fault", if event == "apply" { "write" } else { event.clone() })
+            assert run(["--bump=patch", "-y"]).code == 1
+            assert get("trace") == prefix
+            assert get("latest") == "v13.5.0"
+        }
+        if event == "dispatch" { break }
+    }
+}
+
+test "retry uses the same draft and reconciles ambiguous promotion without republishing" {
+    for fault in ["upload delayed", "promotion failed", "lost readback", "dispatch"] {
+        provide { std.sys.MemFs, Release.Fake } {
+            setup()
+            put("fault", fault)
+            let result = run(["--bump=patch", "-y"])
+            assert result.code == 1
+            if fault == "lost readback" {
+                assert get("latest") == "v13.5.1"
+            } else {
+                assert get("latest") == "v13.5.0"
+            }
+            put("fault", "")
+            if result.retry is .Some(receipt) {
+                assert resume(receipt).code == 0
+                assert resume(receipt).code == 0
+                assert get("downloads") == "x64 arm64"
+                let trace = get("trace")
+                assert trace.split("apply\n").len() == 2
+                assert trace.split("create\n").len() == 2
+                assert trace.split("push --follow-tags\n").len() == 2
+                let attempts = if fault == "promotion failed" { 2u64 } else { 1u64 }
+                assert trace.split("promote\n").len() == attempts + 1
+            } else { assert false }
+        }
+    }
+}
