@@ -146,7 +146,7 @@ test "retry uses the same draft and reconciles ambiguous promotion without repub
                 let trace = get("trace")
                 assert trace.split("apply\n").len() == 2
                 assert trace.split("create\n").len() == 2
-                assert trace.split("push --follow-tags\n").len() == 2
+                assert trace.split("push\n").len() == 2
                 let attempts = if fault == "promotion failed" { 2u64 } else { 1u64 }
                 assert trace.split("promote\n").len() == attempts + 1
             } else { assert false }
