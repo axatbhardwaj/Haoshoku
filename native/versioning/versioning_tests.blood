@@ -1,0 +1,25 @@
+namespace haoshoku_versioning
+
+test "bump increments only the selected component and resets lower ones" {
+    assert next_version("5.5.3", .Patch) == "5.5.4"
+    assert next_version("5.5.9", .Patch) == "5.5.10"
+    assert next_version("5.5.3", .Minor) == "5.6.0"
+    assert next_version("5.0.7", .Minor) == "5.1.0"
+    assert next_version("5.5.3", .Major) == "6.0.0"
+    assert next_version("0.9.9", .Major) == "1.0.0"
+    assert next_version("5.5.3", .Custom("9.1.2")) == "9.1.2"
+}
+
+test "reject malformed current and custom versions" {
+    for bad in ["5.x", "5.5", "", "9.1", "5.6.0-rc1", "5.6.0\n", "5..1", "x.0.0"] {
+        assert next_version(bad, .Patch) == ""
+        assert next_version("5.5.3", .Custom(bad.clone())) == ""
+    }
+}
+
+test "replace just the Unreleased heading and refuse a second release" {
+    let before = "# Changelog\n\n## Unreleased\n\n- New.\n\n## 7.2.2 - 2026-08-05\n"
+    let after = "# Changelog\n\n## 7.3.0 - 2026-08-06\n\n- New.\n\n## 7.2.2 - 2026-08-05\n"
+    assert changelog(before, "7.3.0", "2026-08-06") == after
+    assert changelog(after, "9.0.1", "2099-01-01") == ""
+}
