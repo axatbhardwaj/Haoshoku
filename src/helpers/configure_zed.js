@@ -10,6 +10,10 @@ const ZED_CONFIG_DIR = path.join(HOME, ".config", "zed");
 const CONFIGS_DIR = path.join(PROJECT_ROOT, "configs");
 const ZED_BACKUP_DIR = path.join(CONFIGS_DIR, "zed");
 
+// Keep project guidance and safeCopyFile backups local to each side.
+const THEME_GUIDANCE_RE =
+  /^(?:AGENTS|CLAUDE)\.md(?:\.(?:bak(?:\.\d+)*|orig|haoshoku-first-capture))*$/;
+
 const SENSITIVE_KEYS = ["ssh_connections"];
 
 // Any object key whose name matches this is a credential and must never land
@@ -299,6 +303,7 @@ export async function backupZedConfig(opts = {}) {
   if (fs.existsSync(themesDir)) {
     const themes = fs.readdirSync(themesDir);
     for (const theme of themes) {
+      if (THEME_GUIDANCE_RE.test(theme)) continue;
       const src = path.join(themesDir, theme);
       const dest = path.join(backupDir, "themes", theme);
       fs.copyFileSync(src, dest);
@@ -325,6 +330,7 @@ export async function syncZedTheme(opts = {}) {
   if (fs.existsSync(themesDir)) {
     const themes = fs.readdirSync(themesDir);
     for (const theme of themes) {
+      if (THEME_GUIDANCE_RE.test(theme)) continue;
       const src = path.join(themesDir, theme);
       const dest = path.join(zedConfigDir, "themes", theme);
       safeCopyFile(src, dest);
