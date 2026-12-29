@@ -197,9 +197,13 @@ test("keeps all shared instruction payloads out of the bundle", () => {
 	}
 });
 
-test("keeps project tracking guidance mirrored and the report check available", () => {
+test("keeps a single regular AGENTS.md at the project root", () => {
+	expect(fs.lstatSync(path.join(root, "AGENTS.md")).isFile()).toBe(true);
+	expect(fs.readdirSync(root)).not.toContain("CLAUDE.md");
+});
+
+test("keeps project tracking guidance and the report check available", () => {
 	const agents = fs.readFileSync(path.join(root, "AGENTS.md"), "utf8");
-	expect(fs.readFileSync(path.join(root, "CLAUDE.md"), "utf8")).toBe(agents);
 	const tracking = agents
 		.split("## Planning and issue tracking")[1]
 		.split("\n## ")[0]

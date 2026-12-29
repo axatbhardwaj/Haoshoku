@@ -104,6 +104,7 @@ describe("installUserScripts — deployment", () => {
 		seedScript(tmpProjectRoot, "real-tool");
 		const dir = scriptsSrcDir(tmpProjectRoot);
 		const localBin = path.join(tmpHome, ".local", "bin");
+		fs.writeFileSync(path.join(dir, "AGENTS.md"), "# guidance\n");
 		fs.writeFileSync(path.join(dir, "CLAUDE.md"), "# guidance\n");
 		fs.mkdirSync(localBin, { recursive: true });
 		fs.writeFileSync(path.join(localBin, "CLAUDE.md"), "# stale guidance\n");
@@ -114,6 +115,7 @@ describe("installUserScripts — deployment", () => {
 			projectRoot: tmpProjectRoot,
 		});
 
+		expect(fs.existsSync(path.join(localBin, "AGENTS.md"))).toBe(false);
 		expect(fs.existsSync(path.join(localBin, "CLAUDE.md"))).toBe(false);
 		expect(fs.existsSync(path.join(localBin, "CLAUDE.md.bak"))).toBe(false);
 		expect(fs.existsSync(path.join(localBin, "real-tool"))).toBe(true);

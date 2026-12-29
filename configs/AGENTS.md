@@ -29,6 +29,6 @@ Template configuration files copied to user's `~/.config/` during setup.
 | `zed/`          | Zed editor config (sanitized backup)    | Modifying Zed settings, themes            |
 | `audio/`        | PipeWire/WirePlumber drop-in configs (portable PipeWire + device-routed WirePlumber variants; PC has the lossless headset rule) | Modifying audio config, adding device-specific WirePlumber rules |
 | `mimeapps/`     | XDG default-application associations (`mimeapps.list`) — fully portable, no device routing | Changing default apps for MIME types or URI scheme handlers |
-| `omarchy/`      | Omarchy 4 Hyprland Lua overlays and keybinding-swap registry | Read `omarchy/CLAUDE.md` before changing overlays, require wiring, keybindings, or ownership boundaries |
+| `omarchy/`      | Omarchy 4 Hyprland Lua overlays and keybinding-swap registry | Read `omarchy/AGENTS.md` before changing overlays, require wiring, keybindings, or ownership boundaries |
 | `scripts/`      | Executable shell wrappers deployed to `~/.local/bin/` | Adding PATH-shadow wrappers, game-launch hooks |
 | `worktree-cleanup/` | Safe fleet disk-cleanup scripts and daily systemd user timer | Modifying cleanup eligibility, deployment, or scheduling |

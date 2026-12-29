@@ -35,13 +35,16 @@ afterEach(() => {
   fs.rmSync(tmpProjectRoot, { recursive: true, force: true });
 });
 
-function seedRepo({ withClaudeMd = false, withTest = false } = {}) {
+function seedRepo({ withGuidance = false, withTest = false } = {}) {
   const d = repoDir();
   fs.writeFileSync(path.join(d, SCRIPT), SCRIPT_CONTENT);
   fs.writeFileSync(path.join(d, "disk-cleanup-tmpfiles.conf"), "q /tmp 1777 root root 3d\nq /var/tmp 1777 root root 30d\n");
   fs.writeFileSync(path.join(d, SERVICE), SERVICE_CONTENT);
   fs.writeFileSync(path.join(d, TIMER), TIMER_CONTENT);
-  if (withClaudeMd) fs.writeFileSync(path.join(d, "CLAUDE.md"), "# doc\n");
+  if (withGuidance) {
+    fs.writeFileSync(path.join(d, "AGENTS.md"), "# doc\n");
+    fs.writeFileSync(path.join(d, "CLAUDE.md"), "# doc\n");
+  }
   if (withTest)
     fs.writeFileSync(path.join(d, "test-cleanup.sh"), "#!/usr/bin/env bash\n");
 }
@@ -106,13 +109,14 @@ describe("syncWorktreeCleanup — repo -> live", () => {
     expect(fs.existsSync(liveSystemdDir())).toBe(true);
   });
 
-  it("does NOT deploy CLAUDE.md or test-cleanup.sh", async () => {
-    seedRepo({ withClaudeMd: true, withTest: true });
+  it("does NOT deploy guidance files or test-cleanup.sh", async () => {
+    seedRepo({ withGuidance: true, withTest: true });
     await wtc.syncWorktreeCleanup({
       home: tmpHome,
       projectRoot: tmpProjectRoot,
       ...NOEXEC,
     });
+    expect(fs.existsSync(path.join(liveScriptDir(), "AGENTS.md"))).toBe(false);
     expect(fs.existsSync(path.join(liveScriptDir(), "CLAUDE.md"))).toBe(false);
     expect(fs.existsSync(path.join(liveScriptDir(), "test-cleanup.sh"))).toBe(
       false,

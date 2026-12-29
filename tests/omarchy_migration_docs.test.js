@@ -112,9 +112,9 @@ describe("Omarchy migration documentation", () => {
 			at(term);
 	});
 
-	it("documents the Omarchy plugin manifest in common/CLAUDE.md", () => {
+	it("documents the Omarchy plugin manifest in common/AGENTS.md", () => {
 		const commonDocs = fs.readFileSync(
-			path.join(root, "common", "CLAUDE.md"),
+			path.join(root, "common", "AGENTS.md"),
 			"utf8",
 		);
 		expect(commonDocs).toContain("`omarchy-plugins.json`");

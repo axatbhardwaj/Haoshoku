@@ -343,6 +343,38 @@ describe("backupZedConfig — tolerant JSONC parsing", () => {
 	});
 });
 
+for (const transfer of [syncZedTheme, backupZedConfig]) {
+	it(`${transfer.name} copies themes without transferring guidance or its backups`, async () => {
+		const live = path.join(tmpZedConfigDir, "themes");
+		const repo = path.join(tmpBackupDir, "themes");
+		const [src, dest] = transfer === syncZedTheme ? [repo, live] : [live, repo];
+		fs.mkdirSync(src);
+		fs.mkdirSync(dest);
+		for (const name of [
+			"AGENTS.md",
+			"CLAUDE.md",
+			"AGENTS.md.bak",
+			"CLAUDE.md.bak.123.1",
+			"AGENTS.md.orig",
+			"CLAUDE.md.haoshoku-first-capture",
+		]) {
+			fs.writeFileSync(path.join(src, name), "source");
+		}
+		fs.writeFileSync(path.join(src, "ocean.json"), '{"name":"Ocean"}');
+		fs.writeFileSync(path.join(dest, "AGENTS.md"), "existing");
+
+		await transfer({ zedConfigDir: tmpZedConfigDir, backupDir: tmpBackupDir });
+
+		expect(fs.readdirSync(dest).sort()).toEqual(["AGENTS.md", "ocean.json"]);
+		expect(fs.readFileSync(path.join(dest, "AGENTS.md"), "utf8")).toBe(
+			"existing",
+		);
+		expect(fs.readFileSync(path.join(dest, "ocean.json"), "utf8")).toBe(
+			'{"name":"Ocean"}',
+		);
+	});
+}
+
 describe("syncZedConfig / syncZedTheme — safeCopyFile backups", () => {
 	/** Seed the repo backup dir with a settings.json + keymap.json + theme. */
 	function seedBackup() {
