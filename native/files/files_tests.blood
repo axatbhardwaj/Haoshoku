@@ -139,3 +139,44 @@ test "failed rename to a directory clears the owned temporary only" {
         assert std.sys.Fs.list(tmp.path())?.len() == 1
     }
 }
+
+test "dangling links do not count as live files or allow backup overwrite" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let src = tmp.join("source")?
+        let dst = tmp.join("live")?
+        fixture(src, "first", 0o755)?
+        std.sys.Fs.symlink("missing", dst)?
+        assert safeCopyFile(src, dst, CopyOptions { atomic: true })?
+        assert !std.sys.Fs.exists("${dst}.bak")?
+        std.sys.Fs.symlink("missing", "${dst}.bak.7")?
+        fixture(src, "second", 0o600)?
+        assert safeCopyFile(src, dst, CopyOptions { timestamp: .Some(7) })?
+        assert std.sys.Fs.read_link("${dst}.bak.7")? == "missing"
+        assert std.sys.Fs.read_text("${dst}.bak.7.1")? == "first"
+        assert (std.sys.Fs.stat("${dst}.bak.7.1")?.mode & 0o777) == 0o644
+    }
+}
+
+test "revalidation never publishes or deletes a substituted temporary" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let dst = tmp.join("live")?
+        let other = tmp.join("other")?
+        fixture(other, "unrelated", 0o600)?
+        let result = try replaceAtomic(dst, b"new", 0o600) {
+            for entry in std.sys.Fs.list(tmp.path())? {
+                if entry.name != "other" {
+                    std.sys.Fs.rename(other, tmp.join(entry.name)?)?
+                }
+            }
+        }
+        assert result.is_err()
+        assert !std.sys.Fs.exists(dst)?
+        let entries = std.sys.Fs.list(tmp.path())?
+        assert entries.len() == 1
+        assert std.sys.Fs.read_text(tmp.join(entries[0].name)?)? == "unrelated"
+    }
+}
