@@ -155,10 +155,6 @@ open("vesktop")
 report(obs.moves)
 report(active_rules())`);
 			const scrolling = {
-				"special:assistants": {
-					layout: "scrolling",
-					workspace: "special:assistants",
-				},
 				"special:browser-flux": {
 					layout: "scrolling",
 					workspace: "special:browser-flux",
@@ -200,7 +196,6 @@ load_workspaces()
 report(active_rules())`);
 			const expected = {
 				"r[41-50] m[DP-2]": portrait("r[41-50] m[DP-2]"),
-				"special:assistants": scrollingRule("special:assistants"),
 				"special:browser-flux": scrollingRule("special:browser-flux"),
 				"special:communication": scrollingRule("special:communication"),
 				"special:stash": scrollingRule("special:stash"),
@@ -530,30 +525,31 @@ report(obs.window_rules)`).reports;
 	});
 
 	luaIt(
-		"toggles active streaming and assistant overlays, relocates F/J, and keeps YouTube, Netflix, Crunchyroll, and X retired",
+		"toggles active streaming overlays, relocates F/J, and keeps assistants, YouTube, Netflix, Crunchyroll, and X retired",
 		() => {
-			const [observed, yBound, nBound, xBound] = run(`${threeMonitors}
+			const [observed, iBound, yBound, nBound, xBound] = run(`${threeMonitors}
 load_workspaces()
 press("SUPER + J")
 press("SUPER + R")
 press("SUPER + F")
 press("SUPER + SHIFT + T")
-press("SUPER + I")
 press("SUPER + CTRL + SHIFT + J")
 press("SUPER + CTRL + SHIFT + F")
 report(obs)
+report(bound("SUPER + I"))
 report(bound("SUPER + Y"))
 report(bound("SUPER + N"))
 report(bound("SUPER + SHIFT + X"))`).reports;
+			expect(iBound).toBe(false);
 			expect(yBound).toBe(false);
 			expect(nBound).toBe(false);
 			expect(xBound).toBe(false);
+			expect(observed.unbinds).not.toContain("SUPER + I");
 			expect(observed.toggles).toEqual([
 				"jiohotstar",
 				"reanime",
 				"fancode",
 				"twitch",
-				"assistants",
 			]);
 			expect(observed.other).toEqual([
 				{ kind: "layout", value: "togglesplit" },
@@ -564,10 +560,15 @@ report(bound("SUPER + SHIFT + X"))`).reports;
 				"[workspace special:reanime silent] uwsm-app -- haoshoku-chromium-flux --app=https://reanime.to/home",
 				"[workspace special:fancode silent] uwsm-app -- haoshoku-chromium-flux --app=https://www.fancode.com/",
 				"[workspace special:twitch silent] uwsm-app -- haoshoku-chromium-flux --app=https://www.twitch.tv/",
-				"[workspace special:assistants silent] uwsm-app -- codex-desktop",
-				"[workspace special:assistants silent] uwsm-app -- claude-desktop",
-				"[workspace special:assistants silent] uwsm-app -- antigravity",
 			]);
+			for (const retiredCommand of [
+				"codex-desktop",
+				"claude-desktop",
+				"antigravity",
+			]) {
+				expect(observed.exec.join("\n")).not.toContain(retiredCommand);
+				expect(observed.start.join("\n")).not.toContain(retiredCommand);
+			}
 			const streamingWorkspaces = new Set([
 				"special:jiohotstar",
 				"special:reanime",
@@ -597,6 +598,8 @@ report(bound("SUPER + SHIFT + X"))`).reports;
 				},
 			]);
 			const retiredWorkspaces = new Set([
+				"special:assistants",
+				"special:assistants silent",
 				"special:youtube",
 				"special:netflix",
 				"special:crunchyroll",
@@ -606,6 +609,14 @@ report(bound("SUPER + SHIFT + X"))`).reports;
 				observed.window_rules.filter(({ workspace }) =>
 					retiredWorkspaces.has(workspace),
 				),
+			).toEqual([]);
+			const retiredClasses = new Set([
+				"^chatgpt$",
+				"^com\\.anthropic\\.Claude$",
+				"^[Aa]ntigravity$",
+			]);
+			expect(
+				observed.window_rules.filter(({ match }) => retiredClasses.has(match)),
 			).toEqual([]);
 		},
 	);
