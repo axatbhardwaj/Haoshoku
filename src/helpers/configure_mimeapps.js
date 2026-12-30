@@ -12,9 +12,14 @@ import {
 
 const HOME_DEFAULT = homedir();
 const DEFAULTS_SECTION = "Default Applications";
+const ADDED_SECTION = "Added Associations";
 const DIRECTORY_TYPE = "inode/directory";
 const PDF_TYPE = "application/pdf";
 const DEFAULT_ENTRY = /^\s*([^#=\s][^=]*?)\s*=\s*(.*?)\s*$/;
+const RETIRED_DESKTOP_APP_HANDLERS = new Map([
+	["x-scheme-handler/claude", new Set(["com.anthropic.Claude.desktop"])],
+	["x-scheme-handler/codex", new Set(["chatgpt.desktop"])],
+]);
 // Hyprland's xdg-mime and portal read this list before mimeapps.list.
 const DESKTOP_MIMEAPPS = "hyprland-mimeapps.list";
 const BROWSER_HANDLER = "haoshoku-browser.desktop";
@@ -438,14 +443,61 @@ function writeStaged(liveDir, dest, content, copyOptions) {
 }
 
 /**
- * Hyprland's overrides win over mimeapps.list. Update explicit browser and
- * PDF defaults in that file when applicable.
+ * Remove retired Claude/Codex desktop app handlers from [Default Applications]
+ * and [Added Associations] while leaving custom overrides, claude-cli and all
+ * unrelated lines byte-identical.
+ */
+function withoutRetiredDesktopAppHandlers(content) {
+	let section = null;
+	const output = [];
+	for (const line of content.split("\n")) {
+		const header = sectionName(line);
+		if (header !== null) {
+			section = header;
+			output.push(line);
+			continue;
+		}
+		if (section !== DEFAULTS_SECTION && section !== ADDED_SECTION) {
+			output.push(line);
+			continue;
+		}
+		const match = line.match(DEFAULT_ENTRY);
+		const retired = match && RETIRED_DESKTOP_APP_HANDLERS.get(match[1]);
+		if (!retired) {
+			output.push(line);
+			continue;
+		}
+		const rawValue = match[2];
+		const hadTrailingSemi = rawValue.endsWith(";");
+		const entries = rawValue
+			.split(";")
+			.map((item) => item.trim())
+			.filter(Boolean);
+		const kept = entries.filter((item) => !retired.has(item));
+		if (kept.length === entries.length) {
+			output.push(line);
+			continue;
+		}
+		if (kept.length === 0) continue;
+		const ending = line.endsWith("\r") ? "\r" : "";
+		output.push(
+			`${match[1]}=${kept.join(";")}${hadTrailingSemi ? ";" : ""}${ending}`,
+		);
+	}
+	return output.join("\n");
+}
+
+/**
+ * Hyprland's overrides win over mimeapps.list. Update explicit browser,
+ * retired desktop-app and PDF defaults in that file when applicable.
  */
 function reconcileDesktopOverrides(liveDir, pdfOnly, pdfHandler) {
 	const file = path.join(liveDir, DESKTOP_MIMEAPPS);
 	if (!fs.existsSync(file)) return;
 	const current = fs.readFileSync(file, "utf8");
-	let next = pdfOnly ? current : withRoutedBrowserHandlers(current);
+	let next = pdfOnly
+		? current
+		: withoutRetiredDesktopAppHandlers(withRoutedBrowserHandlers(current));
 	const desktopPdf = defaultHandler(next, PDF_TYPE);
 	if (pdfHandler && desktopPdf && desktopPdf !== pdfHandler) {
 		next = withDefaultHandler(next, PDF_TYPE, pdfHandler);
