@@ -327,11 +327,6 @@ local OVERLAYS = {
   twitch = {
     { classes = { "brave-www.twitch.tv__-Default" }, command = "haoshoku-chromium-flux --app=https://www.twitch.tv/" },
   },
-  assistants = {
-    { classes = { "chatgpt" }, command = "codex-desktop" },
-    { classes = { "com.anthropic.Claude" }, command = "claude-desktop" },
-    { classes = { "Antigravity", "antigravity" }, command = "antigravity" },
-  },
   stash = {},
 }
 
@@ -469,9 +464,6 @@ o.window("^brave-www\\.jiohotstar\\.com__-Default$", { workspace = "special:jioh
 o.window("^brave-reanime\\.to__home-Default$", { workspace = "special:reanime" })
 o.window("^brave-www\\.fancode\\.com__-Default$", { workspace = "special:fancode" })
 o.window("^brave-www\\.twitch\\.tv__-Default$", { workspace = "special:twitch" })
-o.window("^chatgpt$", { workspace = "special:assistants silent" })
-o.window("^com\\.anthropic\\.Claude$", { workspace = "special:assistants silent" })
-o.window("^[Aa]ntigravity$", { workspace = "special:assistants silent" })
 o.window("^(com\\.onepassword\\.OnePassword|1[Pp]assword)$", { workspace = "special:1password" })
 o.window("^[Ss]potify$", { workspace = "special:music" })
 o.window("^([Ss]ignal|brave-web\\.whatsapp\\.com__-Default|TelegramDesktop|org\\.telegram\\.desktop)$", { workspace = "special:communication" })
@@ -484,7 +476,6 @@ o.window("^brave-.*__-Default$", { opacity = "0.88 override 0.84 override" })
 o.window("^(brave-www\\.jiohotstar\\.com__-Default|brave-reanime\\.to__home-Default|brave-www\\.fancode\\.com__-Default|brave-www\\.twitch\\.tv__-Default)$", { opacity = "1 override 1 override" })
 
 hl.workspace_rule({ workspace = "special:communication", layout = "scrolling" })
-hl.workspace_rule({ workspace = "special:assistants", layout = "scrolling" })
 hl.workspace_rule({ workspace = "special:stash", layout = "scrolling" })
 hl.workspace_rule({ workspace = "special:browser-flux", layout = "scrolling" })
 
@@ -648,7 +639,6 @@ o.bind("SUPER + R", "Re:ANIME overlay", M.overlay("reanime"))
 o.rebind("SUPER + F", "FanCode overlay", M.overlay("fancode"))
 o.bind("SUPER + CTRL + SHIFT + F", "Full screen", hl.dsp.window.fullscreen({ mode = "fullscreen" }))
 o.rebind("SUPER + SHIFT + T", "Twitch overlay", M.overlay("twitch"))
-o.rebind("SUPER + I", "AI assistants overlay", M.overlay("assistants", { ordered = true }))
 o.bind("SUPER + CTRL + SHIFT + S", "Toggle scratchpad", hl.dsp.workspace.toggle_special("scratchpad"))
 o.rebind("SUPER + ALT + S", "Stash overlay", M.overlay("stash"))
 o.rebind("SUPER + SHIFT + S", "Stash focused window", hl.dsp.window.move({ workspace = "special:stash", follow = false }))
