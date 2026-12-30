@@ -1,0 +1,424 @@
+namespace haoshoku_files
+
+priv fn fixture(path: str, data: str, mode: u32) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Truncate)?
+    defer std.sys.Fs.close(move fd)?
+    std.sys.Fs.write_all(fd, data)?
+    std.sys.set_file_mode(fd, mode)?
+}
+
+test "atomic deploy inherits original and preserves private live edits through collisions" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let src = tmp.join("source")?
+        let dst = tmp.join("live")?
+        fixture(src, "bundle", 0o755)?
+        fixture(dst, "user", 0o700)?
+        fixture("${dst}.orig", "original", 0o644)?
+        fixture("${dst}.bak", "", 0o644)?
+        assert safeCopyFile(src, dst, CopyOptions { atomic: true, timestamp: .Some(42) })?
+        assert std.sys.Fs.read_text(dst)? == "bundle"
+        assert std.sys.Fs.read_text("${dst}.haoshoku-first-capture")? == "original"
+        assert std.sys.Fs.read_text("${dst}.bak")? == ""
+        assert std.sys.Fs.read_text("${dst}.bak.42")? == "user"
+        assert (std.sys.Fs.stat(dst)?.mode & 0o777) == 0o700
+        assert (std.sys.Fs.stat("${dst}.bak.42")?.mode & 0o777) == 0o600
+        assert (std.sys.Fs.stat("${dst}.haoshoku-first-capture")?.mode & 0o777) == 0o600
+        let live = std.sys.Fs.stat(dst)?
+        assert !safeCopyFile(src, dst, CopyOptions { atomic: true, timestamp: .Some(42) })?
+        assert std.sys.Fs.stat(dst)?.inode == live.inode
+        assert !std.sys.Fs.exists("${dst}.bak.42.1")?
+        for n in 1..=11 {
+            fixture(dst, "edit $n", 0o700)?
+            assert safeCopyFile(src, dst, CopyOptions { atomic: true, timestamp: .Some(42) })?
+            assert std.sys.Fs.read_text("${dst}.bak.42.$n")? == "edit $n"
+        }
+        assert std.sys.Fs.read_text("${dst}.bak.42")? == "user"
+        assert std.sys.Fs.read_text("${dst}.haoshoku-first-capture")? == "original"
+    }
+}
+
+test "tree replay recreates relative and dangling links or removes stale entries" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let src = tmp.join("source")?
+        let dst = tmp.join("out")?
+        std.sys.Fs.make_dir_all("$src/sub")?
+        fixture("$src/sub/file", "hello", 0o755)?
+        std.sys.Fs.symlink("sub", "$src/dir")?
+        std.sys.Fs.symlink("sub/file", "$src/link")?
+        std.sys.Fs.symlink("missing", "$src/gone")?
+        for _ in 0..2 {
+            assert copyDirRecursive(src, dst, false)?.is_empty()
+            assert std.sys.Fs.read_link("$dst/dir")? == "sub"
+            assert std.sys.Fs.read_link("$dst/link")? == "sub/file"
+            assert std.sys.Fs.read_link("$dst/gone")? == "missing"
+        }
+        let skipped = copyDirRecursive(src, dst, true)?
+        assert skipped.len() == 3 && skipped.contains("$src/gone")
+        assert std.sys.Fs.list(dst)?.len() == 1
+        assert std.sys.Fs.read_text("$dst/sub/file")? == "hello"
+        assert (std.sys.Fs.stat("$dst/sub/file")?.mode & 0o777) == 0o755
+    }
+}
+
+test "fresh atomic binary deploy inherits source permissions without backups" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let src = tmp.join("binary")?
+        let dst = tmp.join("live")?
+        fixture(src, "", 0o755)?
+        let bytes: Vec<u8> = [0, 255, 254]
+        std.sys.Fs.write(src, bytes)?
+        assert safeCopyFile(src, dst, CopyOptions { atomic: true })?
+        assert std.sys.Fs.read(dst)? == bytes
+        assert (std.sys.Fs.stat(dst)?.mode & 0o777) == 0o755
+        assert std.sys.Fs.list(tmp.path())?.len() == 2
+    }
+}
+
+test "direct deploy follows a live link while atomic deploy replaces it" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let src = tmp.join("source")?
+        let dst = tmp.join("live")?
+        let target = tmp.join("target")?
+        fixture(src, "direct", 0o755)?
+        fixture(target, "before", 0o644)?
+        std.sys.Fs.symlink("target", dst)?
+        assert safeCopyFile(src, dst, CopyOptions { timestamp: .Some(1) })?
+        assert std.sys.Fs.read_link(dst)? == "target"
+        assert std.sys.Fs.read_text(target)? == "direct"
+        assert std.sys.Fs.read_text("${dst}.bak")? == "before"
+        assert (std.sys.Fs.stat("${dst}.bak")?.mode & 0o777) == 0o644
+        assert std.sys.Fs.read_text("${dst}.haoshoku-first-capture")? == "before"
+        fixture(src, "atomic", 0o600)?
+        assert safeCopyFile(src, dst, CopyOptions { atomic: true, timestamp: .Some(2) })?
+        assert std.sys.Fs.lstat(dst)?.kind is .File
+        assert std.sys.Fs.read_text(target)? == "direct"
+        assert std.sys.Fs.read_text(dst)? == "atomic"
+        assert std.sys.Fs.read_text("${dst}.bak.2")? == "direct"
+    }
+}
+
+test "portable prose changes only the exact home prefix" {
+    let prose = "/home/me/a /home/me2/a /home/me/b"
+    assert portabilizeHome(prose, "/home/me/") == "~/a /home/me2/a ~/b"
+    assert portabilizeHome(prose, "/home/me") == "~/a /home/me2/a ~/b"
+}
+
+test "revalidation rejects a concurrent edit and leaves no staged file" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let src = tmp.join("source")?
+        let dst = tmp.join("live")?
+        fixture(src, "bundle", 0o755)?
+        fixture(dst, "user", 0o600)?
+        let result = try guardedCopyFile(src, dst, CopyOptions { atomic: true }) { staged =>
+            if staged { fixture(dst, "changed", 0o600)? }
+        }
+        assert result.is_err()
+        assert std.sys.Fs.read_text(dst)? == "changed"
+        assert std.sys.Fs.list(tmp.path())?.len() == 5
+    }
+}
+
+test "failed rename to a directory clears the owned temporary only" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let dst = tmp.join("live")?
+        std.sys.Fs.make_dir_all(dst)?
+        fixture("$dst/keep", "original", 0o600)?
+        let failed = try {
+            replaceAtomic(dst, b"new", 0o600) {
+                assert std.sys.Fs.list(tmp.path())?.len() == 2
+            }?
+            false
+        } catch {
+            std.sys.IoError { kind, .. } => kind is .IsDir
+        }
+        assert failed
+        assert std.sys.Fs.read_text("$dst/keep")? == "original"
+        assert std.sys.Fs.list(tmp.path())?.len() == 1
+    }
+}
+
+test "dangling links do not count as live files or allow backup overwrite" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let src = tmp.join("source")?
+        let dst = tmp.join("live")?
+        fixture(src, "first", 0o755)?
+        std.sys.Fs.symlink("missing", dst)?
+        assert safeCopyFile(src, dst, CopyOptions { atomic: true })?
+        assert !std.sys.Fs.exists("${dst}.bak")?
+        std.sys.Fs.symlink("missing", "${dst}.bak.7")?
+        fixture(src, "second", 0o600)?
+        assert safeCopyFile(src, dst, CopyOptions { timestamp: .Some(7) })?
+        assert std.sys.Fs.read_link("${dst}.bak.7")? == "missing"
+        assert std.sys.Fs.read_text("${dst}.bak.7.1")? == "first"
+        assert (std.sys.Fs.stat("${dst}.bak.7.1")?.mode & 0o777) == 0o644
+    }
+}
+
+test "revalidation never publishes or deletes a substituted temporary" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let dst = tmp.join("live")?
+        let other = tmp.join("other")?
+        fixture(other, "unrelated", 0o600)?
+        let result = try replaceAtomic(dst, b"new", 0o600) {
+            for entry in std.sys.Fs.list(tmp.path())? {
+                if entry.name != "other" {
+                    std.sys.Fs.rename(other, tmp.join(entry.name)?)?
+                }
+            }
+        }
+        assert result.is_err()
+        assert !std.sys.Fs.exists(dst)?
+        let entries = std.sys.Fs.list(tmp.path())?
+        assert entries.len() == 1
+        assert std.sys.Fs.read_text(tmp.join(entries[0].name)?)? == "unrelated"
+    }
+}
+
+test "atomic revalidation detects a link substituted with identical bytes and mode" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let src = tmp.join("source")?
+        let dst = tmp.join("live")?
+        fixture(src, "bundle", 0o755)?
+        fixture(dst, "user", 0o600)?
+        let result = try guardedCopyFile(src, dst, CopyOptions { atomic: true }) { staged =>
+            if staged {
+                std.sys.Fs.rename(dst, tmp.join("personal")?)?
+                std.sys.Fs.symlink("personal", dst)?
+            }
+        }
+        assert result.is_err()
+        assert std.sys.Fs.read_link(dst)? == "personal"
+        assert std.sys.Fs.read_text(dst)? == "user"
+    }
+}
+
+test "old backup alone never replaces live first capture, even after revert" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let src = tmp.join("source")?
+        let dst = tmp.join("live")?
+        fixture(src, "new", 0o600)?
+        fixture(dst, "personal", 0o600)?
+        fixture("${dst}.bak", "older", 0o644)?
+        assert safeCopyFile(src, dst, CopyOptions { timestamp: .Some(1) })?
+        fixture(src, "personal", 0o600)?
+        assert safeCopyFile(src, dst, CopyOptions { timestamp: .Some(2) })?
+        assert std.sys.Fs.read_text("${dst}.bak")? == "older"
+        assert std.sys.Fs.read_text("${dst}.bak.1")? == "personal"
+        assert std.sys.Fs.read_text("${dst}.bak.2")? == "new"
+        assert std.sys.Fs.read_text("${dst}.haoshoku-first-capture")? == "personal"
+        assert !safeCopyFile(src, dst, CopyOptions {})?
+        assert std.sys.Fs.list(tmp.path())?.len() == 6
+    }
+}
+
+test "tree replay follows live and dangling destination links in both modes" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let src = tmp.join("source")?
+        let dst = tmp.join("dest")?
+        std.sys.Fs.make_dir_all(src)?
+        std.sys.Fs.make_dir_all(dst)?
+        fixture("$src/file", "new", 0o751)?
+        std.sys.Fs.symlink("../target", "$dst/file")?
+        for skip in [false, true] {
+            for _ in 0..2 {
+                assert copyDirRecursive(src, dst, skip)?.is_empty()
+                assert std.sys.Fs.read_link("$dst/file")? == "../target"
+                assert std.sys.Fs.read_text(tmp.join("target")?)? == "new"
+                assert permissions(tmp.join("target")?)? == 0o751
+                fixture(tmp.join("target")?, "old", 0o600)?
+            }
+            std.sys.Fs.remove(tmp.join("target")?)?
+        }
+    }
+}
+
+test "a tree link cannot displace an empty directory or erase itself" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let src = tmp.join("source")?
+        let dst = tmp.join("dest")?
+        std.sys.Fs.make_dir_all(src)?
+        std.sys.Fs.make_dir_all("$dst/link")?
+        std.sys.Fs.symlink("target", "$src/link")?
+        let result = try copyDirRecursive(src, dst, false)
+        assert result.is_err()
+        assert std.sys.Fs.lstat("$dst/link")?.kind is .Dir
+        fixture("$src/target", "keep", 0o600)?
+        let _ = copyDirRecursive(src, src, false)?
+        assert std.sys.Fs.read_link("$src/link")? == "target"
+        assert std.sys.Fs.read_text("$src/target")? == "keep"
+    }
+}
+
+test "invalid filename bytes fail the tree copy explicitly" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let src = tmp.join("source")?
+        std.sys.Fs.make_dir_all(src)?
+        let raw: Vec<u8> = [97, 255, 98]
+        let bad = std.path.OsPath.from_str(src).join(raw)
+        std.sys.Fs.write_os(bad, b"personal")?
+        defer std.sys.Fs.remove_os(bad)?
+        let rejected = try {
+            let _ = copyDirRecursive(src, tmp.join("dest")?, false)?
+            false
+        } catch {
+            std.sys.IoError { kind, .. } => kind is .Invalid
+        }
+        assert rejected
+    }
+}
+
+test "a contended direct copy times out before creating backups" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let src = tmp.join("source")?
+        let dst = tmp.join("live")?
+        fixture(src, "new", 0o755)?
+        fixture(dst, "user", 0o600)?
+        let lock = std.sys.Fs.open(dst, .Read)?
+        defer std.sys.Fs.close(move lock)?
+        std.sys.Fs.lock(lock, .Exclusive)?
+        let timedOut = try {
+            let _ = safeCopyFile(src, dst, CopyOptions {})?
+            false
+        } catch {
+            std.sys.IoError { kind, path } => kind is .TimedOut && path == dst
+        }
+        assert timedOut
+        assert std.sys.Fs.read_text(dst)? == "user"
+        assert std.sys.Fs.list(tmp.path())?.len() == 2
+    }
+}
+
+test "replaying a tree updates hard links in place and preserves a source alias" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let src = tmp.join("source")?
+        let dst = tmp.join("dest")?
+        let alias = tmp.join("alias")?
+        std.sys.Fs.make_dir_all(src)?
+        std.sys.Fs.make_dir_all(dst)?
+        fixture("$src/file", "new", 0o751)?
+        fixture("$dst/file", "old", 0o600)?
+        let _ = std.sys.Process.run(std.sys.argv_command(["ln", "$dst/file", alias.clone()]))?
+        assert copyDirRecursive(src, dst, false)?.is_empty()
+        assert entryId("$dst/file")? == entryId(alias)?
+        assert std.sys.Fs.read_text(alias)? == "new"
+        assert permissions(alias)? == 0o751
+        std.sys.Fs.remove("$dst/file")?
+        let _ = std.sys.Process.run(std.sys.argv_command(["ln", "$src/file", "$dst/file"]))?
+        assert copyDirRecursive(src, dst, false)?.is_empty()
+        assert entryId("$dst/file")? == entryId("$src/file")?
+        assert std.sys.Fs.read_text("$src/file")? == "new"
+    }
+}
+
+test "atomic replacement of a looping link treats it as missing" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let src = tmp.join("source")?
+        let dst = tmp.join("live")?
+        fixture(src, "new", 0o755)?
+        std.sys.Fs.symlink("live", dst)?
+        assert safeCopyFile(src, dst, CopyOptions { atomic: true })?
+        assert std.sys.Fs.read_text(dst)? == "new"
+        assert std.sys.Fs.list(tmp.path())?.len() == 2
+    }
+}
+
+test "empty tree destinations must resolve to directories at every depth" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let src = tmp.join("source")?
+        let dst = tmp.join("dest")?
+        let personal = tmp.join("personal")?
+        let real = tmp.join("real")?
+        std.sys.Fs.make_dir_all("$src/sub")?
+        std.sys.Fs.make_dir_all(dst)?
+        std.sys.Fs.make_dir_all(real)?
+        fixture(personal, "keep", 0o600)?
+        for target in [personal.clone(), tmp.join("missing")?, "$dst/sub"] {
+            std.sys.Fs.symlink(target, "$dst/sub")?
+            let nested = try copyDirRecursive(src, dst, false)
+            assert nested.is_err()
+            let top = try copyDirRecursive("$src/sub", "$dst/sub", true)
+            assert top.is_err()
+            assert std.sys.Fs.read_link("$dst/sub")? == target
+            std.sys.Fs.remove("$dst/sub")?
+        }
+        assert std.sys.Fs.read_text(personal)? == "keep"
+        std.sys.Fs.symlink(real, "$dst/sub")?
+        assert copyDirRecursive(src, dst, false)?.is_empty()
+        fixture("$src/sub/file", "new", 0o751)?
+        assert copyDirRecursive(src, dst, true)?.is_empty()
+        assert std.sys.Fs.read_text("$real/file")? == "new"
+        assert std.sys.Fs.read_link("$dst/sub")? == real
+    }
+}
+
+test "direct copies apply source mode on creation and in-place updates" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let src = tmp.join("source")?
+        let dst = tmp.join("dest")?
+        fixture(src, "first", 0o751)?
+        assert safeCopyFile(src, dst, CopyOptions {})?
+        assert permissions(dst)? == 0o751
+        fixture(src, "second", 0o640)?
+        assert safeCopyFile(src, dst, CopyOptions {})?
+        assert permissions(dst)? == 0o640
+        assert std.sys.Fs.read_text(dst)? == "second"
+        assert permissions("${dst}.bak")? == 0o640
+    }
+}
+
+test "the acquired lock must still protect the inspected target" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let dst = tmp.join("live")?
+        let file = tmp.join("file")?
+        fixture(file, "first", 0o600)?
+        std.sys.Fs.symlink("file", dst)?
+        let original = inspect(dst)?
+        std.sys.Fs.rename(file, tmp.join("saved")?)?
+        fixture(file, "personal", 0o600)?
+        let stale = try withLockedTarget(dst, original) { true }
+        assert stale.is_err()
+        assert std.sys.Fs.read_text(dst)? == "personal"
+        std.sys.Fs.remove(file)?
+        let _ = std.sys.Process.run(std.sys.argv_command(["mkfifo", file.clone()]))?
+        let fifo = try withLockedTarget(dst, original) { true }
+        assert fifo.is_err()
+    }
+}
