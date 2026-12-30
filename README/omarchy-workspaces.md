@@ -105,7 +105,7 @@ Retired shortcuts and workspaces:
   Origin (`Super+B`).
 - Haki/agents, the `Super+F1`–`F10` favorites, the primary-app login launch,
   io's 6–0 number unbinds, and `voa-desk`.
-- `Super+F`, `Super+J`, `Super+Shift+X` and `Super+V` are stock Omarchy again.
+- `Super+I`, `Super+F`, `Super+J`, `Super+Shift+X` and `Super+V` are stock Omarchy again.
   `Super+V` is Universal Paste.
 
 ### Gaming slot
