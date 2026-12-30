@@ -1,0 +1,85 @@
+namespace haoshoku_versioning
+
+priv enum Bump { Patch, Minor, Major, Custom(str) }
+
+priv fn decimal(s: str) -> bool {
+    if s.len() == 0 { return false }
+    for i in 0..s.len() {
+        if !std.text.is_ascii_digit(s.byte(i)) { return false }
+    }
+    true
+}
+
+priv fn valid_version(s: str) -> bool {
+    let parts = s.split(".")
+    parts.len() == 3 && decimal(parts[0]) && decimal(parts[1]) && decimal(parts[2])
+}
+
+priv fn increment(s: str) -> str {
+    let n = s.parse_u64() ?? std.u64.MAX
+    if n == std.u64.MAX { "" } else { "${n + 1}" }
+}
+
+priv fn next_version(current: str, bump: Bump) -> str {
+    if !valid_version(current) { return "" }
+    let parts = current.split(".")
+    let next = match bump {
+        .Patch => "${parts[0]}.${parts[1]}.${increment(parts[2])}",
+        .Minor => "${parts[0]}.${increment(parts[1])}.0",
+        .Major => "${increment(parts[0])}.0.0",
+        .Custom(version) => version.clone(),
+    }
+    if valid_version(next) { next } else { "" }
+}
+
+priv fn changelog(content: str, version: str, date: str) -> str {
+    let fields = date.split("-")
+    if fields.len() != 3 || fields[0].len() != 4 || fields[1].len() != 2 ||
+        fields[2].len() != 2 || !decimal(fields[0]) || !decimal(fields[1]) ||
+        !decimal(fields[2]) { return "" }
+
+    let lines = content.split("\n")
+    let found = false
+    for i in 0..lines.len() {
+        if lines[i] == "## Unreleased" || lines[i] == "## Unreleased\r" {
+            if found { return "" }
+            found = true
+            let end = if lines[i].ends_with("\r") { "\r" } else { "" }
+            lines[i] = "## $version - $date$end"
+        }
+    }
+    if found { std.text.join(lines, "\n") } else { "" }
+}
+
+priv struct Manifest { version: str, prefix: str, suffix: str }
+
+// Use the same strict, single root version for prompting and editing.
+priv fn parse_manifest(source: str) -> Option<Manifest> fails { std.json.Bad } {
+    let document = std.json.Cursor.new(source)
+    let fields = document
+    document.skip_value()?
+    if !document.at_end() { return .None }
+    let result: Option<Manifest> = .None
+    while fields.next_field()? is .Some(field) {
+        if field.key_eq("version") {
+            if result is .Some(_) { return .None }
+            let version = field.value.as_str()?
+            let end = fields.offset()
+            let start = end - field.value.raw()?.len()
+            let .Some(prefix) = source.get_view(0, start) else { return .None }
+            let .Some(suffix) = source.get_view(end, source.len()) else { return .None }
+            result = .Some(Manifest { version, prefix: prefix.to_owned(), suffix: suffix.to_owned() })
+        }
+    }
+    result
+}
+
+priv fn package_edit(source: str, current: str, next: str) -> str fails { std.json.Bad } {
+    let .Some(parsed) = parse_manifest(source)? else { return "" }
+    if parsed.version != current { return "" }
+    "${parsed.prefix}\"$next\"${parsed.suffix}"
+}
+
+priv fn version_source(version: str) -> str {
+    "namespace haoshoku_versioning\n\npub fn currentVersion() -> str { \"$version\" }\n"
+}
