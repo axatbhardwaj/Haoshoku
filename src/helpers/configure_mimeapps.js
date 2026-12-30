@@ -477,11 +477,12 @@ function withRoutedBrowserHandlers(content) {
 }
 
 /** Copy `content` to `dest` through a staging file and safeCopyFile. */
-function writeStaged(liveDir, dest, content, copyOptions) {
+function writeStaged(liveDir, dest, content, copyOptions, mode) {
 	const stagingDir = fs.mkdtempSync(path.join(liveDir, ".mimeapps-"));
 	try {
 		const stagedFile = path.join(stagingDir, path.basename(dest));
 		fs.writeFileSync(stagedFile, content);
+		if (mode !== undefined) fs.chmodSync(stagedFile, mode);
 		safeCopyFile(stagedFile, dest, copyOptions);
 	} finally {
 		fs.rmSync(stagingDir, { recursive: true, force: true });
@@ -580,42 +581,21 @@ function mergeSectionSchemeValues(content, targetSection, mimeType, liveValue) {
 		if (section !== targetSection) continue;
 		const match = lines[index].match(DEFAULT_ENTRY);
 		if (match && match[1] === mimeType) {
-			matches.push({ index, rawValue: match[2] });
+			matches.push(index);
 		}
 	}
+	const formattedValue = `${liveValue.items.join(";")}${liveValue.trailingSemi ? ";" : ""}`;
 	if (matches.length > 0) {
-		const seen = new Set();
-		const merged = [];
-		let trailingSemi = liveValue.trailingSemi;
-		for (const { rawValue } of matches) {
-			if (rawValue.endsWith(";")) trailingSemi = true;
-			for (const entry of rawValue
-				.split(";")
-				.map((item) => item.trim())
-				.filter(Boolean)) {
-				if (!seen.has(entry)) {
-					seen.add(entry);
-					merged.push(entry);
-				}
-			}
-		}
-		for (const entry of liveValue.items) {
-			if (!seen.has(entry)) {
-				seen.add(entry);
-				merged.push(entry);
-			}
-		}
-		const first = matches[0].index;
+		const first = matches[0];
 		const ending = lines[first].endsWith("\r") ? "\r" : "";
-		lines[first] =
-			`${mimeType}=${merged.join(";")}${trailingSemi ? ";" : ""}${ending}`;
+		lines[first] = `${mimeType}=${formattedValue}${ending}`;
 		for (const extra of matches.slice(1).reverse()) {
-			lines.splice(extra.index, 1);
+			lines.splice(extra, 1);
 		}
 		return lines.join("\n");
 	}
 
-	const formatted = `${mimeType}=${liveValue.items.join(";")}${liveValue.trailingSemi ? ";" : ""}${cr}`;
+	const formatted = `${mimeType}=${formattedValue}${cr}`;
 	if (firstSectionHeader !== -1) {
 		let insertAt = lines.length;
 		for (let index = firstSectionHeader + 1; index < lines.length; index++) {
@@ -732,10 +712,13 @@ export async function syncMimeappsConfig(opts = {}) {
 	if (opts.pdfOnly && !pdfHandler) return;
 
 	fs.mkdirSync(liveDir, { recursive: true });
+	const repoMode = fs.statSync(repoFile).mode & 0o666;
 	if (opts.pdfOnly) {
 		const current = readIfExists(liveFile);
 		const content = withDefaultHandler(current, PDF_TYPE, pdfHandler);
-		if (content !== current) writeStaged(liveDir, liveFile, content);
+		if (content !== current) {
+			writeStaged(liveDir, liveFile, content, { atomic: true }, repoMode);
+		}
 	} else {
 		const isOmarchy = await resolveIsOmarchy(opts);
 		const liveContent = readIfExists(liveFile);
@@ -749,9 +732,9 @@ export async function syncMimeappsConfig(opts = {}) {
 		}
 		content = preserveCustomRetiredSchemeHandlers(content, liveContent);
 		if (isOmarchy && content === repoContent) {
-			safeCopyFile(repoFile, liveFile);
+			safeCopyFile(repoFile, liveFile, { atomic: true });
 		} else {
-			writeStaged(liveDir, liveFile, content);
+			writeStaged(liveDir, liveFile, content, { atomic: true }, repoMode);
 		}
 	}
 	reconcileDesktopOverrides(liveDir, opts.pdfOnly, pdfHandler);
@@ -780,22 +763,35 @@ export async function backupMimeappsConfig(opts = {}) {
 		return;
 	}
 
+	const liveStat = fs.statSync(liveFile);
+	const repoStat = fs.statSync(repoFile, { throwIfNoEntry: false });
+	if (
+		repoStat &&
+		liveStat.dev === repoStat.dev &&
+		liveStat.ino === repoStat.ino
+	) {
+		throw new Error(
+			`Refusing to back up mimeapps.list because ${liveFile} and ${repoFile} resolve to the same file`,
+		);
+	}
+
 	fs.mkdirSync(repoDir, { recursive: true });
 	const liveContent = withoutRetiredDesktopAppHandlers(
 		fs.readFileSync(liveFile, "utf8"),
 	);
-	if (await resolveIsOmarchy(opts)) {
-		fs.writeFileSync(repoFile, liveContent);
-	} else {
-		fs.writeFileSync(
-			repoFile,
-			withDefaultHandler(
+	const next = (await resolveIsOmarchy(opts))
+		? liveContent
+		: withDefaultHandler(
 				liveContent,
 				DIRECTORY_TYPE,
 				defaultHandler(readIfExists(repoFile), DIRECTORY_TYPE),
-			),
-		);
-	}
+			);
+	const repoLstat = fs.lstatSync(repoFile, { throwIfNoEntry: false });
+	const backupMode =
+		(repoLstat?.isFile() && repoStat
+			? repoStat.mode & liveStat.mode
+			: liveStat.mode) & 0o666;
+	writeAtomic(repoFile, next, backupMode);
 	log.success("mimeapps.list backed up to configs/mimeapps/");
 }
 
