@@ -960,9 +960,7 @@ describe("seeded configs/mimeapps/ (in-tree static config)", () => {
 		];
 
 		const providerAliases = {
-			"chatgpt.desktop": "openai-codex-desktop",
 			"chromium.desktop": "chromium",
-			"com.anthropic.Claude.desktop": "claude-desktop",
 			"com.notion.app.desktop.notion.desktop": "notion-desktop",
 			"com.t3tools.T3Code.desktop": "t3code-bin",
 			"dev.zed.Zed.desktop": "zed",
@@ -1881,4 +1879,172 @@ describe("Darkline PDF default", () => {
 			original.replace("application/pdf=org.gnome.Papers.desktop", pdfDefault),
 		);
 	});
+});
+
+describe("retired desktop AI assistant scheme handlers", () => {
+	const liveMimeapps = () => path.join(tmpHome, ".config", "mimeapps.list");
+	const hyprlandMimeapps = () =>
+		path.join(tmpHome, ".config", "hyprland-mimeapps.list");
+
+	it("omits desktop claude and codex scheme handlers from repo mimeapps while keeping claude-cli", () => {
+		const content = fs.readFileSync(
+			path.join(CONFIGS_MIMEAPPS_DIR, "mimeapps.list"),
+			"utf8",
+		);
+		expect(content).toContain(
+			"x-scheme-handler/claude-cli=claude-code-url-handler.desktop",
+		);
+		expect(content).not.toContain("x-scheme-handler/claude=");
+		expect(content).not.toContain("x-scheme-handler/codex=");
+		expect(content).not.toContain("com.anthropic.Claude.desktop");
+		expect(content).not.toContain("chatgpt.desktop");
+	});
+
+	it("drops retired desktop handlers on rerun while keeping claude-cli and custom hyprland overrides", async () => {
+		fs.mkdirSync(path.join(tmpHome, ".config"), { recursive: true });
+		fs.writeFileSync(
+			liveMimeapps(),
+			[
+				"[Default Applications]",
+				"x-scheme-handler/claude-cli=claude-code-url-handler.desktop",
+				"x-scheme-handler/claude=com.anthropic.Claude.desktop",
+				"x-scheme-handler/codex=chatgpt.desktop",
+				"",
+			].join("\n"),
+		);
+		fs.writeFileSync(
+			hyprlandMimeapps(),
+			[
+				"# Kept comment",
+				"[Default Applications]",
+				"x-scheme-handler/claude-cli=claude-code-url-handler.desktop",
+				"x-scheme-handler/claude=com.anthropic.Claude.desktop",
+				"x-scheme-handler/codex=chatgpt.desktop\r",
+				"x-scheme-handler/mailto=thunderbird.desktop",
+				"",
+				"[Added Associations]",
+				"x-scheme-handler/claude=com.anthropic.Claude.desktop;",
+				"x-scheme-handler/codex=custom-codex.desktop;chatgpt.desktop;",
+				"",
+			].join("\n"),
+		);
+
+		await mimeapps.syncMimeappsConfig({
+			home: tmpHome,
+			projectRoot: PROJECT_ROOT,
+			isOmarchy: true,
+		});
+
+		const syncedLive = fs.readFileSync(liveMimeapps(), "utf8");
+		expect(syncedLive).toContain(
+			"x-scheme-handler/claude-cli=claude-code-url-handler.desktop",
+		);
+		expect(syncedLive).not.toContain("com.anthropic.Claude.desktop");
+		expect(syncedLive).not.toContain("chatgpt.desktop");
+
+		expect(fs.readFileSync(hyprlandMimeapps(), "utf8")).toBe(
+			[
+				"# Kept comment",
+				"[Default Applications]",
+				"x-scheme-handler/claude-cli=claude-code-url-handler.desktop",
+				"x-scheme-handler/mailto=thunderbird.desktop",
+				"",
+				"[Added Associations]",
+				"x-scheme-handler/codex=custom-codex.desktop;",
+				"",
+			].join("\n"),
+		);
+	});
+
+	it("preserves custom claude and codex overrides in hyprland-mimeapps.list untouched", async () => {
+		const custom = [
+			"[Default Applications]",
+			"x-scheme-handler/claude=custom-claude.desktop",
+			"x-scheme-handler/codex=custom-codex.desktop",
+			"x-scheme-handler/claude-cli=claude-code-url-handler.desktop",
+			"",
+		].join("\n");
+		fs.mkdirSync(path.join(tmpHome, ".config"), { recursive: true });
+		fs.writeFileSync(hyprlandMimeapps(), custom);
+		const before = fs.statSync(hyprlandMimeapps()).mtimeMs;
+
+		await mimeapps.syncMimeappsConfig({
+			home: tmpHome,
+			projectRoot: PROJECT_ROOT,
+			isOmarchy: true,
+		});
+
+		expect(fs.readFileSync(hyprlandMimeapps(), "utf8")).toBe(custom);
+		expect(fs.statSync(hyprlandMimeapps()).mtimeMs).toBe(before);
+	});
+
+	const xdgMime = Bun.which("xdg-mime");
+	it.skipIf(!xdgMime)(
+		"resolves claude-cli and custom overrides via xdg-mime without retired desktop apps",
+		async () => {
+			const empty = path.join(tmpHome, "empty");
+			const applications = path.join(
+				tmpHome,
+				".local",
+				"share",
+				"applications",
+			);
+			const localBin = path.join(tmpHome, ".local", "bin");
+			fs.mkdirSync(empty, { recursive: true });
+			fs.mkdirSync(applications, { recursive: true });
+			fs.mkdirSync(localBin, { recursive: true });
+			fs.writeFileSync(path.join(localBin, "claude"), "#!/bin/sh\n", {
+				mode: 0o755,
+			});
+			fs.writeFileSync(
+				path.join(applications, "custom-claude.desktop"),
+				"[Desktop Entry]\nType=Application\nName=Custom\nExec=/bin/true %u\n",
+			);
+			fs.mkdirSync(path.join(tmpHome, ".config"), { recursive: true });
+			fs.writeFileSync(
+				hyprlandMimeapps(),
+				[
+					"[Default Applications]",
+					"x-scheme-handler/claude=custom-claude.desktop;com.anthropic.Claude.desktop;",
+					"x-scheme-handler/codex=chatgpt.desktop",
+					"",
+				].join("\n"),
+			);
+
+			await mimeapps.syncMimeappsConfig({
+				home: tmpHome,
+				projectRoot: PROJECT_ROOT,
+				isOmarchy: true,
+			});
+
+			const query = (scheme) =>
+				Bun.spawnSync([xdgMime, "query", "default", scheme], {
+					env: {
+						HOME: tmpHome,
+						PATH: "/usr/bin:/bin",
+						XDG_CURRENT_DESKTOP: "Hyprland",
+						XDG_CONFIG_HOME: path.join(tmpHome, ".config"),
+						XDG_CONFIG_DIRS: empty,
+						XDG_DATA_HOME: path.join(tmpHome, ".local", "share"),
+						XDG_DATA_DIRS: empty,
+					},
+				});
+
+			const claudeCli = query("x-scheme-handler/claude-cli");
+			expect(claudeCli.exitCode).toBe(0);
+			expect(claudeCli.stdout.toString().trim()).toBe(
+				"claude-code-url-handler.desktop",
+			);
+
+			const claudeCustom = query("x-scheme-handler/claude");
+			expect(claudeCustom.exitCode).toBe(0);
+			expect(claudeCustom.stdout.toString().trim()).toBe(
+				"custom-claude.desktop",
+			);
+
+			const codex = query("x-scheme-handler/codex");
+			expect(codex.exitCode).toBe(0);
+			expect(codex.stdout.toString().trim()).toBe("");
+		},
+	);
 });
