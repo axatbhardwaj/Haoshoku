@@ -2217,7 +2217,17 @@ describe("retired desktop AI assistant scheme handlers", () => {
 	it.each([
 		["Omarchy", true],
 		["non-Omarchy", false],
-	])("preserves custom main-file claude and codex handlers across consecutive syncs (%s)", async (_label, isOmarchy) => {
+	])("round-trips backed-up custom handlers and [Removed Associations] cleanly across syncs (%s)", async (_label, isOmarchy) => {
+		const repoFile = path.join(
+			tmpProjectRoot,
+			"configs",
+			"mimeapps",
+			"mimeapps.list",
+		);
+		fs.writeFileSync(
+			repoFile,
+			"[Default Applications]\ninode/directory=folio.desktop\n",
+		);
 		fs.mkdirSync(path.join(tmpHome, ".config"), { recursive: true });
 		fs.writeFileSync(
 			liveMimeapps(),
@@ -2225,63 +2235,16 @@ describe("retired desktop AI assistant scheme handlers", () => {
 				"[Default Applications]",
 				"inode/directory=org.kde.dolphin.desktop",
 				"x-scheme-handler/claude-cli=claude-code-url-handler.desktop",
-				"x-scheme-handler/claude=custom-claude.desktop",
+				"x-scheme-handler/claude=new.desktop",
 				"x-scheme-handler/codex=custom-codex.desktop;chatgpt.desktop",
+				"x-scheme-handler/other=my-chatgpt.desktop",
 				"",
 				"[Added Associations]",
 				"x-scheme-handler/claude=com.anthropic.Claude.desktop;",
 				"x-scheme-handler/codex=custom-codex.desktop;chatgpt.desktop;",
 				"",
-			].join("\n"),
-		);
-
-		await mimeapps.syncMimeappsConfig({
-			home: tmpHome,
-			projectRoot: PROJECT_ROOT,
-			isOmarchy,
-		});
-		const first = fs.readFileSync(liveMimeapps(), "utf8");
-		expect(first).toContain(
-			"x-scheme-handler/claude-cli=claude-code-url-handler.desktop",
-		);
-		expect(first).toContain("x-scheme-handler/claude=custom-claude.desktop");
-		expect(first).toContain("x-scheme-handler/codex=custom-codex.desktop");
-		expect(first).toContain("x-scheme-handler/codex=custom-codex.desktop;");
-		expect(first).not.toContain("com.anthropic.Claude.desktop");
-		expect(first).not.toContain("chatgpt.desktop");
-		expect(first).toContain(
-			isOmarchy
-				? "inode/directory=folio.desktop"
-				: "inode/directory=org.kde.dolphin.desktop",
-		);
-
-		await mimeapps.syncMimeappsConfig({
-			home: tmpHome,
-			projectRoot: PROJECT_ROOT,
-			isOmarchy,
-		});
-		const second = fs.readFileSync(liveMimeapps(), "utf8");
-		expect(second).toBe(first);
-	});
-
-	it.each([
-		["Omarchy", true],
-		["non-Omarchy", false],
-	])("lets newer live claude/codex preferences override backed-up repo values across syncs (%s)", async (_label, isOmarchy) => {
-		const repoFile = path.join(
-			tmpProjectRoot,
-			"configs",
-			"mimeapps",
-			"mimeapps.list",
-		);
-		fs.mkdirSync(path.join(tmpHome, ".config"), { recursive: true });
-		fs.writeFileSync(
-			liveMimeapps(),
-			[
-				"[Default Applications]",
-				"inode/directory=folio.desktop",
-				"x-scheme-handler/claude=old.desktop",
-				"x-scheme-handler/codex=a.desktop",
+				"[Removed Associations]",
+				"x-scheme-handler/claude=old.desktop;com.anthropic.Claude.desktop;",
 				"",
 			].join("\n"),
 		);
@@ -2291,87 +2254,256 @@ describe("retired desktop AI assistant scheme handlers", () => {
 			projectRoot: tmpProjectRoot,
 			isOmarchy,
 		});
-		expect(fs.readFileSync(repoFile, "utf8")).toContain(
-			"x-scheme-handler/claude=old.desktop",
-		);
+		const expectedRepo = [
+			"[Default Applications]",
+			isOmarchy
+				? "inode/directory=org.kde.dolphin.desktop"
+				: "inode/directory=folio.desktop",
+			"x-scheme-handler/claude-cli=claude-code-url-handler.desktop",
+			"x-scheme-handler/claude=new.desktop",
+			"x-scheme-handler/codex=custom-codex.desktop",
+			"x-scheme-handler/other=my-chatgpt.desktop",
+			"",
+			"[Added Associations]",
+			"x-scheme-handler/codex=custom-codex.desktop;",
+			"",
+			"[Removed Associations]",
+			"x-scheme-handler/claude=old.desktop;com.anthropic.Claude.desktop;",
+			"",
+		].join("\n");
+		expect(fs.readFileSync(repoFile, "utf8")).toBe(expectedRepo);
 
-		fs.writeFileSync(
-			liveMimeapps(),
-			[
-				"[Default Applications]",
-				"inode/directory=folio.desktop",
-				"x-scheme-handler/claude=new.desktop;old.desktop;",
-				"x-scheme-handler/codex=b.desktop",
-				"",
-			].join("\n"),
-		);
-
+		const expectedLive = isOmarchy
+			? expectedRepo
+			: expectedRepo.replace(
+					"inode/directory=folio.desktop",
+					"inode/directory=org.kde.dolphin.desktop",
+				);
 		await mimeapps.syncMimeappsConfig({
 			home: tmpHome,
 			projectRoot: tmpProjectRoot,
 			isOmarchy,
 		});
-		const first = fs.readFileSync(liveMimeapps(), "utf8");
-		expect(first).toContain("x-scheme-handler/claude=new.desktop;old.desktop;");
-		expect(first).toContain("x-scheme-handler/codex=b.desktop");
-		expect(first).not.toContain("a.desktop");
+		expect(fs.readFileSync(liveMimeapps(), "utf8")).toBe(expectedLive);
 
+		const backupsAfterFirst = fs
+			.readdirSync(path.join(tmpHome, ".config"))
+			.filter((name) => name.startsWith("mimeapps.list.bak."));
 		await mimeapps.syncMimeappsConfig({
 			home: tmpHome,
 			projectRoot: tmpProjectRoot,
 			isOmarchy,
 		});
-		expect(fs.readFileSync(liveMimeapps(), "utf8")).toBe(first);
+		expect(fs.readFileSync(liveMimeapps(), "utf8")).toBe(expectedLive);
+		const backupsAfterSecond = fs
+			.readdirSync(path.join(tmpHome, ".config"))
+			.filter((name) => name.startsWith("mimeapps.list.bak."));
+		expect(backupsAfterSecond).toEqual(backupsAfterFirst);
 	});
 
 	it.each([
-		["LF", "\n"],
-		["CRLF", "\r\n"],
-	])("creates missing [Added Associations] cleanly when preserving custom live entries (%s)", async (_label, eol) => {
+		["Omarchy", true],
+		["non-Omarchy", false],
+	])("replaces unbacked live edits whole without half-merging defaults over removed associations (%s)", async (_label, isOmarchy) => {
 		const repoFile = path.join(
 			tmpProjectRoot,
 			"configs",
 			"mimeapps",
 			"mimeapps.list",
 		);
-		fs.writeFileSync(
-			repoFile,
-			["[Default Applications]", "inode/directory=folio.desktop", ""].join(eol),
+		const repoContent = [
+			"[Default Applications]",
+			"inode/directory=folio.desktop",
+			"x-scheme-handler/claude=old.desktop",
+			"",
+			"[Added Associations]",
+			"x-scheme-handler/claude=old.desktop;",
+			"",
+		].join("\n");
+		fs.writeFileSync(repoFile, repoContent);
+		const liveBefore = [
+			"[Default Applications]",
+			"inode/directory=org.kde.dolphin.desktop",
+			"x-scheme-handler/claude=new.desktop",
+			"",
+			"[Removed Associations]",
+			"x-scheme-handler/claude=old.desktop;",
+			"",
+		].join("\n");
+		fs.mkdirSync(path.join(tmpHome, ".config"), { recursive: true });
+		fs.writeFileSync(liveMimeapps(), liveBefore);
+
+		await mimeapps.syncMimeappsConfig({
+			home: tmpHome,
+			projectRoot: tmpProjectRoot,
+			isOmarchy,
+		});
+
+		const expectedLive = isOmarchy
+			? repoContent
+			: repoContent.replace(
+					"inode/directory=folio.desktop",
+					"inode/directory=org.kde.dolphin.desktop",
+				);
+		expect(fs.readFileSync(liveMimeapps(), "utf8")).toBe(expectedLive);
+		expect(
+			fs.readFileSync(
+				path.join(tmpHome, ".config", "mimeapps.list.bak"),
+				"utf8",
+			),
+		).toBe(liveBefore);
+	});
+
+	it("preserves duplicate keys and repeated sections without concatenation across backup, sync, and hyprland", async () => {
+		const repoFile = path.join(
+			tmpProjectRoot,
+			"configs",
+			"mimeapps",
+			"mimeapps.list",
 		);
+		const duplicated = [
+			"[Default Applications]",
+			"x-scheme-handler/claude=first.desktop",
+			"x-scheme-handler/claude=last.desktop",
+			"x-scheme-handler/codex=keep-codex.desktop",
+			"x-scheme-handler/codex=chatgpt.desktop",
+			"",
+			"[Default Applications]",
+			"x-scheme-handler/claude=repeat.desktop",
+			"",
+		].join("\n");
+		const expectedFiltered = [
+			"[Default Applications]",
+			"x-scheme-handler/claude=first.desktop",
+			"x-scheme-handler/claude=last.desktop",
+			"x-scheme-handler/codex=keep-codex.desktop",
+			"",
+			"[Default Applications]",
+			"x-scheme-handler/claude=repeat.desktop",
+			"",
+		].join("\n");
+		fs.mkdirSync(path.join(tmpHome, ".config"), { recursive: true });
+		fs.writeFileSync(liveMimeapps(), duplicated);
+		fs.writeFileSync(hyprlandMimeapps(), duplicated);
+
+		await mimeapps.backupMimeappsConfig({
+			home: tmpHome,
+			projectRoot: tmpProjectRoot,
+			isOmarchy: true,
+		});
+		expect(fs.readFileSync(repoFile, "utf8")).toBe(expectedFiltered);
+		expect(fs.readFileSync(repoFile, "utf8")).not.toContain(
+			"first.desktop;last.desktop",
+		);
+
+		await mimeapps.syncMimeappsConfig({
+			home: tmpHome,
+			projectRoot: tmpProjectRoot,
+			isOmarchy: true,
+		});
+		expect(fs.readFileSync(liveMimeapps(), "utf8")).toBe(expectedFiltered);
+		expect(fs.readFileSync(hyprlandMimeapps(), "utf8")).toBe(expectedFiltered);
+	});
+
+	it.each([
+		["0644/0600 -> 0600", 0o644, 0o600, 0o600],
+		["0600/0644 -> 0644", 0o600, 0o644, 0o644],
+		["0640/0604 -> 0604", 0o640, 0o604, 0o604],
+		["absent/0600 -> 0600", null, 0o600, 0o600],
+	])("sets backup permissions from live source without ratcheting (%s)", async (_label, repoMode, liveMode, expectedMode) => {
+		const repoFile = path.join(
+			tmpProjectRoot,
+			"configs",
+			"mimeapps",
+			"mimeapps.list",
+		);
+		if (repoMode === null) {
+			fs.rmSync(repoFile, { force: true });
+		} else {
+			fs.writeFileSync(repoFile, "[Default Applications]\n");
+			fs.chmodSync(repoFile, repoMode);
+		}
 		fs.mkdirSync(path.join(tmpHome, ".config"), { recursive: true });
 		fs.writeFileSync(
 			liveMimeapps(),
-			[
-				"[Default Applications]",
-				"inode/directory=folio.desktop",
-				"",
-				"[Added Associations]",
-				"x-scheme-handler/codex=custom-codex.desktop;chatgpt.desktop;",
-				"",
-			].join(eol),
+			"[Default Applications]\nx-scheme-handler/claude=custom.desktop\n",
 		);
+		fs.chmodSync(liveMimeapps(), liveMode);
 
-		await mimeapps.syncMimeappsConfig({
+		await mimeapps.backupMimeappsConfig({
 			home: tmpHome,
 			projectRoot: tmpProjectRoot,
 			isOmarchy: true,
 		});
-		const expected = [
-			"[Default Applications]",
-			"inode/directory=folio.desktop",
-			"",
-			"[Added Associations]",
-			"x-scheme-handler/codex=custom-codex.desktop;",
-			"",
-		].join(eol);
-		expect(fs.readFileSync(liveMimeapps(), "utf8")).toBe(expected);
+		expect(fs.statSync(repoFile).mode & 0o777).toBe(expectedMode);
 
-		await mimeapps.syncMimeappsConfig({
+		await mimeapps.backupMimeappsConfig({
 			home: tmpHome,
 			projectRoot: tmpProjectRoot,
 			isOmarchy: true,
 		});
-		expect(fs.readFileSync(liveMimeapps(), "utf8")).toBe(expected);
+		expect(fs.statSync(repoFile).mode & 0o777).toBe(expectedMode);
+	});
+
+	it("warns without traversing when a launcher ancestor is symlinked, and stays quiet when absent", async () => {
+		const warnings = [];
+		const originalLog = console.log;
+		console.log = (...args) => warnings.push(args.join(" "));
+		try {
+			await mimeapps.syncMimeappsConfig({
+				home: tmpHome,
+				projectRoot: PROJECT_ROOT,
+				isOmarchy: true,
+			});
+			expect(
+				warnings.filter((line) => line.includes("haoshoku-claude.desktop")),
+			).toEqual([]);
+
+			const externalShare = path.join(tmpHome, "external-share");
+			const externalApps = path.join(externalShare, "applications");
+			fs.mkdirSync(externalApps, { recursive: true });
+			const externalLauncher = path.join(
+				externalApps,
+				"haoshoku-claude.desktop",
+			);
+			const generated = [
+				"[Desktop Entry]",
+				"Type=Application",
+				"Name=Haoshoku Claude",
+				"Exec=claude-desktop",
+				"X-KDE-Shortcuts=Meta+I",
+				"NoDisplay=true",
+				"",
+			].join("\n");
+			fs.writeFileSync(externalLauncher, generated);
+			fs.rmSync(path.join(tmpHome, ".local", "share"), {
+				recursive: true,
+				force: true,
+			});
+			fs.mkdirSync(path.join(tmpHome, ".local"), { recursive: true });
+			fs.symlinkSync(externalShare, path.join(tmpHome, ".local", "share"));
+
+			warnings.length = 0;
+			mimeapps.pruneRetiredOwnedLaunchers({
+				home: tmpHome,
+				liveApplicationsDir: path.join(
+					tmpHome,
+					".local",
+					"share",
+					"applications",
+				),
+			});
+			expect(fs.readFileSync(externalLauncher, "utf8")).toBe(generated);
+			expect(
+				warnings.some(
+					(line) =>
+						line.includes("haoshoku-claude.desktop") &&
+						line.includes(path.join(tmpHome, ".local", "share")),
+				),
+			).toBe(true);
+		} finally {
+			console.log = originalLog;
+		}
 	});
 
 	it("replaces symlinked live mimeapps.list atomically and preserves restrictive mode on sync", async () => {
