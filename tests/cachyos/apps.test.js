@@ -190,16 +190,28 @@ describe("Rust toolchain preparation", () => {
 });
 
 describe("Omarchy-owned defaults", () => {
-	it("provisions both native desktop assistants", () => {
-		const packages = fs
-			.readFileSync(
-				path.resolve(import.meta.dir, "..", "..", "common", "paru_applist.txt"),
-				"utf8",
-			)
-			.split(/\r?\n/);
+	it("omits retired desktop AI assistant packages from Arch package lists", () => {
+		for (const file of ["paru_applist.txt", "paru_applist_iobox.txt"]) {
+			const packages = fs
+				.readFileSync(
+					path.resolve(import.meta.dir, "..", "..", "common", file),
+					"utf8",
+				)
+				.split(/\r?\n/)
+				.map((line) => line.trim());
 
-		expect(packages).toContain("claude-desktop");
-		expect(packages).toContain("openai-codex-desktop");
+			for (const retired of [
+				"claude-desktop",
+				"openai-codex-desktop",
+				"codex-desktop",
+				"chatgpt",
+				"antigravity",
+				"antigravity-ide",
+				"antigravity-bin",
+			]) {
+				expect(packages, `${file}: ${retired}`).not.toContain(retired);
+			}
+		}
 	});
 
 	it("provisions Omakade from the application list", () => {
