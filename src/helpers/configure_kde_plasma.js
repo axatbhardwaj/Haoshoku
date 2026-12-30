@@ -3,6 +3,7 @@ import { homedir } from "node:os";
 import path from "node:path";
 
 import { log, runCommand } from "../common/utils.js";
+import { pruneRetiredOwnedLaunchers } from "./configure_mimeapps.js";
 
 const APP_SHORTCUTS = [
 	["brave-flux", "Brave Flux", "haoshoku-chromium-flux %U", "Meta+B"],
@@ -13,64 +14,6 @@ const APP_SHORTCUTS = [
 	["music", "Spotify", "spotify", "Meta+M"],
 	["microphone", "Toggle microphone", "mic-toggle", "Meta+Shift+M"],
 ];
-
-const RETIRED_OWNED_LAUNCHERS = new Map([
-	[
-		"haoshoku-claude.desktop",
-		[
-			"[Desktop Entry]",
-			"Type=Application",
-			"Name=Haoshoku Claude",
-			"Exec=claude-desktop",
-			"X-KDE-Shortcuts=Meta+I",
-			"NoDisplay=true",
-			"",
-		].join("\n"),
-	],
-]);
-
-function hasPlainDirectoryPath(home, dir) {
-	let parent = home;
-	for (const segment of path.relative(home, dir).split(path.sep)) {
-		parent = path.join(parent, segment);
-		if (!fs.lstatSync(parent, { throwIfNoEntry: false })?.isDirectory())
-			return false;
-	}
-	return true;
-}
-
-function pruneOwnedLauncher(home, applications, name, expectedContent) {
-	if (!hasPlainDirectoryPath(home, applications)) return;
-	const target = path.join(applications, name);
-	const info = fs.lstatSync(target, { throwIfNoEntry: false });
-	if (!info?.isFile()) return;
-	let content;
-	try {
-		content = fs.readFileSync(target, {
-			encoding: "utf8",
-			flag:
-				fs.constants.O_RDONLY |
-				fs.constants.O_NOFOLLOW |
-				fs.constants.O_NONBLOCK,
-		});
-	} catch (error) {
-		if (error?.code === "ENOENT" || error?.code === "ELOOP") return;
-		throw error;
-	}
-	if (content.replace(/\r\n/g, "\n") !== expectedContent) return;
-	const current = fs.lstatSync(target, { throwIfNoEntry: false });
-	if (
-		!current?.isFile() ||
-		current.dev !== info.dev ||
-		current.ino !== info.ino
-	)
-		return;
-	try {
-		fs.unlinkSync(target);
-	} catch (error) {
-		if (error?.code !== "ENOENT") throw error;
-	}
-}
 
 function isPlainObject(value) {
 	return value !== null && typeof value === "object" && !Array.isArray(value);
@@ -185,9 +128,7 @@ function installLaunchers(home) {
 		const target = path.join(applications, retired);
 		if (fs.existsSync(target)) fs.rmSync(target);
 	}
-	for (const [name, expectedContent] of RETIRED_OWNED_LAUNCHERS) {
-		pruneOwnedLauncher(home, applications, name, expectedContent);
-	}
+	pruneRetiredOwnedLaunchers({ home, liveApplicationsDir: applications });
 	for (const [id, name, command, shortcut] of APP_SHORTCUTS) {
 		const target = path.join(applications, `haoshoku-${id}.desktop`);
 		const content = [
