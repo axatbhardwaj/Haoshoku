@@ -20,6 +20,20 @@ const RETIRED_DESKTOP_APP_HANDLERS = new Map([
 	["x-scheme-handler/claude", new Set(["com.anthropic.Claude.desktop"])],
 	["x-scheme-handler/codex", new Set(["chatgpt.desktop"])],
 ]);
+const RETIRED_OWNED_LAUNCHERS = new Map([
+	[
+		"haoshoku-claude.desktop",
+		[
+			"[Desktop Entry]",
+			"Type=Application",
+			"Name=Haoshoku Claude",
+			"Exec=claude-desktop",
+			"X-KDE-Shortcuts=Meta+I",
+			"NoDisplay=true",
+			"",
+		].join("\n"),
+	],
+]);
 // Hyprland's xdg-mime and portal read this list before mimeapps.list.
 const DESKTOP_MIMEAPPS = "hyprland-mimeapps.list";
 const BROWSER_HANDLER = "haoshoku-browser.desktop";
@@ -319,9 +333,41 @@ function pruneOmarchyWebapps({ home, liveApplicationsDir, liveIconsDir }) {
 	}
 }
 
+/**
+ * Remove retired Haoshoku-generated launchers only when the destination is a
+ * regular non-symlink file inside a plain directory path whose contents match
+ * the exact generated entry. Custom overrides, symlinks and backups stay intact.
+ */
+export function pruneRetiredOwnedLaunchers({ home, liveApplicationsDir }) {
+	if (!hasPlainDirectoryPath(home, liveApplicationsDir)) return;
+	for (const [name, expectedContent] of RETIRED_OWNED_LAUNCHERS) {
+		const target = path.join(liveApplicationsDir, name);
+		const info = fs.lstatSync(target, { throwIfNoEntry: false });
+		if (!info?.isFile()) continue;
+		let content;
+		try {
+			content = fs.readFileSync(target, {
+				encoding: "utf8",
+				flag:
+					fs.constants.O_RDONLY |
+					fs.constants.O_NOFOLLOW |
+					fs.constants.O_NONBLOCK,
+			});
+		} catch (error) {
+			if (error?.code === "ENOENT" || error?.code === "ELOOP") continue;
+			throw error;
+		}
+		if (content.replace(/\r\n/g, "\n") !== expectedContent) continue;
+		if (unlinkRegularFile(target, info)) {
+			log.info(`Removed retired owned launcher applications/${name}`);
+		}
+	}
+}
+
 function syncDesktopHandlers(paths) {
 	const { repoApplicationsDir, liveApplicationsDir, repoScriptsDir } = paths;
 	pruneOmarchyWebapps(paths);
+	pruneRetiredOwnedLaunchers(paths);
 	for (const desktop of RETIRED_DESKTOP_HANDLERS) {
 		const retiredPath = path.join(liveApplicationsDir, desktop);
 		if (fs.existsSync(retiredPath)) {
@@ -487,6 +533,138 @@ function withoutRetiredDesktopAppHandlers(content) {
 	return output.join("\n");
 }
 
+function extractSectionSchemeValues(content, targetSection, mimeType) {
+	let section = null;
+	const items = [];
+	const seen = new Set();
+	let trailingSemi = false;
+	for (const line of content.split("\n")) {
+		const header = sectionName(line);
+		if (header !== null) {
+			section = header;
+			continue;
+		}
+		if (section !== targetSection) continue;
+		const match = line.match(DEFAULT_ENTRY);
+		if (!match || match[1] !== mimeType) continue;
+		if (match[2].endsWith(";")) trailingSemi = true;
+		for (const entry of match[2]
+			.split(";")
+			.map((item) => item.trim())
+			.filter(Boolean)) {
+			if (!seen.has(entry)) {
+				seen.add(entry);
+				items.push(entry);
+			}
+		}
+	}
+	return { items, trailingSemi };
+}
+
+function mergeSectionSchemeValues(content, targetSection, mimeType, liveValue) {
+	if (liveValue.items.length === 0) return content;
+	const cr = content.includes("\r\n") ? "\r" : "";
+	const lines = content.split("\n");
+	let section = null;
+	const matches = [];
+	let firstSectionHeader = -1;
+	for (let index = 0; index < lines.length; index++) {
+		const header = sectionName(lines[index]);
+		if (header !== null) {
+			section = header;
+			if (section === targetSection && firstSectionHeader === -1) {
+				firstSectionHeader = index;
+			}
+			continue;
+		}
+		if (section !== targetSection) continue;
+		const match = lines[index].match(DEFAULT_ENTRY);
+		if (match && match[1] === mimeType) {
+			matches.push({ index, rawValue: match[2] });
+		}
+	}
+	if (matches.length > 0) {
+		const seen = new Set();
+		const merged = [];
+		let trailingSemi = liveValue.trailingSemi;
+		for (const { rawValue } of matches) {
+			if (rawValue.endsWith(";")) trailingSemi = true;
+			for (const entry of rawValue
+				.split(";")
+				.map((item) => item.trim())
+				.filter(Boolean)) {
+				if (!seen.has(entry)) {
+					seen.add(entry);
+					merged.push(entry);
+				}
+			}
+		}
+		for (const entry of liveValue.items) {
+			if (!seen.has(entry)) {
+				seen.add(entry);
+				merged.push(entry);
+			}
+		}
+		const first = matches[0].index;
+		const ending = lines[first].endsWith("\r") ? "\r" : "";
+		lines[first] =
+			`${mimeType}=${merged.join(";")}${trailingSemi ? ";" : ""}${ending}`;
+		for (const extra of matches.slice(1).reverse()) {
+			lines.splice(extra.index, 1);
+		}
+		return lines.join("\n");
+	}
+
+	const formatted = `${mimeType}=${liveValue.items.join(";")}${liveValue.trailingSemi ? ";" : ""}${cr}`;
+	if (firstSectionHeader !== -1) {
+		let insertAt = lines.length;
+		for (let index = firstSectionHeader + 1; index < lines.length; index++) {
+			if (sectionName(lines[index]) !== null) {
+				insertAt = index;
+				break;
+			}
+		}
+		while (
+			insertAt > firstSectionHeader + 1 &&
+			lines[insertAt - 1].trim() === ""
+		) {
+			insertAt -= 1;
+		}
+		lines.splice(insertAt, 0, formatted);
+		return lines.join("\n");
+	}
+
+	const hasTrailingNewline = content.endsWith("\n");
+	if (hasTrailingNewline) lines.pop();
+	if (lines.length > 0 && lines[lines.length - 1].trim() !== "") {
+		lines.push(cr);
+	}
+	lines.push(`[${targetSection}]${cr}`, formatted);
+	if (hasTrailingNewline) lines.push("");
+	return lines.join("\n");
+}
+
+/**
+ * Preserve custom non-retired Claude/Codex scheme overrides from the live
+ * mimeapps.list when syncing the portable repo file.
+ */
+function preserveCustomRetiredSchemeHandlers(content, liveContent) {
+	if (!liveContent) return content;
+	const sanitizedLive = withoutRetiredDesktopAppHandlers(liveContent);
+	let next = content;
+	for (const targetSection of [DEFAULTS_SECTION, ADDED_SECTION]) {
+		for (const mimeType of RETIRED_DESKTOP_APP_HANDLERS.keys()) {
+			const liveValue = extractSectionSchemeValues(
+				sanitizedLive,
+				targetSection,
+				mimeType,
+			);
+			next = mergeSectionSchemeValues(next, targetSection, mimeType, liveValue);
+		}
+	}
+	return next;
+}
+
 /**
  * Hyprland's overrides win over mimeapps.list. Update explicit browser,
  * retired desktop-app and PDF defaults in that file when applicable.
@@ -558,15 +736,23 @@ export async function syncMimeappsConfig(opts = {}) {
 		const current = readIfExists(liveFile);
 		const content = withDefaultHandler(current, PDF_TYPE, pdfHandler);
 		if (content !== current) writeStaged(liveDir, liveFile, content);
-	} else if (await resolveIsOmarchy(opts)) {
-		safeCopyFile(repoFile, liveFile);
 	} else {
-		const content = withDefaultHandler(
-			repoContent,
-			DIRECTORY_TYPE,
-			defaultHandler(readIfExists(liveFile), DIRECTORY_TYPE),
-		);
-		writeStaged(liveDir, liveFile, content);
+		const isOmarchy = await resolveIsOmarchy(opts);
+		const liveContent = readIfExists(liveFile);
+		let content = withoutRetiredDesktopAppHandlers(repoContent);
+		if (!isOmarchy) {
+			content = withDefaultHandler(
+				content,
+				DIRECTORY_TYPE,
+				defaultHandler(liveContent, DIRECTORY_TYPE),
+			);
+		}
+		content = preserveCustomRetiredSchemeHandlers(content, liveContent);
+		if (isOmarchy && content === repoContent) {
+			safeCopyFile(repoFile, liveFile);
+		} else {
+			writeStaged(liveDir, liveFile, content);
+		}
 	}
 	reconcileDesktopOverrides(liveDir, opts.pdfOnly, pdfHandler);
 	if (!opts.pdfOnly) {
@@ -595,13 +781,16 @@ export async function backupMimeappsConfig(opts = {}) {
 	}
 
 	fs.mkdirSync(repoDir, { recursive: true });
+	const liveContent = withoutRetiredDesktopAppHandlers(
+		fs.readFileSync(liveFile, "utf8"),
+	);
 	if (await resolveIsOmarchy(opts)) {
-		fs.copyFileSync(liveFile, repoFile);
+		fs.writeFileSync(repoFile, liveContent);
 	} else {
 		fs.writeFileSync(
 			repoFile,
 			withDefaultHandler(
-				fs.readFileSync(liveFile, "utf8"),
+				liveContent,
 				DIRECTORY_TYPE,
 				defaultHandler(readIfExists(repoFile), DIRECTORY_TYPE),
 			),
