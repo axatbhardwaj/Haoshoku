@@ -31,8 +31,6 @@ x-scheme-handler/https=haoshoku-browser.desktop
 x-scheme-handler/about=haoshoku-browser.desktop
 x-scheme-handler/unknown=haoshoku-browser.desktop
 x-scheme-handler/notion=com.notion.app.desktop.notion.desktop
-x-scheme-handler/claude=com.anthropic.Claude.desktop
-x-scheme-handler/codex=chatgpt.desktop
 x-scheme-handler/t3code=com.t3tools.T3Code.desktop
 text/markdown=dev.zed.Zed.desktop
 
