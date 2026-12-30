@@ -344,8 +344,6 @@ describe("Omarchy keybinding swaps", () => {
 				'o.bind("SUPER + J", "Toggle window split", hl.dsp.layout("togglesplit"))',
 			"SUPER + SHIFT + T":
 				'o.bind("SUPER + SHIFT + T", "Activity", { tui = "btop" })',
-			"SUPER + I":
-				'o.bind("SUPER + I", "Switch input language", "omarchy-input-method cycle")',
 		};
 
 		for (const [chord, previous] of Object.entries(expected)) {
@@ -358,5 +356,18 @@ describe("Omarchy keybinding swaps", () => {
 			expect(swap?.previous_binding, chord).toBe(previous);
 			expect(workspaces, chord).toContain(`o.rebind("${chord}"`);
 		}
+
+		expect(
+			swaps.find((entry) => entry.hl_unbind === 'hl.unbind("SUPER + I")'),
+		).toBeUndefined();
+		expect(sourceOperationIndex(workspaces, "SUPER + I", "unbind")).toBe(-1);
+		expect(sourceOperationIndex(workspaces, "SUPER + I", "bind")).toBe(-1);
+		expect(
+			sourceOperationIndex(
+				sourceFor("configs/omarchy/haoshoku/bindings.lua"),
+				"SUPER + I",
+				"bind",
+			),
+		).toBe(-1);
 	});
 });

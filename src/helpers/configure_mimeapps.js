@@ -12,9 +12,28 @@ import {
 
 const HOME_DEFAULT = homedir();
 const DEFAULTS_SECTION = "Default Applications";
+const ADDED_SECTION = "Added Associations";
 const DIRECTORY_TYPE = "inode/directory";
 const PDF_TYPE = "application/pdf";
 const DEFAULT_ENTRY = /^\s*([^#=\s][^=]*?)\s*=\s*(.*?)\s*$/;
+const RETIRED_DESKTOP_APP_HANDLERS = new Map([
+	["x-scheme-handler/claude", new Set(["com.anthropic.Claude.desktop"])],
+	["x-scheme-handler/codex", new Set(["chatgpt.desktop"])],
+]);
+const RETIRED_OWNED_LAUNCHERS = new Map([
+	[
+		"haoshoku-claude.desktop",
+		[
+			"[Desktop Entry]",
+			"Type=Application",
+			"Name=Haoshoku Claude",
+			"Exec=claude-desktop",
+			"X-KDE-Shortcuts=Meta+I",
+			"NoDisplay=true",
+			"",
+		].join("\n"),
+	],
+]);
 // Hyprland's xdg-mime and portal read this list before mimeapps.list.
 const DESKTOP_MIMEAPPS = "hyprland-mimeapps.list";
 const BROWSER_HANDLER = "haoshoku-browser.desktop";
@@ -314,9 +333,64 @@ function pruneOmarchyWebapps({ home, liveApplicationsDir, liveIconsDir }) {
 	}
 }
 
+function findUnsafeDirectoryAncestor(home, dir) {
+	let parent = home;
+	for (const segment of path.relative(home, dir).split(path.sep)) {
+		parent = path.join(parent, segment);
+		const info = fs.lstatSync(parent, { throwIfNoEntry: false });
+		if (!info) return null;
+		if (!info.isDirectory()) return parent;
+	}
+	return null;
+}
+
+/**
+ * Remove retired Haoshoku-generated launchers only when the destination is a
+ * regular non-symlink file inside a plain directory path whose contents match
+ * the exact generated entry. Custom overrides, symlinks and backups stay intact.
+ */
+export function pruneRetiredOwnedLaunchers({ home, liveApplicationsDir }) {
+	if (!hasPlainDirectoryPath(home, liveApplicationsDir)) {
+		const unsafeAncestor = findUnsafeDirectoryAncestor(
+			home,
+			liveApplicationsDir,
+		);
+		if (unsafeAncestor) {
+			const names = [...RETIRED_OWNED_LAUNCHERS.keys()].join(", ");
+			log.warning(
+				`Skipped retired launcher check in ${liveApplicationsDir} because ${unsafeAncestor} is not a plain directory; remove any stale ${names} manually.`,
+			);
+		}
+		return;
+	}
+	for (const [name, expectedContent] of RETIRED_OWNED_LAUNCHERS) {
+		const target = path.join(liveApplicationsDir, name);
+		const info = fs.lstatSync(target, { throwIfNoEntry: false });
+		if (!info?.isFile()) continue;
+		let content;
+		try {
+			content = fs.readFileSync(target, {
+				encoding: "utf8",
+				flag:
+					fs.constants.O_RDONLY |
+					fs.constants.O_NOFOLLOW |
+					fs.constants.O_NONBLOCK,
+			});
+		} catch (error) {
+			if (error?.code === "ENOENT" || error?.code === "ELOOP") continue;
+			throw error;
+		}
+		if (content.replace(/\r\n/g, "\n") !== expectedContent) continue;
+		if (unlinkRegularFile(target, info)) {
+			log.info(`Removed retired owned launcher applications/${name}`);
+		}
+	}
+}
+
 function syncDesktopHandlers(paths) {
 	const { repoApplicationsDir, liveApplicationsDir, repoScriptsDir } = paths;
 	pruneOmarchyWebapps(paths);
+	pruneRetiredOwnedLaunchers(paths);
 	for (const desktop of RETIRED_DESKTOP_HANDLERS) {
 		const retiredPath = path.join(liveApplicationsDir, desktop);
 		if (fs.existsSync(retiredPath)) {
@@ -426,11 +500,12 @@ function withRoutedBrowserHandlers(content) {
 }
 
 /** Copy `content` to `dest` through a staging file and safeCopyFile. */
-function writeStaged(liveDir, dest, content, copyOptions) {
+function writeStaged(liveDir, dest, content, copyOptions, mode) {
 	const stagingDir = fs.mkdtempSync(path.join(liveDir, ".mimeapps-"));
 	try {
 		const stagedFile = path.join(stagingDir, path.basename(dest));
 		fs.writeFileSync(stagedFile, content);
+		if (mode !== undefined) fs.chmodSync(stagedFile, mode);
 		safeCopyFile(stagedFile, dest, copyOptions);
 	} finally {
 		fs.rmSync(stagingDir, { recursive: true, force: true });
@@ -438,14 +513,61 @@ function writeStaged(liveDir, dest, content, copyOptions) {
 }
 
 /**
- * Hyprland's overrides win over mimeapps.list. Update explicit browser and
- * PDF defaults in that file when applicable.
+ * Remove retired Claude/Codex desktop app handlers from [Default Applications]
+ * and [Added Associations] while leaving custom overrides, claude-cli and all
+ * unrelated lines byte-identical.
+ */
+function withoutRetiredDesktopAppHandlers(content) {
+	let section = null;
+	const output = [];
+	for (const line of content.split("\n")) {
+		const header = sectionName(line);
+		if (header !== null) {
+			section = header;
+			output.push(line);
+			continue;
+		}
+		if (section !== DEFAULTS_SECTION && section !== ADDED_SECTION) {
+			output.push(line);
+			continue;
+		}
+		const match = line.match(DEFAULT_ENTRY);
+		const retired = match && RETIRED_DESKTOP_APP_HANDLERS.get(match[1]);
+		if (!retired) {
+			output.push(line);
+			continue;
+		}
+		const rawValue = match[2];
+		const hadTrailingSemi = rawValue.endsWith(";");
+		const entries = rawValue
+			.split(";")
+			.map((item) => item.trim())
+			.filter(Boolean);
+		const kept = entries.filter((item) => !retired.has(item));
+		if (kept.length === entries.length) {
+			output.push(line);
+			continue;
+		}
+		if (kept.length === 0) continue;
+		const ending = line.endsWith("\r") ? "\r" : "";
+		output.push(
+			`${match[1]}=${kept.join(";")}${hadTrailingSemi ? ";" : ""}${ending}`,
+		);
+	}
+	return output.join("\n");
+}
+
+/**
+ * Hyprland's overrides win over mimeapps.list. Update explicit browser,
+ * retired desktop-app and PDF defaults in that file when applicable.
  */
 function reconcileDesktopOverrides(liveDir, pdfOnly, pdfHandler) {
 	const file = path.join(liveDir, DESKTOP_MIMEAPPS);
 	if (!fs.existsSync(file)) return;
 	const current = fs.readFileSync(file, "utf8");
-	let next = pdfOnly ? current : withRoutedBrowserHandlers(current);
+	let next = pdfOnly
+		? current
+		: withoutRetiredDesktopAppHandlers(withRoutedBrowserHandlers(current));
 	const desktopPdf = defaultHandler(next, PDF_TYPE);
 	if (pdfHandler && desktopPdf && desktopPdf !== pdfHandler) {
 		next = withDefaultHandler(next, PDF_TYPE, pdfHandler);
@@ -502,19 +624,28 @@ export async function syncMimeappsConfig(opts = {}) {
 	if (opts.pdfOnly && !pdfHandler) return;
 
 	fs.mkdirSync(liveDir, { recursive: true });
+	const repoMode = fs.statSync(repoFile).mode & 0o666;
 	if (opts.pdfOnly) {
 		const current = readIfExists(liveFile);
 		const content = withDefaultHandler(current, PDF_TYPE, pdfHandler);
-		if (content !== current) writeStaged(liveDir, liveFile, content);
-	} else if (await resolveIsOmarchy(opts)) {
-		safeCopyFile(repoFile, liveFile);
+		if (content !== current) {
+			writeStaged(liveDir, liveFile, content, { atomic: true }, repoMode);
+		}
 	} else {
-		const content = withDefaultHandler(
-			repoContent,
-			DIRECTORY_TYPE,
-			defaultHandler(readIfExists(liveFile), DIRECTORY_TYPE),
-		);
-		writeStaged(liveDir, liveFile, content);
+		const isOmarchy = await resolveIsOmarchy(opts);
+		let content = withoutRetiredDesktopAppHandlers(repoContent);
+		if (!isOmarchy) {
+			content = withDefaultHandler(
+				content,
+				DIRECTORY_TYPE,
+				defaultHandler(readIfExists(liveFile), DIRECTORY_TYPE),
+			);
+		}
+		if (isOmarchy && content === repoContent) {
+			safeCopyFile(repoFile, liveFile, { atomic: true });
+		} else {
+			writeStaged(liveDir, liveFile, content, { atomic: true }, repoMode);
+		}
 	}
 	reconcileDesktopOverrides(liveDir, opts.pdfOnly, pdfHandler);
 	if (!opts.pdfOnly) {
@@ -542,19 +673,30 @@ export async function backupMimeappsConfig(opts = {}) {
 		return;
 	}
 
-	fs.mkdirSync(repoDir, { recursive: true });
-	if (await resolveIsOmarchy(opts)) {
-		fs.copyFileSync(liveFile, repoFile);
-	} else {
-		fs.writeFileSync(
-			repoFile,
-			withDefaultHandler(
-				fs.readFileSync(liveFile, "utf8"),
-				DIRECTORY_TYPE,
-				defaultHandler(readIfExists(repoFile), DIRECTORY_TYPE),
-			),
+	const liveStat = fs.statSync(liveFile);
+	const repoStat = fs.statSync(repoFile, { throwIfNoEntry: false });
+	if (
+		repoStat &&
+		liveStat.dev === repoStat.dev &&
+		liveStat.ino === repoStat.ino
+	) {
+		throw new Error(
+			`Refusing to back up mimeapps.list because ${liveFile} and ${repoFile} resolve to the same file`,
 		);
 	}
+
+	fs.mkdirSync(repoDir, { recursive: true });
+	const liveContent = withoutRetiredDesktopAppHandlers(
+		fs.readFileSync(liveFile, "utf8"),
+	);
+	const next = (await resolveIsOmarchy(opts))
+		? liveContent
+		: withDefaultHandler(
+				liveContent,
+				DIRECTORY_TYPE,
+				defaultHandler(readIfExists(repoFile), DIRECTORY_TYPE),
+			);
+	writeAtomic(repoFile, next, liveStat.mode & 0o666);
 	log.success("mimeapps.list backed up to configs/mimeapps/");
 }
 

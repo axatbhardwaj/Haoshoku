@@ -46,6 +46,9 @@ describe("syncKdePlasma", () => {
 		expect(content).toContain("Exec=ghostty");
 		expect(content).not.toContain("special-workspace");
 		expect(files).not.toContain("haoshoku-agents.desktop");
+		expect(files).not.toContain("haoshoku-claude.desktop");
+		expect(content).not.toContain("claude-desktop");
+		expect(content).not.toContain("X-KDE-Shortcuts=Meta+I");
 		expect(content).not.toContain("warp-terminal");
 		expect(content).toContain("Exec=dolphin");
 		expect(content).toContain("Exec=zeditor");
@@ -72,6 +75,79 @@ describe("syncKdePlasma", () => {
 		expect(
 			fs.existsSync(path.join(applications, "haoshoku-agents.desktop")),
 		).toBe(false);
+	});
+
+	it.each([
+		["LF", "\n"],
+		["CRLF", "\r\n"],
+	])("prunes stale Haoshoku-generated haoshoku-claude.desktop (%s) without touching backups or user data", async (_label, eol) => {
+		const applications = path.join(home, ".local", "share", "applications");
+		const claudeConfig = path.join(home, ".config", "Claude");
+		fs.mkdirSync(applications, { recursive: true });
+		fs.mkdirSync(claudeConfig, { recursive: true });
+		const launcher = path.join(applications, "haoshoku-claude.desktop");
+		const firstCapture = `${launcher}.haoshoku-first-capture`;
+		fs.writeFileSync(
+			launcher,
+			[
+				"[Desktop Entry]",
+				"Type=Application",
+				"Name=Haoshoku Claude",
+				"Exec=claude-desktop",
+				"X-KDE-Shortcuts=Meta+I",
+				"NoDisplay=true",
+				"",
+			].join(eol),
+		);
+		fs.writeFileSync(firstCapture, "original capture\n");
+		fs.writeFileSync(path.join(claudeConfig, "sentinel"), "keep user data\n");
+
+		await syncKdePlasma({ home, reload: false });
+
+		expect(fs.existsSync(launcher)).toBe(false);
+		expect(fs.readFileSync(firstCapture, "utf8")).toBe("original capture\n");
+		expect(fs.readFileSync(path.join(claudeConfig, "sentinel"), "utf8")).toBe(
+			"keep user data\n",
+		);
+	});
+
+	it("preserves custom or symlinked haoshoku-claude.desktop entries on rerun", async () => {
+		const applications = path.join(home, ".local", "share", "applications");
+		fs.mkdirSync(applications, { recursive: true });
+		const launcher = path.join(applications, "haoshoku-claude.desktop");
+		const custom = [
+			"[Desktop Entry]",
+			"Type=Application",
+			"Name=Haoshoku Claude",
+			"Exec=my-custom-assistant",
+			"X-KDE-Shortcuts=Meta+I",
+			"NoDisplay=true",
+			"",
+		].join("\n");
+		fs.writeFileSync(launcher, custom);
+
+		await syncKdePlasma({ home, reload: false });
+
+		expect(fs.readFileSync(launcher, "utf8")).toBe(custom);
+
+		const target = path.join(home, "external-claude.desktop");
+		const generated = [
+			"[Desktop Entry]",
+			"Type=Application",
+			"Name=Haoshoku Claude",
+			"Exec=claude-desktop",
+			"X-KDE-Shortcuts=Meta+I",
+			"NoDisplay=true",
+			"",
+		].join("\n");
+		fs.writeFileSync(target, generated);
+		fs.rmSync(launcher);
+		fs.symlinkSync(target, launcher);
+
+		await syncKdePlasma({ home, reload: false });
+
+		expect(fs.lstatSync(launcher).isSymbolicLink()).toBe(true);
+		expect(fs.readFileSync(target, "utf8")).toBe(generated);
 	});
 
 	it("opting in retires the obsolete Brave Work launcher", async () => {

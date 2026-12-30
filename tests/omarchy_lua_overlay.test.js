@@ -723,9 +723,9 @@ describe("Omarchy v4 Lua overlay", () => {
 			"workspaces.lua": {
 				unbind: 0,
 				bind: 13,
-				rebind: 18,
-				window: 20,
-				workspace: 4,
+				rebind: 17,
+				window: 17,
+				workspace: 3,
 				execOnStart: 3,
 				env: 0,
 			},

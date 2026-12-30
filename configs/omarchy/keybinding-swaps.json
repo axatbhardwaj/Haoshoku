@@ -117,15 +117,6 @@
 		},
 		{
 			"config_file": "configs/omarchy/haoshoku/workspaces.lua",
-			"key_combination_taken": "SUPER, I",
-			"hl_unbind": "hl.unbind(\"SUPER + I\")",
-			"previous_binding": "o.bind(\"SUPER + I\", \"Switch input language\", \"omarchy-input-method cycle\")",
-			"moved_from_dispatcher": "exec",
-			"moved_from_arg": "omarchy-input-method cycle",
-			"reason": "reclaimed_by_overlay"
-		},
-		{
-			"config_file": "configs/omarchy/haoshoku/workspaces.lua",
 			"key_combination_taken": "SUPER, code:10",
 			"hl_unbind": "hl.unbind(\"SUPER + code:10\")",
 			"previous_binding": "o.bind(\"SUPER + \" .. key, \"Switch to workspace \" .. workspace, o.workspaces.focus(workspace))",

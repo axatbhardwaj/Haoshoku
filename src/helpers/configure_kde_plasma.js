@@ -3,13 +3,13 @@ import { homedir } from "node:os";
 import path from "node:path";
 
 import { log, runCommand } from "../common/utils.js";
+import { pruneRetiredOwnedLaunchers } from "./configure_mimeapps.js";
 
 const APP_SHORTCUTS = [
 	["brave-flux", "Brave Flux", "haoshoku-chromium-flux %U", "Meta+B"],
 	["terminal", "Terminal", "ghostty", "Meta+T"],
 	["files", "Files", "dolphin", "Meta+E"],
 	["editor", "Editor", "zeditor", "Meta+C"],
-	["claude", "Claude", "claude-desktop", "Meta+I"],
 	["1password", "1Password", "1password", "Meta+O"],
 	["music", "Spotify", "spotify", "Meta+M"],
 	["microphone", "Toggle microphone", "mic-toggle", "Meta+Shift+M"],
@@ -128,6 +128,7 @@ function installLaunchers(home) {
 		const target = path.join(applications, retired);
 		if (fs.existsSync(target)) fs.rmSync(target);
 	}
+	pruneRetiredOwnedLaunchers({ home, liveApplicationsDir: applications });
 	for (const [id, name, command, shortcut] of APP_SHORTCUTS) {
 		const target = path.join(applications, `haoshoku-${id}.desktop`);
 		const content = [
