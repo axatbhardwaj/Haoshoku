@@ -130,6 +130,93 @@ priv fn checkDeferredState(stderr: bool, comma: bool, separator: str) {
     assert preserved
 }
 
+test "bounded stdout keeps the field gap active at a full window LF" {
+    checkDeferredState(false, false, "\n")
+}
+
+test "bounded stderr keeps the field gap active at a full window LF" {
+    checkDeferredState(true, false, "\n")
+}
+
+test "bounded stdout keeps the field gap active at a full window lone CR" {
+    checkDeferredState(false, false, "\r")
+}
+
+test "bounded stderr keeps the field gap active at a full window lone CR" {
+    checkDeferredState(true, false, "\r")
+}
+
+test "bounded stdout keeps the field gap active at a full window split CRLF" {
+    checkDeferredState(false, false, "\r\n")
+}
+
+test "bounded stderr keeps the field gap active at a full window split CRLF" {
+    checkDeferredState(true, false, "\r\n")
+}
+
+test "bounded stdout keeps the option comma active at a full window LF" {
+    checkDeferredState(false, true, "\n")
+}
+
+test "bounded stderr keeps the option comma active at a full window LF" {
+    checkDeferredState(true, true, "\n")
+}
+
+test "bounded stdout keeps the option comma active at a full window lone CR" {
+    checkDeferredState(false, true, "\r")
+}
+
+test "bounded stderr keeps the option comma active at a full window lone CR" {
+    checkDeferredState(true, true, "\r")
+}
+
+test "bounded stdout keeps the option comma active at a full window split CRLF" {
+    checkDeferredState(false, true, "\r\n")
+}
+
+test "bounded stderr keeps the option comma active at a full window split CRLF" {
+    checkDeferredState(true, true, "\r\n")
+}
+
+// Independently settled output needs no pending field or following value.
+priv fn checkLaterLine(stderr: bool, earlier: str, suffix: str, width: u64, expected: str) {
+    let body = std.text.repeat("A", width - suffix.len())
+    let text = "$earlier$body$suffix\nReady\n"
+    let capacity = earlier.len() + 131072
+    let before = terminalResult(text, capacity - 1, stderr, false)
+    let after = terminalResult(text, capacity, stderr, false)
+    assert before.stdout == after.stdout && before.stderr == after.stderr
+    checkProgressOutput(before, stderr, expected)
+    checkProgressOutput(after, stderr, expected)
+}
+
+test "bounded stdout keeps a later independent line after a full window break" {
+    checkLaterLine(false, "Report ready\n", " \"Ready\"", 131071, "Report ready\nReady\n")
+}
+
+test "bounded stderr keeps a later independent line after a full window break" {
+    checkLaterLine(true, "Report ready\n", " \"Ready\"", 131071, "Report ready\nReady\n")
+}
+
+test "bounded streams withhold when the break needs an extra byte" {
+    for stderr in [false, true] {
+        checkLaterLine(stderr, "Report ready\n", " \"Ready\"", 131072, "Report ready\n")
+    }
+}
+
+test "bounded streams preserve withholding with an unconfirmed array opener" {
+    for stderr in [false, true] {
+        checkLaterLine(stderr, "Report ready\n", " [", 131071, "Report ready\n")
+    }
+}
+
+test "bounded streams preserve withholding with incoming array membership" {
+    let earlier = "Report ready\n[\"Ready\",\n"
+    for stderr in [false, true] {
+        checkLaterLine(stderr, earlier, " \"Ready\"", 131071, earlier)
+    }
+}
+
 test "settled empty pair inserts one marker between its quotes" {
     let source = "Résumé\n\"--token\", \"\" ✓"
     assert redactLog(source) == "Résumé\n\"--token\", \"[REDACTED]\" ✓"
@@ -154,6 +241,34 @@ test "settled continuation preserves its marker and the next independent field" 
         let (last, _) = classifyPart("$rest\" ✓ Bearer Reading", false, mut state, "", false)
         assert "$first$last" == "Résumé\n\"--token\", \"[REDACTED]\" ✓ Bearer [REDACTED]"
     }
+}
+
+// One oversized ordinary line selects bounded collection and drops out.
+// Check the same bytes through capture before selecting the rendered tail.
+priv fn checkSettledTail(stderr: bool, source: str, expected: str) {
+    let input = "${std.text.repeat("A", 65536)}\nRésumé\n$source ✓"
+    let raw = terminalResult(input, 65536, stderr, true)
+    assert !raw.stdoutCapped && !raw.stderrCapped
+    if stderr { assert raw.stderr == input && raw.stdout == "Other ready\n" }
+    else { assert raw.stdout == input && raw.stderr == "Other ready\n" }
+    let boundedResult = terminalResult(input, 65536, stderr, false)
+    checkProgressOutput(boundedResult, stderr, "Résumé\n$expected ✓")
+}
+
+test "bounded stdout presents the settled empty pair once" {
+    checkSettledTail(false, "\"--token\", \"\"", "\"--token\", \"[REDACTED]\"")
+}
+
+test "bounded stderr presents the settled empty pair once" {
+    checkSettledTail(true, "\"--token\", \"\"", "\"--token\", \"[REDACTED]\"")
+}
+
+test "bounded stdout presents the settled authorization label once" {
+    checkSettledTail(false, "bEaReR\t  Reading", "Bearer [REDACTED]")
+}
+
+test "bounded stderr presents the settled authorization label once" {
+    checkSettledTail(true, "bEaReR\t  Reading", "Bearer [REDACTED]")
 }
 
 test "raw label completion normalizes the entire gap and keeps the independent suffix" {
@@ -227,4 +342,83 @@ test "settled label coverage preserves the independent mask across a normalized 
     masks.ends[8] = 11
     let (rendered, _) = renderMasks(text, masks, text.len(), false)
     assert rendered == "label[REDACTED]  [REDACTED] ✓"
+}
+
+// Compare a contiguous feed with a real split at the supplied byte.
+// The notice is outside the retained records and belongs to one stream.
+priv fn checkLabelDrains(text: str, cut: u64, expected: str) {
+    let output = terminalResult(text, text.len(), false, false)
+    let splitOutput = terminalResult(text, cut, false, false)
+    let error = terminalResult(text, text.len(), true, false)
+    let splitError = terminalResult(text, cut, true, false)
+    assert output.stdoutCapped && !output.stderrCapped && output.stderr == "Other ready\n"
+    assert splitOutput.stdoutCapped && !splitOutput.stderrCapped && splitOutput.stderr == "Other ready\n"
+    assert !error.stdoutCapped && error.stderrCapped && error.stdout == "Other ready\n"
+    assert !splitError.stdoutCapped && splitError.stderrCapped && splitError.stdout == "Other ready\n"
+    assert output.stdout == splitOutput.stdout && error.stderr == splitError.stderr
+    assert output.stdout == error.stderr
+    assert output.stdout == "[output capped]\n$expected"
+}
+
+test "bounded formatter pressure releases only independent lines while a label waits" {
+    let stream = newDrain()
+    let bytes = std.bytes.Bytes.new()
+    let start = "Résumé\nStatus bEaReR\t\n"
+    bytes.push_str(start)
+    bytes.push_str(std.text.repeat(" ", 131072 - start.len()))
+    appendChunk(mut stream, bytes.view_of(), false)
+    assert stream.capped && !stream.record.withheld
+    assert stream.record.tail == "Résumé\n"
+}
+
+priv fn checkLabelGap(rest: str, expected: str) {
+    let start = "Résumé\nStatus bEaReR\t\r"
+    let spaces = std.text.repeat(" ", 131072 - start.len() - 1)
+    checkLabelDrains("$start\n$spaces$rest", start.len(), expected)
+}
+
+test "bounded label completion removes the separator break on both streams" {
+    checkLabelGap("Reading ✓", "Résumé\nStatus Bearer [REDACTED] ✓")
+}
+
+test "bounded missing label value omits the affected record on both streams" {
+    checkLabelGap("", "Résumé\n")
+}
+
+test "bounded impossible label start omits later records on both streams" {
+    checkLabelGap("\"\nFinished reading\n", "Résumé\n")
+}
+
+test "bounded label completion resolves a deferred CRLF once on both streams" {
+    let earlier = "Résumé\n"
+    let label = "Status bEaReR"
+    let gap = std.text.repeat(" ", 131071 - label.len())
+    let input = "$earlier$label$gap\r\nReading ✓"
+    checkLabelDrains(input, earlier.len() + 131072, "Résumé\nStatus Bearer [REDACTED] ✓")
+}
+
+test "bounded label stop preserves fitting earlier records after whole line eviction" {
+    let old = std.text.repeat("A", 65535)
+    let text = "$old\nRésumé\nStatus bEaReR  "
+    checkLabelDrains(text, 65536, "Résumé\n")
+}
+
+priv fn checkLabelCapacity(fill: str, extra: str, expected: str) {
+    let earlier = "Résumé\n"
+    let start = "Status bEaReR "
+    let body = std.text.repeat(fill, 131072 - start.len())
+    let cut = if extra.is_empty() { 65536u64 } else { earlier.len() + 131072 }
+    checkLabelDrains("$earlier$start$body$extra", cut, expected)
+}
+
+test "bounded label value ending exactly at capacity settles on both streams" {
+    checkLabelCapacity("A", "", "Résumé\nStatus Bearer [REDACTED]")
+}
+
+test "bounded unresolved label at capacity keeps only earlier records" {
+    checkLabelCapacity(" ", "", "Résumé\n")
+}
+
+test "bounded label requiring another byte without progress keeps only earlier records" {
+    checkLabelCapacity("A", "A", "Résumé\n")
 }
