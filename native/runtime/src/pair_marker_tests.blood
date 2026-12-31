@@ -42,3 +42,35 @@ priv fn settledPresentation(text: str, mut masks: Masks) -> str {
     let (result, _) = finishLabels(text, mut masks, mut state, text.len(), false, false)
     result
 }
+
+priv fn uninterruptedMarker() -> str {
+    let state = recordState()
+    markerFields(mut state, true, true)
+    let (end, _) = classifyPart("Reading\" ✓\nFinished reading\n", false, mut state, "", false)
+    end
+}
+
+test "uninterrupted pair and bare contribution share one marker" {
+    assert uninterruptedMarker() == "[REDACTED]\" ✓\nFinished reading\n"
+}
+
+priv fn checkMarkerSplit(pair: bool, bare: bool, prefix: str, suffix: str, expected: str) {
+    let state = recordState()
+    markerFields(mut state, pair, bare)
+    let (first, _) = classifyPart("Read", false, mut state, "", false, true)
+    assert first == prefix
+    let (end, _) = classifyPart(suffix, false, mut state, "", false)
+    assert "$first$end" == expected
+}
+
+test "withheld bare contribution leaves the pair marker for completion" {
+    checkMarkerSplit(true, true, "", "ing\" ✓\nFinished reading\n", uninterruptedMarker())
+}
+
+test "a staged bare marker is not repeated when the run continues" {
+    checkMarkerSplit(false, true, "[REDACTED]", "ing ✓\nFinished reading\n", "[REDACTED] ✓\nFinished reading\n")
+}
+
+test "a waiting pair without a bare contribution emits its marker only on completion" {
+    checkMarkerSplit(true, false, "", "ing\" ✓\nFinished reading\n", "[REDACTED]\" ✓\nFinished reading\n")
+}

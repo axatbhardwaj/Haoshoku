@@ -38,3 +38,61 @@ test "uninterrupted typed pair preserves the label stop and independent completi
     assert uninterruptedPair(true) == "Résumé\nStatus \""
     assert uninterruptedPair(false) == "Résumé\nStatus \"[REDACTED]\" ✓\nFinished reading\n"
 }
+
+priv fn completedLabelPair(phase: LabelPhase, body: str = "") -> str {
+    let state = recordState()
+    let first = waitingPair(mut state, phase, "")
+    assert first == "Résumé\nStatus \""
+    let (end, _) = classifyPart("$body\" ✓\nFinished reading\n", false, mut state, "", false)
+    "$first$end"
+}
+
+test "confirmed label stop at the waiting pair limit agrees with uninterrupted output" {
+    assert completedLabelPair(.Stopped) == uninterruptedPair(true)
+}
+
+test "confirmed label stop past a pair limit survives closure and later diagnostics" {
+    let state = recordState()
+    let first = waitingPair(mut state, .Stopped, "blue ")
+    assert first == "Résumé\nStatus \""
+    let (close, _) = classifyPart("\" ✓\n", false, mut state, "", false, true)
+    let (later, _) = classifyPart("Finished reading\n", false, mut state, "", false)
+    assert "$close$later" == ""
+}
+
+test "covered name excluded before whitespace leaves exactly the settled pair marker" {
+    assert completedLabelPair(.Name) == "Résumé\nStatus \"[REDACTED]\" ✓\nFinished reading\n"
+}
+
+test "covered name confirmed after a cut requires a value before pair closure" {
+    let state = recordState()
+    let first = waitingPair(mut state, .Name, "blue ")
+    let (gap, _) = classifyPart("  ", false, mut state, "", false, true)
+    assert "$first$gap" == "Résumé\nStatus \""
+    let (end, _) = classifyPart("\" ✓\nFinished reading\n", false, mut state, "", false)
+    assert end == ""
+}
+
+test "required covered gap cannot resume at a pair closer" {
+    assert completedLabelPair(.Gap) == uninterruptedPair(true)
+}
+
+test "missing covered value at logical end releases no pending pair interior" {
+    let state = recordState()
+    let first = waitingPair(mut state, .Gap, "blue ")
+    let (end, _) = classifyPart("  ", false, mut state, "", false)
+    assert "$first$end" == "Résumé\nStatus \""
+}
+
+test "covered gap completing across a cut keeps one pair marker and no label rewrite" {
+    assert completedLabelPair(.Gap, "Reading ") == uninterruptedPair(false)
+}
+
+test "covered value stays withheld until the waiting pair independently closes" {
+    let state = recordState()
+    let first = waitingPair(mut state, .Value, "")
+    let (middle, _) = classifyPart("ing ", false, mut state, "", false, true)
+    assert "$first$middle" == "Résumé\nStatus \""
+    let (end, _) = classifyPart("\" ✓\nFinished reading\n", false, mut state, "", false)
+    assert "$first$middle$end" == uninterruptedPair(false)
+}

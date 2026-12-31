@@ -1,0 +1,13 @@
+namespace haoshoku_runtime
+
+test "joined argv values own the whole tail but never the next argument" {
+    for key in ["--token=", "--PassWord=", "--token\x1b[0m=", "--to\x1bOk\x1bOXen=", "--token\x1bO="] {
+        let (text, separate) = diagnostic("${key}head tail;secret\nprivate")
+        assert !separate && text.ends_with("[REDACTED]")
+        assert !text.contains("head") && !text.contains("tail") && !text.contains("private")
+    }
+    let (_, bare) = diagnostic("--token\x1b[0m")
+    assert bare
+    let (ordinary, hide) = diagnostic("--tokenizer=visible")
+    assert ordinary == "--tokenizer=visible" && !hide
+}

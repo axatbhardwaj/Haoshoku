@@ -1,0 +1,55 @@
+namespace haoshoku_runtime
+
+test "consumed and visible quotes claim the full credential" {
+    for s in ["token=\x1bO\"'private' secret\"", "token=\x1b[31\"'a' secret\"",
+        "token=\x1bO\"\"a\" secret\"", "token=abc\x1bO\"'a' secret\"",
+        "Bearer \x1bO\"'a' secret\"", "--password \x1bO\"'a' secret\"", "token=\x1bO'\"private\" secret'"] {
+        let safe = redactLog("$s keep")
+        assert !safe.contains("secret") && !safe.contains("private")
+        assert safe.ends_with("[REDACTED] keep")
+    }
+    assert !redactLog("cmd \"token=a\x1bO'bs \" private'").contains("private")
+    assert !redactLog("cmd 'token=a\x1bO\"bs ' private\"").contains("private")
+}
+
+test "escaped openers survive controls and either form of closer" {
+    for q in ["\"", "'"] {
+        for esc in ["\x1bO", "\x1bN", "\x1b[31", "\x1b[0m", "\u{008f}", "", "\x07"] {
+            for close in [q.clone(), "\\$q"] {
+                for key in ["token=", "password=", "--password ", "--token="] {
+                    let safe = redactLog("$key\\$esc${q}SYNTHETIC$close keep")
+                    assert !safe.contains("THETIC") && safe.ends_with("[REDACTED] keep")
+                }
+            }
+        }
+    }
+}
+
+test "optional escapes preserve quoted JSON content and the following argument" {
+    for control in ["\x1bO", "\x1b[31"] {
+        let s = "[\"--token\",\"a${control}\\\"secret\nprivate\",\"keep\"]"
+        assert redactLog(s) == r#"["--token","[REDACTED]","keep"]"#
+    }
+}
+
+test "URL authority events include the final invisible separator" {
+    assert redactLog("https://user:1234\x1bO@") == "https://[REDACTED]"
+    assert redactLog("https://\x1bO:private") == "https://[REDACTED]"
+    assert redactLog("https\x1bO:\x1bO/\x1bO/host:8080") == "httpshost:8080"
+    assert redactLog("Your token\x1b[38:2:255:0:0m expired") == "Your token expired"
+}
+
+test "only sensitive wrappers can terminate an empty credential" {
+    for s in ["msg=\"warning token=\"", "err=\"bad --token \"", "err=\"bad Bearer \"",
+        "cmd='run password='", "--label=\"my --token \"", "msg=\\\"warning token=\\\""] {
+        assert redactLog("$s private secret\nretry").ends_with("[REDACTED]\nretry")
+    }
+}
+
+test "first scalar after interrupted quotes never underflows" {
+    for word in ["é", "漢字", "😀", "Échec"] {
+        for esc in ["\x1bO", "\x1b", "\x1b[1;"] {
+            assert redactLog("$esc\"$word\" not found").contains(word)
+        }
+    }
+}

@@ -1,5 +1,37 @@
 namespace haoshoku_runtime
 
+test "edited backslashes cannot end a plain quoted field" {
+    for body in ["a\x1bO\\\x07", "a\\\x07", "a\x1bO\\\\\\", "a\\\" b\x1bO\\"] {
+        assert redactLog("token=\"$body\" SYNTHETIC_TAIL\" keep") == "token=[REDACTED] keep"
+    }
+    assert redactLog("token=\"a\\\" b\x1bO\\\" SYNTHETIC_TAIL\nkeep") == "token=[REDACTED]\nkeep"
+}
+
+test "only a mandatory visible pair resolves a missing plain closer" {
+    assert redactLog("token=\x1bO\"a\\\" b\\\" SYNTHETIC_TAIL") == "token=[REDACTED] SYNTHETIC_TAIL"
+    assert redactLog("token=\x1bO\"a\\\" b\\\" SYNTHETIC_TAIL\\\" keep") == "token=[REDACTED]"
+    assert redactLog("token=\x1bO\"a\x1bO\\\" b\x1bO\\\" SYNTHETIC_TAIL") == "token=[REDACTED]"
+    assert redactLog("token=\x1bO\"\x1bO\\\"a\" SYNTHETIC_TAIL\" keep") == "token=[REDACTED] keep"
+}
+
+test "a matched closer cannot reopen across a diagnostic" {
+    for key in ["token=", "Bearer ", "--password "] {
+        for q in ["'", "\""] {
+            let suffix = " keep ${q}other$q"
+            assert redactLog("$key\x1bO${q}a$q$suffix") == "${key}[REDACTED]$suffix"
+        }
+    }
+}
+
+test "opposite fragments carry their own line or attached word" {
+    for body in ["\x1bO'a\"b'", "\x1bO\"'a\"", "\x1bO'\"a'"] {
+        assert redactLog("token=$body SYNTHETIC_TAIL\nkeep") == "token=[REDACTED]\nkeep"
+    }
+    for body in ["\x1b[31\"a'b\" c'private", "\x1b[31'a\"b' c\"private", "\x1bO\"'\" 'SYNTHETIC"] {
+        assert redactLog("token=$body keep") == "token=[REDACTED] keep"
+    }
+}
+
 priv fn freshField(input: str, assignment: bool) -> (str, Vec<u64>) {
     let boundaries: Set<u64> = Set.new()
     let hidden: Vec<Consumed> = []

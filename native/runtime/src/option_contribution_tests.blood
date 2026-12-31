@@ -1,0 +1,57 @@
+namespace haoshoku_runtime
+
+// Feed only the actual option continuation to a fresh formatter. The
+// full raw and drain checks below keep every independent named field.
+priv fn optionContinuation(prefix: str, suffix: str) -> str {
+    let source = recordState()
+    let (first, _) = classifyPart(prefix, false, mut source, "", false, true)
+    let option = recordState()
+    option.continued = true
+    for key in diagnosticKeys() {
+        let index = option.fields.len()
+        if key == "--token" { option.fields.push(source.fields[index]) }
+        else { option.fields.push(FieldState {}) }
+    }
+    let (last, _) = classifyPart(suffix, false, mut option, "", false)
+    "$first$last"
+}
+
+test "option whitespace makes a standalone equals the entire bare value" {
+    assert optionContinuation("--token ", "= Reading ✓") == "--token [REDACTED] Reading ✓"
+}
+
+test "option whitespace makes a standalone colon the entire bare value" {
+    assert optionContinuation("--token ", ": Reading ✓") == "--token [REDACTED] Reading ✓"
+}
+
+test "option equals bare value keeps following text after a terminator cut" {
+    assert optionContinuation("--token = ", "Reading ✓") == "--token [REDACTED] Reading ✓"
+}
+
+test "option colon bare value keeps following text after a terminator cut" {
+    assert optionContinuation("--token : ", "Reading ✓") == "--token [REDACTED] Reading ✓"
+}
+
+test "immediate colon does not give the option a value" {
+    assert optionContinuation("--token:", " Reading ✓") == "--token: Reading ✓"
+}
+
+test "immediate option equals still protects its adjacent value" {
+    assert optionContinuation("--token=", "Reading ✓") == "--token=[REDACTED] ✓"
+}
+
+test "immediate option equals still stops on separator whitespace" {
+    assert optionContinuation("--token=", " Reading ✓") == "--token="
+}
+
+test "raw named coverage remains after a standalone option equals" {
+    assert redactLog("--token = Reading ✓") == "--token [REDACTED] [REDACTED] ✓"
+}
+
+test "raw named coverage remains after a standalone option colon" {
+    assert redactLog("--token : Reading ✓") == "--token [REDACTED] [REDACTED] ✓"
+}
+
+test "raw named coverage remains after an immediate colon" {
+    assert redactLog("--token: Reading ✓") == "--token: [REDACTED] ✓"
+}

@@ -1,0 +1,143 @@
+namespace haoshoku_runtime
+
+test "field prefixes before their mandatory separator stay ordinary" {
+    assert redactLog("tok") == "tok"
+    assert redactLog("token \t") == "token \t"
+    assert redactLog("--token") == "--token"
+    assert redactLog("\"--token\" \t") == "\"--token\" \t"
+}
+
+test "confirmed missing slots preserve raw introducers" {
+    assert redactLog("token \t: \n ") == "token \t: \n "
+    assert redactLog("token=") == "token="
+    assert redactLog("--token=") == "--token="
+    assert redactLog("--token \n ") == "--token \n "
+    assert redactLog("\"--token\" ,\n ") == "\"--token\" ,\n "
+}
+
+test "completed ordinary values keep distinct separators" {
+    assert redactLog("token \t: \r\n Reading") == "token \t: \n [REDACTED]"
+    assert redactLog("--token=Reading ✓") == "--token=[REDACTED] ✓"
+    assert redactLog("--token \n Reading ✓") == "--token \n [REDACTED] ✓"
+    assert redactLog("--token =Reading ✓") == "--token [REDACTED] ✓"
+}
+
+test "option equals accepts no separator whitespace" {
+    assert redactLog("Status --token= Reading\nFinished\n") == "Status --token="
+}
+
+test "assignment impossible start stops after its permitted gap" {
+    assert redactLog("Status token : \r\n  ;\nFinished\n") == "Status token : \n  "
+}
+
+test "option impossible start preserves the entire whitespace gap" {
+    assert redactLog("Status --token \t\n ;\nFinished\n") == "Status --token \t\n "
+}
+
+test "unclosed assignment preserves an earlier independent marker" {
+    assert redactLog("Other ready\n") == "Other ready\n"
+    assert redactLog("token=Reading ✓ token= \"Read") == "token=[REDACTED] ✓ token= "
+}
+
+test "unclosed ordinary option stops before its opener" {
+    assert redactLog("Résumé\nStatus --token 'Reading") == "Résumé\nStatus --token "
+}
+
+test "lone introducing backslash stops at its own origin" {
+    assert redactLog("Status token=\\") == "Status token="
+}
+
+test "unfinished quoted assignment stops before the introducing backslash" {
+    assert redactLog("Status token=\\\"Read") == "Status token="
+}
+
+test "ordinary quote stops at its origin on any normalized break" {
+    assert redactLog("Status token=\"Read\r\ning\"\nFinished\n") == "Status token="
+    assert redactLog("Status token=\"Read\ring\"\nFinished\n") == "Status token="
+    assert redactLog("Status token=\"Read\ning\"\nFinished\n") == "Status token="
+}
+
+test "ordinary quoted value permits unescaped unicode separators" {
+    assert redactLog("token='Read\u{2028}ing\u{2029}' ✓") == "token=[REDACTED] ✓"
+}
+
+test "pair awaiting its opener rejects a definite nonquote" {
+    assert redactLog("Status \"--token\" , \n Reading\nFinished\n") == "Status \"--token\" , \n "
+}
+
+test "pair end keeps the opener and drops the unfinished interior" {
+    assert redactLog("Status \"--token\", \"") == "Status \"--token\", \""
+    assert redactLog("Status \"--token\", \"Read") == "Status \"--token\", \""
+    assert redactLog("Status \"--token\", \"Read\\") == "Status \"--token\", \""
+}
+
+test "unescaped pair breaks and completed empty interiors remain legal" {
+    assert redactLog("\"--token\", \"Read\r\ning\u{2028}\u{2029}\" ✓") == "\"--token\", \"[REDACTED]\" ✓"
+    assert redactLog("\"--token\", \"\" ✓") == "\"--token\", \"[REDACTED]\" ✓"
+}
+
+test "escaped pair line break stops after an independent pair" {
+    assert redactLog("\"--token\", \"Reading\" ✓ \"--token\", \"Read\\\r\ning\"\nFinished\n") ==
+        "\"--token\", \"[REDACTED]\" ✓ \"--token\", \""
+    assert redactLog("\"--token\", \"Reading\" ✓ \"--token\", \"Read\\\ring\"\nFinished\n") ==
+        "\"--token\", \"[REDACTED]\" ✓ \"--token\", \""
+    assert redactLog("\"--token\", \"Reading\" ✓ \"--token\", \"Read\\\ning\"\nFinished\n") ==
+        "\"--token\", \"[REDACTED]\" ✓ \"--token\", \""
+}
+
+test "escaped pair line separator stops at the interior" {
+    assert redactLog("\"--token\", \"Read\\\u{2028}ing\" ✓") == "\"--token\", \""
+}
+
+test "escaped pair paragraph separator stops at the interior" {
+    assert redactLog("\"--token\", \"Read\\\u{2029}ing\" ✓") == "\"--token\", \""
+}
+
+// These are formatter parts, independent of OS read partitions.
+priv fn checkFieldParts(first: str, second: str, last: str, expected: str) {
+    let state = recordState()
+    let (a, _) = classifyPart(first, false, mut state, "", false, true)
+    let (b, _) = classifyPart(second, false, mut state, "", false, true)
+    let (c, _) = classifyPart(last, false, mut state, "", false)
+    assert "$a$b$c" == expected
+}
+
+test "assignment waits before and after the colon across formatter gaps" {
+    checkFieldParts("token \n", " :\n", " Reading ✓", "token \n :\n [REDACTED] ✓")
+}
+
+test "ordinary bare option remains covered across a value cut" {
+    checkFieldParts("--token \n", " Read", "ing ✓", "--token \n [REDACTED] ✓")
+}
+
+test "ordinary introducing backslash waits for the quote across a cut" {
+    checkFieldParts("token=\\", "\"Read", "ing\" ✓", "token=[REDACTED] ✓")
+}
+
+test "impossible option start remains stopped on a later formatter part" {
+    checkFieldParts("Status --token=", " \n", "Finished\n", "Status --token=")
+}
+
+test "ordinary forbidden break stays stopped across formatter parts" {
+    checkFieldParts("Status token=\"Read", "\n", "ing\"\nFinished\n", "Status token=")
+}
+
+test "quoted pair keeps both comma gaps and waits across a consumed escape" {
+    checkFieldParts("\"--token\" \n", ",\n \"Read\\", "\"ing\" ✓", "\"--token\" \n,\n \"[REDACTED]\" ✓")
+}
+
+test "escaped pair break remains stopped across formatter parts" {
+    checkFieldParts("\"--token\", \"Read\\", "\n", "ing\"\nFinished\n", "\"--token\", \"")
+}
+
+test "assignment after an allowed gap stops at the carried impossible slot" {
+    checkFieldParts("Status token :\n", "  ;\n", "Finished\n", "Status token :\n  ")
+}
+
+test "quoted pair waiting across comma gap stops before a carried nonquote" {
+    checkFieldParts("\"--token\", \n", "  Reading\n", "Finished\n", "\"--token\", \n  ")
+}
+
+test "option whitespace route keeps a leading equals inside the carried value" {
+    checkFieldParts("--token \n", "  ", "=Reading ✓", "--token \n  [REDACTED] ✓")
+}

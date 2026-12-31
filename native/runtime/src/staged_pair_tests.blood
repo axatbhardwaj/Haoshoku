@@ -29,6 +29,50 @@ test "uninterrupted touching pair coverage owns a single marker" {
     assert wholeStagedPair("Reading") == "Résumé\n[REDACTED]\" ✓\nFinished reading\n"
 }
 
+priv fn checkStagedPair(bare: bool, last: str, body: str, middle: Option<str> = .None) {
+    let state = recordState()
+    let prefix = stagedPairPart(mut state, true, bare)
+    if middle is .Some(part) {
+        let (held, _) = classifyPart(part, false, mut state, "", false, true)
+        prefix.push(held)
+    }
+    assert prefix == "Résumé\n[REDACTED]"
+    let (end, _) = classifyPart("$last\" ✓\nFinished reading\n", false, mut state, "", false)
+    assert "$prefix$end" == wholeStagedPair(body)
+}
+
+test "staged pair marker survives a cut without a bare role" {
+    checkStagedPair(false, "ing", "Reading")
+}
+
+test "staged pair marker survives an empty formatter part" {
+    checkStagedPair(false, "ing", "Reading", .Some(""))
+}
+
+test "staged pair marker survives bare termination in a waiting part" {
+    checkStagedPair(true, "blue", "Reading blue", .Some("ing "))
+}
+
+test "nonempty staged pair closing at zero owes no empty insertion" {
+    checkStagedPair(true, "", "Read")
+}
+
+test "disconnected earlier coverage does not supply a pair marker at zero" {
+    let state = recordState()
+    let first = stagedPairPart(mut state, false, false)
+    assert first == "Résumé\n[REDACTED] \""
+    let (end, _) = classifyPart("\" ✓\nFinished reading\n", false, mut state, "", false)
+    assert end == "[REDACTED]\" ✓\nFinished reading\n"
+}
+
+test "a genuinely empty pair across a cut still earns an insertion" {
+    let state = recordState()
+    supplyMarkerFields(mut state, Argument { start: 0, comma: true }, ValueSlot {})
+    let (first, _) = classifyPart("\"", false, mut state, "", false, true)
+    let (end, _) = classifyPart("\" ✓", false, mut state, "", false)
+    assert "$first$end" == "\"[REDACTED]\" ✓"
+}
+
 test "genuine empty insertions survive outer boundaries but not an interior join" {
     let text = "bluegreen ✓"
     let masks = settledMasks(text)
@@ -37,4 +81,13 @@ test "genuine empty insertions survive outer boundaries but not an interior join
     for pos in [0u64, 4u64, 9u64] { let _ = masks.emptyPairs.insert(pos) }
     let output = settledPresentation(text, mut masks)
     assert output == "[REDACTED][REDACTED][REDACTED] ✓"
+}
+
+test "wholly withheld nonempty pair closing at zero still owes its marker" {
+    let state = recordState()
+    markerFields(mut state, true, false)
+    let (first, _) = classifyPart("Read", false, mut state, "", false, true)
+    assert first == ""
+    let (end, _) = classifyPart("\" ✓", false, mut state, "", false)
+    assert end == "[REDACTED]\" ✓"
 }
