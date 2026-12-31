@@ -1,0 +1,60 @@
+namespace haoshoku_runtime
+
+// Each visible continuation has one successor. Walk the reverse tree
+// iteratively so even very long bare words use constant stack space.
+priv struct Paths { enter: Vec<u64>, leave: Vec<u64> }
+
+priv fn paths(edge: Vec<u64>) -> Paths {
+    let absent = edge.len()
+    let root = absent - 1
+    let child = Vec.filled(absent, absent)
+    let sibling = Vec.filled(absent, absent)
+    for i in 0..root {
+        sibling[i] = child[edge[i]]
+        child[edge[i]] = i
+    }
+    let order = Paths { enter: Vec.filled(absent, 0u64), leave: Vec.filled(absent, 0u64) }
+    let clock: u64 = 0
+    let node = root
+    while true {
+        let next = child[node]
+        if next != absent {
+            child[node] = sibling[next]
+            node = next
+            clock += 1
+            order.enter[node] = clock
+        } else {
+            order.leave[node] = clock
+            if node == root { break }
+            node = edge[node]
+        }
+    }
+    order
+}
+
+priv fn reaches(p: Paths, start: u64, closer: u64) -> bool {
+    p.enter[closer] <= p.enter[start] && p.enter[start] <= p.leave[closer]
+}
+
+// Suffixes for one quote kind on the current line. Keep "close now",
+// "finish an inner pair then close" and the escaped outer role separate.
+@derive(Copy)
+priv struct Continuations {
+    single: u64 = 0,
+    optional: u64 = 0,
+    any: u64 = 0,
+    paired: u64 = 0,
+    pairedEscape: u64 = 0,
+}
+
+priv fn prependQuote(next: Continuations, state: Parity, resume: u64) -> Continuations {
+    let paths = if state.escaped { next } else { Continuations {} }
+    paths.any = resume
+    if state.plain {
+        if state.escaped { paths.optional = std.num.max(paths.optional, resume) }
+        paths.single = std.num.max(paths.single, resume)
+        paths.paired = std.num.max(paths.paired, next.single)
+        paths.pairedEscape = std.num.max(paths.pairedEscape, next.any)
+    }
+    paths
+}

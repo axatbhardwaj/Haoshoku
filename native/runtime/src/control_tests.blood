@@ -1,0 +1,44 @@
+namespace haoshoku_runtime
+
+test "SGR resets discard only their own consumed bytes" {
+    let boundaries: Set<u64> = Set.new()
+    let hidden: Vec<Consumed> = []
+    let clean = stripControls("ok\x1b(B漢\x1b[31mReady\x1b[0m", mut boundaries, mut hidden)
+    assert boundaries.len() == 3 && boundaries.contains(2) && boundaries.contains(5) && boundaries.contains(10)
+    assert hidden.len() == 2
+    assert hidden[0].pos == 2 && hidden[0].c == 40
+    assert hidden[1].pos == 2 && hidden[1].c == 98
+    assert clean == "ok漢Ready"
+}
+
+test "control strings end at BEL ESC backslash or C1 without consuming the next word" {
+    for title in ["\x1b]漢title\x07", "\x1bPfoo\x1b\\", "\x1bP漢title\u{009c}"] {
+        let boundaries: Set<u64> = Set.new()
+        let hidden: Vec<Consumed> = []
+        let clean = stripControls("ok${title}token=private", mut boundaries, mut hidden)
+        assert boundaries.len() == 1 && boundaries.contains(2)
+        assert hidden.is_empty()
+        assert clean == "oktoken=private"
+    }
+}
+
+test "an interrupted escape preserves non C1 scalars tabs and normalized lines" {
+    let boundaries: Set<u64> = Set.new()
+    let hidden: Vec<Consumed> = []
+    let clean = stripControls("ok\x1b[31漢\tfirst\r\nsecond\rthird", mut boundaries, mut hidden)
+    assert boundaries.len() == 1 && boundaries.contains(2)
+    assert hidden.len() == 3
+    assert hidden[0].c == 91 && hidden[1].c == 51 && hidden[2].c == 49
+    for event in hidden { assert event.pos == 2 }
+    assert clean == "ok漢\tfirst\nsecond\nthird"
+}
+
+test "leading edits require continuation and an unframed NUL stays nonbreaking" {
+    let boundaries: Set<u64> = Set.new()
+    let hidden: Vec<Consumed> = []
+    assert stripControls("\x00token=private\x00", mut boundaries, mut hidden) == "token=private\x01"
+    assert stripControls("\x07\x07Ready", mut boundaries, mut hidden) == "Ready"
+    assert stripControls("\x07\x07Ready", mut boundaries, mut hidden, true) == "\x01Ready"
+    assert stripControls("Ready\x07\x00token=private", mut boundaries, mut hidden) == "Ready\x01token=private"
+    assert stripControls("\x00token=private", mut boundaries, mut hidden, true, true) == " token=private"
+}

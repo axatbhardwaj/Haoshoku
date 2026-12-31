@@ -1,0 +1,38 @@
+namespace haoshoku_runtime
+
+test "array membership limits an element at its closing quote" {
+    let text = r#"[ "token=private", "keep" ]"#
+    let ends = wordEnds(text, true, orderedEvents(text, []), false, "")
+    assert text[9..ends[9]] == "private"
+    assert ends[16] == 16
+}
+
+test "a continued array uses the next part to recognize the delimiter" {
+    let text = r#""token=private""#
+    for ahead in [", \"keep\"", " ]"] {
+        let ends = wordEnds(text, true, orderedEvents(text, []), true, ahead)
+        assert ends[7] == 14
+        assert ends[14] == 14
+    }
+}
+
+test "an empty quoted assignment ends before the next word" {
+    let text = "password=\"\" keep"
+    let ends = wordEnds(text, true, orderedEvents(text, []), false, "")
+    assert ends[9] == 11
+}
+
+test "an odd bare escape includes the space while a pair leaves the space free" {
+    let odd = "ab\\ keep"
+    let even = "ab\\\\ keep"
+    let escaped = wordEnds(odd, true, orderedEvents(odd, []), false, "")
+    let paired = wordEnds(even, true, orderedEvents(even, []), false, "")
+    assert escaped[0] == odd.len()
+    assert paired[0] == 4
+}
+
+test "a possessive inside a diagnostic wrapper limits the private word" {
+    let text = r#"cmd "token=private's error" exit 22"#
+    let ends = wordEnds(text, true, orderedEvents(text, []), false, "")
+    assert text[11..ends[11]] == "private"
+}
