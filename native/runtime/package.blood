@@ -1,0 +1,5 @@
+Package {
+    name: "haoshoku_runtime"
+    caps: [.Process, .Clock, .Stdio, .Env, .Fs, .Net, .Tty]
+    ffi: Ffi {}
+}
