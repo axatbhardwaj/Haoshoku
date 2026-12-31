@@ -1,0 +1,138 @@
+namespace haoshoku_runtime
+
+priv fn online() -> str {
+    r#"{"BackendState":"Running","Peer":{"a":{"Online":true,"HostName":"io","DNSName":"desk.test.","TailscaleIPs":["100.64.0.2"]}}}"#
+}
+
+test "only online exact identities qualify for Taildrop" {
+    for name in ["IO", "desk", "Desk.Test.", "100.64.0.2"] {
+        assert peerOnline(online(), name)?
+    }
+    assert !peerOnline(online(), "io2")?
+    assert !peerOnline(online().replace("true", "false"), "io")?
+    assert !peerOnline(online().replace("Running", "Stopped"), "io")?
+}
+
+test "Taildrop preserves path argv and cannot fall back after transfer failure" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close_quiet()
+        let file = temp.join("selected log.log")?
+        std.sys.write_text(file, "fixture")?
+        for code in [0u8, 1u8] {
+            let calls: Vec<Vec<str>> = []
+            let result = shareLog(Share { requested: file.clone(), target: "desk" }) { argv, opts, probe =>
+                calls.push(argv.clone())
+                assert opts.ignoreInput
+                if probe { Outcome { code: 0, stdout: online() } } else { Outcome { code: code } }
+            }
+            assert calls.len() == 2
+            assert calls[0] == ["tailscale", "status", "--json"]
+            assert calls[1] == ["tailscale", "file", "cp", file.clone(), "desk:"]
+            assert result.ok == (code == 0)
+            assert result.message.contains("retained") == (code != 0)
+            if code != 0 {
+                assert result.message.contains("Taildrop failed")
+                assert result.message.contains(file)
+                assert !result.message.contains("log sent")
+            }
+        }
+    }
+}
+
+test "gist, manual fallback, missing log and latest selection use only fake recipients" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close_quiet()
+        let file = temp.join("2025-01-01T00-00-00.000Z.log")?
+        let latest = temp.join("2025-01-02T00-00-00.000Z.log")?
+        let config = Share { directory: temp.path(), exclude: latest.clone() }
+        let missing = shareLog(config) { _, _, _ => Outcome { code: 0 } }
+        assert !missing.ok
+        assert missing.message.contains("No readable")
+        std.sys.write_text(file, "fixture")?
+        std.sys.write_text(latest, "excluded")?
+        let link = "https://gist.github.com/fixture/1234"
+        let wrong = online().replace("io", "io2")
+        let offline = online().replace("true", "false")
+        let malformed = "bad JSON"
+        for (status, reply, code, url) in [
+            (1u8, "", 0u8, link.clone()), (0u8, wrong, 0u8, link.clone()), (0u8, offline, 0u8, link.clone()),
+            (0u8, malformed.clone(), 0u8, link.clone()), (0u8, malformed.clone(), 1u8, link.clone()),
+            (0u8, malformed, 0u8, "missing"),
+        ] {
+            let calls: Vec<Vec<str>> = []
+            let result = shareLog(config) { argv, _, probe =>
+                calls.push(argv.clone())
+                if calls.len() == 1 { Outcome { code: status, stdout: reply.clone() } }
+                else if probe { Outcome { code: 0 } }
+                else { Outcome { code, stdout: url.clone() } }
+            }
+            assert calls.len() == 3
+            assert calls[0] == ["tailscale", "status", "--json"]
+            assert calls[1] == ["gh", "auth", "status"]
+            assert calls[2] == ["gh", "gist", "create", file.clone()]
+            assert result.ok == (code == 0 && url != "missing")
+            assert result.message.contains("Secret gist:") == result.ok
+            assert result.message.contains(link) == result.ok
+            if !result.ok {
+                assert result.message.contains("Gist creation failed")
+                assert result.message.contains("retained")
+                assert result.message.contains(file)
+            }
+        }
+        let attempts: Vec<Vec<str>> = []
+        let manual = shareLog(config) { argv, _, _ =>
+            attempts.push(argv.clone())
+            Outcome { code: 127 }
+        }
+        assert attempts.len() == 2
+        assert attempts[0] == ["tailscale", "status", "--json"]
+        assert attempts[1] == ["gh", "auth", "status"]
+        assert manual.message.contains("Send this log to your agent: $file")
+        assert manual.ok
+        assert manual.message.contains(file)
+        assert manual.message.contains("attach")
+    }
+}
+
+test "empty peer tables and IPv6 matching" {
+    assert !peerOnline(r#"{"BackendState":"Running","Peer":null}"#, "io")?
+    assert !peerOnline(r#"{"BackendState":"Running"}"#, "io")?
+    assert peerOnline(online().replace("100.64.0.2", "fd7a::1A"), "fd7a::1a")?
+}
+
+test "default Taildrop selects the newest eligible log and respects explicit missing paths" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close_quiet()
+        let older = "2025-01-01T00-00-00.000Z.log"
+        let latest = "2025-01-02T00-00-00.000Z.log"
+        for name in [older.clone(), latest.clone(), "unrelated.log"] {
+            std.sys.write_text(temp.join(name)?, "fixture")?
+        }
+        for (exclude, name) in [("", latest.clone()), (temp.join(latest)?, older)] {
+            let calls: Vec<Vec<str>> = []
+            let config = Share { directory: temp.path(), exclude: exclude.clone() }
+            let result = shareLog(config) { argv, _, probe =>
+                calls.push(argv.clone())
+                Outcome { code: 0, stdout: if probe { online() } else { "" } }
+            }
+            assert calls.len() == 2
+            assert calls[0] == ["tailscale", "status", "--json"]
+            assert calls[1] == ["tailscale", "file", "cp", temp.join(name)?, "io:"]
+            assert result.ok
+            assert result.message.contains("log sent to io via Taildrop: $name")
+        }
+        let request = Share { directory: temp.path(), requested: temp.join("missing.log")? }
+        let calls: Vec<Vec<str>> = []
+        let missing = shareLog(request) { argv, _, _ =>
+            calls.push(argv.clone())
+            Outcome { code: 0 }
+        }
+        assert calls.is_empty()
+        assert !missing.ok
+        assert missing.message.contains("No readable run log")
+        assert missing.message.contains("--share-log <path>")
+    }
+}
