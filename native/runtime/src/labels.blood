@@ -1,0 +1,135 @@
+namespace haoshoku_runtime
+
+@derive(Copy)
+priv enum LabelPhase { Idle, Name, Gap, Value, Stopped }
+
+priv struct LabelCarry {
+    phase: LabelPhase = .Idle,
+    // A waiting pair owns the entire rendering, including its future
+    // marker. Only the independent label obligation crosses this cut.
+    insidePair: bool = false,
+    escaped: bool = false,
+    // A later gap may cancel presentation. Keep a bounded, already
+    // rendered fallback for the label and separator only.
+    overflow: bool = false,
+    source: str = "",
+    covered: bool = false,
+    connected: bool = false,
+}
+
+priv fn labelDelimiter(c: u8) -> bool { c == 34 || c == 39 }
+
+// Only an odd trailing run leaves a normalized scalar to consume.
+priv fn pendingEscape(text: str, start: u64) -> bool {
+    let i = text.len()
+    while i > start && text.byte(i - 1) == 92 { i -= 1 }
+    (text.len() - i) % 2 == 1
+}
+
+// Keep the right edge of the merged component, including a marker
+// already emitted before the label. An uncovered suffix breaks the join.
+priv fn saveLabel(text: str, masks: Masks, mut carry: LabelCarry, start: u64, end: u64,
+    continuing: bool, released: str) {
+    if carry.phase is .Stopped || end == 0 { return }
+    let joined = continuing || carry.connected
+    carry.connected = false
+    for i in 0..end {
+        if masks.ends[i] > start {
+            carry.covered = true
+            if masks.ends[i] >= end { carry.connected = true }
+        }
+    }
+    if !carry.overflow {
+        let (safe, _) = renderMasks(text, masks, end, joined)
+        if !safe.starts_with(released) || safe.len() - released.len() > 65536 - carry.source.len() {
+            carry.overflow = true
+            carry.source = ""
+        } else {
+            carry.source.push(safe[released.len()..safe.len()])
+        }
+    }
+    // A long uncovered gap can still collapse to a single space.
+    if carry.covered && carry.overflow { carry.phase = .Stopped }
+}
+
+priv fn resumeLabel(text: str, mut masks: Masks, mut carry: LabelCarry, more: bool,
+    continuing: bool = false) -> str {
+    if carry.phase is .Idle { return "" }
+    let inValue = carry.phase is .Value
+    let start = if inValue { 0u64 } else { spaces(text, 0) }
+    if carry.phase is .Name && start == 0 {
+        if more && text.is_empty() { return "" }
+        carry.phase = .Idle
+        return carry.source.clone()
+    }
+    if !inValue {
+        if start == text.len() {
+            if more {
+                carry.phase = .Gap
+                if !carry.insidePair {
+                    saveLabel(text, masks, mut carry, 0, start, continuing, "")
+                }
+            } else { carry.phase = .Stopped }
+            return ""
+        }
+        if labelDelimiter(text.byte(start)) {
+            // An ambiguous opener stays with the existing field mask.
+            // Never release a fallback that was lost to the size bound.
+            if masks.ambiguousStart && !carry.overflow && masks.ends[start] > start {
+                carry.phase = .Idle
+                return carry.source.clone()
+            }
+            carry.phase = .Stopped
+            return ""
+        }
+    }
+    let fragment = if carry.covered { carry.source.clone() } else { "Bearer " }
+    if carry.escaped && text.is_empty() {
+        if !more { carry.phase = .Stopped }
+        return ""
+    }
+    if inValue && !carry.escaped && (text.is_empty() || labelDelimiter(text.byte(0)) || spaces(text, 0) > 0) {
+        if more && text.is_empty() { return "" }
+        carry.phase = .Idle
+        if carry.insidePair { return "" }
+        if !carry.connected { fragment.push("[REDACTED]") }
+        carry.connected = true
+        return fragment
+    }
+    let run = if carry.escaped { std.text.decode_char(text, start).len } else { start }
+    let end = if run == text.len() { run } else { masks.plain[run] }
+    carry.escaped = end == text.len() && pendingEscape(text, run)
+    if carry.escaped && !more {
+        carry.phase = .Stopped
+        return ""
+    }
+    if carry.insidePair {
+        // The pair closer also terminates a label value. Defer only
+        // while the same interior is still withheld from byte zero.
+        let waiting = more && masks.terminal.waiting && masks.terminal.limit == 0
+        carry.phase = if waiting && end == text.len() { .Value } else { .Idle }
+        return ""
+    }
+    masks.ends[start] = std.num.max(masks.ends[start], end)
+    if more && end == text.len() {
+        carry.phase = .Value
+        saveLabel(text, masks, mut carry, 0, start, continuing, "")
+        return ""
+    }
+    carry.phase = .Idle
+    if start == 0 { return fragment }
+    // Leave the settling gap to the same renderer as the value. Even
+    // the first intersection in this part cancels the entire rewrite.
+    for i in 0..start {
+        if masks.ends[i] > i { carry.covered = true }
+    }
+    if carry.covered {
+        if carry.overflow {
+            carry.phase = .Stopped
+            return ""
+        }
+        return carry.source.clone()
+    }
+    masks.labels.insert(0, start)
+    ""
+}
