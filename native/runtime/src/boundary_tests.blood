@@ -1,0 +1,8 @@
+namespace haoshoku_runtime
+
+test "bounded keeps exactly fitting bytes and never splits a four byte scalar" {
+    let edge = std.text.repeat("A", 16380)
+    assert bounded("$edge😀") == "$edge😀"
+    let prefix = std.text.repeat("A", 16383)
+    assert bounded("$prefix😀") == "$prefix\n[output capped]"
+}
