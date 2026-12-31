@@ -1,0 +1,58 @@
+namespace haoshoku_runtime
+
+pub struct Outcome {
+    code: u8,
+    signal: u8 = 0,
+    timedOut: bool = false,
+    stdout: str = "",
+    stderr: str = "",
+    elapsedMs: u64 = 0,
+    stdoutCapped: bool = false,
+    stderrCapped: bool = false,
+}
+
+priv struct Drain {
+    bytes: std.bytes.Bytes,
+    eof: bool = false,
+    display: Display,
+    capped: bool = false,
+    record: Retention,
+}
+
+priv fn appendChunk(mut stream: Drain, chunk: [u8], capture: bool) {
+    if stream.record.withheld { return }
+    if capture {
+        stream.bytes.push_bytes(chunk)
+        return
+    }
+    let offset: u64 = 0
+    while offset < chunk.len() {
+        if stream.record.atLimit {
+            stream.record.withheld = true
+            return
+        }
+        let end = std.num.min(chunk.len(), offset + 131072 - stream.bytes.len())
+        stream.bytes.push_bytes(chunk[offset..end])
+        offset = end
+        if stream.bytes.len() > 65536 { stream.capped = true }
+        if stream.bytes.len() == 131072 {
+            formatWindow(mut stream.record, mut stream.bytes)
+            if stream.record.withheld { return }
+        }
+    }
+}
+
+priv fn collected(mut stream: Drain) -> str {
+    if stream.capped { return retained(mut stream.record, stream.bytes) }
+    std.text.from_utf8_lossy(stream.bytes.view_of())
+}
+
+priv fn newDrain() -> Drain {
+    Drain { bytes: std.bytes.Bytes.new(), display: Display { pending: std.bytes.Bytes.new() },
+        record: Retention { state: recordState() } }
+}
+
+priv fn outcome(mut out: Drain, mut err: Drain, code: u8, signal: u8 = 0, timedOut: bool = false) -> Outcome {
+    Outcome { code, signal, timedOut, stdoutCapped: out.capped, stderrCapped: err.capped,
+        stdout: collected(mut out), stderr: collected(mut err) }
+}
