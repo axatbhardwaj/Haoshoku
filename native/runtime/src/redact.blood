@@ -384,6 +384,75 @@ priv fn diagnosticKeys() -> Vec<str> {
         "ghp_", "gho_", "ghs_", "ghu_", "ghr_", "github_pat_", "sk-", "tskey-"]
 }
 
+priv fn classify(value: str, argv: bool) -> (str, bool) {
+    let state = recordState()
+    classifyPart(value, argv, mut state, "", false)
+}
+
+priv fn classifyPart(value: str, argv: bool, mut state: RecordState, ahead: str,
+    laterNul: bool, more: bool = false) -> (str, bool) {
+    if state.stopped || state.label.phase is .Stopped { return ("", false) }
+    let boundaries: Set<u64> = Set.new()
+    let hidden: Vec<Consumed> = []
+    let text = stripControls(value, mut boundaries, mut hidden, state.continued, laterNul)
+    let lower = std.text.ascii_lower_str(text)
+    let events = orderedEvents(lower, hidden)
+    let spanning = state.array || !ahead.is_empty()
+    let masks = Masks {
+        terminal: FieldEnd { limit: text.len() },
+        joined: text.len() + 1,
+        ends: Vec.filled(text.len(), 0), authorities: Set.new(),
+        words: if spanning { wordEnds(lower, true, events, state.array, ahead) }
+            else { valueEnds(lower, true, events) },
+        plain: if spanning { wordEnds(lower, false, events, state.array, ahead) }
+            else { valueEnds(lower, false, events) },
+    }
+    let index: u64 = 0
+    let continuing = state.markerStaged
+    let visible = !argv && hidden.is_empty() && !text.contains("\x01")
+    let plainOptions = visible && boundaries.len() == 0 && !value.contains("\x00") && !state.array
+    // A projected part cannot independently discharge a visible
+    // obligation. Keep its unresolved suffix out of the next record.
+    if !visible && state.pending { holdField(mut masks.terminal, 0, true) }
+    for key in diagnosticKeys() {
+        if index == state.fields.len() { state.fields.push(FieldState {}) }
+        let field = state.fields[index]
+        if !text.is_empty() { field.slot.carried = false }
+        masks.scan(lower, key, events, boundaries, mut field, more, visible, plainOptions)
+        if field.arg.open && !argv {
+            holdField(mut masks.terminal, field.arg.start, !more)
+        }
+        state.fields[index] = field
+        index += 1
+    }
+    let limit = masks.terminal.limit
+    state.stopped = masks.terminal.stopped
+    state.pending = masks.terminal.waiting
+    state.completed = masks.completed
+    if argv && masks.joined <= text.len() {
+        let prefix = text[0..masks.joined].clone().replace("\x01", " ")
+        return ("${prefix}[REDACTED]", false)
+    }
+    if more {
+        // Check membership before consuming this part. Even an unconfirmed
+        // visible opener or a raw NUL can make classification depend on later input.
+        state.needsLookahead = state.array || text.contains("[") || value.contains("\x00")
+        let look = "$text$ahead"
+        for e in events {
+            if e.pos == e.after { continue }
+            if e.c == 93 { state.array = false }
+            if e.c == 91 && look.matches_at(spaces(look, e.after), "\"") { state.array = true }
+        }
+        state.continued = true
+    }
+    masks.urls(lower, events)
+    if argv { return renderMasks(text, masks, limit, continuing) }
+    let result = finishLabels(text, mut masks, mut state, limit, continuing, more)
+    state.fieldAtEnd = masks.terminal.settledAtEnd && text == value &&
+        !state.stopped && !state.pending && state.label.phase is .Idle
+    result
+}
+
 priv fn Masks.deferLabel(mut m: Masks, start: u64, phase: LabelPhase, value: u64 = 0) {
     if m.labelPhase is .Idle {
         m.labelStart = start
@@ -495,6 +564,23 @@ priv fn renderMasks(text: str, masks: Masks, limit: u64, continuing: bool) -> (s
     }
     if covered <= limit { renderGap(mut safe, text, masks, covered, limit, limit) }
     (safe.replace("\x01", " "), masks.sensitive)
+}
+
+// argv has known argument boundaries. Joined flags own their full tail.
+priv fn diagnostic(value: str) -> (str, bool) { classify(value, true) }
+
+pub fn redactLog(value: str) -> str {
+    let (text, _) = classify(value, false)
+    text
+}
+
+pub fn bounded(value: str) -> str {
+    capDiagnostic(redactLog(value))
+}
+
+priv fn capDiagnostic(move safe: str) -> str {
+    if safe.len() <= 16384 { return safe }
+    "${safe[0..safe.floor_char_boundary(16384)]}\n[output capped]"
 }
 
 test "URL user information ends at the authority separator" {
