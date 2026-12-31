@@ -1,0 +1,100 @@
+namespace haoshoku_runtime
+
+priv fn freshField(input: str, assignment: bool) -> (str, Vec<u64>) {
+    let boundaries: Set<u64> = Set.new()
+    let hidden: Vec<Consumed> = []
+    let text = stripControls(input, mut boundaries, mut hidden)
+    let lower = std.text.ascii_lower_str(text)
+    (text, valueEnds(lower, assignment, orderedEvents(lower, hidden)))
+}
+
+test "an independent opener can reuse a previous field closer" {
+    for input in ["token=\x1bO\"a\" keep \"other\"", "token=\x1bO'a' keep 'other'",
+        "Bearer \x1bO\"a\" keep \"other\"", "--password \x1bO\"a\" keep \"other\""] {
+        let (text, ends) = freshField(input, !input.starts_with("Bearer"))
+        let quote = text.len() - 14
+        assert text.byte(quote) == text.byte(quote + 7)
+        assert ends[quote] >= quote + 8
+    }
+}
+
+test "the final delimiter keeps its fresh reading across optional opposite fragments" {
+    for (input, skipped) in [("token=\x1bO'a\"b' SYNTHETIC_TAIL", "token=a\"b' SYNTHETIC_TAIL"),
+        ("token=\x1bO\"'a\" SYNTHETIC_TAIL", "token='a\" SYNTHETIC_TAIL")] {
+        let (text, ends) = freshField(input, true)
+        let (visible, bare) = freshField(skipped, true)
+        assert text == visible
+        let last = text.len() - 16
+        assert ends[last] == bare[last]
+    }
+}
+
+test "the wrapper interior reaches the plain boundary across edited escapes" {
+    for input in ["token=\"a\\\x07\" SYNTHETIC_TAIL\" keep", "token=\"a\x1bO\\\x07\" SYNTHETIC_TAIL\" keep"] {
+        let (text, ends) = freshField(input, true)
+        assert ends[7] == text.len() - 6
+    }
+}
+
+test "the escape byte and delimiter share the enclosing plain wrapper limit" {
+    let (text, ends) = freshField("token=\"a\\\" b\\\" SYNTHETIC_TAIL\" keep", true)
+    let close = text.len() - 6
+    let slash = 12u64
+    assert text.byte(slash) == 92 && text.byte(slash + 1) == 34
+    assert ends[slash + 1] == close
+    assert ends[slash] == close
+}
+
+test "an optional escape permits a claimed field to continue through an attached fragment" {
+    let text = " a\"b' c\" d' keep\nnext"
+    let hidden: Vec<Consumed> = [Consumed { pos: 0, c: 34 }, Consumed { pos: 2, c: 92 }]
+    let ends = valueEnds(text, true, orderedEvents(text, hidden))
+    let expected = " a\"b' c\" d'".len()
+    assert ends[0] == expected
+    assert text[ends[0]..text.len()] == " keep\nnext"
+}
+
+test "a reserved closer leaves the following diagnostic to a fresh reading" {
+    let text = " a\" note \"b next"
+    let hidden: Vec<Consumed> = [Consumed { pos: 0, c: 34 }, Consumed { pos: 10, c: 39 }]
+    let ends = valueEnds(text, true, orderedEvents(text, hidden))
+    assert ends[text.len() + 1] == 2
+    assert ends[2] == text.len()
+    assert ends[0] == 3
+    assert text[ends[0]..text.len()] == " note \"b next"
+}
+
+test "a visible escape follows its delimiter at the plain line boundary" {
+    let text = "\"a\\\" b\""
+    let hidden: Vec<Consumed> = [Consumed { pos: 3, c: 34 }]
+    let ends = valueEnds(text, true, orderedEvents(text, hidden))
+    assert ends[3] == 6
+    assert ends[2] == 6
+}
+
+test "an escaped field owns its closer independently of a fresh reading" {
+    let owned = "\\blue\\\""
+    let text = "$owned green \\\"sky next"
+    let closer = owned.len() - 1
+    let opener: Vec<Consumed> = [Consumed { pos: 1, c: 34 }]
+    let selected = valueEnds(text, true, orderedEvents(text, opener))
+    let fresh = valueEnds(text, true, orderedEvents(text, []))
+    assert text[selected[0]..text.len()] == " green \\\"sky next"
+    assert text[fresh[closer]..text.len()] == " next"
+    assert selected[closer] == fresh[closer]
+    assert selected[0] < selected[closer]
+}
+
+test "an attached word leads the visible continuation to its plain wrapper" {
+    let prefix = "\"read "
+    let fragment = "\\'blue'"
+    let text = "$prefix${fragment}green\" done"
+    let ends = valueEnds(text, true, orderedEvents(text, []))
+    let escape = prefix.len()
+    let attached = escape + fragment.len()
+    let boundary = ends[attached]
+    assert text[attached..boundary] == "green"
+    assert text[boundary..text.len()] == "\" done"
+    assert ends[escape + 1] == boundary
+    assert ends[escape] == boundary
+}
