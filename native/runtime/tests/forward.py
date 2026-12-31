@@ -193,3 +193,132 @@ sys.exit(7)
         resumed = data.removeprefix(second.encode())
         self.assertEqual(len(resumed), len(later), "resumed stdout bytes")
         self.assertEqual(resumed, later.encode())
+
+    def test_exact_delivery(self):
+        data = b"".join(b"%079d\n" % i for i in range(2500))
+        (work / "lines").write_bytes(data)
+        for channel in ["stdout", "stderr", "socket"]:
+            with self.subTest(channel=channel):
+                if channel == "socket":
+                    left, right = socket.socketpair()
+                    self.addCleanup(left.close)
+                    self.addCleanup(right.close)
+                    reader, writer = left.fileno(), right.fileno()
+                    expected = data
+                else:
+                    reader, writer = self.terminal()
+                    expected = data.replace(b"\n", b"\r\n")
+                os.set_blocking(writer, False)
+                err = channel == "stderr"
+                child = self.launch("long", "cat lines" + (" >&2" if err else ""),
+                                    **{"stderr" if err else "stdout": writer})
+                time.sleep(.075)
+                got = bytearray()
+                deadline = time.monotonic() + 4
+                while time.monotonic() < deadline:
+                    if select.select([reader], [], [], .05)[0]:
+                        got.extend(os.read(reader, 333))
+                        time.sleep(.0005)
+                    elif child.poll() is not None:
+                        break
+                self.assertEqual(child.wait(timeout=1), 0)
+                self.assertFalse(os.get_blocking(writer))
+                self.assertEqual(len(got), len(expected))
+                self.assertTrue(got == expected)
+
+    def test_socket_throughput(self):
+        data = b"".join(b"%079d\n" % i for i in range(2500))
+        (work / "socket-data").write_bytes(data)
+        for channel in ["stdout", "stderr"]:
+            for blocking, small in [(True, False), (False, True), (True, True)]:
+                with self.subTest(channel=channel, blocking=blocking, small=small):
+                    rx, tx = socket.socketpair()
+                    with rx, tx:
+                        if small:
+                            tx.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 1)
+                        tx.setblocking(blocking)
+                        rx.settimeout(3)
+                        script = "cat socket-data" + (" >&2" if channel == "stderr" else "")
+                        started = time.monotonic()
+                        child = self.launch("long", script, **{channel: tx})
+                        got = bytearray()
+                        while time.monotonic() - started < 4:
+                            if not select.select([rx], [], [], .05)[0]:
+                                if child.poll() is not None:
+                                    break
+                                continue
+                            got.extend(rx.recv(65536))
+                            time.sleep(.005)
+                        else:
+                            self.fail("socket delivery stalled")
+                        self.assertEqual(child.wait(timeout=1), 0)
+                        self.assertEqual(os.get_blocking(tx.fileno()), blocking)
+                        self.assertEqual(len(got), len(data))
+                        self.assertTrue(got == data)
+
+    def test_socket_stall_and_reader_loss(self):
+        for blocking in [True, False]:
+            for closed in [True, False]:
+                with self.subTest(blocking=blocking, closed=closed):
+                    rx, tx = socket.socketpair()
+                    with rx, tx:
+                        tx.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 1)
+                        tx.setblocking(blocking)
+                        child = self.launch("short", "head -c 400000 /dev/zero; exit 9", stdout=tx)
+                        self.assertTrue(select.select([rx], [], [], 1)[0])
+                        if closed:
+                            rx.close()
+                        self.assertEqual(child.wait(timeout=1), 9 if closed else 124)
+                        self.assertEqual(os.get_blocking(tx.fileno()), blocking)
+
+    def test_stalled_terminal(self):
+        for mode, delay, status in [("long", "", 3), ("short", "; sleep 4", 124),
+                                    ("long", "; sleep 4", 124)]:
+            with self.subTest(mode=mode, status=status):
+                _, slave = self.terminal()
+                start = time.monotonic()
+                child = self.launch(mode, "yes abcdef | head -c 200000" + delay + "; exit 3", stdout=slave)
+                self.assertEqual(child.wait(timeout=3.5), status)
+                elapsed = time.monotonic() - start
+                if status == 3:
+                    self.assertLess(elapsed, 2)
+                elif mode == "short":
+                    self.assertLess(elapsed, 1)
+                else:
+                    self.assertGreater(elapsed, 2.4)
+                self.assertTrue(os.get_blocking(slave))
+
+    def test_interrupt_stalled_terminal(self):
+        for sig in [signal.SIGINT, signal.SIGTERM]:
+            with self.subTest(sig=sig):
+                master, slave = self.terminal()
+                child = self.launch("long", "sleep 4 & echo $! > pid; yes abcdef | head -c 200000; wait",
+                                    stderr=slave, stdout=slave)
+                self.assertTrue(select.select([master], [], [], 1)[0])
+                time.sleep(.15)
+                child.send_signal(sig)
+                self.assertEqual(child.wait(timeout=1), 128 + sig)
+                pid = int((work / "pid").read_text())
+                stat = Path(f"/proc/{pid}/stat")
+                for _ in range(50):
+                    try:
+                        if stat.read_text().split()[2] == "Z":
+                            break
+                    except FileNotFoundError:
+                        break
+                    time.sleep(.01)
+                else:
+                    self.fail("descendant survived interruption")
+
+    def test_regular_file(self):
+        with (work / "file").open("wb") as stream:
+            child = self.launch("long", "head -c 655360 /dev/zero; exit 7", stdout=stream)
+            self.assertEqual(child.wait(timeout=3), 7)
+        self.assertEqual((work / "file").read_bytes(), bytes(655360))
+
+
+if __name__ == "__main__":
+    with tempfile.TemporaryDirectory() as tmp:
+        work = Path(tmp)
+        fixture = build(work, CALLER)
+        unittest.main()
