@@ -325,6 +325,126 @@ test "logged sharing records two unavailable probes before one actual failure" {
     }
 }
 
+priv fn checkSummary(mut run: RunLog, expected: str, shared: str = "")
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Stdio.CaptureControl } fails { std.sys.IoError, std.Malformed } {
+    let before = std.sys.Fs.read_text(run.path)?
+    run.finish()
+    let line = "$expected. Log: ${run.path}\n"
+    let printed = std.sys.Stdio.Capture.stdout_text()?
+    let saved = std.sys.Fs.read_text(run.path)?
+    if !shared.is_empty() {
+        assert printed.starts_with("4 failed commands/steps: $shared; Review")
+        assert printed.ends_with(". Log: ${run.path}\n")
+        assert printed.contains("; Review; $shared")
+    }
+    assert printed == line
+    assert saved == "$before$line"
+}
+
+test "distinct recorded names sharing a display prefix keep their first seen order" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Capture } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close_quiet()
+        let run = startRunLog(temp.join("logs")?, std.time.Timestamp { ns: 0 }, Header {})
+        let common = "Report ${std.text.repeat("a", 193)}"
+        for name in ["$common north", "Review", "$common north", "$common south"] {
+            run.recordOutput("error", name)
+        }
+        checkSummary(mut run, "4 failed commands/steps: $common; Review; $common", common)?
+    }
+}
+
+test "an individual Unicode cut preserves the next name and counts repeats" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Capture } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close_quiet()
+        let run = startRunLog(temp.join("logs")?, std.time.Timestamp { ns: 0 }, Header {})
+        let start = std.text.repeat("b", 199)
+        run.recordOutput("error", "${start}é end")
+        run.recordOutput("error", "Review")
+        run.recordOutput("error", "${start}é end")
+        checkSummary(mut run, "3 failed commands/steps: $start; Review")?
+    }
+}
+
+// Nine 200-byte names and nine separators leave 182 bytes for the tenth name.
+priv fn summaryBoundary(mut run: RunLog, suffix: str) -> str needs { std.sys.Fs, std.sys.Stdio } {
+    let body = std.text.repeat("c", 199)
+    let last = std.text.repeat("d", 181)
+    for i in 1..10 { run.recordOutput("error", "$i$body") }
+    run.recordOutput("error", "$last$suffix")
+    run.recordOutput("error", "Review")
+    "1$body; 2$body; 3$body; 4$body; 5$body; 6$body; 7$body; 8$body; 9$body; $last"
+}
+
+test "the joined summary stops before a Unicode scalar that cannot fit" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Capture } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close_quiet()
+        let run = startRunLog(temp.join("logs")?, std.time.Timestamp { ns: 0 }, Header {})
+        let names = summaryBoundary(mut run, "é")
+        checkSummary(mut run, "11 failed commands/steps: $names")?
+    }
+}
+
+test "the joined summary keeps a partial final separator" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Capture } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close_quiet()
+        let run = startRunLog(temp.join("logs")?, std.time.Timestamp { ns: 0 }, Header {})
+        let names = summaryBoundary(mut run, "")
+        checkSummary(mut run, "11 failed commands/steps: $names;")?
+    }
+}
+
+test "caller notice text shares stdout line and byte limits" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Capture } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close_quiet()
+        let run = startRunLog(temp.join("logs")?, std.time.Timestamp { ns: 0 }, Header {})
+        let before = std.sys.Fs.read_text(run.path)?
+        let command = "Command: [\"report\"]\nExit: 5\nDuration: 0 ms\nStdout (last 50 lines):\n"
+        let lines = ""
+        for i in 1..51 { lines.push("Line $i\n") }
+        run.recordCommand(["report"], Outcome { code: 5, stdoutCapped: true,
+            stdout: "[output capped]\n$lines", stderr: "Done" })
+        let first = std.sys.Fs.read_text(run.path)?
+        assert first == "$before$command${lines}Stderr:\nDone\n"
+
+        run.recordCommand(["report"], Outcome { code: 5, stdoutCapped: true,
+            stdout: "[output capped]\n${std.text.repeat("A", 16345)}", stderr: "Done" })
+        // The heading and literal first line consume 24 + 16 bytes.
+        let payload = "[output capped]\n${std.text.repeat("A", 16344)}"
+        let saved = std.sys.Fs.read_text(run.path)?
+        assert saved == "$first$command$payload\n[output capped]\nStderr:\nDone\n"
+    }
+}
+
+test "bounded child stdout keeps its notice before the last fifty lines and sink overflow" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Capture,
+        std.sys.SystemProcess, std.sys.Net.Live, std.sys.Clock.Live,
+        std.sys.Poll.Live, std.sys.Signals.Live } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close_quiet()
+        let run = startRunLog(temp.join("logs")?, std.sys.Clock.wall(), Header {})
+        let before = std.sys.Fs.read_text(run.path)?
+        let lines = ""
+        for i in 1..50 { lines.push("Line $i\n") }
+        let report = "Earlier\n$lines${std.text.repeat("é", 9000)}"
+        let body = "${std.text.repeat("A", 65536)}\n$report"
+        let options = Options { ignoreInput: true, stdout: .Quiet, env: .Some(["REPORT=$body"]) }
+        let result = run.command(["/bin/sh", "-c", r#"echo "$REPORT"; exit 7"#], options)
+        assert result.code == 7 && result.stdoutCapped && !result.stderrCapped
+        assert result.stdout == "[output capped]\n$report\n" && result.stderr.is_empty()
+        let command = r#"Command: ["/bin/sh","-c","echo \"$REPORT\"; exit 7"]"#
+        let status = "Exit: 7\nDuration: ${result.elapsedMs} ms\n[output capped]\n"
+        // The heading and 49 numbered lines leave 15,977 bytes for complete scalars.
+        let payload = "Stdout (last 50 lines):\n$lines${std.text.repeat("é", 7988)}"
+        let saved = std.sys.Fs.read_text(run.path)?
+        assert saved == "$before$command\n$status$payload\n[output capped]\nStderr:\n\n"
+    }
+}
+
 // Feed the native record consumer directly, without starting a child.
 // The opposite stream settles between the two reads of the structured value.
 priv fn terminalResult(text: str, cut: u64, stderr: bool, capture: bool) -> Outcome {
