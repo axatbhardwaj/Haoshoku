@@ -75,3 +75,144 @@ priv fn spaces(s: str, pos: u64) -> u64 {
 
 @derive(Copy)
 priv struct Consumed { pos: u64, c: u8 }
+
+priv struct Masks {
+    terminal: FieldEnd = FieldEnd { limit: 0 },
+    labelPhase: LabelPhase = .Idle,
+    labelStart: u64 = 0,
+    ambiguousStart: bool = false,
+    valueStart: u64 = 0,
+    ends: Vec<u64>,
+    words: Vec<u64>,
+    plain: Vec<u64>,
+    authorities: Set<u64>,
+    nonemptyCloseAtZero: bool = false,
+    emptyPairs: Set<u64> = Set.new(),
+    labels: Map<u64, u64> = Map.new(),
+    sensitive: bool = false,
+    completed: bool = false,
+    joined: u64,
+}
+
+priv fn Masks.mark(mut m: Masks, start: u64, end: u64) {
+    if end > start && end > m.ends[start] { m.ends[start] = end }
+}
+
+// Process authority starts right to left. A newly encountered @ is
+// relevant only when there isn't already a later one in this authority.
+priv fn Masks.urls(mut m: Masks, s: str, events: Vec<Event>) {
+    if m.authorities.len() == 0 { return }
+    let absent = s.len() + 1
+    let last = absent
+    let end = s.len()
+    let password = absent
+    let cursor = events.len()
+    let punctuation = true
+    let port = false
+    while cursor > 0 {
+        cursor -= 1
+        let e = events[cursor]
+        let i = e.pos
+        let c = e.c
+        let hidden = e.after == i
+        // Consult the suffix before consuming the slash ending this scheme.
+        if m.authorities.contains(cursor) {
+            if last != absent && last > e.after { m.mark(e.after, last) }
+            else if password < end && !s.matches_at(e.after, "[") { m.mark(password, end) }
+        }
+        if !hidden && (c == 47 || std.text.is_whitespace(std.text.decode_char(s, i).c)) {
+            last = absent
+            end = i
+            password = absent
+            punctuation = true
+            port = false
+            continue
+        }
+        if c == 64 && last == absent { last = i }
+        if c == 58 { password = if port { absent } else { e.after } }
+        if hidden { continue }
+        if c == 63 || c == 35 || c == 34 || c == 39 || c == 92 {
+            end = i
+            password = absent
+            punctuation = true
+            port = false
+            continue
+        }
+        // A port is a digit run with optional trailing prose punctuation.
+        // Numeric userinfo still wins whenever a later @ exists.
+        port = (port || punctuation) && std.text.is_ascii_digit(c)
+        match c {
+            46 | 44 | 41 | 93 | 59 | 33 | 58 | 62 | 125 | 124 | 96 => (),
+            _ => punctuation = false,
+        }
+    }
+}
+
+// A quoted argv flag can be followed by whitespace, a comma, and a
+// quoted value. Unlike ordinary shell words these values may span lines.
+@derive(Copy)
+priv struct Argument {
+    closed: bool = false,
+    comma: bool = false,
+    escaped: bool = false,
+    literal: bool = true,
+    start: u64,
+    open: bool = false,
+    emptyCandidate: bool = false,
+}
+
+priv fn Argument.consume(mut arg: Argument, mut masks: Masks, i: u64, c: u8,
+    matched: bool, space: bool, optional: bool, resumed: bool) {
+    if arg.open {
+        if !optional && c == 34 && !arg.escaped {
+            if arg.emptyCandidate && arg.start == i { let _ = masks.emptyPairs.insert(i) }
+            else if resumed && i == 0 { masks.nonemptyCloseAtZero = true }
+            masks.mark(arg.start, i)
+            arg.open = false
+            masks.completed = true
+        }
+        arg.emptyCandidate = false
+        let escaped = arg.escaped
+        let skip = optional || c == 1
+        arg.escaped = (skip && escaped) || (c == 92 && arg.literal)
+        arg.literal = (skip && arg.literal) || c != 92 || escaped
+    }
+    if c == 34 && arg.comma && !arg.open {
+        arg.open = true
+        arg.emptyCandidate = !optional
+        arg.start = if optional { i } else { i + 1 }
+        arg.escaped = false
+        arg.literal = true
+    }
+    arg.comma = (arg.closed && c == 44) || (arg.comma && (space || optional))
+    arg.closed = (matched && c == 34) || (arg.closed && (space || optional))
+}
+
+// A newline breaks key prefixes and ordinary quoted words. Field
+// separators, structured arguments and array membership can span it.
+@derive(Copy)
+priv struct FieldState {
+    // A full window can leave its final break for the next part.
+    // Consume this match once, after CRLF normalization.
+    matchedAtCut: bool = false,
+    gap: bool = false,
+    ambiguousGap: bool = false,
+    assigned: bool = false,
+    arg: Argument = Argument { start: 0 },
+    slot: ValueSlot = ValueSlot {},
+}
+
+priv struct RecordState {
+    markerStaged: bool = false,
+    fieldAtEnd: bool = false,
+    stopped: bool = false,
+    label: LabelCarry = LabelCarry {},
+    fields: Vec<FieldState>,
+    array: bool = false,
+    continued: bool = false,
+    needsLookahead: bool = false,
+    pending: bool = false,
+    completed: bool = false,
+}
+
+priv fn recordState() -> RecordState { RecordState { fields: [] } }
