@@ -54,7 +54,7 @@ priv fn saveLabel(text: str, masks: Masks, mut carry: LabelCarry, start: u64, en
 
 priv fn resumeLabel(text: str, mut masks: Masks, mut carry: LabelCarry, more: bool,
     continuing: bool = false) -> str {
-    if carry.phase is .Idle { return "" }
+    if carry.phase is .Idle || carry.phase is .Stopped { return "" }
     let inValue = carry.phase is .Value
     let start = if inValue { 0u64 } else { spaces(text, 0) }
     if carry.phase is .Name && start == 0 {
