@@ -159,6 +159,172 @@ test "command logs and printed summaries keep diagnostic context across mixed de
     }
 }
 
+test "actual argv secrets vanish before encoding, logging and summary" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Capture,
+        std.sys.SystemProcess, std.sys.Net.Live, std.sys.Clock.Live,
+        std.sys.Poll.Live, std.sys.Signals.Live } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close_quiet()
+        let argv: Vec<str> = ["/bin/sh", "-c", r#"echo "$1" >&2; exit 7"#, "test",
+            "https://user:12'PRIVATE@host/x", "--token", "PRIVATE\" tail", "safe-argument"]
+        let run = startRunLog(temp.join("logs")?, std.sys.Clock.wall(), Header { argv: argv.clone() })
+        let result = run.command(argv, Options { ignoreInput: true })
+        assert result.code == 7 && result.stderr.contains("PRIVATE")
+        run.finish(7)
+        for text in [std.sys.Fs.read_text(run.path)?, std.sys.Stdio.Capture.stdout_text()?] {
+            assert !text.contains("PRIVATE") && !text.contains("tail")
+            assert text.contains("safe-argument") && text.contains("[REDACTED]@host/x")
+        }
+    }
+}
+
+test "caller cap flags and capped child stderr preserve formatted log records and status" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Capture,
+        std.sys.SystemProcess, std.sys.Net.Live, std.sys.Clock.Live,
+        std.sys.Poll.Live, std.sys.Signals.Live } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close_quiet()
+        let run = startRunLog(temp.join("logs")?, std.sys.Clock.wall(), Header {})
+        run.recordCommand(["report"], Outcome { code: 5, stdoutCapped: true, stderrCapped: true,
+            stdout: "[output capped]\nReading\rReady\n", stderr: "Notice\rDone" })
+        let caller = "Command: [\"report\"]\nExit: 5\nDuration: 0 ms\n"
+        let lines = "Stdout (last 50 lines):\n[output capped]\nReading\nReady\nStderr:\nNotice\nDone\n"
+        let first = std.sys.Fs.read_text(run.path)?
+        assert first.ends_with("$caller$lines")
+
+        let report = "Report ${std.text.repeat("é", 9000)}\n"
+        let body = "${std.text.repeat("A", 65536)}\n$report"
+        let options = Options { ignoreInput: true, stderr: .Quiet, env: .Some(["REPORT=$body"]) }
+        let result = run.command(["/bin/sh", "-c", r#"echo Complete; printf '%s' "$REPORT" >&2; exit 7"#], options)
+        assert result.code == 7 && result.stderrCapped && !result.stdoutCapped
+        assert result.stdout == "Complete\n" && result.stderr == "[output capped]\n$report"
+        let status = "Exit: 7\nDuration: ${result.elapsedMs} ms\nStdout (last 50 lines):\nComplete\n"
+        // The 31 framing bytes leave 16,353 bytes for complete two-byte characters.
+        let prefix = "Stderr:\n[output capped]\nReport ${std.text.repeat("é", 8176)}"
+        let logged = std.sys.Fs.read_text(run.path)?
+        assert logged.ends_with("$status$prefix\n[output capped]\n")
+    }
+}
+
+test "clean finish prints the created log path once without a failure summary" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Capture } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close_quiet()
+        let run = startRunLog(temp.join("logs")?, std.time.Timestamp { ns: 0 }, Header {})
+        run.finish()
+        assert std.sys.Fs.stat(run.path)?.kind is .File
+        let printed = std.sys.Stdio.Capture.stdout_text()?
+        assert printed.contains("Log: ${run.path}")
+        assert printed.split("Log:").len() == 2
+        assert !printed.contains("failed command")
+    }
+}
+
+priv layer PruneFailure(oldest: str, attempts: Atomic<u64>, injected: Atomic<bool>): std.sys.Fs
+    needs { std.sys.Fs } {
+    fn remove(path: str) fails { std.sys.IoError } {
+        let _ = attempts.fetch_add(1, .Relaxed)
+        if path == oldest && !injected.swap(true, .Relaxed) {
+            fail std.sys.io(.WouldBlock, path)
+        }
+        std.sys.Fs.remove(path)?
+    }
+    ..
+}
+
+// The wrapper borrows the counters for the lifetime of this call.
+priv fn startWithRemovalError(dir: str, attempts: Atomic<u64>, injected: Atomic<bool>) -> RunLog
+    needs { std.sys.Fs, std.sys.Stdio } {
+    let oldest = "$dir/2025-01-01T00-00-00.000Z.log"
+    provide { PruneFailure(oldest, attempts, injected) } {
+        let now = std.time.Timestamp { ns: 1738368000000000000 }
+        startRunLog(dir, now, Header { version: "12.1.0" })
+    }
+}
+
+test "one failed removal leaves the fresh log writable and pruning continues" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Capture } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close_quiet()
+        let dir = temp.join("logs")?
+        std.sys.Fs.make_dir_all(dir)?
+        for day in 1..23 {
+            let date = if day < 10 { "0$day" } else { "$day" }
+            std.sys.write_text("$dir/2025-01-${date}T00-00-00.000Z.log", "old")?
+        }
+        let attempts = Atomic.new(0u64)
+        let injected = Atomic.new(false)
+        let run = startWithRemovalError(dir, attempts, injected)
+        run.recordOutput("info", "still logging")
+        assert injected.load(.Relaxed)
+        assert attempts.load(.Relaxed) == 3
+        assert !std.sys.Fs.exists("$dir/2025-01-02T00-00-00.000Z.log")?
+        let text = std.sys.Fs.read_text(run.path)?
+        assert text.contains("Haoshoku 12.1.0")
+        assert text.contains("still logging")
+    }
+}
+
+test "logged sharing records two unavailable probes before one actual failure" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Capture,
+        std.sys.SystemProcess, std.sys.Net.Live, std.sys.Clock.Live,
+        std.sys.Poll.Live, std.sys.Signals.Live } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close_quiet()
+        let root = temp.path()
+        let bin = temp.join("bin")?
+        assert bin.starts_with("/") && !bin.contains(":")
+        std.sys.Fs.create_dir_mode(bin, 448)?
+        let guard = "#!/bin/sh\nexit 1\n"
+        for name in ["tailscale", "gh"] {
+            let path = "$bin/$name"
+            let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 448)?
+            defer std.sys.Fs.close_quiet(move fd)
+            std.sys.Fs.write_all(fd, guard)?
+            assert std.sys.Fs.lstat(path)?.kind is .File
+            assert std.sys.Fs.read_text(path)? == guard
+            assert commandExists(path)
+        }
+        std.sys.Fs.symlink("/bin/sh", "$bin/sh")?
+        assert std.sys.Fs.read_link("$bin/sh")? == "/bin/sh"
+        let env: Vec<str> = ["PATH=$bin", "HOME=$root", "XDG_STATE_HOME=$root"]
+        let run = startRunLog(logDirectory(root, root), std.time.Timestamp { ns: 0 }, Header { version: "12.1.0" })
+        let config = Share { requested: run.path.clone(), env: .Some(env.clone()) }
+        let expected: Vec<Vec<str>> = [["tailscale", "status", "--json"], ["gh", "auth", "status"]]
+        let calls: u64 = 0
+        let manual = shareLog(config) { argv, opts, probe =>
+            assert calls < expected.len() && argv == expected[calls]
+            assert probe && opts.ignoreInput && (opts.env ?? []) == env
+            assert opts.cwd.is_empty() && opts.timeoutMs == 0
+            assert opts.stdout is .Capture && opts.stderr is .Capture
+            calls += 1
+            let result = run.command(argv, opts, probe)
+            assert result.code == 1
+            result
+        }
+        assert calls == 2 && manual.ok
+        assert manual.message.contains("Send this log to your agent: ${run.path}")
+        assert manual.message.contains("attach")
+        let before = std.sys.Fs.read_text(run.path)?
+        let probes = before.split("Probe: ")
+        assert probes.len() == 3
+        assert probes[1].starts_with("[\"tailscale\",\"status\",\"--json\"]\nExit: 1\n")
+        assert probes[2].starts_with("[\"gh\",\"auth\",\"status\"]\nExit: 1\n")
+        assert !before.contains("Command:") && !before.contains("failed command")
+        assert !std.sys.Stdio.Capture.stdout_text()?.contains("failed command")
+
+        let script = "echo actual-failure >&2; exit 7"
+        let failed = run.command(["sh", "-c", script.clone()], Options { ignoreInput: true, env: .Some(env) })
+        assert failed.code == 7 && failed.stderr == "actual-failure\n"
+        let identity = "[\"sh\",\"-c\",\"$script\"]"
+        let logged = std.sys.Fs.read_text(run.path)?
+        assert logged.contains("Command: $identity\nExit: 7\n")
+        assert logged.contains("Stderr:\nactual-failure\n")
+        run.finish(0)
+        assert std.sys.Stdio.Capture.stdout_text()? == "1 failed command/step: $identity. Log: ${run.path}\n"
+    }
+}
+
 // Feed the native record consumer directly, without starting a child.
 // The opposite stream settles between the two reads of the structured value.
 priv fn terminalResult(text: str, cut: u64, stderr: bool, capture: bool) -> Outcome {
