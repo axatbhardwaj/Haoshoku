@@ -395,3 +395,107 @@ test "label presentation waits at the admitted value" {
     assert prefix.is_empty() && state.label.phase is .Value
     assert state.label.source == "label  "
 }
+
+test "structured arguments wait for an unescaped closer across optional events" {
+    let text = "\"Read\\\"ing\""
+    let masks = Masks {
+        ends: Vec.filled(text.len(), 0), words: [], plain: [],
+        authorities: Set.new(), joined: text.len() + 1,
+    }
+    let arg = Argument { start: 0 }
+    arg.consume(mut masks, 0, 34, true, false, false, false)
+    assert arg.closed && !arg.open
+    arg.consume(mut masks, 0, 44, false, false, false, false)
+    assert arg.comma && !arg.closed
+    arg.consume(mut masks, 0, 32, false, true, false, false)
+    assert arg.comma
+    for event in orderedEvents(text, [Consumed { pos: 6, c: 34 }]) {
+        let optional = event.pos == event.after
+        arg.consume(mut masks, event.pos, event.c, false, false, optional, false)
+        if event.pos == 0 { assert arg.open && !arg.comma && arg.start == 1 }
+        if event.pos == 5 || optional { assert arg.open && arg.escaped }
+        if event.pos == 6 && !optional { assert arg.open && !arg.escaped }
+    }
+    assert !arg.open && masks.completed && masks.ends[1] == 10
+    let (rendered, _) = renderMasks(text, masks, text.len(), false)
+    assert rendered == "\"[REDACTED]\""
+}
+
+test "two visible backslashes restore the structured closing quote" {
+    let text = "\"\\\\\""
+    let masks = Masks {
+        ends: Vec.filled(text.len(), 0), words: [], plain: [],
+        authorities: Set.new(), joined: text.len() + 1,
+    }
+    let arg = Argument { start: 0, comma: true }
+    for event in orderedEvents(text, []) {
+        arg.consume(mut masks, event.pos, event.c, false, false, false, false)
+        if event.pos == 1 { assert arg.escaped }
+        if event.pos == 2 { assert !arg.escaped }
+    }
+    assert !arg.open && masks.completed
+    assert masks.ends[1] == 3
+}
+
+test "an empty argument inserts a marker and renders a nonbreaking edit as a space" {
+    let text = "\"\"\x01✓"
+    let masks = Masks {
+        ends: Vec.filled(text.len(), 0), words: [], plain: [],
+        authorities: Set.new(), joined: text.len() + 1,
+    }
+    let arg = Argument { start: 0, comma: true }
+    arg.consume(mut masks, 0, 34, false, false, false, false)
+    arg.consume(mut masks, 1, 34, false, false, false, false)
+    assert masks.emptyPairs.contains(1) && !masks.nonemptyCloseAtZero
+    let (rendered, _) = renderMasks(text, masks, text.len(), false)
+    assert rendered == "\"[REDACTED]\" ✓"
+}
+
+test "a resumed nonempty close at zero owes at most one marker" {
+    let text = "\" ✓"
+    let masks = Masks {
+        ends: Vec.filled(text.len(), 0), words: [], plain: [],
+        authorities: Set.new(), joined: text.len() + 1,
+    }
+    let arg = Argument { start: 0, open: true }
+    arg.consume(mut masks, 0, 34, false, false, false, true)
+    assert masks.nonemptyCloseAtZero && !masks.emptyPairs.contains(0)
+    let (fresh, _) = renderMasks(text, masks, text.len(), false)
+    let (continued, _) = renderMasks(text, masks, text.len(), true)
+    assert fresh == "[REDACTED]\" ✓"
+    assert continued == "\" ✓"
+}
+
+test "authority masking distinguishes passwords from ports and endpoint delimiters" {
+    for text in ["https://user:private keep", "https://user:12@private@host/x",
+        "https://localhost:3000,", "https://[::1]:1200", "https://host/path:details",
+        "https://host?ok:details", "https://host#fragment:details"] {
+        let masks = Masks {
+            ends: Vec.filled(text.len(), 0), words: [], plain: [],
+            authorities: Set.new(), joined: text.len() + 1,
+        }
+        let _ = masks.authorities.insert(7)
+        masks.urls(text, orderedEvents(text, []))
+        let (rendered, _) = renderMasks(text, masks, text.len(), false)
+        if text == "https://user:private keep" {
+            assert rendered == "https://user:[REDACTED] keep"
+        } else if text == "https://user:12@private@host/x" {
+            assert rendered == "https://[REDACTED]@host/x"
+        } else {
+            assert rendered == text
+        }
+    }
+}
+
+test "a consumed authority delimiter keeps its visible host outside the marker" {
+    let text = "https://user:privatehost"
+    let masks = Masks {
+        ends: Vec.filled(text.len(), 0), words: [], plain: [],
+        authorities: Set.new(), joined: text.len() + 1,
+    }
+    let _ = masks.authorities.insert(7)
+    masks.urls(text, orderedEvents(text, [Consumed { pos: 20, c: 64 }]))
+    assert masks.ends[8] == 20
+    let (rendered, _) = renderMasks(text, masks, text.len(), false)
+    assert rendered == "https://[REDACTED]host"
+}
