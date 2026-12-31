@@ -1,5 +1,94 @@
 namespace haoshoku_runtime
 
+test "settled empty pair inserts one marker between its quotes" {
+    let source = "Résumé\n\"--token\", \"\" ✓"
+    assert redactLog(source) == "Résumé\n\"--token\", \"[REDACTED]\" ✓"
+}
+
+test "settled authorization uses the fixed label and one space" {
+    let source = "Résumé\nbEaReR\t  Reading ✓"
+    assert redactLog(source) == "Résumé\nBearer [REDACTED] ✓"
+}
+
+test "unconfirmed label and unclosed pair earn no presentation actions" {
+    assert redactLog("Résumé\nbEaReR") == "Résumé\nbEaReR"
+    assert redactLog("Résumé\n\"--token\", \"") == "Résumé\n\"--token\", \""
+}
+
+// The first fragment already owns a marker. A close at the next part's
+// start is not an empty pair. A later independent field needs its own marker.
+test "settled continuation preserves its marker and the next independent field" {
+    for rest in ["", "Reading"] {
+        let state = recordState()
+        let (first, _) = classifyPart("Résumé\n\"--token\", \"Reading\n", false, mut state, "", false, true)
+        let (last, _) = classifyPart("$rest\" ✓ Bearer Reading", false, mut state, "", false)
+        assert "$first$last" == "Résumé\n\"--token\", \"[REDACTED]\" ✓ Bearer [REDACTED]"
+    }
+}
+
+test "raw label completion normalizes the entire gap and keeps the independent suffix" {
+    assert redactLog("Résumé\nStatus bEaReR\t\r\n  Reading ✓") == "Résumé\nStatus Bearer [REDACTED] ✓"
+    assert redactLog("Résumé\nStatus bEaReR\t\r\n  Reading") == "Résumé\nStatus Bearer [REDACTED]"
+}
+
+test "raw missing label value stops at the original label on the same line" {
+    let output = redactLog("Résumé\nStatus bEaReR\t\r\n  ")
+    assert redactLog("Other ready\n") == "Other ready\n"
+    assert output == "Résumé\nStatus "
+}
+
+test "raw impossible label start stops before the label despite later text" {
+    let output = redactLog("Résumé\nStatus bEaReR\t\r\n  \"\nFinished reading\n")
+    assert redactLog("Other ready\n") == "Other ready\n"
+    assert output == "Résumé\nStatus "
+}
+
+test "a label without mandatory whitespace remains ordinary on exclusion and end" {
+    assert redactLog("Status bEaRe") == "Status bEaRe"
+    assert redactLog("Status bEaReR") == "Status bEaReR"
+    assert redactLog("Status bEaReR.") == "Status bEaReR."
+}
+
+// These are formatter parts, independent of how the drain batches reads.
+priv fn checkLabelCut(cut: u64) {
+    let text = "Résumé\nStatus bEaReR\t\n  Reading ✓"
+    let state = recordState()
+    let (first, _) = classifyPart(text[0..cut], false, mut state, "", false, true)
+    let (last, _) = classifyPart(text[cut..text.len()], false, mut state, "", false)
+    assert "$first$last" == "Résumé\nStatus Bearer [REDACTED] ✓"
+}
+
+test "label completion agrees across a formatter cut before the gap" {
+    checkLabelCut("Résumé\nStatus bEaReR".len())
+}
+
+test "label completion agrees across a formatter cut after the gap" {
+    checkLabelCut("Résumé\nStatus bEaReR\t\n  ".len())
+}
+
+test "label completion agrees across a formatter cut within the value" {
+    checkLabelCut("Résumé\nStatus bEaReR\t\n  Read".len())
+}
+
+test "unsettled label parts release no dependent presentation before completion" {
+    let state = recordState()
+    let (first, _) = classifyPart("Résumé\nStatus bEaReR\t\n", false, mut state, "", false, true)
+    let (gap, _) = classifyPart("  ", false, mut state, "", false, true)
+    let (body, _) = classifyPart("Read", false, mut state, "", false, true)
+    let pending = "$first$gap$body"
+    assert "Résumé\nStatus ".starts_with(pending)
+    let (end, _) = classifyPart("ing", false, mut state, "", false)
+    assert "$pending$end" == "Résumé\nStatus Bearer [REDACTED]"
+}
+
+test "an impossible label start cannot resume after another formatter cut" {
+    let state = recordState()
+    let (first, _) = classifyPart("Résumé\nStatus bEaReR\t\n", false, mut state, "", false, true)
+    let (stop, _) = classifyPart("  \"\n", false, mut state, "", false, true)
+    let (later, _) = classifyPart("Finished reading\n", false, mut state, "", false)
+    assert "$first$stop$later" == "Résumé\nStatus "
+}
+
 test "settled label coverage preserves the independent mask across a normalized gap" {
     let text = "label\n  red ✓"
     let masks = settledMasks(text)
