@@ -1,0 +1,11 @@
+namespace haoshoku_runtime
+
+// Retain at most one read per stream. Backpressure on one display does
+// not prevent servicing the other pipe or checking the command deadline.
+priv struct Display {
+    pending: std.bytes.Bytes,
+    offset: u64 = 0,
+    lastProgress: u64 = 0,
+    stalled: bool = false,
+    disconnected: bool = false,
+}
