@@ -1,0 +1,11 @@
+namespace haoshoku_runtime
+
+test "settled label coverage preserves the independent mask across a normalized gap" {
+    let text = "label\n  red ✓"
+    let masks = settledMasks(text)
+    masks.labels.insert(0, 8)
+    masks.ends[5] = 6
+    masks.ends[8] = 11
+    let (rendered, _) = renderMasks(text, masks, text.len(), false)
+    assert rendered == "label[REDACTED]  [REDACTED] ✓"
+}

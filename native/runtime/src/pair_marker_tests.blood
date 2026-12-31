@@ -1,0 +1,44 @@
+namespace haoshoku_runtime
+
+priv fn supplyMarkerFields(mut state: RecordState, arg: Argument, slot: ValueSlot, label: LabelPhase = .Idle) {
+    for key in diagnosticKeys() {
+        let field = FieldState {}
+        if key == "--token" { field.arg = arg }
+        if key == "token" { field.slot = slot }
+        if key == "bearer" {
+            field.gap = label is .Gap
+            field.matchedAtCut = label is .Name
+        }
+        state.fields.push(field)
+    }
+}
+
+// Start immediately after the independent prefix. Supply only the two
+// admitted roles. The first formatter call decides what it can release.
+priv fn markerFields(mut state: RecordState, pair: bool, bare: bool) {
+    let slot = ValueSlot { phase: if bare { .Bare } else { .Idle } }
+    supplyMarkerFields(mut state, Argument { start: 0, open: pair }, slot)
+}
+
+// Supply an admitted bare range. The production slot finalizer decides
+// what crosses the cut before the final render limit is known.
+priv fn markerBareSlot(mut masks: Masks, start: u64) -> ValueSlot {
+    let slot = ValueSlot { phase: .Bare, start }
+    let n = masks.ends.len()
+    finishSlot(mut slot, mut masks.terminal, mut masks.ends, n, true)
+    slot
+}
+
+priv fn finishMarkerPart(text: str, mut masks: Masks, mut state: RecordState) -> str {
+    state.pending = masks.terminal.waiting
+    state.continued = true
+    let limit = masks.terminal.limit
+    let (rendered, _) = finishLabels(text, mut masks, mut state, limit, false, true)
+    rendered
+}
+
+priv fn settledPresentation(text: str, mut masks: Masks) -> str {
+    let state = recordState()
+    let (result, _) = finishLabels(text, mut masks, mut state, text.len(), false, false)
+    result
+}

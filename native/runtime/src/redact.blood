@@ -75,3 +75,427 @@ priv fn spaces(s: str, pos: u64) -> u64 {
 
 @derive(Copy)
 priv struct Consumed { pos: u64, c: u8 }
+
+priv struct Masks {
+    terminal: FieldEnd = FieldEnd { limit: 0 },
+    labelPhase: LabelPhase = .Idle,
+    labelStart: u64 = 0,
+    ambiguousStart: bool = false,
+    valueStart: u64 = 0,
+    ends: Vec<u64>,
+    words: Vec<u64>,
+    plain: Vec<u64>,
+    authorities: Set<u64>,
+    nonemptyCloseAtZero: bool = false,
+    emptyPairs: Set<u64> = Set.new(),
+    labels: Map<u64, u64> = Map.new(),
+    sensitive: bool = false,
+    completed: bool = false,
+    joined: u64,
+}
+
+priv fn Masks.mark(mut m: Masks, start: u64, end: u64) {
+    if end > start && end > m.ends[start] { m.ends[start] = end }
+}
+
+// Process authority starts right to left. A newly encountered @ is
+// relevant only when there isn't already a later one in this authority.
+priv fn Masks.urls(mut m: Masks, s: str, events: Vec<Event>) {
+    if m.authorities.len() == 0 { return }
+    let absent = s.len() + 1
+    let last = absent
+    let end = s.len()
+    let password = absent
+    let cursor = events.len()
+    let punctuation = true
+    let port = false
+    while cursor > 0 {
+        cursor -= 1
+        let e = events[cursor]
+        let i = e.pos
+        let c = e.c
+        let hidden = e.after == i
+        // Consult the suffix before consuming the slash ending this scheme.
+        if m.authorities.contains(cursor) {
+            if last != absent && last > e.after { m.mark(e.after, last) }
+            else if password < end && !s.matches_at(e.after, "[") { m.mark(password, end) }
+        }
+        if !hidden && (c == 47 || std.text.is_whitespace(std.text.decode_char(s, i).c)) {
+            last = absent
+            end = i
+            password = absent
+            punctuation = true
+            port = false
+            continue
+        }
+        if c == 64 && last == absent { last = i }
+        if c == 58 { password = if port { absent } else { e.after } }
+        if hidden { continue }
+        if c == 63 || c == 35 || c == 34 || c == 39 || c == 92 {
+            end = i
+            password = absent
+            punctuation = true
+            port = false
+            continue
+        }
+        // A port is a digit run with optional trailing prose punctuation.
+        // Numeric userinfo still wins whenever a later @ exists.
+        port = (port || punctuation) && std.text.is_ascii_digit(c)
+        match c {
+            46 | 44 | 41 | 93 | 59 | 33 | 58 | 62 | 125 | 124 | 96 => (),
+            _ => punctuation = false,
+        }
+    }
+}
+
+// A quoted argv flag can be followed by whitespace, a comma, and a
+// quoted value. Unlike ordinary shell words these values may span lines.
+@derive(Copy)
+priv struct Argument {
+    closed: bool = false,
+    comma: bool = false,
+    escaped: bool = false,
+    literal: bool = true,
+    start: u64,
+    open: bool = false,
+    emptyCandidate: bool = false,
+}
+
+priv fn Argument.consume(mut arg: Argument, mut masks: Masks, i: u64, c: u8,
+    matched: bool, space: bool, optional: bool, resumed: bool) {
+    if arg.open {
+        if !optional && c == 34 && !arg.escaped {
+            if arg.emptyCandidate && arg.start == i { let _ = masks.emptyPairs.insert(i) }
+            else if resumed && i == 0 { masks.nonemptyCloseAtZero = true }
+            masks.mark(arg.start, i)
+            arg.open = false
+            masks.completed = true
+        }
+        arg.emptyCandidate = false
+        let escaped = arg.escaped
+        let skip = optional || c == 1
+        arg.escaped = (skip && escaped) || (c == 92 && arg.literal)
+        arg.literal = (skip && arg.literal) || c != 92 || escaped
+    }
+    if c == 34 && arg.comma && !arg.open {
+        arg.open = true
+        arg.emptyCandidate = !optional
+        arg.start = if optional { i } else { i + 1 }
+        arg.escaped = false
+        arg.literal = true
+    }
+    arg.comma = (arg.closed && c == 44) || (arg.comma && (space || optional))
+    arg.closed = (matched && c == 34) || (arg.closed && (space || optional))
+}
+
+// A newline breaks key prefixes and ordinary quoted words. Field
+// separators, structured arguments and array membership can span it.
+@derive(Copy)
+priv struct FieldState {
+    // A full window can leave its final break for the next part.
+    // Consume this match once, after CRLF normalization.
+    matchedAtCut: bool = false,
+    gap: bool = false,
+    ambiguousGap: bool = false,
+    assigned: bool = false,
+    arg: Argument = Argument { start: 0 },
+    slot: ValueSlot = ValueSlot {},
+}
+
+priv struct RecordState {
+    markerStaged: bool = false,
+    fieldAtEnd: bool = false,
+    stopped: bool = false,
+    label: LabelCarry = LabelCarry {},
+    fields: Vec<FieldState>,
+    array: bool = false,
+    continued: bool = false,
+    needsLookahead: bool = false,
+    pending: bool = false,
+    completed: bool = false,
+}
+
+priv fn recordState() -> RecordState { RecordState { fields: [] } }
+
+priv fn diagnosticKeys() -> Vec<str> {
+    ["://", "token", "password", "--token", "--password", "bearer", "https://login.tailscale.com/a/",
+        "ghp_", "gho_", "ghs_", "ghu_", "ghr_", "github_pat_", "sk-", "tskey-"]
+}
+
+priv fn Masks.deferLabel(mut m: Masks, start: u64, phase: LabelPhase, value: u64 = 0) {
+    if m.labelPhase is .Idle {
+        m.labelStart = start
+        m.valueStart = value
+        m.labelPhase = phase
+    }
+}
+
+// A pending role identifies a possible continuation, never an emission.
+// Trace the trailing component back through touching ranges. Its marker
+// must have reached the rendered prefix here or in a connected prior part.
+priv fn stagedMarker(state: RecordState, masks: Masks, cut: u64, continuing: bool) -> bool {
+    if !state.pending || state.stopped { return false }
+    if masks.ends.len() == 0 { return continuing }
+    for field in state.fields {
+        let phase = field.slot.phase
+        if field.arg.open || field.slot.carried || phase is .Quote || phase is .Slash ||
+            phase is .Immediate || phase is .Gap { break }
+    } else { return false }
+    // Before rebasing, finishSlot saves the quote or slash origin in
+    // the terminal limit. Trace back from there without marking the held
+    // suffix. Gap and immediate slots leave the limit at the part end,
+    // so only independent coverage can bridge their separator.
+    let start = masks.terminal.limit
+    let i = start
+    while i > 0 {
+        i -= 1
+        if masks.ends[i] >= start { start = i }
+    }
+    return start < cut || (start == 0 && continuing)
+}
+
+priv fn finishLabels(text: str, mut masks: Masks, mut state: RecordState, limit: u64,
+    continuing: bool, more: bool) -> (str, bool) {
+    let prefix = resumeLabel(text, mut masks, mut state.label, more, continuing)
+    let deferred = !(state.label.phase is .Idle)
+    let joined = continuing || (!deferred && state.label.connected)
+    let hold = !(masks.labelPhase is .Idle) && masks.labelStart < limit
+    let cut = if hold { masks.labelStart } else { limit }
+    // A deferred label releases nothing. Its saved fallback owns its
+    // own right edge until resumeLabel returns it for rendering.
+    state.markerStaged = more && stagedMarker(state, masks, if deferred { 0 } else { cut }, joined)
+    if deferred { return ("", masks.sensitive) }
+    state.label = LabelCarry {}
+    let (rendered, sensitive) = renderMasks(text, masks, cut, joined)
+    if hold {
+        state.label.phase = masks.labelPhase
+        state.label.escaped = masks.labelPhase is .Value && pendingEscape(text, masks.valueStart)
+        let end = if masks.labelPhase is .Value { masks.valueStart } else { text.len() }
+        saveLabel(text, masks, mut state.label, cut, end, joined, rendered)
+    } else if more && !(masks.labelPhase is .Idle) && !state.stopped {
+        // The output cut can precede the label. Keep the pair interior
+        // withheld, but do not discard a confirmed stop or pending slot.
+        for field in state.fields {
+            if field.arg.open && field.arg.start == limit {
+                state.label = LabelCarry { phase: masks.labelPhase, covered: true, insidePair: true }
+                break
+            }
+        }
+    }
+    if prefix.is_empty() { return (rendered, sensitive) }
+    ("$prefix$rendered", sensitive)
+}
+
+// A gap includes both boundary positions for zero-width insertions.
+// A label that crosses either edge is left to ordinary uncovered copying.
+priv fn renderGap(mut safe: str, text: str, masks: Masks, start: u64, end: u64, limit: u64) {
+    let copy = start
+    if masks.emptyPairs.len() > 0 || masks.labels.len() > 0 {
+        let i = start
+        while i <= end {
+            if masks.emptyPairs.contains(i) {
+                safe.push(text[copy..i])
+                safe.push("[REDACTED]")
+                copy = i
+            }
+            let after = masks.labels.get(i) ?? 0
+            // Do not present a label for a value beyond a pending cut.
+            if after > i && after <= end && after < limit &&
+                masks.ends[after] > after && masks.ends[after] <= limit {
+                safe.push(text[copy..i])
+                safe.push("Bearer ")
+                copy = after
+                i = after
+            } else { i += 1 }
+        }
+    }
+    if copy < end { safe.push(text[copy..end]) }
+}
+
+priv fn renderMasks(text: str, masks: Masks, limit: u64, continuing: bool) -> (str, bool) {
+    let safe = ""
+    // A resumed nonempty interior ending at zero has no local range.
+    // A prior marker or a touching range here already accounts for it.
+    if masks.nonemptyCloseAtZero && !continuing && masks.ends[0] == 0 {
+        safe.push("[REDACTED]")
+    }
+    let covered: u64 = 0
+    for i in 0..limit {
+        let end = masks.ends[i]
+        if end <= covered { continue }
+        // Touching ranges extend the same component. Only the leading
+        // component can have a marker already staged in the prior part.
+        if i > covered || (i == 0 && !continuing) {
+            renderGap(mut safe, text, masks, covered, i, limit)
+            safe.push("[REDACTED]")
+        }
+        covered = end
+    }
+    if covered <= limit { renderGap(mut safe, text, masks, covered, limit, limit) }
+    (safe.replace("\x01", " "), masks.sensitive)
+}
+
+test "URL user information ends at the authority separator" {
+    let text = "https://user:private@host"
+    let masks = Masks {
+        ends: Vec.filled(text.len(), 0), words: [], plain: [],
+        authorities: Set.new(), joined: text.len() + 1,
+    }
+    let _ = masks.authorities.insert(7)
+    masks.urls(text, orderedEvents(text, []))
+    assert masks.ends[8] == 20
+    masks.mark(8, 12)
+    let (rendered, _) = renderMasks(text, masks, text.len(), false)
+    assert rendered == "https://[REDACTED]@host"
+}
+
+test "quoted option closes its private argument before the suffix" {
+    let masks = Masks {
+        ends: Vec.filled("\"Read\"".len(), 0), words: [], plain: [],
+        authorities: Set.new(), joined: "\"Read\"".len() + 1,
+    }
+    let arg = Argument { start: 0, comma: true }
+    arg.consume(mut masks, 0, 34, false, false, false, false)
+    assert arg.open && arg.start == 1
+    arg.consume(mut masks, 5, 34, false, false, false, false)
+    assert !arg.open && masks.completed
+    assert masks.ends[1] == 5
+}
+
+test "a waiting label keeps its first origin and normalizes its gap" {
+    let masks = Masks {
+        ends: Vec.filled("label  ".len(), 0), words: [], plain: [],
+        authorities: Set.new(), joined: "label  ".len() + 1,
+    }
+    masks.deferLabel(0, .Gap)
+    masks.deferLabel(5, .Stopped)
+    assert masks.labelPhase is .Gap && masks.labelStart == 0
+    let carry = LabelCarry { phase: .Gap }
+    saveLabel("label  ", masks, mut carry, 0, 7, false, "")
+    assert carry.source == "label  "
+    let next = Masks {
+        ends: Vec.filled("Read".len(), 0), words: [], plain: [],
+        authorities: Set.new(), joined: "Read".len() + 1,
+    }
+    next.plain = valueEnds("Read", false, orderedEvents("Read", []))
+    let prefix = resumeLabel("Read", mut next, mut carry, false)
+    assert next.ends[0] == 4 && carry.phase is .Idle
+    assert prefix == "Bearer "
+}
+
+test "label presentation waits at the admitted value" {
+    let state = recordState()
+    let masks = Masks {
+        ends: Vec.filled("label  Read".len(), 0), words: [], plain: [],
+        authorities: Set.new(), joined: "label  Read".len() + 1,
+    }
+    masks.deferLabel(0, .Value, 7)
+    masks.mark(7, 11)
+    let (prefix, _) = finishLabels("label  Read", mut masks, mut state, 11, false, true)
+    assert prefix.is_empty() && state.label.phase is .Value
+    assert state.label.source == "label  "
+}
+
+test "structured arguments wait for an unescaped closer across optional events" {
+    let text = "\"Read\\\"ing\""
+    let masks = Masks {
+        ends: Vec.filled(text.len(), 0), words: [], plain: [],
+        authorities: Set.new(), joined: text.len() + 1,
+    }
+    let arg = Argument { start: 0 }
+    arg.consume(mut masks, 0, 34, true, false, false, false)
+    assert arg.closed && !arg.open
+    arg.consume(mut masks, 0, 44, false, false, false, false)
+    assert arg.comma && !arg.closed
+    arg.consume(mut masks, 0, 32, false, true, false, false)
+    assert arg.comma
+    for event in orderedEvents(text, [Consumed { pos: 6, c: 34 }]) {
+        let optional = event.pos == event.after
+        arg.consume(mut masks, event.pos, event.c, false, false, optional, false)
+        if event.pos == 0 { assert arg.open && !arg.comma && arg.start == 1 }
+        if event.pos == 5 || optional { assert arg.open && arg.escaped }
+        if event.pos == 6 && !optional { assert arg.open && !arg.escaped }
+    }
+    assert !arg.open && masks.completed && masks.ends[1] == 10
+    let (rendered, _) = renderMasks(text, masks, text.len(), false)
+    assert rendered == "\"[REDACTED]\""
+}
+
+test "two visible backslashes restore the structured closing quote" {
+    let text = "\"\\\\\""
+    let masks = Masks {
+        ends: Vec.filled(text.len(), 0), words: [], plain: [],
+        authorities: Set.new(), joined: text.len() + 1,
+    }
+    let arg = Argument { start: 0, comma: true }
+    for event in orderedEvents(text, []) {
+        arg.consume(mut masks, event.pos, event.c, false, false, false, false)
+        if event.pos == 1 { assert arg.escaped }
+        if event.pos == 2 { assert !arg.escaped }
+    }
+    assert !arg.open && masks.completed
+    assert masks.ends[1] == 3
+}
+
+test "an empty argument inserts a marker and renders a nonbreaking edit as a space" {
+    let text = "\"\"\x01✓"
+    let masks = Masks {
+        ends: Vec.filled(text.len(), 0), words: [], plain: [],
+        authorities: Set.new(), joined: text.len() + 1,
+    }
+    let arg = Argument { start: 0, comma: true }
+    arg.consume(mut masks, 0, 34, false, false, false, false)
+    arg.consume(mut masks, 1, 34, false, false, false, false)
+    assert masks.emptyPairs.contains(1) && !masks.nonemptyCloseAtZero
+    let (rendered, _) = renderMasks(text, masks, text.len(), false)
+    assert rendered == "\"[REDACTED]\" ✓"
+}
+
+test "a resumed nonempty close at zero owes at most one marker" {
+    let text = "\" ✓"
+    let masks = Masks {
+        ends: Vec.filled(text.len(), 0), words: [], plain: [],
+        authorities: Set.new(), joined: text.len() + 1,
+    }
+    let arg = Argument { start: 0, open: true }
+    arg.consume(mut masks, 0, 34, false, false, false, true)
+    assert masks.nonemptyCloseAtZero && !masks.emptyPairs.contains(0)
+    let (fresh, _) = renderMasks(text, masks, text.len(), false)
+    let (continued, _) = renderMasks(text, masks, text.len(), true)
+    assert fresh == "[REDACTED]\" ✓"
+    assert continued == "\" ✓"
+}
+
+test "authority masking distinguishes passwords from ports and endpoint delimiters" {
+    for text in ["https://user:private keep", "https://user:12@private@host/x",
+        "https://localhost:3000,", "https://[::1]:1200", "https://host/path:details",
+        "https://host?ok:details", "https://host#fragment:details"] {
+        let masks = Masks {
+            ends: Vec.filled(text.len(), 0), words: [], plain: [],
+            authorities: Set.new(), joined: text.len() + 1,
+        }
+        let _ = masks.authorities.insert(7)
+        masks.urls(text, orderedEvents(text, []))
+        let (rendered, _) = renderMasks(text, masks, text.len(), false)
+        if text == "https://user:private keep" {
+            assert rendered == "https://user:[REDACTED] keep"
+        } else if text == "https://user:12@private@host/x" {
+            assert rendered == "https://[REDACTED]@host/x"
+        } else {
+            assert rendered == text
+        }
+    }
+}
+
+test "a consumed authority delimiter keeps its visible host outside the marker" {
+    let text = "https://user:privatehost"
+    let masks = Masks {
+        ends: Vec.filled(text.len(), 0), words: [], plain: [],
+        authorities: Set.new(), joined: text.len() + 1,
+    }
+    let _ = masks.authorities.insert(7)
+    masks.urls(text, orderedEvents(text, [Consumed { pos: 20, c: 64 }]))
+    assert masks.ends[8] == 20
+    let (rendered, _) = renderMasks(text, masks, text.len(), false)
+    assert rendered == "https://[REDACTED]host"
+}

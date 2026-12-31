@@ -1,0 +1,40 @@
+namespace haoshoku_runtime
+
+// The supplied prior range ends at the waiting interior or leaves a gap.
+priv fn stagedPairPart(mut state: RecordState, touching: bool, bare: bool) -> str {
+    let head = "Résumé\n"
+    let text = "Résumé\nblue \"Read"
+    let interior = head.len() + 6
+    let masks = settledMasks(text)
+    masks.terminal.limit = text.len()
+    masks.ends[head.len()] = if touching { interior } else { head.len() + 4 }
+    masks.ends[interior] = text.len()
+    let slot = if bare { markerBareSlot(mut masks, interior) } else { ValueSlot {} }
+    supplyMarkerFields(mut state, Argument { start: interior, open: true }, slot)
+    holdField(mut masks.terminal, interior, false)
+    finishMarkerPart(text, mut masks, mut state)
+}
+
+priv fn wholeStagedPair(body: str) -> str {
+    let head = "Résumé\n"
+    let text = "Résumé\nblue \"$body\" ✓\nFinished reading\n"
+    let start = head.len() + 6
+    let masks = settledMasks(text)
+    masks.ends[head.len()] = start
+    masks.ends[start] = start + body.len()
+    settledPresentation(text, mut masks)
+}
+
+test "uninterrupted touching pair coverage owns a single marker" {
+    assert wholeStagedPair("Reading") == "Résumé\n[REDACTED]\" ✓\nFinished reading\n"
+}
+
+test "genuine empty insertions survive outer boundaries but not an interior join" {
+    let text = "bluegreen ✓"
+    let masks = settledMasks(text)
+    masks.ends[0] = 4
+    masks.ends[4] = 9
+    for pos in [0u64, 4u64, 9u64] { let _ = masks.emptyPairs.insert(pos) }
+    let output = settledPresentation(text, mut masks)
+    assert output == "[REDACTED][REDACTED][REDACTED] ✓"
+}

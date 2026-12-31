@@ -1,0 +1,46 @@
+namespace haoshoku_runtime
+
+// Prior coverage spans zero, five (name only), or seven (through gap)
+// bytes. Only the last reaches the start of the supplied value.
+priv fn heldValuePart(mut state: RecordState, prior: u64, offset: u64) -> str {
+    let head = "Résumé\n"
+    let text = "Résumé\nlabel  Read"
+    let start = head.len() + 7
+    let masks = settledMasks(text)
+    masks.terminal.limit = text.len()
+    masks.labelPhase = .Value
+    masks.labelStart = head.len()
+    masks.valueStart = start
+    if prior > 0 { masks.ends[head.len()] = head.len() + prior }
+    masks.ends[start] = text.len()
+    supplyMarkerFields(mut state, Argument { start: 0 }, markerBareSlot(mut masks, start + offset))
+    finishMarkerPart(text, mut masks, mut state)
+}
+
+priv fn wholeLabelValue(prior: u64) -> str {
+    let head = "Résumé\n"
+    let text = "Résumé\nlabel  Reading ✓\nFinished reading\n"
+    let start = head.len() + 7
+    let masks = settledMasks(text)
+    if prior > 0 { masks.ends[head.len()] = head.len() + prior }
+    masks.labels.insert(head.len(), start)
+    masks.ends[start] = start + 7
+    settledPresentation(text, mut masks)
+}
+
+test "uninterrupted label presentation respects disconnected and touching coverage" {
+    assert wholeLabelValue(0) == "Résumé\nBearer [REDACTED] ✓\nFinished reading\n"
+    assert wholeLabelValue(5) == "Résumé\n[REDACTED]  [REDACTED] ✓\nFinished reading\n"
+    assert wholeLabelValue(7) == "Résumé\n[REDACTED] ✓\nFinished reading\n"
+}
+
+priv fn heldLabelPrefix(mut state: RecordState, name: bool, covered: bool) -> str {
+    let head = "Résumé\n"
+    let text = if name { "Résumé\nlabel" } else { "Résumé\nlabel  " }
+    let masks = settledMasks(text)
+    masks.terminal.limit = text.len()
+    masks.labelPhase = if name { .Name } else { .Gap }
+    masks.labelStart = head.len()
+    if covered { masks.ends[head.len()] = text.len() }
+    finishMarkerPart(text, mut masks, mut state)
+}
