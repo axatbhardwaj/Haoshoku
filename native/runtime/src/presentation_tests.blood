@@ -1,0 +1,91 @@
+namespace haoshoku_runtime
+
+test "authorization separates quotes from pending backslash escapes" {
+    assert labelDelimiter(34) && !labelDelimiter(92)
+    assert pendingEscape("Read\\", 0)
+    assert !pendingEscape("Read\\\\", 0)
+}
+
+test "a deferred field retains the earliest dependent origin" {
+    let decision = FieldEnd { limit: 5 }
+    holdField(mut decision, 1, false)
+    holdField(mut decision, 4, true)
+    assert decision.waiting && decision.stopped
+    assert decision.limit == 1
+}
+
+test "a bare value remains covered through a formatter cut" {
+    let masks = settledMasks("=Read")
+    let slot = ValueSlot {}
+    let events = orderedEvents("=Read", [])
+    advanceSlot(mut slot, mut masks.terminal, mut masks.ends, events[0], true, true, false)
+    assert slot.phase is .Immediate
+    advanceSlot(mut slot, mut masks.terminal, mut masks.ends, events[1], false, true, false)
+    assert slot.phase is .Bare
+    finishSlot(mut slot, mut masks.terminal, mut masks.ends, 5, true)
+    assert slot.carried && masks.terminal.waiting
+    maskRun(mut masks.ends, 1, 3)
+    assert masks.ends[1] == 5
+}
+
+test "a rendered gap retains an empty insertion and its independent suffix" {
+    let masks = settledMasks("\"\" ✓")
+    let _ = masks.emptyPairs.insert(1)
+    let safe = ""
+    renderGap(mut safe, "\"\" ✓", masks, 0, 6, 6)
+    assert safe == "\"[REDACTED]\" ✓"
+}
+
+test "an independently covered break supplies the pending option marker" {
+    assert wholeOrdinary(" Reading ✓", 0) == "Résumé\nStatus blue [REDACTED] ✓"
+    let state = recordState()
+    assert ordinaryCut(mut state, " ", 0, true) == "Résumé\nStatus blue "
+    assert coveredBreakPart(mut state) == "[REDACTED]"
+}
+
+test "a waiting pair and a touching prefix retain distinct label obligations" {
+    let pair = recordState()
+    assert waitingPair(mut pair, .Gap, "") == "Résumé\nStatus \""
+    assert pair.label.insidePair
+    let staged = recordState()
+    assert stagedPairPart(mut staged, true, false) == "Résumé\n[REDACTED]"
+    assert staged.markerStaged
+}
+
+test "held name and value release only the earlier record" {
+    let name = recordState()
+    assert heldLabelPrefix(mut name, true, false) == "Résumé\n"
+    assert name.label.phase is .Name
+    let value = recordState()
+    assert heldValuePart(mut value, 0, 0) == "Résumé\n"
+    assert value.label.phase is .Value
+}
+
+test "a supplied bare slot stages one marker on the first part" {
+    let state = recordState()
+    let masks = settledMasks("Read")
+    masks.terminal.limit = 4
+    let slot = markerBareSlot(mut masks, 0)
+    supplyMarkerFields(mut state, Argument { start: 0 }, slot)
+    assert finishMarkerPart("Read", mut masks, mut state) == "[REDACTED]"
+    assert state.markerStaged
+}
+
+test "settled presentation leaves independent text unchanged" {
+    let masks = settledMasks("Ready")
+    assert settledPresentation("Ready", mut masks) == "Ready"
+}
+
+test "a pending pair inherits a marker only across connected coverage" {
+    let state = recordState()
+    let keys = diagnosticKeys()
+    markerFields(mut state, true, false)
+    assert state.fields.len() == keys.len()
+    state.pending = true
+    let masks = settledMasks("blue ")
+    masks.terminal.limit = 5
+    masks.ends[0] = 4
+    assert !stagedMarker(state, masks, 5, false)
+    masks.ends[0] = 5
+    assert stagedMarker(state, masks, 5, false)
+}
