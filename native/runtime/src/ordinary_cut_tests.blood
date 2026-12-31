@@ -1,0 +1,59 @@
+namespace haoshoku_runtime
+
+// Supply the admitted option at its separator and an independent range
+// over zero or more bytes of the inert prefix and separator. Let the slot
+// and formatter decide the origin, coverage, cut and continuation.
+priv fn ordinaryCut(mut state: RecordState, rest: str, prior: u64, more: bool,
+    offset: u64 = 0) -> str {
+    let head = "Résumé\nStatus "
+    let text = "Résumé\nStatus blue$rest"
+    let separator = head.len() + 4
+    let masks = settledMasks(text)
+    masks.terminal.limit = text.len()
+    if prior > 0 { masks.ends[head.len() + offset] = head.len() + prior }
+    for key in diagnosticKeys() {
+        let field = FieldState {}
+        if key == "--token" {
+            for event in orderedEvents(text, []) {
+                if event.pos < separator { continue }
+                let space = std.text.is_whitespace(std.text.decode_char(text, event.pos).c)
+                advanceSlot(mut field.slot, mut masks.terminal, mut masks.ends,
+                    event, event.pos == separator, true, space)
+            }
+            finishSlot(mut field.slot, mut masks.terminal, mut masks.ends, text.len(), more)
+        }
+        state.fields.push(field)
+    }
+    state.pending = masks.terminal.waiting
+    state.stopped = masks.terminal.stopped
+    state.continued = more
+    let limit = masks.terminal.limit
+    let (output, _) = finishLabels(text, mut masks, mut state, limit, false, more)
+    output
+}
+
+priv fn wholeOrdinary(rest: str, prior: u64) -> str {
+    let state = recordState()
+    ordinaryCut(mut state, rest, prior, false)
+}
+
+// A normalized break is a separate formatter part here. Its independent
+// range is supplied on that part, without assuming any OS read boundary.
+priv fn coveredBreakPart(mut state: RecordState) -> str {
+    let masks = settledMasks("\n")
+    masks.terminal.limit = 1
+    masks.ends[0] = 1
+    let events = orderedEvents("\n", [])
+    for i in 0..state.fields.len() {
+        let field = state.fields[i]
+        if field.slot.phase is .Gap {
+            advanceSlot(mut field.slot, mut masks.terminal, mut masks.ends, events[0], false, true, true)
+            finishSlot(mut field.slot, mut masks.terminal, mut masks.ends, 1, true)
+            state.fields[i] = field
+        }
+    }
+    state.pending = masks.terminal.waiting
+    let limit = masks.terminal.limit
+    let (rendered, _) = finishLabels("\n", mut masks, mut state, limit, state.markerStaged, true)
+    rendered
+}
