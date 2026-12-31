@@ -1,0 +1,116 @@
+namespace haoshoku_runtime
+
+test "complete diagnostics survive on both sides of an oversized ordinary line" {
+    let stream = newDrain()
+    let input = std.bytes.Bytes.new()
+    input.push_str("Reading files\n")
+    input.push_str(std.text.repeat("Processing files. ", 8192))
+    input.push_str("\nFinished reading\n")
+    appendChunk(mut stream, input.view_of(), false)
+    assert collected(mut stream) == "[output capped]\nReading files\nFinished reading\n"
+}
+
+test "a fitting ordinary record survives an interior split at finalization" {
+    let line = "Reading complete.\n"
+    let split = "Reading com".len()
+    let whole = Retention { state: recordState() }
+    let input = std.bytes.Bytes.new()
+    input.push_str(line)
+    let complete = retained(mut whole, input)
+    assert complete == "[output capped]\nReading complete.\n"
+
+    let carried = Retention { state: recordState() }
+    commitLines(mut carried, line[0..split], false)
+    let rest = std.bytes.Bytes.new()
+    rest.push_str(line[split..line.len()])
+    assert retained(mut carried, rest) == complete
+}
+
+// Reduced helper window above the 16384-byte reserve. The plain line
+// fits retention, so checking skip eligibility must leave no skip state.
+test "a reduced formatter window leaves fresh word state when no skip starts" {
+    let record = Retention { state: recordState() }
+    commitLines(mut record, "Reading files\n", false)
+    let line = "${std.text.repeat("Processing files. ", 1024)}Finished reading\n"
+    let input = std.bytes.Bytes.new()
+    input.push_str(line)
+    formatWindow(mut record, mut input)
+    assert !record.skipping && !record.withheld
+    let fresh = record.word.is_empty() && record.separated
+    assert retained(mut record, input) == "[output capped]\nReading files\n$line"
+    assert fresh
+}
+
+// Reduced formatter windows isolate the stable body count. Neither the
+// unresolved word nor the deferred LF contributes to the entry threshold.
+priv fn checkOrdinaryThreshold(stable: u64, suffix: str, expectedSkip: bool) {
+    let record = Retention { state: recordState() }
+    commitLines(mut record, "Reading files\n", false)
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_str(std.text.repeat("A", stable - 1))
+    bytes.push_str(" $suffix\n")
+    formatWindow(mut record, mut bytes)
+    assert record.skipping == expectedSkip && !record.withheld
+    if !expectedSkip { assert record.word.is_empty() && record.separated }
+    assert retained(mut record, bytes) == "[output capped]\nReading files\n"
+}
+
+test "ordinary skip entry excludes the terminator at the body limit" {
+    checkOrdinaryThreshold(65536, "", false)
+}
+
+test "ordinary skip entry excludes the uncertain suffix at the body limit" {
+    checkOrdinaryThreshold(65536, "Bea", false)
+}
+
+test "ordinary skip entry can carry a prefix above the stable body limit" {
+    checkOrdinaryThreshold(65537, "Bea", true)
+}
+
+// Fill one production window after releasing the earlier record.
+priv fn ordinaryWindow(suffix: str) -> Drain {
+    let stream = newDrain()
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_str("Reading files\n")
+    bytes.push_str(std.text.repeat("A", 131072 - suffix.len()))
+    bytes.push_str(suffix)
+    appendChunk(mut stream, bytes.view_of(), false)
+    assert stream.capped && stream.record.tail == "Reading files\n"
+    stream
+}
+
+test "a mandatory space already consumed at pressure prevents ordinary skip entry" {
+    let stream = ordinaryWindow(" Bearer ")
+    assert !stream.record.skipping && stream.record.atLimit && !stream.record.withheld
+    appendChunk(mut stream, b"x", false)
+    assert stream.record.withheld
+    assert collected(mut stream) == "[output capped]\nReading files\n"
+}
+
+priv fn fullWindow(field: str) -> Drain {
+    let stream = newDrain()
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_str(std.text.repeat("Reading files\n", 8000))
+    bytes.push_str(field)
+    bytes.push_str(std.text.repeat("Reading files\n", 2000))
+    appendChunk(mut stream, bytes.view_of(), false)
+    assert stream.capped
+    stream
+}
+
+test "a full window evicts whole lines after redaction" {
+    let stream = fullWindow("token=private keep\n")
+    assert !stream.record.withheld
+    // The rendered field takes 22 bytes, leaving room for 4679 complete lines.
+    let before = std.text.repeat("Reading files\n", 2679)
+    let after = std.text.repeat("Reading files\n", 2000)
+    let expected = "[output capped]\n${before}token=[REDACTED] keep\n$after"
+    assert collected(mut stream) == expected
+}
+
+test "a stopped field in a full window retains only prior whole lines" {
+    let stream = fullWindow("password=\"private\nsecond private\"\n")
+    assert stream.record.withheld && stream.record.state.stopped
+    let before = std.text.repeat("Reading files\n", 4681)
+    assert collected(mut stream) == "[output capped]\n$before"
+}
