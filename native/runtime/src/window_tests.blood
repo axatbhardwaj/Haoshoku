@@ -1,0 +1,69 @@
+namespace haoshoku_runtime
+
+// Commit the earlier lines first, then fill one working window exactly.
+// Exercise both streams with a read boundary just before or after its last byte.
+priv fn uncertainWindow(earlier: str, start: str, end: str, later: str) {
+    let fill = std.text.repeat("A", 131072 - start.len() - end.len())
+    let text = "$earlier$start$fill$end$later"
+    let full = earlier.len() + 131072
+    for stderr in [false, true] {
+        let before = terminalResult(text, full - 1, stderr, false)
+        let after = terminalResult(text, full, stderr, false)
+        assert before.stdout == after.stdout && before.stderr == after.stderr
+        checkProgressOutput(before, stderr, earlier)
+        checkProgressOutput(after, stderr, earlier)
+    }
+}
+
+test "a completed pair cannot release unconfirmed NUL fields at a final LF" {
+    uncertainWindow("Report ready\n", "\"--token\", \"", "\" TOKEN=FAKEONE\x00PASSWORD=FAKETWO\n", "\x00B=keep\n")
+}
+
+test "a completed pair cannot release an unconfirmed array at a final CR" {
+    uncertainWindow("Report ready\n", "\"--token\", \"", "\" [\r", "Ready\n")
+}
+
+test "a pending pair in an incoming array cannot advance at a final LF" {
+    uncertainWindow("Report ready\n[\"Ready\",\n", "\"--token\", \"", "\n", "\"\nReady\n")
+}
+
+test "an unconfirmed array opener withholds at a window ending in CRLF" {
+    uncertainWindow("Report ready\n", "", " [\r\n", "Ready\n")
+}
+
+test "incoming array membership withholds at a window ending in CRLF" {
+    uncertainWindow("Report ready\n[\"Ready\",\n", "", " \"Ready\"\r\n", "Ready\n")
+}
+
+test "unconfirmed NUL fields withhold at a window ending in CRLF" {
+    uncertainWindow("Report ready\n", "\"--token\", \"", "\" TOKEN=FAKEONE\x00PASSWORD=FAKETWO\r\n", "\x00B=keep\n")
+}
+
+test "a short whitespace suffix cannot confirm an array opener" {
+    uncertainWindow("Report ready\n", "", " [\n  ", "Ready\n")
+}
+
+test "a short suffix without another NUL cannot confirm framed fields" {
+    uncertainWindow("Report ready\n", "\"--token\", \"", "\" TOKEN=FAKEONE\x00PASSWORD=FAKETWO\nB", "\x00B=keep\n")
+}
+
+// A short suffix can still supply the exact evidence the formatter needs.
+test "a confirmed array opener keeps the independent line after a fallback break" {
+    let earlier = "Report ready\n"
+    let suffix = " [\r\n \""
+    let body = std.text.repeat("A", 131072 - suffix.len())
+    let text = "$earlier$body${suffix}Ready\" ]\n"
+    let result = terminalResult(text, earlier.len() + 131072, false, false)
+    assert result.stdout == "[output capped]\nReport ready\n \"Ready\" ]\n"
+}
+
+test "a confirming NUL keeps both markers after a fallback break" {
+    let earlier = "Report ready\n"
+    let start = "\"--token\", \""
+    let end = "\" TOKEN=FAKEONE\x00PASSWORD=FAKETWO\n\x00"
+    let fill = std.text.repeat("A", 131072 - start.len() - end.len())
+    let text = "$earlier$start$fill${end}B=keep\n"
+    let result = terminalResult(text, earlier.len() + 131072, true, false)
+    let pair = "\"--token\", \"[REDACTED]\""
+    assert result.stderr == "[output capped]\n$earlier$pair TOKEN=[REDACTED] PASSWORD=[REDACTED]\n B=keep\n"
+}

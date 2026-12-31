@@ -91,3 +91,32 @@ test "wholly withheld nonempty pair closing at zero still owes its marker" {
     let (end, _) = classifyPart("\" ✓", false, mut state, "", false)
     assert end == "[REDACTED]\" ✓"
 }
+
+priv fn stagedPairDrain(stderr: bool, bare: bool) {
+    let subject = newDrain()
+    let first = stagedPairPart(mut subject.record.state, true, bare)
+    assert first == "Résumé\n[REDACTED]"
+    commitLines(mut subject.record, first, false)
+    if bare {
+        let (middle, _) = classifyPart("ing ", false, mut subject.record.state, "", false, true)
+        assert middle == ""
+    }
+    let output = pairWindow(mut subject, stderr, "\r\n", false)
+    assert output == "[output capped]\nRésumé\n[REDACTED]\" ✓\nFinished reading\n"
+}
+
+test "bounded stdout retains a staged pair marker without a bare role across split CRLF" {
+    stagedPairDrain(false, false)
+}
+
+test "bounded stderr retains a staged pair marker without a bare role across split CRLF" {
+    stagedPairDrain(true, false)
+}
+
+test "bounded stdout retains a staged pair marker after bare termination across split CRLF" {
+    stagedPairDrain(false, true)
+}
+
+test "bounded stderr retains a staged pair marker after bare termination across split CRLF" {
+    stagedPairDrain(true, true)
+}

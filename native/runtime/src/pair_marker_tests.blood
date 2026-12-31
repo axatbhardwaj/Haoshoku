@@ -74,3 +74,61 @@ test "a staged bare marker is not repeated when the run continues" {
 test "a waiting pair without a bare contribution emits its marker only on completion" {
     checkMarkerSplit(true, false, "", "ing\" ✓\nFinished reading\n", "[REDACTED]\" ✓\nFinished reading\n")
 }
+
+// The full window defers its last byte. The next append completes any
+// split CRLF and supplies nonempty pair content before the closing quote.
+priv fn pairWindow(mut subject: Drain, stderr: bool, br: str, checkPrefix: bool) -> str {
+    let other = newDrain()
+    let source = std.bytes.Bytes.new()
+    source.push_str(std.text.repeat("A", 131071))
+    source.push_str("$br Reading\" ✓\nFinished reading\n")
+    let bytes = source.view_of()
+    appendChunk(mut subject, bytes[0..131072], false)
+    if checkPrefix {
+        assert subject.record.tail == "Résumé\n"
+        assert subject.record.pending == "Status \""
+    }
+    appendChunk(mut other, b"Other ready\n", false)
+    appendChunk(mut subject, bytes[131072..bytes.len()], false)
+    cappedOutput(mut subject, mut other, stderr)
+}
+
+priv fn checkPairMarkerDrain(stderr: bool, br: str, bare: bool) {
+    let subject = newDrain()
+    commitLines(mut subject.record, "Résumé\nStatus \"", false)
+    markerFields(mut subject.record.state, true, bare)
+    let output = pairWindow(mut subject, stderr, br, true)
+    assert output == "[output capped]\nRésumé\nStatus \"[REDACTED]\" ✓\nFinished reading\n"
+}
+
+test "bounded stdout keeps a withheld pair marker across deferred LF" {
+    checkPairMarkerDrain(false, "\n", true)
+}
+
+test "bounded stderr keeps a withheld pair marker across deferred LF" {
+    checkPairMarkerDrain(true, "\n", true)
+}
+
+test "bounded stdout keeps a withheld pair marker across deferred lone CR" {
+    checkPairMarkerDrain(false, "\r", true)
+}
+
+test "bounded stderr keeps a withheld pair marker across deferred lone CR" {
+    checkPairMarkerDrain(true, "\r", true)
+}
+
+test "bounded stdout keeps a withheld pair marker across split CRLF" {
+    checkPairMarkerDrain(false, "\r\n", true)
+}
+
+test "bounded stderr keeps a withheld pair marker across split CRLF" {
+    checkPairMarkerDrain(true, "\r\n", true)
+}
+
+test "bounded stdout preserves an ordinary pair marker across split CRLF" {
+    checkPairMarkerDrain(false, "\r\n", false)
+}
+
+test "bounded stderr preserves an ordinary pair marker across split CRLF" {
+    checkPairMarkerDrain(true, "\r\n", false)
+}

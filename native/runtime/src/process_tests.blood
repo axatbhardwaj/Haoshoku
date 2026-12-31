@@ -1,0 +1,212 @@
+namespace haoshoku_runtime
+
+test "complete diagnostics survive on both sides of an oversized ordinary line" {
+    let stream = newDrain()
+    let input = std.bytes.Bytes.new()
+    input.push_str("Reading files\n")
+    input.push_str(std.text.repeat("Processing files. ", 8192))
+    input.push_str("\nFinished reading\n")
+    appendChunk(mut stream, input.view_of(), false)
+    assert collected(mut stream) == "[output capped]\nReading files\nFinished reading\n"
+}
+
+test "a fitting ordinary record survives an interior split at finalization" {
+    let line = "Reading complete.\n"
+    let split = "Reading com".len()
+    let whole = Retention { state: recordState() }
+    let input = std.bytes.Bytes.new()
+    input.push_str(line)
+    let complete = retained(mut whole, input)
+    assert complete == "[output capped]\nReading complete.\n"
+
+    let carried = Retention { state: recordState() }
+    commitLines(mut carried, line[0..split], false)
+    let rest = std.bytes.Bytes.new()
+    rest.push_str(line[split..line.len()])
+    assert retained(mut carried, rest) == complete
+}
+
+// Reduced helper window above the 16384-byte reserve. The plain line
+// fits retention, so checking skip eligibility must leave no skip state.
+test "a reduced formatter window leaves fresh word state when no skip starts" {
+    let record = Retention { state: recordState() }
+    commitLines(mut record, "Reading files\n", false)
+    let line = "${std.text.repeat("Processing files. ", 1024)}Finished reading\n"
+    let input = std.bytes.Bytes.new()
+    input.push_str(line)
+    formatWindow(mut record, mut input)
+    assert !record.skipping && !record.withheld
+    let fresh = record.word.is_empty() && record.separated
+    assert retained(mut record, input) == "[output capped]\nReading files\n$line"
+    assert fresh
+}
+
+// Reduced formatter windows isolate the stable body count. Neither the
+// unresolved word nor the deferred LF contributes to the entry threshold.
+priv fn checkOrdinaryThreshold(stable: u64, suffix: str, expectedSkip: bool) {
+    let record = Retention { state: recordState() }
+    commitLines(mut record, "Reading files\n", false)
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_str(std.text.repeat("A", stable - 1))
+    bytes.push_str(" $suffix\n")
+    formatWindow(mut record, mut bytes)
+    assert record.skipping == expectedSkip && !record.withheld
+    if !expectedSkip { assert record.word.is_empty() && record.separated }
+    assert retained(mut record, bytes) == "[output capped]\nReading files\n"
+}
+
+test "ordinary skip entry excludes the terminator at the body limit" {
+    checkOrdinaryThreshold(65536, "", false)
+}
+
+test "ordinary skip entry excludes the uncertain suffix at the body limit" {
+    checkOrdinaryThreshold(65536, "Bea", false)
+}
+
+test "ordinary skip entry can carry a prefix above the stable body limit" {
+    checkOrdinaryThreshold(65537, "Bea", true)
+}
+
+// Fill one production window after releasing the earlier record.
+priv fn ordinaryWindow(suffix: str) -> Drain {
+    let stream = newDrain()
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_str("Reading files\n")
+    bytes.push_str(std.text.repeat("A", 131072 - suffix.len()))
+    bytes.push_str(suffix)
+    appendChunk(mut stream, bytes.view_of(), false)
+    assert stream.capped && stream.record.tail == "Reading files\n"
+    stream
+}
+
+test "a mandatory space already consumed at pressure prevents ordinary skip entry" {
+    let stream = ordinaryWindow(" Bearer ")
+    assert !stream.record.skipping && stream.record.atLimit && !stream.record.withheld
+    appendChunk(mut stream, b"x", false)
+    assert stream.record.withheld
+    assert collected(mut stream) == "[output capped]\nReading files\n"
+}
+
+priv fn fullWindow(field: str) -> Drain {
+    let stream = newDrain()
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_str(std.text.repeat("Reading files\n", 8000))
+    bytes.push_str(field)
+    bytes.push_str(std.text.repeat("Reading files\n", 2000))
+    appendChunk(mut stream, bytes.view_of(), false)
+    assert stream.capped
+    stream
+}
+
+test "a full window evicts whole lines after redaction" {
+    let stream = fullWindow("token=private keep\n")
+    assert !stream.record.withheld
+    // The rendered field takes 22 bytes, leaving room for 4679 complete lines.
+    let before = std.text.repeat("Reading files\n", 2679)
+    let after = std.text.repeat("Reading files\n", 2000)
+    let expected = "[output capped]\n${before}token=[REDACTED] keep\n$after"
+    assert collected(mut stream) == expected
+}
+
+test "a stopped field in a full window retains only prior whole lines" {
+    let stream = fullWindow("password=\"private\nsecond private\"\n")
+    assert stream.record.withheld && stream.record.state.stopped
+    let before = std.text.repeat("Reading files\n", 4681)
+    assert collected(mut stream) == "[output capped]\n$before"
+}
+
+test "an incoming unfinished record prevents ordinary skip entry" {
+    let stream = newDrain()
+    commitLines(mut stream.record, "Reading files\nReading ", false)
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_str(std.text.repeat("A", 131071))
+    bytes.push_str("\n")
+    appendChunk(mut stream, bytes.view_of(), false)
+    assert !stream.record.skipping && !stream.record.withheld
+    assert collected(mut stream) == "[output capped]\nReading files\n"
+}
+
+// Observe consumption directly. A read may buffer the separator before
+// skipLine sees it. Only a bare label and whitespace are needed here.
+test "ordinary continuation stops on mandatory whitespace before a line break" {
+    let stream = ordinaryWindow(" Bea")
+    assert stream.record.skipping && !stream.record.withheld
+    let used = skipLine(mut stream.record, b"rer", false)
+    assert used == 3 && !stream.record.withheld && stream.record.skipping
+    let _ = skipLine(mut stream.record, b" ", false)
+    assert stream.record.withheld
+    appendChunk(mut stream, b"\nFinished reading\n", false)
+    assert collected(mut stream) == "[output capped]\nReading files\n"
+}
+
+test "ordinary continuation distinguishes a bare label at end from mandatory whitespace" {
+    let stream = ordinaryWindow(" Bearer")
+    assert stream.record.skipping && !stream.record.withheld
+    assert collected(mut stream) == "[output capped]\nReading files\n"
+    assert !stream.record.withheld
+}
+
+test "ordinary continuation remembers a mandatory separator at logical end" {
+    let stream = ordinaryWindow(" Bea")
+    assert stream.record.skipping && !stream.record.withheld
+    appendChunk(mut stream, b"rer\t", false)
+    assert collected(mut stream) == "[output capped]\nReading files\n"
+    assert stream.record.withheld
+}
+
+// Compare one contiguous read with a cut at pressure and another at
+// the separator. In the CRLF case the second cut leaves CR unresolved.
+priv fn checkOrdinaryDrain(stderr: bool, suffix: str, continuation: str, next: str, loss: bool) {
+    let earlier = "Reading files\n"
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_str(earlier)
+    bytes.push_str(std.text.repeat("A", 131072 - suffix.len()))
+    bytes.push_str("$suffix$continuation$next")
+    let data = bytes.view_of()
+    let capacity = earlier.len() + 131072
+    let boundary = capacity + continuation.len()
+    let expected = if loss { "[output capped]\nReading files\n" }
+        else { "[output capped]\nReading files\nFinished reading\n" }
+    for split in [false, true] {
+        let subject = newDrain()
+        let other = newDrain()
+        if split {
+            appendChunk(mut subject, data[0..capacity], false)
+            assert subject.record.skipping && !subject.record.withheld
+            if boundary > capacity { appendChunk(mut subject, data[capacity..boundary], false) }
+            appendChunk(mut subject, data[boundary..data.len()], false)
+        } else {
+            appendChunk(mut subject, data, false)
+        }
+        appendChunk(mut other, b"Other ready\n", false)
+        let result = if stderr { outcome(mut other, mut subject, 7) } else { outcome(mut subject, mut other, 7) }
+        assert result.stdoutCapped == !stderr && result.stderrCapped == stderr
+        if stderr { assert result.stderr == expected && result.stdout == "Other ready\n" }
+        else { assert result.stdout == expected && result.stderr == "Other ready\n" }
+        assert subject.record.withheld == loss
+    }
+}
+
+test "ordinary exclusion resumes both streams after a split CRLF" {
+    for stderr in [false, true] {
+        checkOrdinaryDrain(stderr, " Bea", "ch\r", "\nFinished reading\n", false)
+    }
+}
+
+test "ordinary prefix exclusion at a deferred lone CR preserves the next line" {
+    for stderr in [false, true] {
+        checkOrdinaryDrain(stderr, " Bea\r", "", "Finished reading\n", false)
+    }
+}
+
+test "ordinary outgoing assignment dependency withholds later lines on either stream" {
+    for stderr in [false, true] {
+        checkOrdinaryDrain(stderr, " tok", "en\n", "Finished reading\n", true)
+    }
+}
+
+test "ordinary mandatory break withholds later lines on either stream" {
+    for stderr in [false, true] {
+        checkOrdinaryDrain(stderr, " Bea", "rer\r", "\nFinished reading\n", true)
+    }
+}

@@ -108,3 +108,29 @@ test "stopped label cannot resume on an independent later part" {
     let (last, _) = classifyPart("Finished reading\n", false, mut state, "", false)
     assert "$stop$last" == ""
 }
+
+priv fn heldValueDrain(stderr: bool, prior: u64) {
+    let subject = newDrain()
+    let first = heldValuePart(mut subject.record.state, prior, 1)
+    assert first == "Résumé\n"
+    commitLines(mut subject.record, first, false)
+    let output = cappedRead(mut subject, stderr, "", " ✓\nFinished reading\n")
+    let expected = wholeLabelValue(prior)
+    assert output == "[output capped]\n$expected"
+}
+
+test "bounded stdout keeps a held label marker after disconnected coverage" {
+    heldValueDrain(false, 5)
+}
+
+test "bounded stderr keeps a held label marker after disconnected coverage" {
+    heldValueDrain(true, 5)
+}
+
+test "bounded stdout keeps one held label marker after touching coverage" {
+    heldValueDrain(false, 7)
+}
+
+test "bounded stderr keeps one held label marker after touching coverage" {
+    heldValueDrain(true, 7)
+}

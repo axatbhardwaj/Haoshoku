@@ -25,6 +25,35 @@ test "ordinary possessive leaves completed label presentation intact" {
     assert "$first$last" == "Today's status Bearer [REDACTED] ✓"
 }
 
+priv fn possessiveDrain(stderr: bool) -> Outcome {
+    let old = std.text.repeat("A", 65535)
+    let first = "$old\nRésumé\nToday's status bEaReR\t\n"
+    terminalResult("$first  \"\nFinished reading\n", first.len(), stderr, false)
+}
+
+test "bounded stdout stops at the record with a possessive before an impossible label" {
+    let result = possessiveDrain(false)
+    assert result.stdoutCapped && !result.stderrCapped && result.stderr == "Other ready\n"
+    assert result.stdout == "[output capped]\nRésumé\n"
+}
+
+test "bounded stderr stops at the record with a possessive before an impossible label" {
+    let result = possessiveDrain(true)
+    assert result.stderrCapped && !result.stdoutCapped && result.stdout == "Other ready\n"
+    assert result.stderr == "[output capped]\nRésumé\n"
+}
+
+test "pressure carries the possessive label gap to a permanent stop on both streams" {
+    let first = "Résumé\nToday's status bEaReR\t\n"
+    let gap = std.text.repeat(" ", 131072 - first.len())
+    let input = "$first$gap\"\nFinished reading\n"
+    let output = terminalResult(input, first.len(), false, false)
+    let error = terminalResult(input, first.len(), true, false)
+    assert output.stdoutCapped && !output.stderrCapped && output.stderr == "Other ready\n"
+    assert !error.stdoutCapped && error.stderrCapped && error.stdout == "Other ready\n"
+    assert output.stdout == "[output capped]\nRésumé\n" && error.stderr == output.stdout
+}
+
 // Supply established ranges directly at the production presentation handoff.
 // The first component starts before the label, so its marker is already out.
 priv fn coveredLabelParts(coveredSpaces: u64) -> str {

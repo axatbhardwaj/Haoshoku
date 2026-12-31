@@ -55,3 +55,15 @@ test "raw named coverage remains after a standalone option colon" {
 test "raw named coverage remains after an immediate colon" {
     assert redactLog("--token: Reading ✓") == "--token: [REDACTED] ✓"
 }
+
+test "bounded named coverage remains after a standalone option equals" {
+    check_field_end(" Reading ✓", "--token [REDACTED] [REDACTED] ✓", "--token =")
+}
+
+test "bounded named coverage remains after a standalone option colon" {
+    check_field_end(" Reading ✓", "--token [REDACTED] [REDACTED] ✓", "--token :")
+}
+
+test "bounded named coverage remains after an immediate colon" {
+    check_field_end(" Reading ✓", "--token: [REDACTED] ✓", "--token:")
+}
