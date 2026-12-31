@@ -216,3 +216,182 @@ priv struct RecordState {
 }
 
 priv fn recordState() -> RecordState { RecordState { fields: [] } }
+
+priv fn diagnosticKeys() -> Vec<str> {
+    ["://", "token", "password", "--token", "--password", "bearer", "https://login.tailscale.com/a/",
+        "ghp_", "gho_", "ghs_", "ghu_", "ghr_", "github_pat_", "sk-", "tskey-"]
+}
+
+priv fn Masks.deferLabel(mut m: Masks, start: u64, phase: LabelPhase, value: u64 = 0) {
+    if m.labelPhase is .Idle {
+        m.labelStart = start
+        m.valueStart = value
+        m.labelPhase = phase
+    }
+}
+
+// A pending role identifies a possible continuation, never an emission.
+// Trace the trailing component back through touching ranges. Its marker
+// must have reached the rendered prefix here or in a connected prior part.
+priv fn stagedMarker(state: RecordState, masks: Masks, cut: u64, continuing: bool) -> bool {
+    if !state.pending || state.stopped { return false }
+    if masks.ends.len() == 0 { return continuing }
+    for field in state.fields {
+        let phase = field.slot.phase
+        if field.arg.open || field.slot.carried || phase is .Quote || phase is .Slash ||
+            phase is .Immediate || phase is .Gap { break }
+    } else { return false }
+    // Before rebasing, finishSlot saves the quote or slash origin in
+    // the terminal limit. Trace back from there without marking the held
+    // suffix. Gap and immediate slots leave the limit at the part end,
+    // so only independent coverage can bridge their separator.
+    let start = masks.terminal.limit
+    let i = start
+    while i > 0 {
+        i -= 1
+        if masks.ends[i] >= start { start = i }
+    }
+    return start < cut || (start == 0 && continuing)
+}
+
+priv fn finishLabels(text: str, mut masks: Masks, mut state: RecordState, limit: u64,
+    continuing: bool, more: bool) -> (str, bool) {
+    let prefix = resumeLabel(text, mut masks, mut state.label, more, continuing)
+    let deferred = !(state.label.phase is .Idle)
+    let joined = continuing || (!deferred && state.label.connected)
+    let hold = !(masks.labelPhase is .Idle) && masks.labelStart < limit
+    let cut = if hold { masks.labelStart } else { limit }
+    // A deferred label releases nothing. Its saved fallback owns its
+    // own right edge until resumeLabel returns it for rendering.
+    state.markerStaged = more && stagedMarker(state, masks, if deferred { 0 } else { cut }, joined)
+    if deferred { return ("", masks.sensitive) }
+    state.label = LabelCarry {}
+    let (rendered, sensitive) = renderMasks(text, masks, cut, joined)
+    if hold {
+        state.label.phase = masks.labelPhase
+        state.label.escaped = masks.labelPhase is .Value && pendingEscape(text, masks.valueStart)
+        let end = if masks.labelPhase is .Value { masks.valueStart } else { text.len() }
+        saveLabel(text, masks, mut state.label, cut, end, joined, rendered)
+    } else if more && !(masks.labelPhase is .Idle) && !state.stopped {
+        // The output cut can precede the label. Keep the pair interior
+        // withheld, but do not discard a confirmed stop or pending slot.
+        for field in state.fields {
+            if field.arg.open && field.arg.start == limit {
+                state.label = LabelCarry { phase: masks.labelPhase, covered: true, insidePair: true }
+                break
+            }
+        }
+    }
+    if prefix.is_empty() { return (rendered, sensitive) }
+    ("$prefix$rendered", sensitive)
+}
+
+// A gap includes both boundary positions for zero-width insertions.
+// A label that crosses either edge is left to ordinary uncovered copying.
+priv fn renderGap(mut safe: str, text: str, masks: Masks, start: u64, end: u64, limit: u64) {
+    let copy = start
+    if masks.emptyPairs.len() > 0 || masks.labels.len() > 0 {
+        let i = start
+        while i <= end {
+            if masks.emptyPairs.contains(i) {
+                safe.push(text[copy..i])
+                safe.push("[REDACTED]")
+                copy = i
+            }
+            let after = masks.labels.get(i) ?? 0
+            // Do not present a label for a value beyond a pending cut.
+            if after > i && after <= end && after < limit &&
+                masks.ends[after] > after && masks.ends[after] <= limit {
+                safe.push(text[copy..i])
+                safe.push("Bearer ")
+                copy = after
+                i = after
+            } else { i += 1 }
+        }
+    }
+    if copy < end { safe.push(text[copy..end]) }
+}
+
+priv fn renderMasks(text: str, masks: Masks, limit: u64, continuing: bool) -> (str, bool) {
+    let safe = ""
+    // A resumed nonempty interior ending at zero has no local range.
+    // A prior marker or a touching range here already accounts for it.
+    if masks.nonemptyCloseAtZero && !continuing && masks.ends[0] == 0 {
+        safe.push("[REDACTED]")
+    }
+    let covered: u64 = 0
+    for i in 0..limit {
+        let end = masks.ends[i]
+        if end <= covered { continue }
+        // Touching ranges extend the same component. Only the leading
+        // component can have a marker already staged in the prior part.
+        if i > covered || (i == 0 && !continuing) {
+            renderGap(mut safe, text, masks, covered, i, limit)
+            safe.push("[REDACTED]")
+        }
+        covered = end
+    }
+    if covered <= limit { renderGap(mut safe, text, masks, covered, limit, limit) }
+    (safe.replace("\x01", " "), masks.sensitive)
+}
+
+test "URL user information ends at the authority separator" {
+    let text = "https://user:private@host"
+    let masks = Masks {
+        ends: Vec.filled(text.len(), 0), words: [], plain: [],
+        authorities: Set.new(), joined: text.len() + 1,
+    }
+    let _ = masks.authorities.insert(7)
+    masks.urls(text, orderedEvents(text, []))
+    assert masks.ends[8] == 20
+    masks.mark(8, 12)
+    let (rendered, _) = renderMasks(text, masks, text.len(), false)
+    assert rendered == "https://[REDACTED]@host"
+}
+
+test "quoted option closes its private argument before the suffix" {
+    let masks = Masks {
+        ends: Vec.filled("\"Read\"".len(), 0), words: [], plain: [],
+        authorities: Set.new(), joined: "\"Read\"".len() + 1,
+    }
+    let arg = Argument { start: 0, comma: true }
+    arg.consume(mut masks, 0, 34, false, false, false, false)
+    assert arg.open && arg.start == 1
+    arg.consume(mut masks, 5, 34, false, false, false, false)
+    assert !arg.open && masks.completed
+    assert masks.ends[1] == 5
+}
+
+test "a waiting label keeps its first origin and normalizes its gap" {
+    let masks = Masks {
+        ends: Vec.filled("label  ".len(), 0), words: [], plain: [],
+        authorities: Set.new(), joined: "label  ".len() + 1,
+    }
+    masks.deferLabel(0, .Gap)
+    masks.deferLabel(5, .Stopped)
+    assert masks.labelPhase is .Gap && masks.labelStart == 0
+    let carry = LabelCarry { phase: .Gap }
+    saveLabel("label  ", masks, mut carry, 0, 7, false, "")
+    assert carry.source == "label  "
+    let next = Masks {
+        ends: Vec.filled("Read".len(), 0), words: [], plain: [],
+        authorities: Set.new(), joined: "Read".len() + 1,
+    }
+    next.plain = valueEnds("Read", false, orderedEvents("Read", []))
+    let prefix = resumeLabel("Read", mut next, mut carry, false)
+    assert next.ends[0] == 4 && carry.phase is .Idle
+    assert prefix == "Bearer "
+}
+
+test "label presentation waits at the admitted value" {
+    let state = recordState()
+    let masks = Masks {
+        ends: Vec.filled("label  Read".len(), 0), words: [], plain: [],
+        authorities: Set.new(), joined: "label  Read".len() + 1,
+    }
+    masks.deferLabel(0, .Value, 7)
+    masks.mark(7, 11)
+    let (prefix, _) = finishLabels("label  Read", mut masks, mut state, 11, false, true)
+    assert prefix.is_empty() && state.label.phase is .Value
+    assert state.label.source == "label  "
+}
