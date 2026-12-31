@@ -217,6 +217,168 @@ priv struct RecordState {
 
 priv fn recordState() -> RecordState { RecordState { fields: [] } }
 
+// Each fixed pattern can consume or skip an ambiguous terminal byte.
+// Track every live prefix, keeping the earliest start for overlapping masks.
+priv fn Masks.scan(mut m: Masks, s: str, key: str, events: Vec<Event>, boundaries: Set<u64>,
+    mut state: FieldState, more: bool, visible: bool, plainOptions: bool) {
+    let flag = key.starts_with("--")
+    let login = key.starts_with("https")
+    let url = key == "://"
+    let bearer = key == "bearer"
+    let field = flag || bearer || key == "token" || key == "password"
+    let missing = s.len() + 1
+    let active = Vec.filled(key.len() + 1, missing)
+    let ordinary = visible && field && !bearer
+    let label = missing
+    let incoming = bearer && (state.gap || state.matchedAtCut)
+    let plainContext = !incoming || !state.ambiguousGap
+    let gap = state.gap
+    let assigned = state.assigned
+    let reserved: u64 = 0
+    let arg = state.arg
+    // Rebase the local interval without resetting whether the interior
+    // has consumed content since the actual opening quote.
+    arg.start = 0
+    let token: u64 = 0
+    for index in 0..events.len() {
+        let event = events[index]
+        let i = event.pos
+        let optional = event.after == i
+        let c = event.c
+        if field {
+            // Optional events advance the suffix grammar without discarding
+            // the reading that skips them, just like the prefix states below.
+            let prior = index == 0 && !optional && c == 10 && state.matchedAtCut
+            let matched = active[key.len()] != missing || prior
+            let space = c == 1 || c == 32 || (!optional && std.text.is_whitespace(std.text.decode_char(s, i).c))
+            let delimiter = !bearer && (c == 61 || c == 58)
+            if bearer && (label != missing || incoming) && !optional && labelDelimiter(c) {
+                if incoming { m.ambiguousStart = !plainContext }
+                if label != missing && plainContext { m.deferLabel(label, .Stopped) }
+            }
+            if flag && active[key.len()] == 0 && delimiter {
+                m.joined = std.num.min(m.joined, event.after)
+            }
+            let assigns = (gap || matched) && delimiter
+            if ordinary {
+                let current = active[key.len()]
+                let direct = current != missing && current + key.len() == i
+                let admit = plainContext && (direct || (index == 0 && state.matchedAtCut))
+                // Whitespace has already selected the option value. A
+                // leading colon or equals belongs to that bare run.
+                // Without whitespace only equals introduces an option.
+                if flag && plainOptions && assigns && !arg.open {
+                    if state.slot.phase is .Gap || (admit && c == 58) { assigns = false }
+                }
+                let quoted = state.slot.phase is .Quote
+                advanceSlot(mut state.slot, mut m.terminal, mut m.ends, event, admit, flag, space)
+                // Leave ambiguous wrapper and projected readings to the
+                // existing word masks. Only a visible opener can bind here.
+                if (c == 92 || labelDelimiter(c)) && !(c == 39 && i > 0 && std.text.is_ascii_alnum(s.byte(i - 1))) {
+                    plainContext = false
+                }
+                if c == 10 || (quoted && state.slot.phase is .Idle) { plainContext = true }
+                if flag {
+                    if arg.comma && !space && c != 34 { holdField(mut m.terminal, i, true) }
+                    if arg.open && arg.escaped {
+                        let scalar = std.text.decode_char(s, i).c
+                        if c == 10 || scalar == '\u{2028}' || scalar == '\u{2029}' {
+                            holdField(mut m.terminal, arg.start, true)
+                        }
+                    }
+                }
+            }
+            if flag { arg.consume(mut m, i, c, matched, space, optional, state.arg.open) }
+            let opener = optional && (c == 34 || c == 39)
+            if (opener || (!optional && !space)) && (assigned || (gap && (flag || bearer) && !delimiter)) {
+                if reserved != i + 1 {
+                    let end = if bearer { m.plain[i] } else { m.words[i] }
+                    m.mark(i, end)
+                    if bearer && label != missing && !optional && !labelDelimiter(c) && end > i {
+                        if end < s.len() { m.labels.insert(label, i) }
+                        else if more { m.deferLabel(label, .Value, i) }
+                        else if pendingEscape(s, i) { m.deferLabel(label, .Stopped) }
+                        else { m.labels.insert(label, i) }
+                    }
+                }
+                if opener {
+                    let context = s.len() + 1 + i
+                    reserved = std.num.max(reserved, if bearer { m.plain[context] } else { m.words[context] })
+                }
+            }
+            // Only a visible label and its actual whitespace in this part
+            // supply a source interval. A carried gap has no local origin.
+            if bearer {
+                // Ambiguous wrappers and hidden alternatives keep the existing
+                // mask behavior. They do not prove an impossible visible start.
+                // Match wordEnds: a prose apostrophe following a word
+                // cannot open a wrapper or reserve a later delimiter.
+                let prose = c == 39 && i > 0 && std.text.is_ascii_alnum(s.byte(i - 1))
+                if optional || c == 92 || (labelDelimiter(c) && !prose) || c == 1 { plainContext = false }
+                if !optional && !space { incoming = false }
+                if !optional && c == 10 && label == missing && !incoming { plainContext = true }
+                if optional || !space || c == 1 { label = missing }
+                else if matched {
+                    let start = active[key.len()]
+                    label = if start + key.len() == i && s.matches_at(start, key) { start } else { missing }
+                }
+            }
+            if (!optional && !space) || c == 10 { reserved = 0 }
+            assigned = assigns || ((optional || space) && assigned)
+            gap = (space && (matched || gap)) || (optional && gap)
+        }
+        let boundary = flag || login || url || boundaries.contains(i) ||
+            i == 0 || !std.text.is_ascii_alnum(s.byte(i - 1))
+        active[0] = if boundary { i } else { missing }
+        let completes = key.byte(key.len() - 1) == c && active[key.len() - 1] != missing
+        let j = key.len()
+        while j > 0 {
+            let found = if key.byte(j - 1) == c { active[j - 1] } else { missing }
+            active[j] = if optional || c == 1 { std.num.min(active[j], found) } else { found }
+            j -= 1
+        }
+        let start = active[key.len()]
+        if start == missing { continue }
+        let end = event.after
+        if flag && start == 0 && end == s.len() { m.sensitive = true }
+        if field { continue }
+        if url { if completes { let _ = m.authorities.insert(index) } }
+        else if login { m.mark(start, m.plain[start]) }
+        else if start >= token {
+            token = end
+            while token < s.len() {
+                let b = s.byte(token)
+                if !std.text.is_ascii_alnum(b) && b != 95 && b != 45 && b != 1 { break }
+                token += 1
+            }
+            m.mark(start, token)
+        }
+    }
+    if bearer {
+        let start = active[key.len()]
+        if label != missing {
+            if more { m.deferLabel(label, .Gap) }
+            else { m.deferLabel(label, .Stopped) }
+        } else if more && start + key.len() == s.len() && s.matches_at(start, key) {
+            m.deferLabel(start, .Name)
+        }
+    }
+    if ordinary {
+        finishSlot(mut state.slot, mut m.terminal, mut m.ends, s.len(), more)
+        // A permitted comma gap leaves the opener pending. Final collection
+        // omits the unfinished record without stopping the live consumer.
+        if arg.comma { m.terminal.waiting = true }
+    }
+    if arg.open {
+        m.mark(arg.start, s.len())
+    }
+    state.matchedAtCut = field && active[key.len()] != missing
+    state.ambiguousGap = bearer && !plainContext && (gap || state.matchedAtCut)
+    state.gap = gap
+    state.assigned = assigned
+    state.arg = arg
+}
+
 priv fn diagnosticKeys() -> Vec<str> {
     ["://", "token", "password", "--token", "--password", "bearer", "https://login.tailscale.com/a/",
         "ghp_", "gho_", "ghs_", "ghu_", "ghr_", "github_pat_", "sk-", "tskey-"]
