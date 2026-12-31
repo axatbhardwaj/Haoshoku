@@ -96,3 +96,44 @@ test "covered value stays withheld until the waiting pair independently closes" 
     let (end, _) = classifyPart("\" ✓\nFinished reading\n", false, mut state, "", false)
     assert "$first$middle$end" == uninterruptedPair(false)
 }
+
+// Use actual drain pressure inside the still-open pair. Only the typed
+// first part is supplied directly. The remaining bytes select collection.
+priv fn checkPairDrain(phase: LabelPhase, stderr: bool, expected: str) {
+    let subject = newDrain()
+    let other = newDrain()
+    let first = waitingPair(mut subject.record.state, phase, "blue ")
+    assert first == "Résumé\nStatus \""
+    commitLines(mut subject.record, first, false)
+    let gap = std.bytes.Bytes.new()
+    gap.push_str(std.text.repeat(" ", 65536))
+    appendChunk(mut subject, gap.view_of(), false)
+    appendChunk(mut other, b"Other ready\n", false)
+    appendChunk(mut subject, b"\"\nFinished reading\n", false)
+    let output = cappedOutput(mut subject, mut other, stderr)
+    assert output == "[output capped]\nRésumé\n$expected"
+}
+
+test "bounded stdout preserves a confirmed label stop under the waiting pair" {
+    checkPairDrain(.Stopped, false, "")
+}
+
+test "bounded stderr preserves a confirmed label stop under the waiting pair" {
+    checkPairDrain(.Stopped, true, "")
+}
+
+test "bounded stdout omits the dependent record after an impossible covered gap" {
+    checkPairDrain(.Gap, false, "")
+}
+
+test "bounded stderr omits the dependent record after an impossible covered gap" {
+    checkPairDrain(.Gap, true, "")
+}
+
+test "bounded stdout retains a completed covered value and independent records" {
+    checkPairDrain(.Value, false, "Status \"[REDACTED]\"\nFinished reading\n")
+}
+
+test "bounded stderr retains a completed covered value and independent records" {
+    checkPairDrain(.Value, true, "Status \"[REDACTED]\"\nFinished reading\n")
+}
