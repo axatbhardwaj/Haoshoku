@@ -1,0 +1,6 @@
+namespace haoshoku_runtime
+
+test "a control before a framed separator preserves both named fields" {
+    let output = redactLog("TOKEN=FAKEONE\x07\x00PASSWORD=FAKETWO\x00B=keep\x00")
+    assert output == "TOKEN=[REDACTED] PASSWORD=[REDACTED] B=keep "
+}
