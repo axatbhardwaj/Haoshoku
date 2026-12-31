@@ -1,0 +1,19 @@
+namespace haoshoku_runtime
+
+priv fn logName(name: str) -> bool {
+    let pattern = "0000-00-00T00-00-00.000Z.log"
+    if name.len() != pattern.len() { return false }
+    for i in 0..name.len() {
+        if pattern.byte(i) == 48 {
+            if !std.text.is_ascii_digit(name.byte(i)) { return false }
+        } else if pattern.byte(i) != name.byte(i) { return false }
+    }
+    true
+}
+
+pub fn listRunLogs(dir: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let entries = std.sys.Fs.list(dir)?
+    let logs = [entry.name.clone() for entry in entries if entry.kind is .File && logName(entry.name)]
+    logs.sort()
+    logs
+}

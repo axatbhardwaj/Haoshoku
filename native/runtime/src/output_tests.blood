@@ -1,0 +1,45 @@
+namespace haoshoku_runtime
+
+test "share messages conceal sensitive filenames while the runner uses the original path" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close_quiet()
+        let file = temp.join("password=SYNTH_FILE")?
+        std.sys.write_text(file, "fixture")?
+        for mode in ["success", "failed", "gist", "manual"] {
+            let config = Share { requested: file.clone(), target: "desk" }
+            let result = shareLog(config) { argv, _, probe =>
+                if probe {
+                    if mode == "manual" { return Outcome { code: 127 } }
+                    return Outcome { code: 0, stdout: if mode == "gist" { "{}" } else { online() } }
+                }
+                assert argv.contains(file)
+                Outcome { code: if mode == "success" { 0 } else { 1 } }
+            }
+            assert !result.message.contains("SYNTH_")
+            assert result.message.contains("[REDACTED]")
+            assert result.ok == (mode == "success" || mode == "manual")
+        }
+    }
+}
+
+test "recognized peers and canonical gist locations stay usable" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close_quiet()
+        let file = temp.join("ordinary log.log")?
+        std.sys.write_text(file, "fixture")?
+        let config = Share { requested: file.clone(), target: "sk-desk" }
+        let peer = shareLog(config) { argv, _, probe =>
+            if probe { return Outcome { code: 0, stdout: online().replace("desk.test", "sk-desk.test") } }
+            assert argv == ["tailscale", "file", "cp", file.clone(), "sk-desk:"]
+            Outcome { code: 0 }
+        }
+        assert peer.ok && peer.message.contains("sk-desk") && peer.message.contains("ordinary log.log")
+        let url = "https://gist.github.com/sk-user/0123456789abcdef0123456789abcdef"
+        let gist = shareLog(config) { _, _, probe =>
+            Outcome { code: 0, stdout: if probe { "{}" } else { url.clone() } }
+        }
+        assert gist.ok && gist.message.contains(url)
+    }
+}

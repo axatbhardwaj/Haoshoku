@@ -1,5 +1,17 @@
 namespace haoshoku_runtime
 
+@derive(Copy)
+pub enum OutputMode { Capture, Forward, Quiet }
+
+pub struct Options {
+    cwd: str = "",
+    env: Option<Vec<str>> = .None,
+    ignoreInput: bool = false,
+    timeoutMs: u64 = 0,
+    stdout: OutputMode = .Capture,
+    stderr: OutputMode = .Capture,
+}
+
 pub struct Outcome {
     code: u8,
     signal: u8 = 0,
@@ -9,6 +21,15 @@ pub struct Outcome {
     elapsedMs: u64 = 0,
     stdoutCapped: bool = false,
     stderrCapped: bool = false,
+}
+
+pub fn commandExists(program: str) -> bool needs { std.sys.Env, std.sys.Fs } {
+    std.sys.which(program, .AllowScripts).is_some()
+}
+
+/// Only for trusted pipeline literals. Ordinary arguments go straight to execute.
+pub fn pipeline(script: str) -> Vec<str> {
+    ["bash", "-c", "set -o pipefail; $script"]
 }
 
 priv struct Drain {
@@ -42,6 +63,38 @@ priv fn appendChunk(mut stream: Drain, chunk: [u8], capture: bool) {
     }
 }
 
+priv fn drain(mut child: std.sys.IoChild, mut stream: Drain, error: bool, mode: OutputMode,
+    wait: u64,
+    deliver: (mut Display, bool) -> Option<std.sys.IoKind>) -> bool
+    needs { std.sys.Clock } fails { std.sys.IoError } {
+    if !stream.display.disconnected && stream.display.offset < stream.display.pending.len() {
+        return flushDisplay(mut stream.display, error, deliver)
+    }
+    if stream.eof { return false }
+    let buf = std.bytes.Bytes.new()
+    let size = try {
+        if error { child.read_stderr_within(mut buf, wait)? }
+        else { child.read_stdout_within(mut buf, wait)? }
+    } catch {
+        std.sys.IoError { kind, path } => {
+            if retryable(kind) { return false }
+            fail std.sys.io(kind, path)
+        },
+    }
+    if size == 0 {
+        stream.eof = true
+        return false
+    }
+    appendChunk(mut stream, buf.view_of(), mode is .Capture)
+    if mode is .Forward && !stream.display.disconnected {
+        // Replace only the pending read, preserving per-stream delivery state.
+        stream.display.pending = move buf
+        stream.display.offset = 0
+        stream.display.lastProgress = std.sys.Clock.now()
+    }
+    true
+}
+
 priv fn collected(mut stream: Drain) -> str {
     if stream.capped { return retained(mut stream.record, stream.bytes) }
     std.text.from_utf8_lossy(stream.bytes.view_of())
@@ -55,4 +108,140 @@ priv fn newDrain() -> Drain {
 priv fn outcome(mut out: Drain, mut err: Drain, code: u8, signal: u8 = 0, timedOut: bool = false) -> Outcome {
     Outcome { code, signal, timedOut, stdoutCapped: out.capped, stderrCapped: err.capped,
         stdout: collected(mut out), stderr: collected(mut err) }
+}
+
+// Keep only the final value of each key for both PATH lookup and exec.
+priv fn environment(entries: Option<Vec<str>>) -> Option<Vec<str>> fails { std.sys.IoError } {
+    let .Some(pairs) = entries else { return .None }
+    let values: Map<str, str> = Map.new()
+    for pair in pairs {
+        let sep = pair.find("=") ?? 0
+        if sep == 0 { fail std.sys.io(.Invalid, "environment key") }
+        values.insert(pair[0..sep].clone(), pair.clone())
+    }
+    .Some([values.get(key) ?? "" for key in values.keys_view()])
+}
+
+// POSIX spawnp searches the parent environment, even with an explicit child env.
+priv fn executable(program: str, entries: Option<Vec<str>>) -> str
+    needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    if program.contains("/") { return program.clone() }
+    let .Some(env) = entries else { return program.clone() }
+    let path = "/usr/bin:/bin"
+    for pair in env {
+        if pair.starts_with("PATH=") {
+            path = pair[5..pair.len()].clone()
+            break
+        }
+    }
+    for dir in path.split(":") {
+        if !dir.starts_with("/") { continue }
+        let candidate = std.path.join(dir, program)
+        if commandExists(candidate) { return candidate }
+    }
+    fail std.sys.io(.NotFound, program)
+}
+
+priv fn supervise(argv: Vec<str>, opts: Options, start: u64,
+    deliver: (mut Display, bool) -> Option<std.sys.IoKind>,
+    interrupt: () -> Option<u8>) -> Outcome
+    needs { std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs }
+    fails { std.sys.IoError } {
+    if argv.is_empty() { fail std.sys.io(.Invalid, "empty command") }
+    let env = environment(opts.env)?
+    let cmd = std.sys.command(executable(argv[0], env)?)
+    cmd.args = argv.slice(1, argv.len())
+    cmd.cwd = opts.cwd.clone()
+    cmd.env = env
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+        stdin: if opts.ignoreInput { .Null } else { .Inherit },
+        stdout: .Capture, stderr: .Capture, own_group: opts.timeoutMs != 0, reset_sigpipe: true,
+    })?
+    let out = newDrain()
+    let err = newDrain()
+    let wait: u64 = 0
+    let signal: u8 = 0
+    try {
+        while true {
+            let .Some(status) = interrupt() else { fail std.sys.io(.Invalid, "signal watcher") }
+            signal = status
+            if signal != 0 { fail std.sys.io(.Other(4), argv[0]) }
+            if opts.timeoutMs > 0 && std.sys.Clock.now().saturating_sub(start) / 1000000 >= opts.timeoutMs {
+                fail std.sys.io(.TimedOut, argv[0])
+            }
+            let wrote = drain(mut child, mut out, false, opts.stdout, wait, deliver)?
+            let warned = drain(mut child, mut err, true, opts.stderr, if wrote { 0 } else { wait }, deliver)?
+            if !wrote && !warned && (!out.eof || !err.eof) && wait > 0 {
+                std.sys.Clock.sleep(std.time.millis(1))
+            }
+            wait = if wrote || warned { 0 } else { 1000000 }
+            if out.eof && err.eof && child.wait_within(2000000)?.is_some() { break }
+        }
+    } catch {
+        std.sys.IoError { kind, path } => {
+            child.abort()
+            if signal != 0 { return outcome(mut out, mut err, 128 + signal, signal) }
+            if kind is .TimedOut { return outcome(mut out, mut err, 124, 0, true) }
+            fail std.sys.io(kind, path)
+        },
+    }
+    let result = outcome(mut out, mut err, 127)
+    match child.close_exit()? {
+        .Code(code) => result.code = code,
+        .Signal(number) => {
+            result.signal = number
+            result.code = 128u8.saturating_add(number)
+        },
+        .Unknown => (),
+    }
+    result
+}
+
+priv fn run(argv: Vec<str>, opts: Options, start: u64,
+    deliver: (mut Display, bool) -> Option<std.sys.IoKind>) -> Outcome
+    needs { std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Signals } fails { std.sys.IoError } {
+    if opts.timeoutMs == 0 { return supervise(argv, opts, start, deliver, { => .Some(0u8) })? }
+    let watcher = std.sys.Signals.open([.Int, .Term])?
+    defer { watcher.close() ?? () }
+    supervise(argv, opts, start, deliver) { =>
+        let pending = std.sys.Signals.try_recv(watcher) catch { std.sys.IoError { .. } => return .None }
+        match pending {
+            .Some(.Int) => .Some(2u8),
+            .Some(.Term) => .Some(15u8),
+            _ => .Some(0u8),
+        }
+    }?
+}
+
+/// Live forwarding always observes descriptor readiness.
+pub fn execute(argv: Vec<str>, opts: Options = Options {}) -> Outcome
+    needs { std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Net,
+        std.sys.Poll, std.sys.Signals } {
+    executeWith(argv, opts) { mut display, error =>
+        forwardBytes(mut display, error) catch { std.sys.IoError { kind, .. } => return .Some(kind) }
+        .None
+    }
+}
+
+/// Virtual Stdio providers do not own the host descriptors. Use only
+/// with an injected, nonblocking effect such as Stdio.Capture.
+pub fn executeInjected(argv: Vec<str>, opts: Options = Options {}) -> Outcome
+    needs { std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Signals } {
+    executeWith(argv, opts) { mut display, error =>
+        sendBytes(mut display, error, 8192) catch { std.sys.IoError { kind, .. } => return .Some(kind) }
+        .None
+    }
+}
+
+priv fn executeWith(argv: Vec<str>, opts: Options,
+    deliver: (mut Display, bool) -> Option<std.sys.IoKind>) -> Outcome
+    needs { std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Signals } {
+    let start = std.sys.Clock.now()
+    let result = run(argv, opts, start, deliver) catch {
+        std.sys.IoError { kind, path } => Outcome {
+            code: 127, stderr: "Cannot execute $path (${kind.message()})",
+        },
+    }
+    result.elapsedMs = std.sys.Clock.now().saturating_sub(start) / 1000000
+    result
 }

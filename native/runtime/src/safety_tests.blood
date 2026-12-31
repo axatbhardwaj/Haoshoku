@@ -1,0 +1,15 @@
+namespace haoshoku_runtime
+
+test "failed status cannot authorize a transfer even with online JSON" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close_quiet()
+        let path = temp.join("fixture.log")?
+        std.sys.write_text(path, "fixture")?
+        let result = shareLog(Share { requested: path.clone() }) { _, _, probe =>
+            assert probe
+            Outcome { code: 1, stdout: online() }
+        }
+        assert result.ok && result.message.contains("attach")
+    }
+}

@@ -9,3 +9,92 @@ priv struct Display {
     stalled: bool = false,
     disconnected: bool = false,
 }
+
+priv fn retryable(kind: std.sys.IoKind) -> bool {
+    if kind is .Other(code) { return code == 4 || code == 11 }
+    kind is .WouldBlock || kind is .TimedOut
+}
+
+priv fn sendBytes(mut display: Display, error: bool, width: u64)
+    needs { std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError } {
+    let end = std.num.min(display.pending.len(), display.offset + width)
+    let data = display.pending.view_of()
+    let bytes = data[display.offset..end]
+    if error { std.sys.Stdio.write_err_bytes_no_sigpipe(bytes)? }
+    else { std.sys.Stdio.write_out_no_sigpipe(bytes)? }
+    display.offset = end
+    display.lastProgress = std.sys.Clock.now()
+}
+
+// A burst is bounded so supervision can check the watcher, deadline and
+// opposite stream even when the descriptor remains continuously writable.
+priv fn forwardBytes(mut display: Display, error: bool)
+    needs { std.sys.Poll, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Net } fails { std.sys.IoError } {
+    let descriptor = std.os.from_raw(if error { 2 } else { 1 })
+    defer { let _ = std.os.into_raw(move descriptor) }
+    let info = std.sys.Fs.stat_fd(descriptor)?
+    if info.kind is .File {
+        sendBytes(mut display, error, 8192)?
+        return
+    }
+    let limit = std.num.min(display.pending.len(), display.offset + 512)
+    let poll = std.sys.Poll.open()?
+    defer { std.sys.Poll.close(mut poll) ?? () }
+    std.sys.Poll.register_fd(mut poll, descriptor.borrow(), std.sys.Token { raw: 1 },
+        std.sys.Interest.of(.Writable)) catch {
+        std.sys.IoError { kind, path } => {
+            // epoll rejects nonpollable devices such as /dev/null and /dev/full.
+            if info.mode & 61440 == 8192 && !std.sys.Stdio.is_tty(if error { 2 } else { 1 }) {
+                while display.offset < limit { sendBytes(mut display, error, 1)? }
+                return
+            }
+            fail std.sys.io(kind, path)
+        },
+    }
+    // Only FIFOs and pipes have PIPE_BUF atomicity. A cooked terminal
+    // expands LF to CRLF and may accept just one input byte at a time.
+    let pipe = info.mode & 61440 == 4096
+    let events: Vec<std.sys.PollEvent> = []
+    while display.offset < limit {
+        events.clear()
+        if std.sys.Poll.wait(mut poll, mut events, .Some(0))? == 0 { return }
+        if events[0].hangup || events[0].error { fail std.sys.io(.BrokenPipe, "display") }
+        if !events[0].writable { return }
+        if info.mode & 61440 == 49152 {
+            // Sockets report byte counts, including short writes. Return
+            // to supervision after each send even when more data fits.
+            let data = display.pending.view_of()
+            let end = std.num.min(display.pending.len(), display.offset + 2048)
+            let sent = std.sys.Net.send_vectored2(descriptor, data[display.offset..end], data[end..end])?
+            if sent > 0 {
+                display.offset += sent
+                display.lastProgress = std.sys.Clock.now()
+            }
+            return
+        }
+        sendBytes(mut display, error, if pipe { 512 } else { 1 })?
+    }
+}
+
+priv fn flushDisplay(mut display: Display, error: bool,
+    deliver: (mut Display, bool) -> Option<std.sys.IoKind>) -> bool
+    needs { std.sys.Clock } {
+    let before = display.offset
+    if deliver(mut display, error) is .Some(kind) {
+        if !retryable(kind) {
+            display.disconnected = true
+            return display.offset != before
+        }
+    }
+    if display.offset != before {
+        display.stalled = false
+        return true
+    }
+    if display.stalled || std.sys.Clock.now().saturating_sub(display.lastProgress) >= 1000000000 {
+        // Drop only the unsent display suffix. Each later read gets one
+        // bounded attempt until progress restores normal backpressure.
+        display.stalled = true
+        display.offset = display.pending.len()
+    }
+    false
+}

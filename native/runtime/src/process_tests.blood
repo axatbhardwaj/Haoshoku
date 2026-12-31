@@ -1,5 +1,167 @@
 namespace haoshoku_runtime
 
+test "direct argv and isolated environment preserve output and nonzero status" {
+    provide { std.sys.SystemProcess, std.sys.SystemStdio, std.sys.Net.Live, std.sys.Clock.Live,
+        std.sys.Poll.Live, std.sys.Signals.Live,
+        std.sys.SystemEnv, std.sys.SystemFs } {
+        let result = execute(["/bin/sh", "-c", r#"printf '%s' "$1:$TEST"; echo problem >&2; exit 7"#,
+            "fixture", r"$literal a"], Options { env: .Some(["TEST=isolated"]) })
+        assert result.code == 7
+        assert result.stdout == r"$literal a:isolated"
+        assert result.stderr == "problem\n"
+    }
+}
+
+test "spawn failure, signal and timeout stay distinct" {
+    provide { std.sys.SystemProcess, std.sys.SystemStdio, std.sys.Net.Live, std.sys.Clock.Live,
+        std.sys.Poll.Live, std.sys.Signals.Live,
+        std.sys.SystemEnv, std.sys.SystemFs } {
+        assert execute(["/no/such/tool"]).code == 127
+        let killed = execute(["/bin/sh", "-c", r"kill -TERM $$"])
+        assert killed.signal == 15 && killed.code == 143
+        let expired = execute(["/bin/sh", "-c", "printf ready; exec sleep 5"], Options { timeoutMs: 200 })
+        assert expired.timedOut && expired.code == 124
+        assert expired.stdout == "ready"
+        assert expired.elapsedMs < 3000
+        assert execute(pipeline("false | true")).code != 0
+        assert execute(pipeline("true | true")).code == 0
+    }
+}
+
+test "lookup, null input, cwd and large concurrent output" {
+    provide { std.sys.SystemProcess, std.sys.Stdio.Capture, std.sys.Clock.Live, std.sys.Signals.Live,
+        std.sys.SystemFs, std.sys.SystemEnv } {
+        assert commandExists("sh")
+        assert !commandExists("haoshoku-nonexistent-fixture")
+        let result = executeInjected(["/bin/sh", "-c",
+            "read line || pwd; head -c 100000 /dev/zero >&2; printf done"],
+            Options { cwd: "/", ignoreInput: true, stdout: .Forward, stderr: .Quiet, timeoutMs: 3000 })
+        assert result.code == 0
+        assert std.sys.Stdio.Capture.stdout_text()? == "/\ndone"
+        assert result.stderr == "[output capped]\n"
+        assert std.sys.Stdio.Capture.stderr_text()? == ""
+        let full = executeInjected(["/bin/sh", "-c", "printf '\\357\\273\\277'; head -c 100000 /dev/zero"])
+        assert full.stdout.len() == 100003
+    }
+}
+
+test "an explicit command search path overrides the parent PATH" {
+    provide { std.sys.SystemProcess, std.sys.SystemStdio, std.sys.Net.Live, std.sys.Clock.Live,
+        std.sys.Poll.Live, std.sys.Signals.Live,
+        std.sys.SystemEnv, std.sys.SystemFs } {
+        let options = Options { env: .Some(["PATH=/nonexistent-haoshoku-fixture"]) }
+        assert execute(["sh", "-c", "exit 0"], options).code == 127
+    }
+}
+
+test "closed output pipes do not change the child status" {
+    provide { std.sys.SystemProcess, std.sys.Stdio.BrokenPipe, std.sys.Clock.Live, std.sys.Signals.Live,
+        std.sys.SystemEnv, std.sys.SystemFs } {
+        let result = executeInjected(["/bin/sh", "-c", "echo first; echo second >&2; exit 6"],
+            Options { stdout: .Forward, stderr: .Forward })
+        assert result.code == 6
+        assert result.stdout == "first\n" && result.stderr == "second\n"
+    }
+}
+
+test "last explicit PATH wins for lookup and child environment" {
+    provide { std.sys.SystemProcess, std.sys.SystemStdio, std.sys.Net.Live, std.sys.Clock.Live,
+        std.sys.Poll.Live, std.sys.Signals.Live,
+        std.sys.SystemEnv, std.sys.SystemFs } {
+        let blocked = Options { env: .Some(["PATH=/bin", "PATH=/missing-fixture"]) }
+        assert execute(["sh", "-c", "exit 0"], blocked).code == 127
+        let allowed = Options { env: .Some(["PATH=/missing-fixture", "PATH=/bin"]) }
+        assert execute(["sh", "-c", r#"printf %s "$PATH""#], allowed).stdout == "/bin"
+    }
+}
+
+test "full output devices do not abort the child or discard either stream" {
+    provide { std.sys.SystemProcess, std.sys.Stdio.Full, std.sys.Clock.Live, std.sys.Signals.Live,
+        std.sys.SystemEnv, std.sys.SystemFs } {
+        let result = executeInjected(["/bin/sh", "-c", "echo out; sleep .03; echo err >&2; exit 9"],
+            Options { stdout: .Forward, stderr: .Forward, timeoutMs: 2000 })
+        assert result.code == 9
+        assert result.stdout == "out\n" && result.stderr == "err\n"
+    }
+}
+
+test "timed children retain their own signal disposition after a failed spawn" {
+    provide { std.sys.SystemProcess, std.sys.SystemStdio, std.sys.Net.Live, std.sys.Clock.Live,
+        std.sys.Poll.Live, std.sys.Signals.Live,
+        std.sys.SystemEnv, std.sys.SystemFs } {
+        let opts = Options { timeoutMs: 1500, ignoreInput: true }
+        assert execute(["/no/such/tool"], opts).code == 127
+        for signal in ["INT", "TERM"] {
+            // The test host can itself ignore INT. Check inheritance first,
+            // then explicitly restore the default for the status assertion.
+            let script = if signal == "INT" { r"kill -INT $$; exit 50" }
+                else { r"kill -TERM $$; exit 50" }
+            let inherited = execute(["/bin/sh", "-c", script.clone()])
+            let timed = execute(["/bin/sh", "-c", script.clone()], opts)
+            assert timed.code == inherited.code && timed.signal == inherited.signal
+            let result = execute(["/usr/bin/env", "--default-signal=$signal", "/bin/sh", "-c", script], opts)
+            assert result.code == (if signal == "INT" { 130 } else { 143 })
+            assert result.signal == (if signal == "INT" { 2 } else { 15 })
+        }
+    }
+}
+
+test "a timeout removes descendants that still hold output open" {
+    provide { std.sys.SystemProcess, std.sys.SystemStdio, std.sys.Net.Live, std.sys.Clock.Live,
+        std.sys.Poll.Live, std.sys.Signals.Live,
+        std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close_quiet()
+        let script = "echo started; (sleep 2; touch leaked) & echo $!; wait"
+        let result = execute(["/bin/sh", "-c", script],
+            Options { timeoutMs: 150, cwd: temp.path().clone(), ignoreInput: true })
+        assert result.timedOut && result.code == 124 && result.stdout.starts_with("started\n")
+        let pid = result.stdout.split("\n")[1].clone()
+        assert !pid.is_empty()
+        let status = "/proc/$pid/stat"
+        let start = std.sys.Clock.now()
+        while true {
+            let state = std.sys.Fs.read_text(status) ?? ""
+            if state.is_empty() || state.contains(") Z ") { break }
+            assert std.sys.Clock.now().saturating_sub(start) < 500000000
+        }
+        assert !std.sys.Fs.exists(temp.join("leaked")?)?
+    }
+}
+
+priv fn multilineRecord(mode: OutputMode) -> (str, str) needs { std.sys.Process, std.sys.Stdio, std.sys.Clock,
+    std.sys.Signals, std.sys.Fs, std.sys.Env } {
+    let line = std.text.repeat("A", 65536)
+    let record = "$line\rFinished reading\nReady\n"
+    let formatted = redactLog(record)
+    let tail = formatted[line.len() + 1..formatted.len()]
+    assert tail == "Finished reading\nReady\n"
+    let result = executeInjected(["/bin/sh", "-c", r#"printf '%s' "$1"; echo done >&2; exit 7"#,
+        "fixture", record.clone()], Options { stdout: mode, ignoreInput: true })
+    assert result.code == 7 && result.stderr == "done\n"
+    if mode is .Capture { assert result.stdout == record }
+    (result.stdout, "[output capped]\n$tail")
+}
+
+test "Forward retains formatted multiline context at the output limit" {
+    provide { std.sys.SystemProcess, std.sys.Stdio.Capture, std.sys.Clock.Live, std.sys.Signals.Live,
+        std.sys.SystemFs, std.sys.SystemEnv } {
+        let (actual, expected) = multilineRecord(.Forward)
+        assert actual == expected
+        assert std.sys.Stdio.Capture.stdout_text()? == "${std.text.repeat("A", 65536)}\rFinished reading\nReady\n"
+    }
+}
+
+test "Quiet retains formatted multiline context at the output limit" {
+    provide { std.sys.SystemProcess, std.sys.Stdio.Capture, std.sys.Clock.Live, std.sys.Signals.Live,
+        std.sys.SystemFs, std.sys.SystemEnv } {
+        let (actual, expected) = multilineRecord(.Quiet)
+        assert actual == expected
+        assert std.sys.Stdio.Capture.stdout_text()? == ""
+        let _ = multilineRecord(.Capture)
+    }
+}
+
 test "complete diagnostics survive on both sides of an oversized ordinary line" {
     let stream = newDrain()
     let input = std.bytes.Bytes.new()
