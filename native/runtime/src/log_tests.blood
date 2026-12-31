@@ -460,6 +460,149 @@ priv fn terminalResult(text: str, cut: u64, stderr: bool, capture: bool) -> Outc
     outcome(mut subject, mut other, 7)
 }
 
+// Use the public command path for trusted notices. Keep each environment
+// entry below the Linux per-string limit even for a full working window.
+priv fn checkTerminalCommand(mut run: RunLog, input: str, stderr: bool, boundedStream: bool,
+    reference: Outcome, expected: str) needs { std.sys.Fs, std.sys.Stdio, std.sys.Env,
+        std.sys.Process, std.sys.Clock, std.sys.Poll, std.sys.Signals, std.sys.Net }
+    fails { std.sys.IoError, std.Malformed } {
+    let split = input.len() / 2
+    let env: Vec<str> = ["FIRST=${input[0..split]}", "SECOND=${input[split..input.len()]}"]
+    let mode: OutputMode = if boundedStream { .Quiet } else { .Capture }
+    let opts = Options { ignoreInput: true, env: .Some(env), stdout: mode, stderr: mode }
+    let script = if stderr { r#"printf %s "$FIRST" "$SECOND" >&2; echo 'Other ready'; exit 7"# }
+        else { r#"printf %s "$FIRST" "$SECOND"; echo 'Other ready' >&2; exit 7"# }
+    let argv: Vec<str> = ["/bin/sh", "-c", script]
+    let before = std.sys.Fs.read_text(run.path)?
+    let result = run.command(argv, opts)
+    assert result.code == 7
+    assert result.stdout == reference.stdout && result.stderr == reference.stderr
+    assert result.stdoutCapped == reference.stdoutCapped && result.stderrCapped == reference.stderrCapped
+    let command = "Command: ${std.json.encode(argv)}\nExit: 7\nDuration: ${result.elapsedMs} ms\n"
+    assert std.sys.Fs.read_text(run.path)? == "$before$command$expected\n"
+}
+
+priv fn checkTerminalPair(dir: str, complete: bool, stderr: bool, boundedStream: bool)
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.sys.Clock,
+        std.sys.Poll, std.sys.Signals, std.sys.Net } fails { std.sys.IoError, std.Malformed } {
+    let run = startRunLog(dir, std.time.Timestamp { ns: 0 }, Header {})
+    let intro = "Report ready\n\"--token\","
+    let gap = "\n "
+    // The full first window cuts at the gap. The next LF is in the
+    // interior, beyond the cut, and cannot settle an unfinished pair.
+    let body = if boundedStream { std.text.repeat("A", 131050) } else { "Reading" }
+    let close = if complete { "\"" } else { "" }
+    let input = "$intro$gap\"$body\nReady$close"
+    let completed = "Report ready\n\"--token\",\n \"[REDACTED]\""
+    let pending = if boundedStream { "Report ready\n\"--token\",\n" } else { "Report ready\n\"--token\",\n \"" }
+    let rendered = if complete { completed } else { pending }
+    let notice = if boundedStream { "[output capped]\n" } else { "" }
+    let heading = "Stdout (last 50 lines):\n"
+    let stdoutTail = if boundedStream && !complete { intro.clone() } else { rendered.clone() }
+    let expected = if stderr { "${heading}Other ready\nStderr:\n$notice$rendered" }
+        else { "$notice$heading$stdoutTail\nStderr:\nOther ready\n" }
+    let beforeGap = terminalResult(input, intro.len(), stderr, !boundedStream)
+    let afterGap = terminalResult(input, intro.len() + gap.len(), stderr, !boundedStream)
+    assert beforeGap.stdout == afterGap.stdout && beforeGap.stderr == afterGap.stderr
+    checkTerminalCommand(mut run, input, stderr, boundedStream, beforeGap, expected)?
+    for result in [beforeGap, afterGap] {
+        assert result.code == 7
+        assert result.stdoutCapped == (boundedStream && !stderr)
+        assert result.stderrCapped == (boundedStream && stderr)
+        let opposite = if stderr { result.stdout.clone() } else { result.stderr.clone() }
+        assert opposite == "Other ready\n"
+        let actual = if stderr { result.stderr.clone() } else { result.stdout.clone() }
+        if boundedStream { assert actual == "$notice$rendered" }
+        else { assert actual == input }
+        if !boundedStream {
+            let before = std.sys.Fs.read_text(run.path)?
+            run.recordCommand(["report"], result)
+            let command = "Command: [\"report\"]\nExit: 7\nDuration: 0 ms\n"
+            assert std.sys.Fs.read_text(run.path)? == "$before$command$expected\n"
+        }
+    }
+}
+
+test "bounded stdout preserves the completed pair disposition across both gap cuts" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Capture,
+        std.sys.SystemProcess, std.sys.Net.Live, std.sys.Clock.Live,
+        std.sys.Poll.Live, std.sys.Signals.Live } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close_quiet()
+        checkTerminalPair(temp.join("logs")?, true, false, true)?
+    }
+}
+
+test "bounded stderr preserves the completed pair disposition across both gap cuts" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Capture,
+        std.sys.SystemProcess, std.sys.Net.Live, std.sys.Clock.Live,
+        std.sys.Poll.Live, std.sys.Signals.Live } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close_quiet()
+        checkTerminalPair(temp.join("logs")?, true, true, true)?
+    }
+}
+
+test "bounded stdout preserves the pending pair disposition across both gap cuts" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Capture,
+        std.sys.SystemProcess, std.sys.Net.Live, std.sys.Clock.Live,
+        std.sys.Poll.Live, std.sys.Signals.Live } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close_quiet()
+        checkTerminalPair(temp.join("logs")?, false, false, true)?
+    }
+}
+
+test "bounded stderr preserves the pending pair disposition across both gap cuts" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Capture,
+        std.sys.SystemProcess, std.sys.Net.Live, std.sys.Clock.Live,
+        std.sys.Poll.Live, std.sys.Signals.Live } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close_quiet()
+        checkTerminalPair(temp.join("logs")?, false, true, true)?
+    }
+}
+
+test "raw stdout preserves the completed pair disposition across both gap cuts" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Capture,
+        std.sys.SystemProcess, std.sys.Net.Live, std.sys.Clock.Live,
+        std.sys.Poll.Live, std.sys.Signals.Live } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close_quiet()
+        checkTerminalPair(temp.join("logs")?, true, false, false)?
+    }
+}
+
+test "raw stderr preserves the completed pair disposition across both gap cuts" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Capture,
+        std.sys.SystemProcess, std.sys.Net.Live, std.sys.Clock.Live,
+        std.sys.Poll.Live, std.sys.Signals.Live } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close_quiet()
+        checkTerminalPair(temp.join("logs")?, true, true, false)?
+    }
+}
+
+test "raw stdout preserves the pending pair disposition across both gap cuts" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Capture,
+        std.sys.SystemProcess, std.sys.Net.Live, std.sys.Clock.Live,
+        std.sys.Poll.Live, std.sys.Signals.Live } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close_quiet()
+        checkTerminalPair(temp.join("logs")?, false, false, false)?
+    }
+}
+
+test "raw stderr preserves the pending pair disposition across both gap cuts" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Capture,
+        std.sys.SystemProcess, std.sys.Net.Live, std.sys.Clock.Live,
+        std.sys.Poll.Live, std.sys.Signals.Live } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close_quiet()
+        checkTerminalPair(temp.join("logs")?, false, true, false)?
+    }
+}
+
 // The stable lines can be released first. Only the space, opening quote
 // and remaining value occupy the blocked 131072-byte working window.
 priv fn checkPairCapacity(bodyBytes: u64, close: str, expected: str) {
