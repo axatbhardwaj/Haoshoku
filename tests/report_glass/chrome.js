@@ -1,6 +1,7 @@
 // Headless Chrome over the DevTools pipe: load a page, evaluate a probe, then
 // screenshot. No dependencies; set CHROME to pick the browser binary.
 import { spawn } from "node:child_process";
+import { once } from "node:events";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -12,6 +13,7 @@ const NAMES = [
 	"chromium",
 	"chromium-browser",
 ];
+const SHUTDOWN_TIMEOUT_MS = 2000;
 
 function chromeBinary() {
 	if (process.env.CHROME) return process.env.CHROME;
@@ -31,6 +33,7 @@ function connect(chrome) {
 	const events = [];
 	let nextId = 0;
 	let buffered = "";
+	let failure;
 	chrome.stdio[4].on("data", (chunk) => {
 		buffered += chunk.toString("utf8");
 		for (
@@ -51,14 +54,17 @@ function connect(chrome) {
 		}
 	});
 	const fail = (error) => {
+		failure ??= error;
 		for (const waiter of pending.values()) waiter.reject(error);
 		pending.clear();
 	};
 	chrome.on("error", fail);
 	chrome.stdio[3].on("error", fail);
+	chrome.stdio[4].on("error", fail);
 	chrome.on("exit", (code) => fail(new Error(`Chrome exited early (${code})`)));
 	const send = (method, params = {}, sessionId) =>
 		new Promise((resolve, reject) => {
+			if (failure) return reject(failure);
 			const id = ++nextId;
 			pending.set(id, { resolve, reject });
 			chrome.stdio[3].write(
@@ -68,26 +74,62 @@ function connect(chrome) {
 	return { send, events };
 }
 
+async function signalAndWait(chrome, signal) {
+	if (chrome.exitCode !== null || chrome.signalCode !== null) return true;
+
+	let onExit;
+	let timer;
+	try {
+		return await new Promise((resolve) => {
+			onExit = () => resolve(true);
+			chrome.once("exit", onExit);
+			timer = setTimeout(() => resolve(false), SHUTDOWN_TIMEOUT_MS);
+			chrome.kill(signal);
+		});
+	} finally {
+		clearTimeout(timer);
+		chrome.off("exit", onExit);
+	}
+}
+
+async function stopChrome(chrome) {
+	if (!chrome?.pid) return;
+
+	try {
+		if (await signalAndWait(chrome, "SIGTERM")) return;
+		if (await signalAndWait(chrome, "SIGKILL")) return;
+		throw new Error(`Chrome (PID ${chrome.pid}) did not exit after SIGKILL`);
+	} finally {
+		chrome.stdio[3].destroy();
+		chrome.stdio[4].destroy();
+		chrome.unref();
+	}
+}
+
 // Returns the probe's JSON value and the decoded viewport screenshot.
 export async function render(html, { width, height, probe }) {
 	const dir = fs.mkdtempSync(path.join(os.tmpdir(), "report-glass-"));
-	const page = path.join(dir, "host.html");
-	fs.writeFileSync(page, html);
-	const args = [
-		"--headless=new",
-		"--remote-debugging-pipe",
-		`--user-data-dir=${path.join(dir, "profile")}`,
-		"--no-first-run",
-		"--hide-scrollbars",
-		"--force-device-scale-factor=1",
-		"about:blank",
-	];
-	if (process.getuid?.() === 0) args.unshift("--no-sandbox");
-	const chrome = spawn(chromeBinary(), args, {
-		stdio: ["ignore", "ignore", "ignore", "pipe", "pipe"],
-	});
-	const { send, events } = connect(chrome);
+	let chrome;
+	let result;
+	let renderError;
 	try {
+		const page = path.join(dir, "host.html");
+		fs.writeFileSync(page, html);
+		const args = [
+			"--headless=new",
+			"--remote-debugging-pipe",
+			`--user-data-dir=${path.join(dir, "profile")}`,
+			"--no-first-run",
+			"--hide-scrollbars",
+			"--force-device-scale-factor=1",
+			"about:blank",
+		];
+		if (process.getuid?.() === 0) args.unshift("--no-sandbox");
+		chrome = spawn(chromeBinary(), args, {
+			stdio: ["ignore", "ignore", "ignore", "pipe", "pipe"],
+		});
+		if (!chrome.pid) await once(chrome, "spawn");
+		const { send, events } = connect(chrome);
 		const { targetId } = await send("Target.createTarget", {
 			url: "about:blank",
 		});
@@ -111,22 +153,40 @@ export async function render(html, { width, height, probe }) {
 		const settle =
 			"document.fonts.ready.then(() => new Promise(requestAnimationFrame))";
 		await on("Runtime.evaluate", { expression: settle, awaitPromise: true });
-		const result = await on("Runtime.evaluate", {
+		const evaluation = await on("Runtime.evaluate", {
 			expression: probe,
 			returnByValue: true,
 		});
-		if (result.exceptionDetails)
-			throw new Error(`Probe failed: ${result.exceptionDetails.text}`);
+		if (evaluation.exceptionDetails)
+			throw new Error(`Probe failed: ${evaluation.exceptionDetails.text}`);
 		const shot = await on("Page.captureScreenshot", { format: "png" });
 		if (process.env.REPORT_GLASS_PNG)
 			fs.writeFileSync(process.env.REPORT_GLASS_PNG, shot.data, "base64");
-		return {
-			value: result.result.value,
+		result = {
+			value: evaluation.result.value,
 			png: decodePng(Buffer.from(shot.data, "base64")),
 		};
-	} finally {
-		chrome.removeAllListeners("exit");
-		chrome.kill();
-		fs.rmSync(dir, { recursive: true, force: true });
+	} catch (error) {
+		renderError = error;
 	}
+
+	try {
+		await stopChrome(chrome);
+		await fs.promises.rm(dir, {
+			recursive: true,
+			force: true,
+			maxRetries: 5,
+			retryDelay: 100,
+		});
+	} catch (cleanupError) {
+		if (renderError) {
+			throw new AggregateError(
+				[renderError, cleanupError],
+				"Render and Chrome cleanup failed",
+			);
+		}
+		throw cleanupError;
+	}
+	if (renderError) throw renderError;
+	return result;
 }
