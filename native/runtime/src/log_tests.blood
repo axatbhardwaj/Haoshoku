@@ -1,5 +1,164 @@
 namespace haoshoku_runtime
 
+test "private exclusive UTC logs retain only twenty regular matching files" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Capture } {
+        let temp = std.r#test.TempDir.new()?
+        defer { temp.close() ?? () }
+        let dir = logDirectory(temp.path(), "")
+        std.sys.Fs.make_dir_all(dir)?
+        std.sys.write_text("$dir/notes.log", "keep")?
+        let link = "$dir/1970-01-01T00-00-00.000Z.log"
+        std.sys.Fs.symlink("$dir/notes.log", link)?
+        let now = std.time.Timestamp { ns: 1000000000 }
+        for i in 0..22 {
+            let run = startRunLog(dir, now, Header { version: "fixture", argv: ["--token", "private"] })
+            if i == 0 { assert run.path.ends_with("1970-01-01T00-00-01.000Z.log") }
+            if i == 1 { assert run.path.ends_with("1970-01-01T00-00-01.001Z.log") }
+            assert std.sys.Fs.stat(run.path)?.mode & 511 == 384
+        }
+        assert std.sys.Fs.stat(dir)?.mode & 511 == 448
+        assert listRunLogs(dir)?.len() == 20
+        assert std.sys.Fs.stat(link)?.kind is .Symlink
+        assert std.sys.Fs.read_text("$dir/notes.log")? == "keep"
+    }
+}
+
+test "summarize once, count repeats, exclude probes and redact before retaining last lines" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Capture } {
+        let temp = std.r#test.TempDir.new()?
+        defer { temp.close() ?? () }
+        let run = startRunLog(temp.join("logs")?, std.time.Timestamp { ns: 0 },
+            Header { version: "fixture", argv: ["--password", "private", "safe"] })
+        let output = ""
+        for i in 1..81 { output.push("line $i\n") }
+        let failed = Outcome { code: 7, stdout: output, stderr: "ghp_private" }
+        run.recordCommand(["probe"], failed, true)
+        run.recordCommand(["tool"], failed)
+        run.recordCommand(["tool"], failed)
+        run.recordOutput("error", "step token=private")
+        run.recordNextStep("tool", "old advice")
+        run.recordNextStep("tool", "retry token=private")
+        run.finish(1)
+        run.finish(1)
+        let text = std.sys.Fs.read_text(run.path)?
+        for part in ["Haoshoku fixture", "safe", "Probe:", "Exit: 7\nDuration:", "line 31\n", "Stderr:\n[REDACTED]"] {
+            assert text.contains(part)
+        }
+        assert !text.contains("line 30\n")
+        assert !text.contains("private")
+        let printed = std.sys.Stdio.Capture.stdout_text()?
+        assert printed.contains("3 failed commands/steps")
+        assert printed.split("Log:").len() == 2
+        assert printed.contains("retry")
+        assert !printed.contains("old advice")
+        assert !printed.contains("private")
+    }
+}
+
+test "symlink log directory warns once and keeps explicit exit summary" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Capture } {
+        let temp = std.r#test.TempDir.new()?
+        defer { temp.close() ?? () }
+        let link = temp.join("logs")?
+        std.sys.Fs.symlink(temp.path(), link)?
+        let run = startRunLog(link, std.time.Timestamp { ns: 0 }, Header { argv: ["--scripts"] })
+        run.recordOutput("info", "still running")
+        run.finish(2)
+        assert std.sys.Stdio.Capture.stderr_text()?.split("Run logging unavailable").len() == 2
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("--scripts (exit 2)")
+        assert std.sys.Fs.list(temp.path())?.len() == 1
+    }
+}
+
+test "logged runner records failed child and spawn error once each without probe inflation" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Capture,
+        std.sys.SystemProcess, std.sys.Net.Live, std.sys.Clock.Live,
+        std.sys.Poll.Live, std.sys.Signals.Live } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close_quiet()
+        let run = startRunLog(temp.join("logs")?, std.sys.Clock.wall(), systemHeader("fixture", [], temp.path()))
+        let options = Options { ignoreInput: true }
+        let failed = run.command(["/bin/sh", "-c", "echo token=private >&2; exit 5"], options)
+        assert failed.code == 5
+        assert failed.stderr == "token=private\n"
+        assert run.command(["/no/such/tool"], options).code == 127
+        assert run.command(["/no/such/probe"], options, true).code == 127
+        run.finish()
+        let text = std.sys.Fs.read_text(run.path)?
+        for part in ["OS NAME:", "Kernel:", "2 failed commands/steps", "Cannot execute /no/such/tool", "Probe:"] {
+            assert text.contains(part)
+        }
+        assert !text.contains("private")
+    }
+}
+
+test "a replacement symlink cannot redirect a later log write" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Capture } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close_quiet()
+        let run = startRunLog(temp.join("logs")?, std.time.Timestamp { ns: 0 }, Header {})
+        let outside = temp.join("outside")?
+        std.sys.write_text(outside, "keep")?
+        std.sys.Fs.remove(run.path)?
+        std.sys.Fs.symlink(outside, run.path)?
+        run.recordOutput("info", "must not escape")
+        run.finish()
+        assert std.sys.Fs.read_text(outside)? == "keep"
+        assert std.sys.Stdio.Capture.stderr_text()?.split("Run logging unavailable").len() == 2
+    }
+}
+
+test "new parent directories are private and summaries redact nested secrets" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Capture } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close_quiet()
+        let dir = logDirectory(temp.path(), "")
+        let run = startRunLog(dir, std.time.Timestamp { ns: 0 }, Header {})
+        run.recordOutput("error", "X-Auth-Token: Bearer private")
+        run.recordCommand(["tool", "\x1b(Bghp_private"], Outcome { code: 4, stderr: "token=Bearer private" })
+        run.finish()
+        for text in [std.sys.Fs.read_text(run.path)?, std.sys.Stdio.Capture.stdout_text()?] {
+            assert !text.contains("private") && text.contains("[REDACTED]")
+        }
+        for parent in [".local", ".local/state", ".local/state/haoshoku"] {
+            assert std.sys.Fs.stat(temp.join(parent)?)?.mode & 511 == 448
+        }
+    }
+}
+
+test "empty release fields use the unknown fallback" {
+    assert releaseField("NAME=\"\"\n", "NAME") == "unknown"
+    assert releaseField("VERSION=\n", "VERSION") == "unknown"
+}
+
+test "command logs and printed summaries keep diagnostic context across mixed delimiters" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Capture,
+        std.sys.SystemProcess, std.sys.Net.Live, std.sys.Clock.Live,
+        std.sys.Poll.Live, std.sys.Signals.Live } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close_quiet()
+        let run = startRunLog(temp.join("logs")?, std.sys.Clock.wall(), Header {})
+        let opts = Options { ignoreInput: true, env: .Some(["MODE=x1", "token=SYNTH_A", "PASSWORD=SYNTH_B"]) }
+        let result = run.command(["/bin/sh", "-c", "/usr/bin/env -0; exit 7"], opts)
+        assert result.code == 7
+        assert result.stdout.contains("SYNTH_A")
+        assert result.stdout.contains("SYNTH_B")
+        run.recordOutput("error", "failure\x00token=SYNTH_C\x0c next \x1b ghp_SYNTH_H retry")
+        run.recordNextStep("repair", "retry https://token=\"foo@SYNTH_D\" safely")
+        run.recordCommand(["tool", "--password='a'SYNTH_E"], Outcome {
+            code: 2, stdout: "\x1b[漢token=SYNTH_F", stderr: "\x1b[31\nPASSWORD=SYNTH_G\ninspect",
+        })
+        run.finish(7)
+        let disk = std.sys.Fs.read_text(run.path)?
+        let printed = std.sys.Stdio.Capture.stdout_text()?
+        assert !disk.contains("SYNTH_") && !printed.contains("SYNTH_")
+        assert disk.contains("MODE=x1") && disk.contains("inspect")
+        assert printed.contains("safely") && printed.contains("next")
+        assert disk.contains("retry") && printed.contains("retry")
+        assert printed.contains("3 failed commands/steps")
+    }
+}
+
 // Feed the native record consumer directly, without starting a child.
 // The opposite stream settles between the two reads of the structured value.
 priv fn terminalResult(text: str, cut: u64, stderr: bool, capture: bool) -> Outcome {
