@@ -1,5 +1,450 @@
 namespace haoshoku_runtime
 
+test "private exclusive UTC logs retain only twenty regular matching files" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Capture } {
+        let temp = std.r#test.TempDir.new()?
+        defer { temp.close() ?? () }
+        let dir = logDirectory(temp.path(), "")
+        std.sys.Fs.make_dir_all(dir)?
+        std.sys.write_text("$dir/notes.log", "keep")?
+        let link = "$dir/1970-01-01T00-00-00.000Z.log"
+        std.sys.Fs.symlink("$dir/notes.log", link)?
+        let now = std.time.Timestamp { ns: 1000000000 }
+        for i in 0..22 {
+            let run = startRunLog(dir, now, Header { version: "fixture", argv: ["--token", "private"] })
+            if i == 0 { assert run.path.ends_with("1970-01-01T00-00-01.000Z.log") }
+            if i == 1 { assert run.path.ends_with("1970-01-01T00-00-01.001Z.log") }
+            assert std.sys.Fs.stat(run.path)?.mode & 511 == 384
+        }
+        assert std.sys.Fs.stat(dir)?.mode & 511 == 448
+        assert listRunLogs(dir)?.len() == 20
+        assert std.sys.Fs.stat(link)?.kind is .Symlink
+        assert std.sys.Fs.read_text("$dir/notes.log")? == "keep"
+    }
+}
+
+test "summarize once, count repeats, exclude probes and redact before retaining last lines" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Capture } {
+        let temp = std.r#test.TempDir.new()?
+        defer { temp.close() ?? () }
+        let run = startRunLog(temp.join("logs")?, std.time.Timestamp { ns: 0 },
+            Header { version: "fixture", argv: ["--password", "private", "safe"] })
+        let output = ""
+        for i in 1..81 { output.push("line $i\n") }
+        let failed = Outcome { code: 7, stdout: output, stderr: "ghp_private" }
+        run.recordCommand(["probe"], failed, true)
+        run.recordCommand(["tool"], failed)
+        run.recordCommand(["tool"], failed)
+        run.recordOutput("error", "step token=private")
+        run.recordNextStep("tool", "old advice")
+        run.recordNextStep("tool", "retry token=private")
+        run.finish(1)
+        run.finish(1)
+        let text = std.sys.Fs.read_text(run.path)?
+        for part in ["Haoshoku fixture", "safe", "Probe:", "Exit: 7\nDuration:", "line 31\n", "Stderr:\n[REDACTED]"] {
+            assert text.contains(part)
+        }
+        assert !text.contains("line 30\n")
+        assert !text.contains("private")
+        let printed = std.sys.Stdio.Capture.stdout_text()?
+        assert printed.contains("3 failed commands/steps")
+        assert printed.split("Log:").len() == 2
+        assert printed.contains("retry")
+        assert !printed.contains("old advice")
+        assert !printed.contains("private")
+    }
+}
+
+test "symlink log directory warns once and keeps explicit exit summary" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Capture } {
+        let temp = std.r#test.TempDir.new()?
+        defer { temp.close() ?? () }
+        let link = temp.join("logs")?
+        std.sys.Fs.symlink(temp.path(), link)?
+        let run = startRunLog(link, std.time.Timestamp { ns: 0 }, Header { argv: ["--scripts"] })
+        run.recordOutput("info", "still running")
+        run.finish(2)
+        assert std.sys.Stdio.Capture.stderr_text()?.split("Run logging unavailable").len() == 2
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("--scripts (exit 2)")
+        assert std.sys.Fs.list(temp.path())?.len() == 1
+    }
+}
+
+test "logged runner records failed child and spawn error once each without probe inflation" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Capture,
+        std.sys.SystemProcess, std.sys.Net.Live, std.sys.Clock.Live,
+        std.sys.Poll.Live, std.sys.Signals.Live } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close_quiet()
+        let run = startRunLog(temp.join("logs")?, std.sys.Clock.wall(), systemHeader("fixture", [], temp.path()))
+        let options = Options { ignoreInput: true }
+        let failed = run.command(["/bin/sh", "-c", "echo token=private >&2; exit 5"], options)
+        assert failed.code == 5
+        assert failed.stderr == "token=private\n"
+        assert run.command(["/no/such/tool"], options).code == 127
+        assert run.command(["/no/such/probe"], options, true).code == 127
+        run.finish()
+        let text = std.sys.Fs.read_text(run.path)?
+        for part in ["OS NAME:", "Kernel:", "2 failed commands/steps", "Cannot execute /no/such/tool", "Probe:"] {
+            assert text.contains(part)
+        }
+        assert !text.contains("private")
+    }
+}
+
+test "a replacement symlink cannot redirect a later log write" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Capture } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close_quiet()
+        let run = startRunLog(temp.join("logs")?, std.time.Timestamp { ns: 0 }, Header {})
+        let outside = temp.join("outside")?
+        std.sys.write_text(outside, "keep")?
+        std.sys.Fs.remove(run.path)?
+        std.sys.Fs.symlink(outside, run.path)?
+        run.recordOutput("info", "must not escape")
+        run.finish()
+        assert std.sys.Fs.read_text(outside)? == "keep"
+        assert std.sys.Stdio.Capture.stderr_text()?.split("Run logging unavailable").len() == 2
+    }
+}
+
+test "new parent directories are private and summaries redact nested secrets" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Capture } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close_quiet()
+        let dir = logDirectory(temp.path(), "")
+        let run = startRunLog(dir, std.time.Timestamp { ns: 0 }, Header {})
+        run.recordOutput("error", "X-Auth-Token: Bearer private")
+        run.recordCommand(["tool", "\x1b(Bghp_private"], Outcome { code: 4, stderr: "token=Bearer private" })
+        run.finish()
+        for text in [std.sys.Fs.read_text(run.path)?, std.sys.Stdio.Capture.stdout_text()?] {
+            assert !text.contains("private") && text.contains("[REDACTED]")
+        }
+        for parent in [".local", ".local/state", ".local/state/haoshoku"] {
+            assert std.sys.Fs.stat(temp.join(parent)?)?.mode & 511 == 448
+        }
+    }
+}
+
+test "empty release fields use the unknown fallback" {
+    assert releaseField("NAME=\"\"\n", "NAME") == "unknown"
+    assert releaseField("VERSION=\n", "VERSION") == "unknown"
+}
+
+test "command logs and printed summaries keep diagnostic context across mixed delimiters" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Capture,
+        std.sys.SystemProcess, std.sys.Net.Live, std.sys.Clock.Live,
+        std.sys.Poll.Live, std.sys.Signals.Live } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close_quiet()
+        let run = startRunLog(temp.join("logs")?, std.sys.Clock.wall(), Header {})
+        let opts = Options { ignoreInput: true, env: .Some(["MODE=x1", "token=SYNTH_A", "PASSWORD=SYNTH_B"]) }
+        let result = run.command(["/bin/sh", "-c", "/usr/bin/env -0; exit 7"], opts)
+        assert result.code == 7
+        assert result.stdout.contains("SYNTH_A")
+        assert result.stdout.contains("SYNTH_B")
+        run.recordOutput("error", "failure\x00token=SYNTH_C\x0c next \x1b ghp_SYNTH_H retry")
+        run.recordNextStep("repair", "retry https://token=\"foo@SYNTH_D\" safely")
+        run.recordCommand(["tool", "--password='a'SYNTH_E"], Outcome {
+            code: 2, stdout: "\x1b[漢token=SYNTH_F", stderr: "\x1b[31\nPASSWORD=SYNTH_G\ninspect",
+        })
+        run.finish(7)
+        let disk = std.sys.Fs.read_text(run.path)?
+        let printed = std.sys.Stdio.Capture.stdout_text()?
+        assert !disk.contains("SYNTH_") && !printed.contains("SYNTH_")
+        assert disk.contains("MODE=x1") && disk.contains("inspect")
+        assert printed.contains("safely") && printed.contains("next")
+        assert disk.contains("retry") && printed.contains("retry")
+        assert printed.contains("3 failed commands/steps")
+    }
+}
+
+test "actual argv secrets vanish before encoding, logging and summary" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Capture,
+        std.sys.SystemProcess, std.sys.Net.Live, std.sys.Clock.Live,
+        std.sys.Poll.Live, std.sys.Signals.Live } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close_quiet()
+        let argv: Vec<str> = ["/bin/sh", "-c", r#"echo "$1" >&2; exit 7"#, "test",
+            "https://user:12'PRIVATE@host/x", "--token", "PRIVATE\" tail", "safe-argument"]
+        let run = startRunLog(temp.join("logs")?, std.sys.Clock.wall(), Header { argv: argv.clone() })
+        let result = run.command(argv, Options { ignoreInput: true })
+        assert result.code == 7 && result.stderr.contains("PRIVATE")
+        run.finish(7)
+        for text in [std.sys.Fs.read_text(run.path)?, std.sys.Stdio.Capture.stdout_text()?] {
+            assert !text.contains("PRIVATE") && !text.contains("tail")
+            assert text.contains("safe-argument") && text.contains("[REDACTED]@host/x")
+        }
+    }
+}
+
+test "caller cap flags and capped child stderr preserve formatted log records and status" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Capture,
+        std.sys.SystemProcess, std.sys.Net.Live, std.sys.Clock.Live,
+        std.sys.Poll.Live, std.sys.Signals.Live } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close_quiet()
+        let run = startRunLog(temp.join("logs")?, std.sys.Clock.wall(), Header {})
+        run.recordCommand(["report"], Outcome { code: 5, stdoutCapped: true, stderrCapped: true,
+            stdout: "[output capped]\nReading\rReady\n", stderr: "Notice\rDone" })
+        let caller = "Command: [\"report\"]\nExit: 5\nDuration: 0 ms\n"
+        let lines = "Stdout (last 50 lines):\n[output capped]\nReading\nReady\nStderr:\nNotice\nDone\n"
+        let first = std.sys.Fs.read_text(run.path)?
+        assert first.ends_with("$caller$lines")
+
+        let report = "Report ${std.text.repeat("é", 9000)}\n"
+        let body = "${std.text.repeat("A", 65536)}\n$report"
+        let options = Options { ignoreInput: true, stderr: .Quiet, env: .Some(["REPORT=$body"]) }
+        let result = run.command(["/bin/sh", "-c", r#"echo Complete; printf '%s' "$REPORT" >&2; exit 7"#], options)
+        assert result.code == 7 && result.stderrCapped && !result.stdoutCapped
+        assert result.stdout == "Complete\n" && result.stderr == "[output capped]\n$report"
+        let status = "Exit: 7\nDuration: ${result.elapsedMs} ms\nStdout (last 50 lines):\nComplete\n"
+        // The 31 framing bytes leave 16,353 bytes for complete two-byte characters.
+        let prefix = "Stderr:\n[output capped]\nReport ${std.text.repeat("é", 8176)}"
+        let logged = std.sys.Fs.read_text(run.path)?
+        assert logged.ends_with("$status$prefix\n[output capped]\n")
+    }
+}
+
+test "clean finish prints the created log path once without a failure summary" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Capture } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close_quiet()
+        let run = startRunLog(temp.join("logs")?, std.time.Timestamp { ns: 0 }, Header {})
+        run.finish()
+        assert std.sys.Fs.stat(run.path)?.kind is .File
+        let printed = std.sys.Stdio.Capture.stdout_text()?
+        assert printed.contains("Log: ${run.path}")
+        assert printed.split("Log:").len() == 2
+        assert !printed.contains("failed command")
+    }
+}
+
+priv layer PruneFailure(oldest: str, attempts: Atomic<u64>, injected: Atomic<bool>): std.sys.Fs
+    needs { std.sys.Fs } {
+    fn remove(path: str) fails { std.sys.IoError } {
+        let _ = attempts.fetch_add(1, .Relaxed)
+        if path == oldest && !injected.swap(true, .Relaxed) {
+            fail std.sys.io(.WouldBlock, path)
+        }
+        std.sys.Fs.remove(path)?
+    }
+    ..
+}
+
+// The wrapper borrows the counters for the lifetime of this call.
+priv fn startWithRemovalError(dir: str, attempts: Atomic<u64>, injected: Atomic<bool>) -> RunLog
+    needs { std.sys.Fs, std.sys.Stdio } {
+    let oldest = "$dir/2025-01-01T00-00-00.000Z.log"
+    provide { PruneFailure(oldest, attempts, injected) } {
+        let now = std.time.Timestamp { ns: 1738368000000000000 }
+        startRunLog(dir, now, Header { version: "12.1.0" })
+    }
+}
+
+test "one failed removal leaves the fresh log writable and pruning continues" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Capture } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close_quiet()
+        let dir = temp.join("logs")?
+        std.sys.Fs.make_dir_all(dir)?
+        for day in 1..23 {
+            let date = if day < 10 { "0$day" } else { "$day" }
+            std.sys.write_text("$dir/2025-01-${date}T00-00-00.000Z.log", "old")?
+        }
+        let attempts = Atomic.new(0u64)
+        let injected = Atomic.new(false)
+        let run = startWithRemovalError(dir, attempts, injected)
+        run.recordOutput("info", "still logging")
+        assert injected.load(.Relaxed)
+        assert attempts.load(.Relaxed) == 3
+        assert !std.sys.Fs.exists("$dir/2025-01-02T00-00-00.000Z.log")?
+        let text = std.sys.Fs.read_text(run.path)?
+        assert text.contains("Haoshoku 12.1.0")
+        assert text.contains("still logging")
+    }
+}
+
+test "logged sharing records two unavailable probes before one actual failure" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Capture,
+        std.sys.SystemProcess, std.sys.Net.Live, std.sys.Clock.Live,
+        std.sys.Poll.Live, std.sys.Signals.Live } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close_quiet()
+        let root = temp.path()
+        let bin = temp.join("bin")?
+        assert bin.starts_with("/") && !bin.contains(":")
+        std.sys.Fs.create_dir_mode(bin, 448)?
+        let guard = "#!/bin/sh\nexit 1\n"
+        for name in ["tailscale", "gh"] {
+            let path = "$bin/$name"
+            let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 448)?
+            defer std.sys.Fs.close_quiet(move fd)
+            std.sys.Fs.write_all(fd, guard)?
+            assert std.sys.Fs.lstat(path)?.kind is .File
+            assert std.sys.Fs.read_text(path)? == guard
+            assert commandExists(path)
+        }
+        std.sys.Fs.symlink("/bin/sh", "$bin/sh")?
+        assert std.sys.Fs.read_link("$bin/sh")? == "/bin/sh"
+        let env: Vec<str> = ["PATH=$bin", "HOME=$root", "XDG_STATE_HOME=$root"]
+        let run = startRunLog(logDirectory(root, root), std.time.Timestamp { ns: 0 }, Header { version: "12.1.0" })
+        let config = Share { requested: run.path.clone(), env: .Some(env.clone()) }
+        let expected: Vec<Vec<str>> = [["tailscale", "status", "--json"], ["gh", "auth", "status"]]
+        let calls: u64 = 0
+        let manual = shareLog(config) { argv, opts, probe =>
+            assert calls < expected.len() && argv == expected[calls]
+            assert probe && opts.ignoreInput && (opts.env ?? []) == env
+            assert opts.cwd.is_empty() && opts.timeoutMs == 0
+            assert opts.stdout is .Capture && opts.stderr is .Capture
+            calls += 1
+            let result = run.command(argv, opts, probe)
+            assert result.code == 1
+            result
+        }
+        assert calls == 2 && manual.ok
+        assert manual.message.contains("Send this log to your agent: ${run.path}")
+        assert manual.message.contains("attach")
+        let before = std.sys.Fs.read_text(run.path)?
+        let probes = before.split("Probe: ")
+        assert probes.len() == 3
+        assert probes[1].starts_with("[\"tailscale\",\"status\",\"--json\"]\nExit: 1\n")
+        assert probes[2].starts_with("[\"gh\",\"auth\",\"status\"]\nExit: 1\n")
+        assert !before.contains("Command:") && !before.contains("failed command")
+        assert !std.sys.Stdio.Capture.stdout_text()?.contains("failed command")
+
+        let script = "echo actual-failure >&2; exit 7"
+        let failed = run.command(["sh", "-c", script.clone()], Options { ignoreInput: true, env: .Some(env) })
+        assert failed.code == 7 && failed.stderr == "actual-failure\n"
+        let identity = "[\"sh\",\"-c\",\"$script\"]"
+        let logged = std.sys.Fs.read_text(run.path)?
+        assert logged.contains("Command: $identity\nExit: 7\n")
+        assert logged.contains("Stderr:\nactual-failure\n")
+        run.finish(0)
+        assert std.sys.Stdio.Capture.stdout_text()? == "1 failed command/step: $identity. Log: ${run.path}\n"
+    }
+}
+
+priv fn checkSummary(mut run: RunLog, expected: str, shared: str = "")
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Stdio.CaptureControl } fails { std.sys.IoError, std.Malformed } {
+    let before = std.sys.Fs.read_text(run.path)?
+    run.finish()
+    let line = "$expected. Log: ${run.path}\n"
+    let printed = std.sys.Stdio.Capture.stdout_text()?
+    let saved = std.sys.Fs.read_text(run.path)?
+    if !shared.is_empty() {
+        assert printed.starts_with("4 failed commands/steps: $shared; Review")
+        assert printed.ends_with(". Log: ${run.path}\n")
+        assert printed.contains("; Review; $shared")
+    }
+    assert printed == line
+    assert saved == "$before$line"
+}
+
+test "distinct recorded names sharing a display prefix keep their first seen order" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Capture } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close_quiet()
+        let run = startRunLog(temp.join("logs")?, std.time.Timestamp { ns: 0 }, Header {})
+        let common = "Report ${std.text.repeat("a", 193)}"
+        for name in ["$common north", "Review", "$common north", "$common south"] {
+            run.recordOutput("error", name)
+        }
+        checkSummary(mut run, "4 failed commands/steps: $common; Review; $common", common)?
+    }
+}
+
+test "an individual Unicode cut preserves the next name and counts repeats" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Capture } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close_quiet()
+        let run = startRunLog(temp.join("logs")?, std.time.Timestamp { ns: 0 }, Header {})
+        let start = std.text.repeat("b", 199)
+        run.recordOutput("error", "${start}é end")
+        run.recordOutput("error", "Review")
+        run.recordOutput("error", "${start}é end")
+        checkSummary(mut run, "3 failed commands/steps: $start; Review")?
+    }
+}
+
+// Nine 200-byte names and nine separators leave 182 bytes for the tenth name.
+priv fn summaryBoundary(mut run: RunLog, suffix: str) -> str needs { std.sys.Fs, std.sys.Stdio } {
+    let body = std.text.repeat("c", 199)
+    let last = std.text.repeat("d", 181)
+    for i in 1..10 { run.recordOutput("error", "$i$body") }
+    run.recordOutput("error", "$last$suffix")
+    run.recordOutput("error", "Review")
+    "1$body; 2$body; 3$body; 4$body; 5$body; 6$body; 7$body; 8$body; 9$body; $last"
+}
+
+test "the joined summary stops before a Unicode scalar that cannot fit" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Capture } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close_quiet()
+        let run = startRunLog(temp.join("logs")?, std.time.Timestamp { ns: 0 }, Header {})
+        let names = summaryBoundary(mut run, "é")
+        checkSummary(mut run, "11 failed commands/steps: $names")?
+    }
+}
+
+test "the joined summary keeps a partial final separator" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Capture } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close_quiet()
+        let run = startRunLog(temp.join("logs")?, std.time.Timestamp { ns: 0 }, Header {})
+        let names = summaryBoundary(mut run, "")
+        checkSummary(mut run, "11 failed commands/steps: $names;")?
+    }
+}
+
+test "caller notice text shares stdout line and byte limits" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Capture } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close_quiet()
+        let run = startRunLog(temp.join("logs")?, std.time.Timestamp { ns: 0 }, Header {})
+        let before = std.sys.Fs.read_text(run.path)?
+        let command = "Command: [\"report\"]\nExit: 5\nDuration: 0 ms\nStdout (last 50 lines):\n"
+        let lines = ""
+        for i in 1..51 { lines.push("Line $i\n") }
+        run.recordCommand(["report"], Outcome { code: 5, stdoutCapped: true,
+            stdout: "[output capped]\n$lines", stderr: "Done" })
+        let first = std.sys.Fs.read_text(run.path)?
+        assert first == "$before$command${lines}Stderr:\nDone\n"
+
+        run.recordCommand(["report"], Outcome { code: 5, stdoutCapped: true,
+            stdout: "[output capped]\n${std.text.repeat("A", 16345)}", stderr: "Done" })
+        // The heading and literal first line consume 24 + 16 bytes.
+        let payload = "[output capped]\n${std.text.repeat("A", 16344)}"
+        let saved = std.sys.Fs.read_text(run.path)?
+        assert saved == "$first$command$payload\n[output capped]\nStderr:\nDone\n"
+    }
+}
+
+test "bounded child stdout keeps its notice before the last fifty lines and sink overflow" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Capture,
+        std.sys.SystemProcess, std.sys.Net.Live, std.sys.Clock.Live,
+        std.sys.Poll.Live, std.sys.Signals.Live } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close_quiet()
+        let run = startRunLog(temp.join("logs")?, std.sys.Clock.wall(), Header {})
+        let before = std.sys.Fs.read_text(run.path)?
+        let lines = ""
+        for i in 1..50 { lines.push("Line $i\n") }
+        let report = "Earlier\n$lines${std.text.repeat("é", 9000)}"
+        let body = "${std.text.repeat("A", 65536)}\n$report"
+        let options = Options { ignoreInput: true, stdout: .Quiet, env: .Some(["REPORT=$body"]) }
+        let result = run.command(["/bin/sh", "-c", r#"echo "$REPORT"; exit 7"#], options)
+        assert result.code == 7 && result.stdoutCapped && !result.stderrCapped
+        assert result.stdout == "[output capped]\n$report\n" && result.stderr.is_empty()
+        let command = r#"Command: ["/bin/sh","-c","echo \"$REPORT\"; exit 7"]"#
+        let status = "Exit: 7\nDuration: ${result.elapsedMs} ms\n[output capped]\n"
+        // The heading and 49 numbered lines leave 15,977 bytes for complete scalars.
+        let payload = "Stdout (last 50 lines):\n$lines${std.text.repeat("é", 7988)}"
+        let saved = std.sys.Fs.read_text(run.path)?
+        assert saved == "$before$command\n$status$payload\n[output capped]\nStderr:\n\n"
+    }
+}
+
 // Feed the native record consumer directly, without starting a child.
 // The opposite stream settles between the two reads of the structured value.
 priv fn terminalResult(text: str, cut: u64, stderr: bool, capture: bool) -> Outcome {
@@ -13,6 +458,149 @@ priv fn terminalResult(text: str, cut: u64, stderr: bool, capture: bool) -> Outc
     appendChunk(mut subject, bytes[cut..bytes.len()], capture)
     if stderr { return outcome(mut other, mut subject, 7) }
     outcome(mut subject, mut other, 7)
+}
+
+// Use the public command path for trusted notices. Keep each environment
+// entry below the Linux per-string limit even for a full working window.
+priv fn checkTerminalCommand(mut run: RunLog, input: str, stderr: bool, boundedStream: bool,
+    reference: Outcome, expected: str) needs { std.sys.Fs, std.sys.Stdio, std.sys.Env,
+        std.sys.Process, std.sys.Clock, std.sys.Poll, std.sys.Signals, std.sys.Net }
+    fails { std.sys.IoError, std.Malformed } {
+    let split = input.len() / 2
+    let env: Vec<str> = ["FIRST=${input[0..split]}", "SECOND=${input[split..input.len()]}"]
+    let mode: OutputMode = if boundedStream { .Quiet } else { .Capture }
+    let opts = Options { ignoreInput: true, env: .Some(env), stdout: mode, stderr: mode }
+    let script = if stderr { r#"printf %s "$FIRST" "$SECOND" >&2; echo 'Other ready'; exit 7"# }
+        else { r#"printf %s "$FIRST" "$SECOND"; echo 'Other ready' >&2; exit 7"# }
+    let argv: Vec<str> = ["/bin/sh", "-c", script]
+    let before = std.sys.Fs.read_text(run.path)?
+    let result = run.command(argv, opts)
+    assert result.code == 7
+    assert result.stdout == reference.stdout && result.stderr == reference.stderr
+    assert result.stdoutCapped == reference.stdoutCapped && result.stderrCapped == reference.stderrCapped
+    let command = "Command: ${std.json.encode(argv)}\nExit: 7\nDuration: ${result.elapsedMs} ms\n"
+    assert std.sys.Fs.read_text(run.path)? == "$before$command$expected\n"
+}
+
+priv fn checkTerminalPair(dir: str, complete: bool, stderr: bool, boundedStream: bool)
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.sys.Clock,
+        std.sys.Poll, std.sys.Signals, std.sys.Net } fails { std.sys.IoError, std.Malformed } {
+    let run = startRunLog(dir, std.time.Timestamp { ns: 0 }, Header {})
+    let intro = "Report ready\n\"--token\","
+    let gap = "\n "
+    // The full first window cuts at the gap. The next LF is in the
+    // interior, beyond the cut, and cannot settle an unfinished pair.
+    let body = if boundedStream { std.text.repeat("A", 131050) } else { "Reading" }
+    let close = if complete { "\"" } else { "" }
+    let input = "$intro$gap\"$body\nReady$close"
+    let completed = "Report ready\n\"--token\",\n \"[REDACTED]\""
+    let pending = if boundedStream { "Report ready\n\"--token\",\n" } else { "Report ready\n\"--token\",\n \"" }
+    let rendered = if complete { completed } else { pending }
+    let notice = if boundedStream { "[output capped]\n" } else { "" }
+    let heading = "Stdout (last 50 lines):\n"
+    let stdoutTail = if boundedStream && !complete { intro.clone() } else { rendered.clone() }
+    let expected = if stderr { "${heading}Other ready\nStderr:\n$notice$rendered" }
+        else { "$notice$heading$stdoutTail\nStderr:\nOther ready\n" }
+    let beforeGap = terminalResult(input, intro.len(), stderr, !boundedStream)
+    let afterGap = terminalResult(input, intro.len() + gap.len(), stderr, !boundedStream)
+    assert beforeGap.stdout == afterGap.stdout && beforeGap.stderr == afterGap.stderr
+    checkTerminalCommand(mut run, input, stderr, boundedStream, beforeGap, expected)?
+    for result in [beforeGap, afterGap] {
+        assert result.code == 7
+        assert result.stdoutCapped == (boundedStream && !stderr)
+        assert result.stderrCapped == (boundedStream && stderr)
+        let opposite = if stderr { result.stdout.clone() } else { result.stderr.clone() }
+        assert opposite == "Other ready\n"
+        let actual = if stderr { result.stderr.clone() } else { result.stdout.clone() }
+        if boundedStream { assert actual == "$notice$rendered" }
+        else { assert actual == input }
+        if !boundedStream {
+            let before = std.sys.Fs.read_text(run.path)?
+            run.recordCommand(["report"], result)
+            let command = "Command: [\"report\"]\nExit: 7\nDuration: 0 ms\n"
+            assert std.sys.Fs.read_text(run.path)? == "$before$command$expected\n"
+        }
+    }
+}
+
+test "bounded stdout preserves the completed pair disposition across both gap cuts" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Capture,
+        std.sys.SystemProcess, std.sys.Net.Live, std.sys.Clock.Live,
+        std.sys.Poll.Live, std.sys.Signals.Live } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close_quiet()
+        checkTerminalPair(temp.join("logs")?, true, false, true)?
+    }
+}
+
+test "bounded stderr preserves the completed pair disposition across both gap cuts" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Capture,
+        std.sys.SystemProcess, std.sys.Net.Live, std.sys.Clock.Live,
+        std.sys.Poll.Live, std.sys.Signals.Live } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close_quiet()
+        checkTerminalPair(temp.join("logs")?, true, true, true)?
+    }
+}
+
+test "bounded stdout preserves the pending pair disposition across both gap cuts" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Capture,
+        std.sys.SystemProcess, std.sys.Net.Live, std.sys.Clock.Live,
+        std.sys.Poll.Live, std.sys.Signals.Live } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close_quiet()
+        checkTerminalPair(temp.join("logs")?, false, false, true)?
+    }
+}
+
+test "bounded stderr preserves the pending pair disposition across both gap cuts" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Capture,
+        std.sys.SystemProcess, std.sys.Net.Live, std.sys.Clock.Live,
+        std.sys.Poll.Live, std.sys.Signals.Live } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close_quiet()
+        checkTerminalPair(temp.join("logs")?, false, true, true)?
+    }
+}
+
+test "raw stdout preserves the completed pair disposition across both gap cuts" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Capture,
+        std.sys.SystemProcess, std.sys.Net.Live, std.sys.Clock.Live,
+        std.sys.Poll.Live, std.sys.Signals.Live } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close_quiet()
+        checkTerminalPair(temp.join("logs")?, true, false, false)?
+    }
+}
+
+test "raw stderr preserves the completed pair disposition across both gap cuts" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Capture,
+        std.sys.SystemProcess, std.sys.Net.Live, std.sys.Clock.Live,
+        std.sys.Poll.Live, std.sys.Signals.Live } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close_quiet()
+        checkTerminalPair(temp.join("logs")?, true, true, false)?
+    }
+}
+
+test "raw stdout preserves the pending pair disposition across both gap cuts" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Capture,
+        std.sys.SystemProcess, std.sys.Net.Live, std.sys.Clock.Live,
+        std.sys.Poll.Live, std.sys.Signals.Live } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close_quiet()
+        checkTerminalPair(temp.join("logs")?, false, false, false)?
+    }
+}
+
+test "raw stderr preserves the pending pair disposition across both gap cuts" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Capture,
+        std.sys.SystemProcess, std.sys.Net.Live, std.sys.Clock.Live,
+        std.sys.Poll.Live, std.sys.Signals.Live } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close_quiet()
+        checkTerminalPair(temp.join("logs")?, false, true, false)?
+    }
 }
 
 // The stable lines can be released first. Only the space, opening quote

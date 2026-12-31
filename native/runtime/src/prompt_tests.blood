@@ -1,0 +1,31 @@
+namespace haoshoku_runtime
+
+test "closed input cannot accept even a yes default" {
+    provide { std.sys.Stdio.Capture, std.sys.Tty.Live, std.sys.Poll.Live,
+        std.os.Libc, std.sys.Clock.Live } {
+        assert promptUser("Continue?", true) is .Declined
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("unavailable")
+    }
+}
+
+priv fn failedAction() -> u8 fails { std.NotFound } {
+    fail std.NotFound {}
+}
+
+test "progress preserves results and propagates the original failure" {
+    provide { std.sys.Stdio.Capture } {
+        assert withProgress("ready", { => 7u8 }) == 7
+        let result = try withProgress("step", { => failedAction()? })
+        assert result.is_err()
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("step failed")
+    }
+}
+
+test "terminal setup failure reports unavailable instead of a negative answer" {
+    provide { std.sys.Stdio.Capture, std.sys.Tty.Live, std.sys.Poll.Live,
+        std.os.Libc, std.sys.Clock.Live } {
+        std.sys.Stdio.Capture.set_tty(true)
+        assert promptUser("Continue?", true) is .Declined
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("unavailable")
+    }
+}

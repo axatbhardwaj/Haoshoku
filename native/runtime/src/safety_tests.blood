@@ -1,5 +1,69 @@
 namespace haoshoku_runtime
 
+test "joined flag values stay confidential across every argv delimiter" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Capture } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close_quiet()
+        let dir = temp.join("logs")?
+        let header = Header { argv: ["--password=my SYNTH_HEADER", "ordinary"] }
+        let first = startRunLog(dir, std.time.Timestamp { ns: 0 }, header)
+        first.finish(2)
+        assert !std.sys.Fs.read_text(first.path)?.contains("SYNTH_")
+        assert std.sys.Fs.read_text(first.path)?.contains("ordinary")
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("exit 2")
+        let run = startRunLog(dir, std.time.Timestamp { ns: 1000000000 }, header)
+        for key in ["--token=", "--PassWord=", "--to\x1bOk\x1bOXen=", "--token\x1bO=", "--token\x1b[31m="] {
+            for sep in [" ", ";", "&", "\n", "\\", "\t"] {
+                run.recordCommand(["tool", "${key}head${sep}SYNTH_TAIL", "ordinary"], Outcome { code: 1 })
+            }
+        }
+        run.recordOutput("error", "[\"--token\",\"a\x1bO\\\"SYNTH_ESC\",\"keep\"]")
+        run.recordCommand(["fixture"], Outcome { code: 1,
+            stderr: "[\"--token\",\"a\x1b[31\\\"SYNTH_ONE\nSYNTH_TWO\",\"keep\"]" })
+        run.finish(1)
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("32 failed commands/steps")
+        for text in [std.sys.Fs.read_text(run.path)?, std.sys.Stdio.Capture.stdout_text()?] {
+            assert !text.contains("SYNTH_")
+            assert text.contains("ordinary") && text.contains("keep")
+        }
+    }
+}
+
+test "directory aliases cannot redirect creation or change permissions" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Capture } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close_quiet()
+        let target = temp.join("target")?
+        std.sys.Fs.create_dir_mode(target, 493)?
+        let before = std.sys.Fs.stat(target)?.mode
+        let link = temp.join("alias")?
+        std.sys.Fs.symlink(target, link)?
+        for dir in ["$link/", "$link///", "$link/.", "$link/nested", "$target/.", "$target/../target"] {
+            let run = startRunLog(dir, std.time.Timestamp { ns: 0 }, Header {})
+            assert run.path.is_empty()
+            assert std.sys.Fs.stat(target)?.mode == before
+            assert std.sys.Fs.list(target)?.is_empty()
+        }
+        let safe = startRunLog("$target///", std.time.Timestamp { ns: 0 }, Header {})
+        assert !safe.path.is_empty()
+        assert std.sys.Fs.stat(target)?.mode & 511 == 448
+    }
+}
+
+test "a hard linked active log cannot receive further writes" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Capture } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close_quiet()
+        let run = startRunLog(temp.join("logs")?, std.time.Timestamp { ns: 0 }, Header {})
+        let link = temp.join("alias")?
+        std.sys.Fs.link_os(std.path.OsPath.from_str(run.path), std.path.OsPath.from_str(link))?
+        let original = std.sys.Fs.read_text(link)?
+        run.recordOutput("info", "must not append")
+        assert std.sys.Fs.read_text(link)? == original
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("unavailable")
+    }
+}
+
 test "failed status cannot authorize a transfer even with online JSON" {
     provide { std.sys.SystemFs, std.sys.SystemEnv } {
         let temp = std.r#test.TempDir.new()?
@@ -11,5 +75,13 @@ test "failed status cannot authorize a transfer even with online JSON" {
             Outcome { code: 1, stdout: online() }
         }
         assert result.ok && result.message.contains("attach")
+    }
+}
+
+test "failed notices cannot authorize a prompt or suppress the action" {
+    provide { std.sys.Stdio.Full, std.sys.Tty.Live, std.sys.Poll.Live,
+        std.os.Libc, std.sys.Clock.Live } {
+        assert promptUser("Continue?", true) is .Declined
+        assert withProgress("progress", { => 7u8 }) == 7
     }
 }

@@ -1,5 +1,70 @@
 namespace haoshoku_runtime
 
+test "sanitized flags hide the entire argument from failures and printed summaries" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Capture } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close_quiet()
+        let run = startRunLog(temp.join("tool logs")?, std.time.Timestamp { ns: 0 }, Header {})
+        for flag in ["--token\x1b[0m", "--pass\x1b[31mword", "\x1b[0m--TOKEN", "--to\x1bOk\x1bOXen",
+            "\x1b--\x1b[0mtoken", "--pass\x1bOwo\x1bOXrd", "--toke\x1bOn"] {
+            run.recordCommand(["tool", flag.clone(), "SYNTH_ARG \" tail", "safe-argument"], Outcome { code: 7 })
+        }
+        run.recordOutput("error", "cmd \"token=\"-SYNTH_OUTPUT\"\" retry")
+        run.recordNextStep("repair", "Bearer\x1b[31 SYNTH_STEP see docs")
+        run.finish(7)
+        for text in [std.sys.Fs.read_text(run.path)?, std.sys.Stdio.Capture.stdout_text()?] {
+            assert !text.contains("SYNTH_") && !text.contains("tail")
+            assert text.contains("safe-argument") && text.contains("retry") && text.contains("see docs")
+            assert text.contains(run.path) && text.contains("8 failed commands/steps")
+        }
+    }
+}
+
+test "invocation and path are safe for stdout without changing the selected log" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Capture } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close_quiet()
+        let dir = temp.join("token=SYNTH_PATH")?
+        let header = Header { argv: ["tool", "\x1b[0m--token", "--SYNTH_ARG"] }
+        let run = startRunLog(dir, std.time.Timestamp { ns: 0 }, header)
+        run.finish(2)
+        assert run.path.starts_with(dir)
+        for text in [std.sys.Fs.read_text(run.path)?, std.sys.Stdio.Capture.stdout_text()?] {
+            assert !text.contains("SYNTH_")
+            assert text.contains("exit 2") && text.contains("Log: ")
+        }
+    }
+}
+
+test "captured streams remain raw while the disk log conceals interrupted credentials" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Capture,
+        std.sys.SystemProcess, std.sys.Net.Live, std.sys.Clock.Live,
+        std.sys.Poll.Live, std.sys.Signals.Live } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close_quiet()
+        let run = startRunLog(temp.join("logs")?, std.sys.Clock.wall(), Header {})
+        let output = "password\x1bO=SYNTH_OUT safeout"
+        let error = "https\x1b[0://user:SYNTH_ERR@host/x safeerr"
+        let opts = Options { ignoreInput: true, env: .Some(["OUT=$output", "ERR=$error"]) }
+        let result = run.command(["/bin/sh", "-c", r#"printf %s "$OUT"; printf %s "$ERR" >&2; exit 4"#], opts)
+        assert result.stdout == output && result.stderr == error && result.code == 4
+        run.finish(4)
+        let text = std.sys.Fs.read_text(run.path)?
+        assert !text.contains("SYNTH_") && !text.contains("YNTH_")
+        assert text.contains("safeout") && text.contains("safeerr")
+    }
+}
+
+test "unavailable prompts and progress sanitize labels" {
+    provide { std.sys.Stdio.Capture, std.sys.Tty.Live, std.sys.Poll.Live,
+        std.os.Libc, std.sys.Clock.Live } {
+        assert promptUser("retry token=SYNTH_PROMPT now?", true) is .Declined
+        assert withProgress("Bearer\x1b[31 SYNTH_PROGRESS done", { => 3u8 }) == 3
+        let text = std.sys.Stdio.Capture.stderr_text()?
+        assert text.contains("retry") && text.contains("done") && !text.contains("YNTH_")
+    }
+}
+
 test "share messages conceal sensitive filenames while the runner uses the original path" {
     provide { std.sys.SystemFs, std.sys.SystemEnv } {
         let temp = std.r#test.TempDir.new()?

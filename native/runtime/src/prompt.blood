@@ -1,0 +1,130 @@
+namespace haoshoku_runtime
+
+priv fn notice(message: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.write_err_bytes_no_sigpipe("$message\n") ?? ()
+}
+
+@derive(Copy)
+pub enum Confirmation { Accepted, Declined, Cancelled }
+
+priv fn readAnswer(message: str, initial: bool, input: std.os.Fd, mut poll: std.sys.Poller) -> Confirmation
+    needs { std.sys.Stdio, std.sys.Tty, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    std.sys.Poll.register_fd(mut poll, input.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+    let events: Vec<std.sys.PollEvent> = []
+    // The outer scope owns restoration. This nested TCSETSF discards
+    // type-ahead queued during settling before the prompt becomes visible.
+    let mode = std.sys.Tty.raw_mode(input)?
+    errdefer { std.sys.Tty.restore(input, mode) ?? () }
+    let hint = if initial { "Y/n" } else { "y/N" }
+    std.sys.Stdio.write_err_bytes_no_sigpipe("$message ($hint) ")?
+    let answer = std.bytes.Bytes.new()
+    let state = Escape.Plain
+    let choice = Confirmation.Declined
+    let pending: u8 = 0
+    let c1 = false
+    let escapeStart: u64 = 0
+    while true {
+        events.clear()
+        if std.sys.Poll.wait(mut poll, mut events, .Some(10000000))? == 0 {
+            if (state is .Start || state is .StringEscape) &&
+                std.sys.Clock.now().saturating_sub(escapeStart) >= 100000000 {
+                choice = .Cancelled
+                break
+            }
+            continue
+        }
+        answer.clear()
+        if std.sys.Stdio.read_in_max(mut answer, 1)? == 0 { fail std.sys.io(.UnexpectedEof, "stdin") }
+        let c = answer.view_of()[0]
+        if c == 3 || c == 4 {
+            choice = .Cancelled
+            break
+        }
+        // Bytes in UTF-8 letters and emoji can look like C1 controls. Only
+        // U+0080..U+009F have a C2 lead; never dispatch other continuations.
+        if c >= 192 {
+            pending = if c >= 240 { 3 } else if c >= 224 { 2 } else { 1 }
+            c1 = c == 194
+            if !c1 { state = afterUnicode(state) }
+            continue
+        }
+        if pending > 0 && c >= 128 {
+            pending -= 1
+            if !c1 { continue }
+            if c >= 160 {
+                state = afterUnicode(state)
+                continue
+            }
+        }
+        pending = 0
+        if !(state is .Plain) || c == 27 || c >= 128 {
+            state = escapeByte(state, c)
+            if state is .Start || state is .StringEscape { escapeStart = std.sys.Clock.now() }
+            continue
+        }
+        match c {
+            10 | 13 => choice = if initial { .Accepted } else { .Declined },
+            89 | 121 => choice = .Accepted,
+            78 | 110 => choice = .Declined,
+            _ => continue,
+        }
+        break
+    }
+    std.sys.Tty.restore(input, mode)?
+    choice
+}
+
+// The SDK snapshots the original terminal before switching to raw mode.
+// Its exit hooks restore and re-raise default signals, even during teardown.
+priv fn scopedAnswer(message: str, initial: bool) -> Confirmation
+    needs { std.sys.Stdio, std.sys.Tty, std.sys.Poll, std.sys.Clock, std.os.Libc } fails { std.sys.IoError } {
+    std.sys.Clock.sleep(std.time.millis(300))
+    let input = std.os.from_raw(0)
+    defer { let _ = std.os.into_raw(move input) }
+    let poll = std.sys.Poll.open()?
+    let enter = std.os.term_exit_enter_raw(0, 2)
+    if enter != 0 {
+        std.sys.Poll.close(mut poll)?
+        fail std.sys.io(.Other(enter), "terminal entry")
+    }
+    let answer = try readAnswer(message, initial, input, mut poll)
+    let finish = std.os.term_exit_finish_for(2, 1)
+    std.sys.Poll.close(mut poll)?
+    if finish != 0 { fail std.sys.io(.Other(finish), "terminal restore") }
+    answer?
+}
+
+/// Callers must abort the run with status 130 on cancellation.
+pub fn promptUser(message: str, initial: bool = false) -> Confirmation
+    needs { std.sys.Stdio, std.sys.Tty, std.sys.Poll, std.sys.Clock, std.os.Libc } {
+    let safe = bounded(message)
+    if !std.sys.Stdio.is_tty(0) {
+        notice("Interactive confirmation unavailable; declining ${std.json.encode(safe)}.")
+        return .Declined
+    }
+    let answer = scopedAnswer(safe, initial) catch {
+        std.sys.IoError { .. } => {
+            notice("Interactive confirmation unavailable; declining ${std.json.encode(safe)}.")
+            return .Declined
+        },
+    }
+    if answer is .Cancelled {
+        notice("\nCancelled — aborting.")
+    } else {
+        let reply = if answer is .Accepted { "yes" } else { "no" }
+        std.sys.Stdio.write_err_bytes_no_sigpipe("$reply\n") catch {
+            std.sys.IoError { .. } => return .Declined,
+        }
+    }
+    answer
+}
+
+/// A terminal-independent progress label for setup actions. Never absorb their errors.
+pub fn withProgress<T>(label: str, action: () -> T fails E) -> T needs { std.sys.Stdio } fails E {
+    let safe = bounded(label)
+    notice("… $safe")
+    errdefer notice("✖ $safe failed")
+    let result = action()?
+    notice("✔ $safe")
+    result
+}
