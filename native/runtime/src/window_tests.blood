@@ -46,3 +46,24 @@ test "a short whitespace suffix cannot confirm an array opener" {
 test "a short suffix without another NUL cannot confirm framed fields" {
     uncertainWindow("Report ready\n", "\"--token\", \"", "\" TOKEN=FAKEONE\x00PASSWORD=FAKETWO\nB", "\x00B=keep\n")
 }
+
+// A short suffix can still supply the exact evidence the formatter needs.
+test "a confirmed array opener keeps the independent line after a fallback break" {
+    let earlier = "Report ready\n"
+    let suffix = " [\r\n \""
+    let body = std.text.repeat("A", 131072 - suffix.len())
+    let text = "$earlier$body${suffix}Ready\" ]\n"
+    let result = terminalResult(text, earlier.len() + 131072, false, false)
+    assert result.stdout == "[output capped]\nReport ready\n \"Ready\" ]\n"
+}
+
+test "a confirming NUL keeps both markers after a fallback break" {
+    let earlier = "Report ready\n"
+    let start = "\"--token\", \""
+    let end = "\" TOKEN=FAKEONE\x00PASSWORD=FAKETWO\n\x00"
+    let fill = std.text.repeat("A", 131072 - start.len() - end.len())
+    let text = "$earlier$start$fill${end}B=keep\n"
+    let result = terminalResult(text, earlier.len() + 131072, true, false)
+    let pair = "\"--token\", \"[REDACTED]\""
+    assert result.stderr == "[output capped]\n$earlier$pair TOKEN=[REDACTED] PASSWORD=[REDACTED]\n B=keep\n"
+}
