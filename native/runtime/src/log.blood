@@ -148,3 +148,175 @@ priv fn safeArguments(argv: Vec<str>) -> Vec<str> {
     }
     safe
 }
+
+pub fn startRunLog(dir: str, now: std.time.Timestamp, header: Header) -> RunLog
+    needs { std.sys.Fs, std.sys.Stdio } {
+    // A trailing slash makes the kernel follow a final symlink.
+    let end = dir.len()
+    while end > 0 && dir.byte(end - 1) == 47 { end -= 1 }
+    let folder = dir[0..end].clone()
+    let run = createLog(folder, now) catch {
+        std.sys.IoError { .. } => {
+            let empty = RunLog {}
+            empty.unavailable()
+            empty
+        },
+    }
+    let args = safeArguments(header.argv)
+    for arg in args {
+        if arg.starts_with("--") {
+            run.invocation = arg.clone()
+            break
+        }
+    }
+    if run.disabled { return run }
+    let logs = listRunLogs(folder) ?? []
+    let remaining = logs.len().saturating_sub(20)
+    for i in 0..logs.len() {
+        if remaining == 0 { break }
+        let old = std.path.join(folder, logs[i])
+        if old == run.path { continue }
+        remaining -= 1
+        std.sys.Fs.remove(old) catch {
+            std.sys.IoError { .. } => run.write("[warning] Could not prune old log: ${logs[i]}"),
+        }
+    }
+    run.writeSafe("Haoshoku ${redactLog(header.version)}\nArgv: ${std.json.encode(args)}\nDate: ${iso(now)}")
+    run.write("OS NAME: ${header.osName}\nOS VERSION: ${header.osVersion}\nOmarchy: ${header.omarchy}")
+    run.write("Kernel: ${header.kernel}\nArch: ${header.arch}\nRuntime: compiled binary")
+    run
+}
+
+pub fn RunLog.recordNextStep(mut run: RunLog, step: str, guidance: str) {
+    run.steps.insert(step.clone(), bounded(guidance))
+}
+
+pub fn RunLog.recordOutput(mut run: RunLog, level: str, message: str, failure: bool = true)
+    needs { std.sys.Fs, std.sys.Stdio } {
+    let safe = redactLog(message)
+    run.writeSafe("[${redactLog(level)}] $safe")
+    if level == "error" && failure { run.failures.push(capDiagnostic(move safe)) }
+}
+
+pub fn RunLog.recordCommand(mut run: RunLog, argv: Vec<str>, result: Outcome, probe: bool = false)
+    needs { std.sys.Fs, std.sys.Stdio } {
+    run.writeResult(argv, result, probe, false)
+}
+
+// Only the private handoff from execute can vouch for a formatted stream.
+// Metadata on an externally constructed Outcome never bypasses redaction.
+priv fn RunLog.writeResult(mut run: RunLog, argv: Vec<str>, result: Outcome, probe: bool, internal: bool)
+    needs { std.sys.Fs, std.sys.Stdio } {
+    let label = if probe { "Probe" } else { "Command" }
+    let name = std.json.encode(safeArguments(argv))
+    run.writeSafe("$label: $name\nExit: ${result.code}\nDuration: ${result.elapsedMs} ms")
+    if result.code == 0 { return }
+    if !probe { run.failures.push(name.clone()) }
+    let output = if internal && result.stdoutCapped { result.stdout.clone() } else { redactLog(result.stdout) }
+    let marker = "[output capped]\n"
+    let offset: u64 = 0
+    if internal && result.stdoutCapped && output.starts_with(marker) {
+        run.writeSafe("[output capped]")
+        offset = marker.len()
+    }
+    let lines = std.text.trim_end(output[offset..output.len()]).split("\n")
+    let tail = lines.slice(lines.len().saturating_sub(50), lines.len())
+    run.writeSafe("Stdout (last 50 lines):\n${std.text.join(tail, "\n")}")
+    if internal && result.stderrCapped { run.writeSafe("Stderr:\n${result.stderr}") }
+    else { run.write("Stderr:\n${result.stderr}") }
+}
+
+// Compare full recorded identities by index. Only displayed names need
+// an index, and each additional name costs two separator bytes.
+priv fn failureNames(failures: Vec<str>) -> str {
+    let names = ""
+    let seen: Vec<u64> = []
+    for i in 0..failures.len() {
+        let repeated = for prior in seen {
+            if failures[prior] == failures[i] { break true }
+        } else { false }
+        if repeated { continue }
+        if !seen.is_empty() {
+            if names.len() == 1999 { names.push(";"); break }
+            names.push("; ")
+        }
+        seen.push(i)
+        let end = failures[i].floor_char_boundary(std.num.min(200, failures[i].len()))
+        let take = failures[i].floor_char_boundary(std.num.min(end, 2000 - names.len()))
+        names.push(failures[i][0..take])
+        // An aggregate cut ends the joined prefix even if a scalar did not fit.
+        if take < end || names.len() == 2000 { break }
+    }
+    names
+}
+
+pub fn RunLog.finish(mut run: RunLog, code: u8 = 0)
+    needs { std.sys.Fs, std.sys.Stdio } {
+    if run.finished { return }
+    if code != 0 && run.failures.is_empty() { run.failures.push("${run.invocation} (exit $code)") }
+    let count = run.failures.len()
+    let summary = ""
+    if count > 0 {
+        let label = if count == 1 { "command/step" } else { "commands/steps" }
+        summary.push("$count failed $label: ${failureNames(run.failures)}. ")
+    }
+    let path = if run.path.is_empty() { "unavailable" } else { redactLog(run.path) }
+    summary.push("Log: $path")
+    if run.steps.len() > 0 {
+        summary.push("\nNext steps:")
+        for key in run.steps.keys_view() {
+            let guidance = run.steps.get(key) ?? ""
+            summary.push("\n  - $guidance")
+        }
+    }
+    run.writeSafe(summary.clone())
+    std.sys.Stdio.write_out_no_sigpipe("$summary\n") ?? ()
+    run.finished = true
+}
+
+priv fn optionalText(path: str) -> str needs { std.sys.Fs } {
+    (std.sys.Fs.read_text(path) ?? "unknown").trim()
+}
+
+priv fn releaseField(release: str, key: str) -> str {
+    let field = "$key="
+    for line in release.lines() {
+        if line.starts_with(field) {
+            let value = line[field.len()..line.len()]
+            if value.is_empty() || value == "\"\"" { return "unknown" }
+            if value.len() >= 2 && value.starts_with("\"") && value.ends_with("\"") {
+                return value[1..value.len() - 1].clone()
+            }
+            return value.clone()
+        }
+    }
+    "unknown"
+}
+
+pub fn systemHeader(version: str, argv: Vec<str>, home: str) -> Header
+    needs { std.sys.Env, std.sys.Fs } {
+    let release = optionalText("/etc/os-release")
+    let root = std.path.join(home, ".local/share/omarchy")
+    let omarchy = if (std.sys.Fs.exists(root) ?? false) || commandExists("omarchy") {
+        let installed = optionalText(std.path.join(root, "version"))
+        "present ($installed)"
+    } else { "absent" }
+    let arch = match std.os.host_arch() {
+        .Some(.Aarch64) => "arm64",
+        .Some(.X86_64) => "x64",
+        .None => "unknown",
+    }
+    Header {
+        version: version.clone(), argv: argv.clone(), arch: arch, omarchy: omarchy,
+        osName: releaseField(release, "NAME"), osVersion: releaseField(release, "VERSION"),
+        kernel: optionalText("/proc/sys/kernel/osrelease"),
+    }
+}
+
+pub fn RunLog.command(mut run: RunLog, argv: Vec<str>, options: Options, probe: bool = false) -> Outcome
+    needs { std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Net,
+        std.sys.Poll, std.sys.Signals } {
+    let result = execute(argv, options)
+    run.writeResult(argv, result, probe, true)
+    result
+}
