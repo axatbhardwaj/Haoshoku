@@ -1,0 +1,178 @@
+namespace haoshoku_runtime
+
+priv fn sensitiveAssignment(s: str, open: u64) -> bool {
+    if open == 0 || s.byte(open - 1) != 61 { return false }
+    for key in ["token=", "password="] {
+        if open < key.len() { continue }
+        let start = open - key.len()
+        if (start == 0 || !std.text.is_ascii_alnum(s.byte(start - 1))) && s.matches_at(start, key) { return true }
+    }
+    false
+}
+
+// Keep only the alternatives visited before a particular owned closer.
+// A fresh path from the closer itself has no part in this summary.
+@derive(Copy)
+priv struct Span { close: u64, next: u64, end: u64 = 0 }
+
+priv struct Spans { heads: Vec<u64>, entries: Vec<Span> }
+
+priv fn Spans.add(mut spans: Spans, start: u64, close: u64) {
+    if start >= close { return }
+    let link = spans.heads[start]
+    while link != 0 {
+        let span = spans.entries[link - 1]
+        if span.close == close { return }
+        link = span.next
+    }
+    spans.entries.push(Span { close, next: spans.heads[start] })
+    spans.heads[start] = spans.entries.len()
+}
+
+priv fn Spans.until(spans: Spans, start: u64, close: u64) -> u64 {
+    if start >= close { return 0 }
+    let link = spans.heads[start]
+    while link != 0 {
+        let span = spans.entries[link - 1]
+        if span.close == close { return span.end }
+        link = span.next
+    }
+    0
+}
+
+// Propagate requests once along visible edges. Per quote character the
+// candidates are bounded by the first three visible or definitely plain
+// quotes and the visible successors of those plain quotes (quoteClaims).
+// Advancing the start only decreases the rank of a remaining candidate.
+priv fn ownedSpans(claims: Vec<Claim>, gapEnd: Vec<u64>, edge: Vec<u64>, order: Paths) -> Spans {
+    let spans = Spans { heads: Vec.filled(edge.len(), 0u64), entries: [] }
+    for claim in claims {
+        if !claim.matched { continue }
+        let close = claim.after - 1
+        let bare = gapEnd[claim.start]
+        if reaches(order, claim.start, close) { spans.add(edge[claim.start], close) }
+        if bare > claim.start && reaches(order, bare, close) { spans.add(bare, close) }
+    }
+    for i in 0..gapEnd.len() {
+        let link = spans.heads[i]
+        while link != 0 {
+            let span = spans.entries[link - 1]
+            spans.add(edge[i], span.close)
+            link = span.next
+        }
+    }
+    spans
+}
+
+// Raw and escaped quotes can nest inside each other. Pair each kind
+// independently so a single quote in prose cannot steal a later closer.
+priv fn valueEnds(s: str, assignment: bool, events: Vec<Event>) -> Vec<u64> {
+    wordEnds(s, assignment, events, false, "")
+}
+
+priv fn wordEnds(s: str, assignment: bool, events: Vec<Event>, initialArray: bool, ahead: str) -> Vec<u64> {
+    let n = s.len()
+    let look = if ahead.is_empty() { s.clone() } else { "$s$ahead" }
+    let kind = Vec.filled(n + 1, 0u64)
+    let wrappers: Vec<(u64, u64)> = []
+    let open = Vec.filled(5, n)
+    let closing: Set<u64> = Set.new()
+    let arrayEnd: Set<u64> = Set.new()
+    let assignedEnd: Set<u64> = Set.new()
+    let inArray = initialArray
+    let quotes = quoteClaims(events, n)
+    let i: u64 = 0
+    while i < n {
+        let c = s.byte(i)
+        if c == 10 {
+            for j in 1..5 { open[j] = n }
+        }
+        if c == 91 && look.matches_at(spaces(look, i + 1), "\"") { inArray = true }
+        if c == 93 { inArray = false }
+        let q = i
+        i += std.text.decode_char(s, q).len
+        if c == 34 || c == 39 {
+            let state = quotes.parity[q]
+            let escaped = !state.plain
+            let k = (if c == 34 { 1u64 } else { 2u64 }) + (if escaped { 2u64 } else { 0u64 })
+            kind[q] = k
+            if state.plain && state.escaped { continue }
+            let start = if escaped && q > 0 && s.byte(q - 1) == 92 { q - 1 } else { q }
+            if open[k] != n {
+                let _ = closing.insert(q)
+                if q + 1 == n || !std.text.is_ascii_alnum(s.byte(q + 1)) {
+                    wrappers.push((open[k], start))
+                }
+                if sensitiveAssignment(s, open[k]) {
+                    let _ = assignedEnd.insert(q)
+                }
+                let delim = spaces(look, q + 1)
+                let comma = look.matches_at(delim, ",") && look.matches_at(spaces(look, delim + 1), "\"")
+                if inArray && k == 1 && (comma || look.matches_at(delim, "]")) {
+                    let _ = arrayEnd.insert(q)
+                }
+                open[k] = n
+            } else if start == 0 || !std.text.is_ascii_alnum(s.byte(start - 1)) {
+                open[k] = start
+            }
+        }
+    }
+    // Compute a fresh jump at every possible quote opener, even when it
+    // also closes an earlier field. Newlines bound ordinary fragments.
+    let stop = Vec.filled(n + 1, n)
+    let missing = n + 1
+    let line = n
+    let next = Vec.filled(3, missing)
+    let plain = Vec.filled(3, missing)
+    let jump = Vec.filled(n + 1, 0u64)
+    let edge = Vec.filled(n + 2, n + 1)
+    let alternate = Vec.filled(n + 1, 0u64)
+    let suffix = Vec.filled(n + 1, n)
+    let gapEnd = Vec.filled(n + 1, n)
+    while i > 0 {
+        i = s.floor_char_boundary(i - 1)
+        let k = kind[i]
+        let c = s.byte(i)
+        let scalar = std.text.decode_char(s, i)
+        let after = i + scalar.len
+        let space = std.text.is_whitespace(scalar.c)
+        gapEnd[i] = if space || c == 1 { gapEnd[after] } else { i }
+        if c == 10 {
+            line = i
+            for j in 1..3 {
+                next[j] = missing
+                plain[j] = missing
+            }
+        }
+        if k != 0 {
+            let key = if c == 34 { 1u64 } else { 2u64 }
+            let state = quotes.parity[i]
+            let link = if state.plain { plain[key] } else { next[key] }
+            let paired = link != missing
+            let end = if paired { link } else { line }
+            let boundary = after == n || spaces(s, after) > after || s.matches_at(after, ";") ||
+                s.matches_at(after, "}") || s.matches_at(after, ")")
+            suffix[i] = if boundary && kind[end] != k { i } else { suffix[end] }
+            let emptyTail = !paired && boundary && i > 0 &&
+                (std.text.is_ascii_space(s.byte(i - 1)) || s.byte(i - 1) == 61)
+            if arrayEnd.contains(i) || (assignedEnd.contains(i) && emptyTail) {
+                stop[i] = i
+            } else if closing.contains(i) && paired && kind[suffix[end]] == k {
+                let last = suffix[end]
+                stop[i] = if k > 2 && last > 0 && s.byte(last - 1) == 92 { last - 1 } else { last }
+            } else {
+                edge[i] = end
+                jump[i] = end
+                if state.plain && state.escaped && next[key] != missing { alternate[i] = next[key] }
+            }
+            next[key] = after
+            if !state.escaped { plain[key] = after }
+        } else if (assignment && (c == 38 || c == 59)) || space {
+            stop[i] = i
+        } else if c == 92 && kind[after] == 0 && !s.matches_at(after, "\x01") {
+            stop[i] = i
+        } else {
+            edge[i] = after
+            suffix[i] = suffix[after]
+        }
+    }
