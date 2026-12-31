@@ -1,0 +1,46 @@
+namespace haoshoku_runtime
+
+// Supply established ranges directly at the production presentation handoff.
+// The first component starts before the label, so its marker is already out.
+priv fn coveredLabelParts(coveredSpaces: u64) -> str {
+    let state = recordState()
+    let first = "blue bEaReR\n"
+    let masks = settledMasks(first)
+    masks.labelPhase = .Gap
+    masks.labelStart = 5
+    masks.ends[0] = first.len()
+    let (prefix, _) = finishLabels(first, mut masks, mut state, first.len(), false, true)
+    assert prefix == "[REDACTED]"
+    let gap = settledMasks("  ")
+    gap.ends[0] = coveredSpaces
+    let (middle, _) = finishLabels("  ", mut gap, mut state, 2, coveredSpaces > 0, true)
+    assert middle == ""
+    let last = "red ✓"
+    let value = settledMasks(last)
+    value.plain = valueEnds(last, false, orderedEvents(last, []))
+    let (end, _) = finishLabels(last, mut value, mut state, last.len(), false, false)
+    "$prefix$middle$end"
+}
+
+test "one part covered label and touching value share the prior marker" {
+    let text = "blue bEaReR\n  red ✓"
+    let state = recordState()
+    let masks = settledMasks(text)
+    masks.labels.insert(5, 14)
+    masks.ends[0] = 14
+    masks.ends[14] = 17
+    let (result, _) = finishLabels(text, mut masks, mut state, text.len(), false, false)
+    assert result == "[REDACTED] ✓"
+}
+
+test "covered intermediate gap connects the prior marker to the label value" {
+    assert coveredLabelParts(2) == "[REDACTED] ✓"
+}
+
+test "partly covered intermediate gap keeps only the uncovered space" {
+    assert coveredLabelParts(1) == "[REDACTED] [REDACTED] ✓"
+}
+
+test "uncovered intermediate gap survives cancellation of label presentation" {
+    assert coveredLabelParts(0) == "[REDACTED]  [REDACTED] ✓"
+}
