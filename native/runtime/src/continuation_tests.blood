@@ -1,0 +1,53 @@
+namespace haoshoku_runtime
+
+// These are formatter parts, independent of OS read boundaries.
+test "a projected continuation cannot settle a pending visible field" {
+    let state = recordState()
+    let (prefix, _) = classifyPart("Status token=\"Read", false, mut state, "", false, true)
+    assert prefix == "Status token="
+    assert state.pending && !state.stopped && !state.fieldAtEnd
+    let (edited, _) = classifyPart("\x07ing\" ✓", false, mut state, "", false, true)
+    assert edited == ""
+    assert state.stopped && !state.fieldAtEnd
+    let (later, _) = classifyPart("Finished\n", false, mut state, "", false)
+    assert later == ""
+}
+
+test "array lookahead preserves the element closer and clears after the closing part" {
+    let state = recordState()
+    let element = "\"token=private\""
+    let suffix = ", \"keep\" ]"
+    let (open, _) = classifyPart("[ ", false, mut state, element, false, true)
+    assert open == "[ "
+    assert state.array && state.needsLookahead
+    let (value, _) = classifyPart(element, false, mut state, suffix, false, true)
+    assert value == "\"token=[REDACTED]\""
+    assert state.array && state.needsLookahead
+    let (close, _) = classifyPart(suffix, false, mut state, "", false, true)
+    assert close == suffix
+    assert !state.array && state.needsLookahead
+    let (next, _) = classifyPart("Ready\n", false, mut state, "", false, true)
+    assert next == "Ready\n"
+    assert !state.array && !state.needsLookahead
+}
+
+test "a later NUL confirms the next named field before its terminator arrives" {
+    let state = recordState()
+    let first = "TOKEN=FAKEONE\x07\x00PASSWORD=FAKETWO"
+    let (fields, _) = classifyPart(first, false, mut state, "", true, true)
+    assert fields == "TOKEN=[REDACTED] PASSWORD=[REDACTED]"
+    assert state.needsLookahead && !state.fieldAtEnd
+    let (suffix, _) = classifyPart("\x00B=keep\x00", false, mut state, "", false)
+    assert suffix == " B=keep "
+}
+
+test "a completed visible field remains settled through its independent suffix" {
+    let state = recordState()
+    let (prefix, _) = classifyPart("Status token=\"Read", false, mut state, "", false, true)
+    assert prefix == "Status token=" && !state.fieldAtEnd
+    let (value, _) = classifyPart("ing\" Reading ✓", false, mut state, "", false, true)
+    assert value == "[REDACTED] Reading ✓"
+    assert state.fieldAtEnd && !state.pending && !state.stopped
+    let (next, _) = classifyPart("Finished\n", false, mut state, "", false)
+    assert next == "Finished\n" && !state.fieldAtEnd
+}
