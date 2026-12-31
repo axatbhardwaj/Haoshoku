@@ -1,0 +1,35 @@
+namespace haoshoku_runtime
+
+// The first line can advance. The last byte of the remaining window
+// closes the quote or terminates the bare run, with no deferred break.
+test "quoted assignment closing at capacity retains its marker" {
+    check_settled_capacity("Status token=\"", "\"", "", "Status token=[REDACTED]")
+}
+
+test "quoted assignment closing at capacity with another byte omits the record" {
+    check_settled_capacity("Status token=\"", "\"", "A", "")
+}
+
+test "quoted option closing at capacity retains its marker" {
+    check_settled_capacity("Status --token '", "'", "", "Status --token [REDACTED]")
+}
+
+test "quoted option closing at capacity with another byte omits the record" {
+    check_settled_capacity("Status --token '", "'", "A", "")
+}
+
+test "bare assignment terminated at capacity retains its semicolon" {
+    check_settled_capacity("Status token: ", ";", "", "Status token: [REDACTED];")
+}
+
+test "bare assignment terminated at capacity with another byte omits the record" {
+    check_settled_capacity("Status token: ", ";", "A", "")
+}
+
+test "bare option terminated at capacity retains its semicolon" {
+    check_settled_capacity("Status --token=", ";", "", "Status --token=[REDACTED];")
+}
+
+test "bare option terminated at capacity with another byte omits the record" {
+    check_settled_capacity("Status --token=", ";", "A", "")
+}
