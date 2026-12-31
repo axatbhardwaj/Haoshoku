@@ -1,5 +1,30 @@
 namespace haoshoku_runtime
 
+test "raw impossible label after ordinary possessive preserves same line prefix" {
+    let output = redactLog("Résumé\nToday's status bEaReR\t\n  \"\nFinished reading\n")
+    assert redactLog("Other ready\n") == "Other ready\n"
+    assert output == "Résumé\nToday's status "
+}
+
+test "possessive before impossible label agrees across the formatter gap" {
+    let first = "Résumé\nToday's status bEaReR\t\n"
+    let rest = "  \"\n"
+    let end = "Finished reading\n"
+    let state = recordState()
+    let (prefix, _) = classifyPart(first, false, mut state, "", false, true)
+    let (stop, _) = classifyPart(rest, false, mut state, "", false, true)
+    let (later, _) = classifyPart(end, false, mut state, "", false)
+    assert "$prefix$stop$later" == "Résumé\nToday's status "
+    assert redactLog("$first$rest$end") == "$prefix$stop$later"
+}
+
+test "ordinary possessive leaves completed label presentation intact" {
+    let state = recordState()
+    let (first, _) = classifyPart("Today's status bEaReR\t\n", false, mut state, "", false, true)
+    let (last, _) = classifyPart("  Reading ✓", false, mut state, "", false)
+    assert "$first$last" == "Today's status Bearer [REDACTED] ✓"
+}
+
 // Supply established ranges directly at the production presentation handoff.
 // The first component starts before the label, so its marker is already out.
 priv fn coveredLabelParts(coveredSpaces: u64) -> str {
