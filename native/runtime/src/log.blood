@@ -1,5 +1,31 @@
 namespace haoshoku_runtime
 
+pub struct Header {
+    version: str = "unknown",
+    argv: Vec<str> = [],
+    osName: str = "unknown",
+    osVersion: str = "unknown",
+    omarchy: str = "absent",
+    kernel: str = "unknown",
+    arch: str = "unknown",
+}
+
+pub struct RunLog {
+    path: str = "",
+    priv inode: u64 = 0,
+    priv device: u64 = 0,
+    priv disabled: bool = false,
+    priv finished: bool = false,
+    priv invocation: str = "run",
+    priv failures: Vec<str> = [],
+    priv steps: Map<str, str> = Map.new(),
+}
+
+pub fn logDirectory(home: str, state: str) -> str {
+    let root = if state.is_empty() { std.path.join(home, ".local/state") } else { state.clone() }
+    std.path.join(root, "haoshoku/logs")
+}
+
 priv fn logName(name: str) -> bool {
     let pattern = "0000-00-00T00-00-00.000Z.log"
     if name.len() != pattern.len() { return false }
@@ -16,4 +42,109 @@ pub fn listRunLogs(dir: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.Io
     let logs = [entry.name.clone() for entry in entries if entry.kind is .File && logName(entry.name)]
     logs.sort()
     logs
+}
+
+priv fn iso(now: std.time.Timestamp) -> str {
+    let raw = std.time.format_rfc3339(now)
+    let padded = raw.replace("Z", "000")
+    let ms = if raw.byte(19) == 46 { padded[20..23].clone() } else { "000" }
+    "${raw[0..19]}.${ms}Z"
+}
+
+// Create missing parents privately without changing existing home or state modes.
+priv fn makePrivateDirs(dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if dir.is_empty() { fail std.sys.io(.Invalid, dir) }
+    // Visit every existing ancestor before making changes. NoFollow on
+    // the final descriptor alone cannot catch an earlier symlink.
+    let pending: Vec<str> = []
+    let current = if dir.starts_with("/") { "/" } else { "" }
+    for part in dir.split("/") {
+        if part.is_empty() { continue }
+        if part == "." || part == ".." { fail std.sys.io(.Invalid, dir) }
+        current = std.path.join(current, part)
+        if std.sys.Fs.exists(current)? {
+            if !(std.sys.Fs.lstat(current)?.kind is .Dir) { fail std.sys.io(.NotDir, current) }
+        } else {
+            pending.push(current.clone())
+        }
+    }
+    for path in pending {
+        std.sys.Fs.create_dir_mode(path, 448) catch {
+            std.sys.IoError { kind, path: file } => {
+                if !(kind is .Exists) || !(std.sys.Fs.lstat(file)?.kind is .Dir) {
+                    fail std.sys.io(kind, file)
+                }
+            },
+        }
+    }
+}
+
+priv fn createLog(dir: str, now: std.time.Timestamp) -> RunLog
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    makePrivateDirs(dir)?
+    let folder = std.sys.Fs.open(dir, .ReadNonBlockNoFollow)?
+    defer std.sys.Fs.close_quiet(move folder)
+    if !(std.sys.Fs.stat_fd(folder)?.kind is .Dir) { fail std.sys.io(.NotDir, dir) }
+    std.sys.set_file_mode(folder, 448)?
+    for offset in 0..100 {
+        let stamp = iso(std.time.add(now, std.time.millis(offset.to_i64())) ?? now)
+        let path = std.path.join(dir, "${stamp.replace(":", "-")}.log")
+        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 384) catch {
+            std.sys.IoError { kind, path: file } => {
+                if kind is .Exists { continue }
+                fail std.sys.io(kind, file)
+            },
+        }
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.set_file_mode(fd, 384)?
+        let info = std.sys.Fs.stat_fd(fd)?
+        return RunLog { path: path, inode: info.inode, device: info.dev }
+    }
+    fail std.sys.io(.Exists, dir)
+}
+
+priv fn RunLog.unavailable(mut run: RunLog) needs { std.sys.Stdio } {
+    if run.disabled { return }
+    run.disabled = true
+    notice("Run logging unavailable; continuing without a log.")
+}
+
+priv fn append(run: RunLog, value: str)
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(run.path, .ReadWriteNoFollow)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let info = std.sys.Fs.stat_fd(fd)?
+    if !(info.kind is .File) || info.inode != run.inode || info.dev != run.device ||
+        info.nlink != 1 || info.mode & 511 != 384 {
+        fail std.sys.io(.Denied, run.path)
+    }
+    let line = "$value\n"
+    // write_at promises a full write. Treat a short provider write as unavailable.
+    if std.sys.Fs.write_at(fd, info.len, line)? != line.len() {
+        fail std.sys.io(.Invalid, run.path)
+    }
+}
+
+priv fn RunLog.writeSafe(mut run: RunLog, move value: str)
+    needs { std.sys.Fs, std.sys.Stdio } {
+    if run.disabled || run.finished { return }
+    append(run, capDiagnostic(move value)) catch { std.sys.IoError { .. } => run.unavailable() }
+}
+
+priv fn RunLog.write(mut run: RunLog, value: str)
+    needs { std.sys.Fs, std.sys.Stdio } {
+    run.writeSafe(redactLog(value))
+}
+
+// Serialize only sanitized arguments. A single argument can contain
+// whitespace, quotes or line breaks, so hide it before encoding.
+priv fn safeArguments(argv: Vec<str>) -> Vec<str> {
+    let safe: Vec<str> = []
+    let hide = false
+    for arg in argv {
+        let (text, sensitive) = diagnostic(arg)
+        safe.push(if hide { "[REDACTED]" } else { text })
+        hide = sensitive
+    }
+    safe
 }
