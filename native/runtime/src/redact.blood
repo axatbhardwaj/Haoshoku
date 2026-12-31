@@ -47,8 +47,9 @@ priv fn stripControls(value: str, mut boundaries: Set<u64>, mut hidden: Vec<Cons
             // In particular, env -0 uses NUL between fields. Never glue the
             // preceding value to the next credential name.
             state = escapeByte(.Plain, c)
-            if state is .Plain && (if clean.len() == 0 { continued } else { clean.view_of()[clean.len() - 1] != 1 }) {
-                clean.push_byte(if c == 0 && envField(value, i, laterNul) { 32 } else { 1 })
+            if state is .Plain && (continued || clean.len() > 0) {
+                if c == 0 && envField(value, i, laterNul) { clean.push_byte(32) }
+                else if clean.len() == 0 || clean.view_of()[clean.len() - 1] != 1 { clean.push_byte(1) }
             }
         } else if state is .Plain { clean.push_byte(c) }
         else {
