@@ -1,0 +1,37 @@
+namespace haoshoku_runtime
+
+// ECMA-48 sequences may span reads. Consume their final byte too, even when
+// it looks like a prompt answer or part of the next word in a diagnostic.
+@derive(Copy)
+priv enum Escape { Plain, Start, Intermediate, Csi, String, StringEscape, Single }
+
+priv fn escapeByte(state: Escape, c: u8) -> Escape {
+    if state is .String || state is .StringEscape {
+        if c == 7 || c == 156 || (state is .StringEscape && c == 92) { return .Plain }
+        return if c == 27 { .StringEscape } else { .String }
+    }
+    if c == 27 { return .Start }
+    if state is .Start {
+        match c {
+            91 => return .Csi,
+            80 | 88 | 93 | 94 | 95 | 107 => return .String,
+            78 | 79 => return .Single,
+            _ => (),
+        }
+    }
+    if state is .Start || state is .Intermediate {
+        return if c >= 32 && c <= 47 { .Intermediate } else { .Plain }
+    }
+    if state is .Csi && (c < 64 || c > 126) { return .Csi }
+    match c {
+        142 | 143 => .Single,
+        155 => .Csi,
+        144 | 152 | 157 | 158 | 159 => .String,
+        _ => .Plain,
+    }
+}
+
+// A Unicode scalar is valid in a title or control string, never in CSI or SS3.
+priv fn afterUnicode(state: Escape) -> Escape {
+    if state is .String || state is .StringEscape { .String } else { .Plain }
+}
