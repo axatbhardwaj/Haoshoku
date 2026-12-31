@@ -1,0 +1,150 @@
+namespace haoshoku_runtime
+
+test "redact before cutting a long credential and keep safe context" {
+    let value = "token="
+    for _ in 0..20000 { value.push("x") }
+    value.push(" suffix")
+    assert bounded(value) == "token=[REDACTED] suffix"
+}
+
+test "strip controls and conceal credentials in command diagnostics" {
+    for s in ["ghp_private", "gho_private", "ghu_private", "ghs_private", "ghr_private",
+        "github_pat_private", "tskey-private", "sk-private", "TOKEN: private", "MY_PASSWORD=private",
+        "Bearer private", "https://login.tailscale.com/a/private", "--token private",
+        "--password=private", "https://usr:private@example.test", "https://test/?token=private&ok=1",
+        r#"password="the private thing""#, r#"password=\"the private thing\""#,
+        r#"["program","--password","the private thing","--token","private"]"#] {
+        let safe = redactLog(s)
+        assert !safe.contains("private") && safe.contains("[REDACTED]")
+    }
+    assert redactLog("\x1b[31mBearer private\x1b[0m") == "Bearer [REDACTED]"
+    let large = std.text.repeat("漢", 6000)
+    assert bounded(large).ends_with("\n[output capped]") && bounded(large).len() < 16410
+}
+
+test "redaction preserves credential boundaries after CR, Unicode spaces and ANSI" {
+    for s in ["progress\rtoken=private", "Bearer private", "TOKEN　=　private",
+        "before\x1b[0m --token=private", "https://login.tailscale.com/a/private"] {
+        assert !redactLog(s).contains("private")
+    }
+}
+
+test "nested credentials never expose the inner secret" {
+    for s in ["X-Auth-Token: Bearer private", "access_token=Bearer private",
+        "--token Bearer private", "password: bEaReR private", "https://login.tailscale.com/a/Bearer private",
+        "ghp_https://login.tailscale.com/a/private", "token=abc;Bearer private",
+        "https://login.tailscale.com/a/--token private", "token:--token private",
+        "sk-token=private", "Bearer Bearer private", "ghp_token=private"] {
+        assert !redactLog(s).contains("private")
+    }
+}
+
+test "terminal resets and control strings cannot conceal a credential prefix" {
+    for reset in ["\x1b(B\x1b[m", "\x1b)0", "\x1bPfoo\x1b\\", "\u{009b}31m",
+        "\x1b]title\x07", "\x1b^foo\u{009c}", "\x1bXfoo\x1b\\", "\x1b_foo\x07", "\x7f"] {
+        assert redactLog("${reset}token=private") == "token=[REDACTED]"
+        assert redactLog("${reset}ghp_private") == "[REDACTED]"
+    }
+}
+
+test "line endings and incomplete quotes preserve following diagnostics" {
+    assert redactLog("first\r\nsecond\rthird") == "first\nsecond\nthird"
+    assert redactLog("password=private\u{00a0}keep") == "password=[REDACTED]\u{00a0}keep"
+    // An ordinary quote still open at LF withholds from the value opener, including an introducing slash.
+    assert redactLog("password=\"private\nkeep") == "password="
+    assert redactLog("password=\"private\\\"\nkeep") == "password=[REDACTED]\nkeep"
+    assert redactLog("password='private\\\nkeep") == "password="
+    assert redactLog("password=\\\"private\nkeep") == "password="
+}
+
+test "control separated fields cannot merge into a credential prefix" {
+    for sep in ["\x00", "\x08\x08", "\x0b", "\x0c", "\x7f", "\u{0085}", "\x01", "\x1f"] {
+        for field in ["PASSWORD=private", "token=private", "ghp_private", "Bearer private"] {
+            let text = redactLog("MODE=x1${sep}${field}${sep} end")
+            assert text.starts_with("MODE=x1") && text.ends_with("end")
+            assert !text.contains("private") && text.contains("[REDACTED]")
+        }
+        assert redactLog("Bearer${sep}private") == "Bearer [REDACTED]"
+        for key in ["password=abc", "Bearer abc", "ghp_abc", "--token abc"] {
+            assert !redactLog("$key${sep}private keep").contains("private")
+        }
+    }
+}
+
+test "interrupted terminal sequences preserve the next scalar or line" {
+    for prefix in ["\x1b", "\x1b[31", "\x1b(", "\x1bO", "\u{009b}"] {
+        assert redactLog("ok${prefix}漢token=private") == "ok漢token=[REDACTED]"
+        assert redactLog("ok${prefix}\r\ntoken=private") == "ok\ntoken=[REDACTED]"
+    }
+    for title in ["\x1bk漢title\x1b\\", "\x1b]漢title\x07", "\x1bP漢title\u{009c}"] {
+        assert redactLog("${title}token=private") == "token=[REDACTED]"
+    }
+    assert redactLog("ok\x1b]0;title\nkeep\ntoken=private") == "ok\nkeep\ntoken=[REDACTED]"
+}
+
+test "nested URL assignments and joined shell quotes redact the entire value" {
+    for field in [r#"https://token="foo@private""#, r#"https://user:password="foo@private""#,
+        "https://token=foo@private", "https://token='abc@private'", r#"\"--password=']'abcprivate"#,
+        r#"password='first'"private""#, "token=abc'private part'", "token='a'private",
+        r#"https://token=\"foo@private\""#] {
+        let text = redactLog("$field keep")
+        assert text.contains("[REDACTED]") && !text.contains("private")
+        assert text.ends_with(" keep")
+    }
+}
+
+test "closing quotes do not start a second value that consumes the diagnostic" {
+    for word in ["Bearer", "--token", "--password", "token="] {
+        assert redactLog("password=\"my $word \" keep") == "password=[REDACTED] keep"
+    }
+    assert redactLog(r#"["--token","private","keep"]"#) == r#"["--token","[REDACTED]","keep"]"#
+}
+
+test "terminal sequences preserve both concealed boundaries and split names" {
+    for reset in ["\x1b]漢\x07", "\x1bkname\x1b\\", "\x1b[0m"] {
+        assert !redactLog("MODE=x1${reset}token=private").contains("private")
+        assert !redactLog("token=abc${reset}Bearer private").contains("private")
+        assert !redactLog("x${reset}ghp_private").contains("private")
+        assert !redactLog("to${reset}ken=private").contains("private")
+        assert !redactLog("password=ab${reset}private").contains("private")
+    }
+}
+
+test "incomplete userinfo conceals a password and leaves valid endpoints intact" {
+    assert !redactLog("token=abc\x00https://user:private keep").contains("private")
+    for safe in ["https://service.test:8080/path", "http://[::1]:1200", "https://host/path:details"] {
+        assert redactLog(safe) == safe
+    }
+}
+
+test "quoted suffixes inside partial URLs stop before the next diagnostic" {
+    for s in [r#"https://user:password="first private""#, r#"https://user:token="foo @private""#,
+        "token=first' private'", "password=first' part'private"] {
+        let text = redactLog("$s keep")
+        assert !text.contains("private") && text.ends_with(" keep")
+    }
+    assert redactLog(r#"["--token","my Bearer ","keep"]"#) == r#"["--token","[REDACTED]","keep"]"#
+    assert redactLog(r#"["https://host:8080","keep"]"#) == r#"["https://host:8080","keep"]"#
+}
+
+test "URL credentials win over ports, quotes and delimiters" {
+    for mark in ["'", "\"", "\\", "?", "#", "@", ";", ",", ")", "]", "漢"] {
+        assert redactLog("https://user:12${mark}private@host/x") == "https://[REDACTED]@host/x"
+    }
+    for tail in [".", ", retry", ")", ";", "]", "?ok=1", "#fragment", ":", ">", "}", "|", "`"] {
+        let endpoint = "http://localhost:3000$tail"
+        assert redactLog(endpoint) == endpoint
+    }
+    assert redactLog(r#"cmd "token=private" "--flag" "keep""#) == r#"cmd "token=[REDACTED]" "--flag" "keep""#
+    assert redactLog("cmd 'password=private' 'keep'") == "cmd 'password=[REDACTED]' 'keep'"
+    assert redactLog("token=private\x00MODE=one\x00OK=two\x00").contains("MODE=one OK=two")
+}
+
+test "nested and repeated credentials redact as one region" {
+    for key in ["https://login.tailscale.com/a/", "token=", "--password="] {
+        let text = std.text.repeat(key, 2048)
+        let safe = redactLog("${text}private keep")
+        assert !safe.contains("private") && safe.ends_with("[REDACTED] keep")
+        assert safe.len() < 40
+    }
+}
