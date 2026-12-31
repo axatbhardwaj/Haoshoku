@@ -129,7 +129,8 @@ priv fn formatWindow(mut record: Retention, mut bytes: std.bytes.Bytes) {
     } else {
         cut = data.len() - 16384
         while cut > 0 && data[cut - 1] != 10 && data[cut - 1] != 13 { cut -= 1 }
-        if cut == 0 {
+        let fallback = cut == 0
+        if fallback {
             cut = data.len() - 1
             while cut > 0 && data[cut - 1] != 10 && data[cut - 1] != 13 { cut -= 1 }
         }
@@ -152,8 +153,11 @@ priv fn formatWindow(mut record: Retention, mut bytes: std.bytes.Bytes) {
                 // A settled field may have an independent suffix. Stage
                 // the record until EOF or another byte requires space.
                 let settled = cut == data.len() && record.state.fieldAtEnd
+                // Only an exact end can stage a field without lookahead.
+                // With a deferred break, another byte is already known.
+                let field = record.state.completed || record.state.pending
                 let canAdvance = (cut < data.len() || label || settled) && !record.state.needsLookahead
-                if canAdvance || record.state.completed || record.state.pending {
+                if canAdvance || (cut == data.len() && field) {
                     commitLines(mut record, prefix, false)
                     record.atLimit = cut == data.len()
                 } else {
@@ -167,8 +171,21 @@ priv fn formatWindow(mut record: Retention, mut bytes: std.bytes.Bytes) {
             let boundaries: Set<u64> = Set.new()
             let hidden: Vec<Consumed> = []
             let ahead = stripControls(suffix, mut boundaries, mut hidden, true)
-            let (rendered, _) = classifyPart(part, false, mut record.state, ahead, suffix.contains("\x00"), true)
-            commitLines(mut record, rendered, false)
+            let laterNul = suffix.contains("\x00")
+            let incomingArray = record.state.array
+            let (rendered, _) = classifyPart(part, false, mut record.state, ahead, laterNul, true)
+            // A fallback break can leave less than the normal reserve,
+            // even zero bytes after a final CRLF. Require actual evidence
+            // before committing the line or evicting earlier records.
+            if fallback && record.state.needsLookahead {
+                let next = spaces(ahead, 0)
+                if ahead.matches_at(next, ",") { next = spaces(ahead, next + 1) }
+                let array = incomingArray || part.contains("[")
+                if (array && next == ahead.len()) || (part.contains("\x00") && !laterNul) {
+                    record.withheld = true
+                }
+            }
+            if !record.withheld { commitLines(mut record, rendered, false) }
         }
     }
     if record.state.stopped || record.state.label.phase is .Stopped { record.withheld = true }
