@@ -1,5 +1,135 @@
 namespace haoshoku_runtime
 
+// Feed the native record consumer directly, without starting a child.
+// The opposite stream settles between the two reads of the structured value.
+priv fn terminalResult(text: str, cut: u64, stderr: bool, capture: bool) -> Outcome {
+    let source = std.bytes.Bytes.new()
+    source.push_str(text)
+    let bytes = source.view_of()
+    let subject = newDrain()
+    let other = newDrain()
+    appendChunk(mut subject, bytes[0..cut], capture)
+    appendChunk(mut other, b"Other ready\n", false)
+    appendChunk(mut subject, bytes[cut..bytes.len()], capture)
+    if stderr { return outcome(mut other, mut subject, 7) }
+    outcome(mut subject, mut other, 7)
+}
+
+// The stable lines can be released first. Only the space, opening quote
+// and remaining value occupy the blocked 131072-byte working window.
+priv fn checkPairCapacity(bodyBytes: u64, close: str, expected: str) {
+    let settled = "Report ready\n\"--token\",\n"
+    let input = "$settled \"${std.text.repeat("A", bodyBytes)}$close"
+    let capacity = settled.len() + 131072
+    let first = terminalResult(input, settled.len() - 1, false, false)
+    let second = terminalResult(input, capacity, false, false)
+    assert first.stdout == second.stdout
+    for result in [first, second] {
+        assert result.code == 7 && result.stdoutCapped && !result.stderrCapped
+        assert result.stderr == "Other ready\n"
+        assert result.stdout == "[output capped]\n$settled$expected"
+    }
+}
+
+test "a structured value closed exactly at capacity retains its fitting final fragment" {
+    checkPairCapacity(131069, "\"", " \"[REDACTED]\"")
+}
+
+test "a structured value pending at exact capacity retains only earlier records" {
+    checkPairCapacity(131070, "", "")
+}
+
+test "a closer requiring an extra byte without progress preserves only earlier records" {
+    checkPairCapacity(131070, "\"", "")
+}
+
+// Resolve the last separator through the consumer, including any saved
+// CR. The only name awaiting whitespace is the one after the closed pair.
+priv fn checkWindowGap(stderr: bool, separator: str) {
+    let settled = "Report ready\n\"--token\",\n"
+    let suffix = "\" token"
+    let body = std.text.repeat("A", 131072 - 2 - suffix.len() - 1)
+    let source = std.bytes.Bytes.new()
+    source.push_str("$settled \"$body$suffix$separator")
+    let bytes = source.view_of()
+    let cut = settled.len() + 131072
+    let subject = newDrain()
+    let other = newDrain()
+    appendChunk(mut subject, bytes[0..cut], false)
+    appendChunk(mut other, b"Other ready\n", false)
+    if cut < bytes.len() { appendChunk(mut subject, bytes[cut..bytes.len()], false) }
+    let result = if stderr { outcome(mut other, mut subject, 7) } else { outcome(mut subject, mut other, 7) }
+    let expected = "[output capped]\n$settled \"[REDACTED]\" token\n"
+    assert result.stdoutCapped == !stderr && result.stderrCapped == stderr
+    if stderr { assert result.stderr == expected && result.stdout == "Other ready\n" }
+    else { assert result.stdout == expected && result.stderr == "Other ready\n" }
+    let gap = false
+    for field in subject.record.state.fields {
+        if field.gap { gap = true }
+    }
+    assert gap
+}
+
+test "bounded stdout carries the field gap across a window ending in LF" {
+    checkWindowGap(false, "\n")
+}
+
+test "bounded stderr carries the field gap across a window ending in LF" {
+    checkWindowGap(true, "\n")
+}
+
+test "bounded stdout carries the field gap across a window ending in lone CR" {
+    checkWindowGap(false, "\r")
+}
+
+test "bounded stderr carries the field gap across a window ending in lone CR" {
+    checkWindowGap(true, "\r")
+}
+
+test "bounded stdout carries the field gap across a split window CRLF" {
+    checkWindowGap(false, "\r\n")
+}
+
+test "bounded stderr carries the field gap across a split window CRLF" {
+    checkWindowGap(true, "\r\n")
+}
+
+// The quoted text excludes ordinary skipping. Only the oversized line
+// drops out, leaving the independent earlier record and one cap notice.
+priv fn checkProgressOutput(result: Outcome, stderr: bool, retainedText: str) {
+    let expected = "[output capped]\n$retainedText"
+    assert result.stdoutCapped == !stderr && result.stderrCapped == stderr
+    if stderr { assert result.stderr == expected && result.stdout == "Other ready\n" }
+    else { assert result.stdout == expected && result.stderr == "Other ready\n" }
+}
+
+priv fn checkDeferredState(stderr: bool, comma: bool, separator: str) {
+    let earlier = "Report ready\n"
+    let suffix = if comma { " \"--token\"," } else { " \"Ready\" token" }
+    let body = std.text.repeat("A", 131071 - suffix.len())
+    let source = std.bytes.Bytes.new()
+    source.push_str("$earlier$body$suffix$separator")
+    let bytes = source.view_of()
+    let capacity = earlier.len() + 131072
+    let preserved = true
+    for cut in [capacity - 1, capacity] {
+        let subject = newDrain()
+        let other = newDrain()
+        appendChunk(mut subject, bytes[0..cut], false)
+        appendChunk(mut other, b"Other ready\n", false)
+        if cut < bytes.len() { appendChunk(mut subject, bytes[cut..bytes.len()], false) }
+        let result = if stderr { outcome(mut other, mut subject, 7) } else { outcome(mut subject, mut other, 7) }
+        checkProgressOutput(result, stderr, earlier)
+        // A stale comma in a stopped consumer cannot carry an obligation.
+        let waiting = false
+        for field in subject.record.state.fields {
+            if (comma && field.arg.comma) || (!comma && field.gap) { waiting = true }
+        }
+        if subject.record.withheld || !waiting { preserved = false }
+    }
+    assert preserved
+}
+
 test "settled empty pair inserts one marker between its quotes" {
     let source = "Résumé\n\"--token\", \"\" ✓"
     assert redactLog(source) == "Résumé\n\"--token\", \"[REDACTED]\" ✓"
