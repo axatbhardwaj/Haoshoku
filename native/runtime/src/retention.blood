@@ -1,0 +1,192 @@
+namespace haoshoku_runtime
+
+priv struct Retention {
+    state: RecordState,
+    tail: str = "",
+    pending: str = "",
+    tooLong: bool = false,
+    withheld: bool = false,
+    atLimit: bool = false,
+    skipping: bool = false,
+    word: str = "",
+    separated: bool = true,
+}
+
+// Only a complete rendered line competes with previously committed lines.
+// A multiline argument may suppress a raw newline, so carry its fragment.
+priv fn commitLines(mut record: Retention, rendered: str, final: bool) {
+    let start: u64 = 0
+    while start < rendered.len() {
+        let end = start
+        while end < rendered.len() && rendered.byte(end) != 10 { end += 1 }
+        let complete = end < rendered.len()
+        if complete { end += 1 }
+        if record.pending.len() + end - start > 65536 { record.tooLong = true }
+        if !record.tooLong { record.pending.push(rendered[start..end]) }
+        if complete {
+            if !record.tooLong { record.tail.push(record.pending) }
+            record.pending = ""
+            record.tooLong = false
+        }
+        start = end
+    }
+    if final && !record.tooLong { record.tail.push(record.pending) }
+    if record.tail.len() <= 65536 { return }
+    let cut = record.tail.len() - 65536
+    while cut < record.tail.len() && record.tail.byte(cut - 1) != 10 { cut += 1 }
+    record.tail = record.tail[cut..record.tail.len()].clone()
+}
+
+priv fn inactive(record: Retention) -> bool {
+    if record.state.pending || !(record.state.label.phase is .Idle) { return false }
+    if record.state.array || record.tooLong || !record.pending.is_empty() { return false }
+    for field in record.state.fields {
+        if field.gap || field.assigned || field.arg.open || field.arg.closed || field.arg.comma { return false }
+    }
+    true
+}
+
+// Within the ordinary alphabet only a label can become mandatory on
+// whitespace. An assignment name can wait across whitespace for a delimiter.
+priv fn assignmentName(word: str) -> bool { word == "token" || word == "password" }
+
+// Return the stable byte count in this part, or None on loss. The count
+// decides entry only. Continuations need just the possible word and whether
+// a new word can start, even across arbitrarily long runs of spaces.
+priv fn ordinary(mut record: Retention, data: [u8]) -> Option<u64> {
+    let keys = diagnosticKeys()
+    let limit: u64 = 0
+    for key in keys { limit = std.num.max(limit, key.len()) }
+    let stable: u64 = 0
+    let i: u64 = 0
+    while i < data.len() {
+        let c = data[i]
+        if std.text.is_ascii_alnum(c) {
+            let start = i
+            while i < data.len() && std.text.is_ascii_alnum(data[i]) { i += 1 }
+            if record.separated {
+                record.word = ""
+                stable = start
+            }
+            // An excluded word stays excluded until a real separator.
+            if record.separated || !record.word.is_empty() {
+                let possible = false
+                if record.word.len() + (i - start) <= limit {
+                    record.word.push(std.text.ascii_lower_str(std.text.from_utf8_lossy(data[start..i])))
+                    for key in keys {
+                        if key.starts_with(record.word) { possible = true; break }
+                    }
+                }
+                if !possible { record.word = "" }
+            }
+            record.separated = false
+        } else {
+            let space = c == 32 || c == 9
+            if !space && c != 46 && c != 44 && c != 33 && c != 63 { return .None }
+            if space && record.word == "bearer" { return .None }
+            if !space || !assignmentName(record.word) { record.word = "" }
+            record.separated = true
+            i += 1
+        }
+        if record.word.is_empty() { stable = i }
+    }
+    .Some(stable)
+}
+
+// Never restart the formatter in the middle of a discarded record.
+// A trailing CR is left for its possible LF on the next read.
+priv fn skipLine(mut record: Retention, data: [u8], final: bool) -> u64 {
+    let end: u64 = 0
+    while end < data.len() && data[end] != 10 && data[end] != 13 { end += 1 }
+    if ordinary(mut record, data[0..end]) is .None {
+        record.withheld = true
+        return data.len()
+    }
+    let boundary = end < data.len()
+    if !final && (!boundary || (data[end] == 13 && end + 1 == data.len())) { return end }
+    // A real break fulfills mandatory whitespace or carries an assignment
+    // gap. End alone excludes a name that never received its separator.
+    if boundary && (record.word == "bearer" || assignmentName(record.word)) {
+        record.withheld = true
+        return data.len()
+    }
+    // Entry was inactive and the line cannot carry any state past its end.
+    record.state = recordState()
+    record.state.continued = true
+    record.skipping = false
+    record.word = ""
+    record.separated = true
+    if !boundary { return end }
+    if data[end] == 13 && end + 1 < data.len() && data[end + 1] == 10 { return end + 2 }
+    end + 1
+}
+
+priv fn formatWindow(mut record: Retention, mut bytes: std.bytes.Bytes) {
+    let data = bytes.view_of()
+    let cut: u64 = 0
+    if record.skipping {
+        cut = skipLine(mut record, data, false)
+    } else {
+        cut = data.len() - 16384
+        while cut > 0 && data[cut - 1] != 10 && data[cut - 1] != 13 { cut -= 1 }
+        if cut == 0 {
+            cut = data.len() - 1
+            while cut > 0 && data[cut - 1] != 10 && data[cut - 1] != 13 { cut -= 1 }
+        }
+        if cut == 0 {
+            // Validate and format the first full prefix once. In ordinary
+            // prose a later byte cannot shorten the already rendered prefix.
+            cut = data.len()
+            if data[cut - 1] == 13 || data[cut - 1] == 10 { cut -= 1 }
+            let eligible = inactive(record) && (ordinary(mut record, data[0..cut]) ?? 0) > 65536
+            let text = std.text.from_utf8_lossy(data[0..cut])
+            let (prefix, _) = classifyPart(text, false, mut record.state, "", false, true)
+            record.skipping = eligible && prefix.len() > 65536
+            if !record.skipping {
+                // Only an active skip needs the word tracked by ordinary.
+                record.word = ""
+                record.separated = true
+                // A real break remains for one normalized transition. A held
+                // label without a break must wait for end or one more byte.
+                let label = !(record.state.label.phase is .Idle)
+                // A settled field may have an independent suffix. Stage
+                // the record until EOF or another byte requires space.
+                let settled = cut == data.len() && record.state.fieldAtEnd
+                let canAdvance = (cut < data.len() || label || settled) && !record.state.needsLookahead
+                if canAdvance || record.state.completed || record.state.pending {
+                    commitLines(mut record, prefix, false)
+                    record.atLimit = cut == data.len()
+                } else {
+                    record.withheld = true
+                }
+            }
+        } else {
+            if data[cut - 1] == 13 && data[cut] == 10 { cut += 1 }
+            let part = std.text.from_utf8_lossy(data[0..cut])
+            let suffix = std.text.from_utf8_lossy(data[cut..data.len()])
+            let boundaries: Set<u64> = Set.new()
+            let hidden: Vec<Consumed> = []
+            let ahead = stripControls(suffix, mut boundaries, mut hidden, true)
+            let (rendered, _) = classifyPart(part, false, mut record.state, ahead, suffix.contains("\x00"), true)
+            commitLines(mut record, rendered, false)
+        }
+    }
+    if record.state.stopped || record.state.label.phase is .Stopped { record.withheld = true }
+    let rest = std.bytes.Bytes.new()
+    rest.push_bytes(data[cut..data.len()])
+    bytes = move rest
+}
+
+priv fn retained(mut record: Retention, bytes: std.bytes.Bytes) -> str {
+    let data = bytes.view_of()
+    let start = if record.skipping { skipLine(mut record, data, true) } else { 0u64 }
+    if !record.withheld && !record.skipping {
+        let final = std.text.from_utf8_lossy(data[start..data.len()])
+        let (rendered, _) = classifyPart(final, false, mut record.state, "", false)
+        // A stopped field leaves even the same-line prefix dependent on
+        // bounded paths. Only commit the earlier complete records.
+        if record.state.stopped || record.state.label.phase is .Stopped { record.withheld = true }
+        commitLines(mut record, rendered, !record.state.pending && !record.withheld)
+    }
+    "[output capped]\n${record.tail}"
+}
