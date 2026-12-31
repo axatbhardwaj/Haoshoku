@@ -176,3 +176,158 @@ priv fn wordEnds(s: str, assignment: bool, events: Vec<Event>, initialArray: boo
             suffix[i] = suffix[after]
         }
     }
+    // A definite closer ends the chain. An ambiguous one can either
+    // finish a segment here or leave it open for the next candidate.
+    let order = paths(edge)
+    let bypass = Vec.filled(n + 1, 0u64)
+    let choices = Vec.filled(n + 1, Continuations {})
+    let later = Vec.filled(3, Continuations {})
+    let h: u64 = 0
+    // A preceding slash can select a consumed opener without also
+    // selecting the fresh visible interpretation at the same offset.
+    let selected: u64 = 0
+    let spans = ownedSpans(quotes.claims, gapEnd, edge, order)
+    let reserved = Vec.filled(n + 1, 0u64)
+    i = n
+    while i > 0 {
+        i = s.floor_char_boundary(i - 1)
+        let bare = gapEnd[i]
+        let key = if s.byte(i) == 34 { 1u64 } else { 2u64 }
+        if s.byte(i) == 10 {
+            later[1] = Continuations {}
+            later[2] = Continuations {}
+        }
+        let branch = later[key]
+        if kind[i] != 0 {
+            let resume = if arrayEnd.contains(i) { i } else { stop[i + 1] }
+            choices[i] = prependQuote(branch, quotes.parity[i], resume)
+            later[key] = choices[i]
+        }
+        let consumed: u64 = 0
+        let owns = false
+        let alternatives: u64 = 0
+        // A reservation affects only a path that visits its closer.
+        // An opposite fragment can jump past it and retain its own end.
+        while h < quotes.claims.len() && quotes.claims[h].start == i {
+            let claim = quotes.claims[h]
+            h += 1
+            let close = claim.after - 1
+            let array = claim.matched && arrayEnd.contains(close)
+            let end = if array { close } else { stop[claim.after] }
+            let paths = choices[claim.first]
+            let extra = if !claim.inner { paths.single }
+                else if claim.escaped { paths.pairedEscape } else { paths.paired }
+            consumed = std.num.max(consumed, end)
+            bypass[i] = std.num.max(bypass[i], extra)
+            if claim.matched && reaches(order, i, close) {
+                owns = true
+                alternatives = std.num.max(alternatives, spans.until(edge[i], close))
+            }
+            if claim.matched && bare > i && reaches(order, bare, close) {
+                reserved[i] = bare + 1
+                consumed = std.num.max(consumed, spans.until(bare, close))
+            }
+        }
+        if arrayEnd.contains(i) {
+            selected = 0
+            continue
+        }
+        if !owns && edge[i] <= n { stop[i] = stop[edge[i]] }
+        let extra = bypass[i]
+        if kind[i] != 0 && edge[i] <= n && quotes.parity[i].plain {
+            extra = std.num.max(extra, branch.optional)
+        }
+        if alternate[i] != 0 { extra = std.num.max(extra, stop[alternate[i]]) }
+        let link = spans.heads[i]
+        while link != 0 {
+            let span = spans.entries[link - 1]
+            let rest = spans.until(edge[i], span.close)
+            spans.entries[link - 1] = Span { close: span.close, next: span.next,
+                end: std.num.max(std.num.max(consumed, extra), rest) }
+            link = span.next
+        }
+        if owns { stop[i] = alternatives }
+        if extra != 0 {
+            stop[i] = std.num.max(stop[i], extra)
+            bypass[i] = extra
+        }
+        if consumed != 0 {
+            stop[i] = std.num.max(stop[i], consumed)
+            jump[i] = std.num.max(jump[i], consumed)
+        }
+        if s.byte(i) == 92 && i + 1 < n && jump[i + 1] != 0 {
+            stop[i] = std.num.max(stop[i], selected)
+            // The selected endpoint contributes to the result, but the
+            // visible step still visits the delimiter for wrapper limits.
+            if kind[i + 1] == 0 { jump[i] = std.num.max(jump[i], selected) }
+        }
+        selected = std.num.max(consumed, bypass[i])
+    }
+    // A confirmed bare reading can cross a delimiter escaped by a
+    // backslash. Merge that endpoint before applying wrapper limits.
+    // Two adjacent suffix endpoints suffice for the one-scalar escape.
+    let bareEnd = n
+    let following = n
+    let escapedRun = false
+    i = n
+    while i > 0 {
+        let after = i
+        i = s.floor_char_boundary(i - 1)
+        let c = s.byte(i)
+        let next = bareEnd
+        if c == 92 {
+            bareEnd = following
+            escapedRun = true
+        } else if kind[i] != 0 || gapEnd[i] > i || (assignment && (c == 38 || c == 59)) {
+            bareEnd = i
+            escapedRun = false
+        }
+        following = next
+        // At the start of an assignment the existing quoted reading wins.
+        if escapedRun && !(assignment && c == 92 && kind[after] != 0) {
+            stop[i] = std.num.max(stop[i], bareEnd)
+        }
+    }
+    // Clamp only the interior. Each byte belongs to at most one pair per
+    // kind. A fragment jumping past the closer retains its own endpoint.
+    for (begin, close) in wrappers {
+        i = close
+        while i > begin + 1 {
+            let after = i
+            i = s.floor_char_boundary(i - 1)
+            if i <= begin { break }
+            let dest = if jump[i] == 0 { after } else { jump[i] }
+            let limit = stop[i]
+            if dest == close || (dest == close + 1 && quotes.parity[i].escaped && kind[close] <= 2) {
+                limit = std.num.min(limit, close)
+            } else if dest < close {
+                limit = std.num.min(limit, stop[dest])
+            } else if (kind[i] == 1 || kind[i] == 2) && kind[i] != kind[close] &&
+                i > 0 && std.text.is_ascii_alnum(s.byte(i - 1)) &&
+                s.matches_at(i + 1, "s") && spaces(s, i + 2) > i + 2 {
+                // A possessive inside a quotation belongs to the prose.
+                limit = i
+            }
+            // Only a separate transition that actually crosses the
+            // wrapper can escape the limit on the primary continuation.
+            let crossing = if bypass[i] > close + 1 { bypass[i] } else { 0u64 }
+            stop[i] = std.num.max(limit, crossing)
+        }
+    }
+    // A second column records only reservations that span a field gap.
+    // The scanner decides whether it is still reading that same field.
+    for target in reserved { stop.push(target) }
+    stop
+}
+
+test "owned spans stop at the closer and ignore duplicate requests" {
+    let edge: Vec<u64> = [1u64, 2, 3, 3]
+    let claim = Claim { start: 0, after: 3, matched: true, first: 2, inner: false, escaped: false }
+    let spans = ownedSpans([claim], [0u64, 1, 2], edge, paths(edge))
+    assert spans.entries.len() == 1 && spans.heads[1] == 1
+    spans.add(1, 2)
+    assert spans.entries.len() == 1
+    spans.entries[0] = Span { close: 2, next: 0, end: 3 }
+    assert spans.until(1, 3) == 0
+    assert spans.until(1, 2) == 3
+}
