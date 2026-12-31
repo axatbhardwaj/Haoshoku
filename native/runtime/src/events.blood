@@ -1,0 +1,179 @@
+namespace haoshoku_runtime
+
+// The event index identifies a particular character, even when several
+// ambiguous characters share a visible offset or follow the final scalar.
+@derive(Copy)
+priv struct Event { pos: u64, after: u64, c: u8 }
+
+priv fn orderedEvents(text: str, hidden: Vec<Consumed>) -> Vec<Event> {
+    let events: Vec<Event> = []
+    let i: u64 = 0
+    let h: u64 = 0
+    while i < text.len() || h < hidden.len() {
+        if h < hidden.len() && hidden[h].pos == i {
+            events.push(Event { pos: i, after: i, c: hidden[h].c })
+            h += 1
+        } else {
+            if i == text.len() { break }
+            let after = i + std.text.decode_char(text, i).len
+            events.push(Event { pos: i, after: after, c: text.byte(i) })
+            i = after
+        }
+    }
+    events
+}
+
+@derive(Copy)
+priv struct Parity { plain: bool = true, escaped: bool = false }
+
+priv fn Parity.step(state: Parity, e: Event) -> Parity {
+    let optional = e.pos == e.after || e.c == 1
+    if e.c != 92 { return if optional { state } else { Parity {} } }
+    Parity {
+        plain: state.escaped || (optional && state.plain),
+        escaped: state.plain || (optional && state.escaped),
+    }
+}
+
+@derive(Copy)
+priv struct Claim {
+    start: u64,
+    after: u64,
+    matched: bool,
+    first: u64,
+    inner: bool,
+    escaped: bool,
+}
+
+priv struct Quotes {
+    claims: Vec<Claim>,
+    parity: Vec<Parity>,
+}
+
+priv fn Quotes.record(mut q: Quotes, events: Vec<Event>, start: u64, close: u64, line: u64,
+    first: u64, inner: bool = false, escaped: bool = false) {
+    let matched = close != events.len()
+    let after = if matched { events[close].after } else { line }
+    if after > start {
+        let pos = if first == events.len() { line } else { events[first].pos }
+        q.claims.push(Claim { start, after, matched, first: pos, inner, escaped })
+    }
+}
+
+// Link each delimiter to its next visible and next definitely plain
+// successor. A consumed opener resets parity in its own reading. Keep
+// that state separate from the reading that skipped the opener.
+priv fn quoteClaims(events: Vec<Event>, n: u64) -> Quotes {
+    let absent = events.len()
+    let parity = Vec.filled(absent, Parity {})
+    let incoming = Parity {}
+    let previous = Vec.filled(absent, 0u64)
+    let last: u64 = 0
+    let optionalSlashes = Vec.filled(absent + 1, 0u64)
+    let nested = Vec.filled(absent, false)
+    let enclosing: u8 = 0
+    for i in 0..absent {
+        let e = events[i]
+        if e.pos != e.after { enclosing = 0 }
+        else if e.c == 34 || e.c == 39 {
+            nested[i] = enclosing != 0 && enclosing != e.c
+            enclosing = e.c
+        }
+        parity[i] = incoming
+        previous[i] = last
+        optionalSlashes[i + 1] = optionalSlashes[i]
+        if e.pos != e.after && e.c != 1 { last = i + 1 }
+        else if e.c == 92 { optionalSlashes[i + 1] += 1 }
+        incoming = incoming.step(e)
+    }
+    let next = Vec.filled(2, absent)
+    let plain = Vec.filled(2, absent)
+    let link = Vec.filled(absent, absent)
+    let unescaped = Vec.filled(absent, absent)
+    let result = Quotes {
+        claims: [],
+        parity: Vec.filled(n + 1, Parity {}),
+    }
+    let line = n
+    let i = absent
+    while i > 0 {
+        i -= 1
+        let e = events[i]
+        if e.c == 10 {
+            plain[0] = absent
+            plain[1] = absent
+            next[0] = absent
+            next[1] = absent
+            line = e.pos
+        }
+        if e.c != 34 && e.c != 39 { continue }
+        let k: u64 = if e.c == 34 { 0 } else { 1 }
+        let first = next[k]
+        link[i] = first
+        unescaped[i] = plain[k]
+        if e.pos != e.after {
+            result.parity[e.pos] = parity[i]
+            if !parity[i].escaped { plain[k] = i }
+            next[k] = i
+            continue
+        }
+        if first == absent {
+            result.record(events, e.pos, absent, line, absent)
+            continue
+        }
+        // A selected opener resets escape parity. Count only the slashes
+        // between this event and the first visible delimiter in that reading.
+        let prev = previous[first]
+        let slash = prev > i && events[prev - 1].c == 92 && previous[prev - 1] <= i
+        let adjacent = prev <= i || slash
+        let second = link[first]
+        let nestedClose = nested[i] && next[1 - k] != absent && first < next[1 - k]
+        let plainClose = plain[k]
+        let escapedClose = first
+        let candidates = first
+        let pair = false
+        if adjacent && !nestedClose {
+            let either = optionalSlashes[first] != optionalSlashes[i]
+            let inner = if slash && !either { second } else { unescaped[first] }
+            pair = !slash || either
+            candidates = if pair { second } else if inner == absent { absent } else { link[inner] }
+            plainClose = if inner == absent { absent } else { unescaped[inner] }
+            escapedClose = if inner == absent { absent } else { link[inner] }
+            if either && second != absent && second != inner {
+                if parity[i].plain { result.record(events, e.pos, unescaped[second], line, link[second]) }
+                if parity[i].escaped { result.record(events, e.pos, link[second], line, absent) }
+            }
+        } else if plainClose == absent && second != absent && link[second] == absent &&
+            !parity[first].plain && !parity[second].plain {
+            // Only a single pair of mandatory visible escapes resolves
+            // this otherwise unfinished field.
+            plainClose = second
+            candidates = absent
+        }
+        if parity[i].plain { result.record(events, e.pos, plainClose, line, candidates, pair) }
+        if parity[i].escaped { result.record(events, e.pos, escapedClose, line,
+            if pair { candidates } else { absent }, pair, true) }
+    }
+    result
+}
+
+test "consumed escapes retain their offset before a visible scalar" {
+    let events = orderedEvents("✓", [Consumed { pos: 0, c: 92 }])
+    assert events.len() == 2 && events[0].after == 0
+    let initial = Parity {}
+    let both = initial.step(events[0])
+    assert both.plain && both.escaped
+    let plain = both.step(events[1])
+    assert plain.plain && !plain.escaped
+    assert events[1].after == 3
+}
+
+test "consumed opener claims the visible closer and records the line fallback" {
+    let events = orderedEvents("Read\"", [Consumed { pos: 0, c: 34 }])
+    let quotes = quoteClaims(events, 5)
+    assert quotes.claims.len() == 1
+    assert quotes.claims[0].matched && quotes.claims[0].after == 5
+    quotes.record(events, 0, events.len(), 4, events.len())
+    assert !quotes.claims[1].matched && quotes.claims[1].first == 4
+    assert quotes.claims[1].after == 4
+}
