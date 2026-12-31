@@ -1,0 +1,40 @@
+namespace haoshoku_runtime
+
+// Supply the established label and pair contributions at finishLabels.
+// The pair interior starts at the cut, before or at the label origin.
+priv fn waitingPair(mut state: RecordState, phase: LabelPhase, before: str) -> str {
+    let head = "Résumé\nStatus \""
+    let label = if phase is .Name { "label" } else { "label " }
+    let body = if phase is .Value { "Read" } else { "" }
+    let text = "$head$before$label$body"
+    let masks = settledMasks(text)
+    masks.terminal.limit = text.len()
+    masks.ends[head.len()] = text.len()
+    masks.labelPhase = phase
+    masks.labelStart = head.len() + before.len()
+    masks.valueStart = masks.labelStart + label.len()
+    holdField(mut masks.terminal, head.len(), false)
+    supplyMarkerFields(mut state, Argument { start: head.len(), open: true }, ValueSlot {}, phase)
+    finishMarkerPart(text, mut masks, mut state)
+}
+
+priv fn uninterruptedPair(stop: bool) -> str {
+    let head = "Résumé\nStatus \""
+    let interior = if stop { "label " } else { "label Reading " }
+    let text = "$head$interior\" ✓\nFinished reading\n"
+    let masks = settledMasks(text)
+    masks.ends[head.len()] = head.len() + interior.len()
+    if stop {
+        masks.labelStart = head.len()
+        masks.labelPhase = .Stopped
+    } else {
+        masks.labels.insert(head.len(), head.len() + 6)
+        masks.ends[head.len() + 6] = head.len() + 13
+    }
+    settledPresentation(text, mut masks)
+}
+
+test "uninterrupted typed pair preserves the label stop and independent completion" {
+    assert uninterruptedPair(true) == "Résumé\nStatus \""
+    assert uninterruptedPair(false) == "Résumé\nStatus \"[REDACTED]\" ✓\nFinished reading\n"
+}
