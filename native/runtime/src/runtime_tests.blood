@@ -148,3 +148,127 @@ test "nested and repeated credentials redact as one region" {
         assert safe.len() < 40
     }
 }
+
+test "SS2 and SS3 consume a single payload in ESC and C1 forms" {
+    for code in [78u8, 79u8, 142u8, 143u8] {
+        let state = escapeByte(if code < 128 { .Start } else { .Plain }, code)
+        assert state is .Single
+        assert escapeByte(state, 121) is .Plain
+    }
+}
+
+test "retain unquoted words between separate quoted arguments" {
+    let line = r#"cmd "token=private" retry "keep""#
+    assert redactLog(line) == r#"cmd "token=[REDACTED]" retry "keep""#
+    assert !redactLog("token=' private' keep").contains("private")
+    assert !redactLog("Bearer \"abc token=\"private keep").contains("private")
+}
+
+test "interrupted names and crossing quote spans stay private" {
+    for s in ["\x1bto\x1b[2Kken=private", "pass\x1bword=private", "\x1b--\x1b[0mtoken private",
+        "to\x1b[31ken=private", "\x1b[31ghp_private", "\u{008f}Bearer private",
+        "toke\x1b[31n=private", "ghp\x1b[31_private", "Bearer a&private", "token=a\"b token=\"c\" private\"",
+        "token=a\"b token='c\" private'",
+        "token=first' private '", "token=first\" private"] {
+        assert redactLog("$s\nkeep").ends_with("[REDACTED]\nkeep")
+    }
+    // A quote cannot start the required value, so withholding starts at the label.
+    assert redactLog("Bearer \"a Bearer \"hidden private\"\nkeep") == ""
+    assert redactLog("\"--token\",\"a\r\nprivate\",\"ok\"") == r#""--token","[REDACTED]","ok""#
+    assert redactLog("cmd \"token='private'\" retry") == "cmd \"token=[REDACTED]\" retry"
+    for s in [r#"cmd "token=private" --flag="keep""#, "can't use 'password=private'. retry",
+        r#"{"msg":"bad token=private"} exit 22"#, r#"cmd \"token=private\" \"keep\""#] {
+        assert redactLog(s) == s.replace("private", "[REDACTED]")
+    }
+    for tail in [":", ">", "}", "|", "`"] {
+        assert !redactLog("http://u:pa${tail}private").contains("private")
+    }
+}
+
+test "independent interruptions protect separators and value openers" {
+    for s in ["Bearer\x1b[31 private", "password\x1bO=private", "X-Auth-Token\x1b[31: private",
+        "tok\x1b[31Xen\x1b[0m\x1b[31=private", "--pass\x1bOwo\x1bOXrd\x1bO private",
+        "to\x1bOk\x1bOXen\x1bO=private", "token=\x1bO\"a private\"",
+        "https\x1bO:\x1bO/\x1bO/user:private@host/x", "https:\x1b[0m/\x1bO/user:private@host/x",
+        "https\x1b[0://user:private@host/x", "https://user\x1bO:private"] {
+        let safe = redactLog("diag $s keep")
+        assert safe.starts_with("diag ") && safe.ends_with(" keep")
+        assert safe.contains("[REDACTED]") && !safe.contains("rivate")
+    }
+}
+
+test "a possible wrapper closer can independently open a credential" {
+    for q in ["\"", "'", "\\\"", "\\'"] {
+        for prefix in ["", " ", "漢", "-", "💡", "/", "$", "]"] {
+            assert redactLog("cmd ${q}token=${q}${prefix}private${q}$q ok") == "cmd ${q}token=[REDACTED]$q ok"
+            let message = "msg: ${q}warning --token ${q}${prefix}private$q ok"
+            assert redactLog(message) == "msg: ${q}warning --token [REDACTED] ok"
+        }
+        for k in ["token=", "Bearer ", "--password "] {
+            assert !redactLog("$k${q}a $k$q private$q").contains("private")
+        }
+    }
+}
+
+test "diagnostic wrappers preserve context and only real arrays split arguments" {
+    for s in [r#"{"msg":"bad 'token=private' ok"} exit 22"#, r#"{"msg":"bad \"token=private\" ok"} exit 22"#,
+        r#"cmd "token=private's error" exit 22"#, r#"cmd 'token=private"s error' exit 22"#,
+        r#"[ "token=private", "keep" ]"#] {
+        assert redactLog(s) == s.replace("private", "[REDACTED]")
+    }
+    for value in ["\"a\",private", "'a']private", "\"\"", "''"] {
+        assert redactLog("password=$value keep") == "password=[REDACTED] keep"
+    }
+}
+
+test "optional quote openers protect leading space and structured values" {
+    for s in ["token=\x1bO\" private secret\" keep", "token=\x1bO\"private\" keep",
+        "msg: \"warning --token \"private secret", "to\x7fken=private keep"] {
+        let safe = redactLog(s)
+        assert !safe.contains("private") && !safe.contains("secret")
+        if s.ends_with(" keep") { assert safe.ends_with(" keep") }
+    }
+    for gap in ["\x1bO\",\"", "\"\x1bO,\"", "\",\x1bO\""] {
+        let safe = redactLog("[\"--token${gap}first\nprivate\",\"keep\"]")
+        assert !safe.contains("private") && safe.ends_with(",\"keep\"]")
+    }
+    assert redactLog(r#"["--token","my Bearer " , "keep"]"#) == r#"["--token","[REDACTED]" , "keep"]"#
+    assert redactLog(r#"cmd "token="x"suffix" ok"#) == r#"cmd "token=[REDACTED]" ok"#
+}
+
+test "joined fragments inside an enclosing diagnostic keep the final wrapper" {
+    for suffix in ["\"private\"", "\" private \"", "private.part", "]private", ",private", "'private'"] {
+        assert redactLog("cmd \"token=\"a\"$suffix\" ok") == "cmd \"token=[REDACTED]\" ok"
+    }
+    assert redactLog("password=\"my token=\" keep") == "password=[REDACTED] keep"
+}
+
+test "argv flag recognition uses the same optional control transitions" {
+    for flag in ["--token\x1b[0m", "--pass\x1b[31mword", "\x1b[0m--TOKEN", "\x1b--\x1b[0mtoken",
+        "--to\x1bOk\x1bOXen", "--pass\x1bOwo\x1bOXrd", "--toke\x1bOn", "--token\x7f"] {
+        let (_, sensitive) = diagnostic(flag)
+        assert sensitive
+    }
+    for flag in ["--tokenizer", "--token=literal", "--other", "not--password"] {
+        let (_, sensitive) = diagnostic(flag)
+        assert !sensitive
+    }
+}
+
+test "unclosed quoted credentials inside ordinary prose stop at the line break" {
+    for s in ["msg: \"warning token=\" private secret", "cmd \"--token \" private secret",
+        "cmd 'password=' private secret", "msg: \"warning Bearer \" private secret"] {
+        assert redactLog("$s\nretry").ends_with("[REDACTED]\nretry")
+    }
+}
+
+test "consumed quote openers inside joined words preserve the following diagnostic" {
+    for lead in ["", "abc", "\"a\""] {
+        for q in ["\"", "'"] {
+            for body in [" private", " word private", "private"] {
+                let text = redactLog("token=$lead\x1bO$q$body$q keep")
+                assert text == "token=[REDACTED] keep"
+            }
+        }
+    }
+}
