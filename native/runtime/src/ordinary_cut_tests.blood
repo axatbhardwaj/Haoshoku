@@ -37,6 +37,83 @@ priv fn wholeOrdinary(rest: str, prior: u64) -> str {
     ordinaryCut(mut state, rest, prior, false)
 }
 
+priv fn splitOrdinary(first: str, middle: str, last: str, prior: u64, prefix: str, between: str, end: str) {
+    let whole = wholeOrdinary("$first$middle$last", prior)
+    assert whole == "$prefix$between$end"
+    let state = recordState()
+    let released = ordinaryCut(mut state, first, prior, true)
+    assert released == prefix
+    let (empty, _) = classifyPart("", false, mut state, "", false, true)
+    assert empty == ""
+    let (partial, _) = classifyPart(middle, false, mut state, "", false, true)
+    assert partial == between
+    let (settled, _) = classifyPart(last, false, mut state, "", false)
+    assert settled == end
+    assert "$released$empty$partial$settled" == whole
+}
+
+test "connected ordinary quote keeps its marker through a withheld middle" {
+    splitOrdinary("=\"Re", "ad", "ing\" ✓\nFinished reading\n", 5,
+        "Résumé\nStatus [REDACTED]", "", " ✓\nFinished reading\n")
+}
+
+test "connected introducing slash keeps its marker through the opener" {
+    splitOrdinary("=\\", "\"Read", "ing\" ✓\nFinished reading\n", 5,
+        "Résumé\nStatus [REDACTED]", "", " ✓\nFinished reading\n")
+}
+
+test "wholly withheld ordinary quote owes a marker on completion" {
+    splitOrdinary("=\"Re", "ad", "ing\" ✓", 0, "Résumé\nStatus blue=", "", "[REDACTED] ✓")
+}
+
+test "uncovered separator keeps an earlier marker separate from a quoted value" {
+    splitOrdinary("=\\", "\"Read", "ing\" ✓", 4, "Résumé\nStatus [REDACTED]=", "", "[REDACTED] ✓")
+}
+
+test "unclosed ordinary quote stops without extending prior coverage" {
+    splitOrdinary("=\"Re", "ad", "ing", 5, "Résumé\nStatus [REDACTED]", "", "")
+}
+
+test "introducing slash at logical end preserves the independent prefix" {
+    splitOrdinary("=\\", "", "", 4, "Résumé\nStatus [REDACTED]=", "", "")
+}
+
+test "ordinary quote stopped by a break cannot resume" {
+    splitOrdinary("=\"Read", "\n", "Finished reading\n", 5, "Résumé\nStatus [REDACTED]", "", "")
+}
+
+test "immediate value touches the independently covered separator" {
+    splitOrdinary("=", "", "Reading ✓", 5, "Résumé\nStatus [REDACTED]", "", " ✓")
+}
+
+test "immediate slot alone supplies no coverage" {
+    splitOrdinary("=", "", "Reading ✓", 0, "Résumé\nStatus blue=", "", "[REDACTED] ✓")
+}
+
+test "missing immediate value stops at the independent prefix" {
+    splitOrdinary("=", "", "", 5, "Résumé\nStatus [REDACTED]", "", "")
+}
+
+test "covered permitted gap touches the next value" {
+    splitOrdinary("  ", "", "Reading ✓", 6, "Résumé\nStatus [REDACTED]", "", " ✓")
+}
+
+test "covered gap through a normalized break touches the next value" {
+    splitOrdinary(" \n", "", "Reading ✓", 6, "Résumé\nStatus [REDACTED]", "", " ✓")
+}
+
+test "uncovered gap break separates the independently marked components" {
+    splitOrdinary(" ", "\n ", "Reading ✓", 5, "Résumé\nStatus [REDACTED]", "\n ", "[REDACTED] ✓")
+}
+
+test "gap alone preserves whitespace and owes its value marker" {
+    splitOrdinary(" ", "\t ", "Reading ✓", 0, "Résumé\nStatus blue ", "\t ", "[REDACTED] ✓")
+}
+
+test "missing gap value stops after the uncovered whitespace" {
+    splitOrdinary(" ", "\t ", "", 5, "Résumé\nStatus [REDACTED]", "\t ", "")
+}
+
 // A normalized break is a separate formatter part here. Its independent
 // range is supplied on that part, without assuming any OS read boundary.
 priv fn coveredBreakPart(mut state: RecordState) -> str {
@@ -56,4 +133,18 @@ priv fn coveredBreakPart(mut state: RecordState) -> str {
     let limit = masks.terminal.limit
     let (rendered, _) = finishLabels("\n", mut masks, mut state, limit, state.markerStaged, true)
     rendered
+}
+
+test "independent coverage on the deferred gap break connects to the value" {
+    let reference = recordState()
+    let whole = ordinaryCut(mut reference, " \nReading ✓", 6, false, 5)
+    assert whole == "Résumé\nStatus blue [REDACTED] ✓"
+    let state = recordState()
+    let first = ordinaryCut(mut state, " ", 0, true)
+    assert first == "Résumé\nStatus blue "
+    let middle = coveredBreakPart(mut state)
+    assert middle == "[REDACTED]"
+    let (end, _) = classifyPart("Reading ✓", false, mut state, "", false)
+    assert end == " ✓"
+    assert "$first$middle$end" == whole
 }
