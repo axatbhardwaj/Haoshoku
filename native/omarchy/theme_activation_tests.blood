@@ -1,0 +1,28 @@
+namespace haoshoku_omarchy
+
+test "appearance ignores symbolic templates and preserves personal links" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close()?
+        let root = temp.path()
+        let theme = "$root/theme"
+        let config = "$root/config"
+        let source = "$theme/themed/hyprland.lua.tpl"
+        let dest = "$config/themed/hyprland.lua.tpl"
+        let personal = "$root/personal"
+        appearanceFixtureWrite(personal, "personal content")?
+        std.sys.Fs.make_dir_all("$theme/themed")?
+        std.sys.Fs.symlink(personal, source)?
+        installAppearanceTemplate(theme, config)?
+        assert !appearanceEntryExists(dest)
+
+        std.sys.Fs.remove(source)?
+        appearanceFixtureWrite(source, "from checkout")?
+        std.sys.Fs.make_dir_all("$config/themed")?
+        std.sys.Fs.symlink(personal, dest)?
+        installAppearanceTemplate(theme, config)?
+        assert std.sys.Fs.read_link(dest)? == personal
+        assert std.sys.Fs.read_text(personal)? == "personal content"
+        assert std.sys.Fs.read_text(source)? == "from checkout"
+    }
+}
