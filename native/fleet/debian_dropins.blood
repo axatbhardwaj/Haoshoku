@@ -33,6 +33,7 @@ priv fn publishDebianDropIn(path: str, bytes: Vec<u8>, mode: Option<u32>)
 
 priv fn configureDebianDropIns(home: str, uid: u64, info: str -> (), warn: str -> (),
     mut changed: Vec<str>) -> Option<str> needs { std.sys.Fs, std.sys.Clock } {
+    let action = "prepare T3 service drop-ins"
     try {
         let dir = "${debianServiceUnit(home)}.d"
         let files: Vec<(str, str)> = [
@@ -45,16 +46,29 @@ priv fn configureDebianDropIns(home: str, uid: u64, info: str -> (), warn: str -
         let edits: Vec<DebianDropIn> = []
         for (name, content) in files {
             let path = "$dir/$name"
+            action = "inspect T3 drop-in $name"
             let entry = cliEntry(path)?
+            if entry is .Some(stat) && stat.kind is .Dir {
+                return .Some("Cannot read T3 drop-in $name: a folder occupies the name. Check the service directory before retrying.")
+            }
+            action = "read T3 drop-in $name"
             let before = readDebianFile(path)?
             let link = if entry is .Some(stat) { stat.kind is .Symlink } else { false }
             if link && before.is_none() {
+                action = "resolve the link for T3 drop-in $name"
                 let target = std.sys.Fs.read_link(path)?
                 let next = if target.starts_with("/") { target.clone() } else { "$dir/$target" }
-                if cliEntry(next)?.is_some() { fail std.sys.io(.Invalid, path) }
+                if cliEntry(next)?.is_some() {
+                    return .Some("Cannot resolve the link for T3 drop-in $name: broken link chain. Check the service directory before retrying.")
+                }
             }
             let bytes: Option<Vec<u8>> = if content.is_empty() { .None } else { .Some(std.bytes.of_str(content)) }
             if before == bytes && !(link && bytes.is_some()) { continue }
+            if bytes.is_some() && entry is .Some(stat) && stat.kind is .File {
+                action = "write T3 drop-in $name"
+                let fd = std.sys.Fs.open(path, .ReadWriteNoFollow)?
+                std.sys.Fs.close(move fd)?
+            }
             edits.push(DebianDropIn { name: name.clone(), bytes, before, entry })
         }
         for edit in edits {
@@ -69,12 +83,19 @@ priv fn configureDebianDropIns(home: str, uid: u64, info: str -> (), warn: str -
         }
         for edit in edits {
             let path = "$dir/${edit.name}"
-            if readDebianFile(path)? != edit.before { fail std.sys.io(.WouldBlock, path) }
+            action = "recheck T3 drop-in ${edit.name}"
+            if readDebianFile(path)? != edit.before {
+                return .Some("T3 drop-in ${edit.name} changed before writing. Inspect the service directory before retrying.")
+            }
         }
-        if !edits.is_empty() { std.sys.Fs.make_dir_all(dir)? }
+        if !edits.is_empty() {
+            action = "prepare the service directory for T3 drop-in ${edits[0].name}"
+            std.sys.Fs.make_dir_all(dir)?
+        }
         for edit in edits {
             let path = "$dir/${edit.name}"
             if edit.bytes is .Some(bytes) {
+                action = "write T3 drop-in ${edit.name}"
                 let regular: Option<std.sys.Stat> = if edit.entry is .Some(entry) && entry.kind is .File { .Some(entry) } else { .None }
                 let mode: Option<u32> = if regular is .Some(entry) { .Some(entry.mode.to_u32() & 0o777) } else { .None }
                 publishDebianDropIn(path, bytes, mode)?
@@ -83,12 +104,16 @@ priv fn configureDebianDropIns(home: str, uid: u64, info: str -> (), warn: str -
                     warn("Replaced ${edit.name}. Other names still hold the old content and no longer link to this file.")
                 }
             } else {
+                action = "remove T3 drop-in ${edit.name}"
                 std.sys.Fs.remove(path)?
                 changed.push("removed ${edit.name}")
             }
         }
         .None
     } catch {
-        std.sys.IoError { .. } => .Some("Could not finish writing T3 service drop-ins. Check the service directory and retry haoshoku --server-t3-code."),
+        std.sys.IoError { kind, .. } => {
+            let reason = if kind is .Other(code) && code == std.os.ELOOP { "symbolic link loop" } else { kind.message() }
+            .Some("Cannot $action: $reason. Check the service directory before retrying.")
+        },
     }
 }
