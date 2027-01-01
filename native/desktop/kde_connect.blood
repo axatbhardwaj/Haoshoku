@@ -49,10 +49,22 @@ priv fn kdeReadFile(path: str, label: str, stat: std.sys.Stat) -> str
     std.text.from_utf8_lossy(bytes)
 }
 
-priv fn kdeReadCommands(path: str) -> std.json.Value needs { std.sys.Fs } fails { KdeConnectError } {
-    let label = "KDE Connect commands config"
-    let .Some(stat) = kdePathEntry(path, label, false)? else { return std.json.object().finish() }
-    parseCommandsConfig(kdeReadFile(path, label, stat)?)?
+priv const KDE_COMMANDS_CONFIG: str = "KDE Connect commands config"
+
+priv fn kdeRequireWritable(path: str) needs { std.sys.Fs } fails { KdeConnectError } {
+    try {
+        // Probe effective access without following links, creating or truncating the config.
+        let fd = std.sys.Fs.open(path, .ReadWriteNoFollow)?
+        std.sys.Fs.close(move fd)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is .NotFound { return }
+            if kind is .Denied || kind is .NotPermitted || (kind is .Other(code) && code == std.os.EROFS) {
+                fail KdeConnectError { message: "KDE Connect commands config is read-only" }
+            }
+            fail KdeConnectError { message: "Could not check write access to KDE Connect commands config" }
+        },
+    }
 }
 
 priv fn kdeCommandPersisted(path: str) -> bool needs { std.sys.Fs } fails { KdeConnectError } {
@@ -175,12 +187,16 @@ pub fn configureKdeConnectCommands(home: str, projectRoot: str, env: Vec<str>,
             let _ = kdePathEntry(dir, "KDE Connect config directory", true)?
             let _ = kdePathEntry(device, "KDE Connect device directory", true)?
             let _ = kdePathEntry(plugin, "KDE Connect run-command directory", true)?
-            let before = kdeScreensOffState(kdeReadCommands(file)?)
+            let existing = kdePathEntry(file, KDE_COMMANDS_CONFIG, false)?
+            let before = if existing is .Some(stat) {
+                kdeScreensOffState(parseCommandsConfig(kdeReadFile(file, KDE_COMMANDS_CONFIG, stat)?)?)
+            } else { KdeTarget.Missing }
             if before is .Duplicate {
                 fail KdeConnectError { message: "multiple commands are named Screens Off" }
             }
             let changed = false
             if !(before is .Current) {
+                if existing.is_some() { kdeRequireWritable(file)? }
                 progress = .WriterCalled
                 changed = kdeUpdateCommands(projectRoot, home, id, env, runner)?
                 if !kdeCommandPersisted(file)? {
