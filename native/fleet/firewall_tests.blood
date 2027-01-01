@@ -96,9 +96,9 @@ test "firewall refuses an unclear state, header or line and shows the bad rule s
         assert ufwRefused(ufwAnswer(status, ufwAddedText("(None)"), "", .None, mut asked))
     }
     for added in ["", "ufw allow 80/tcp\n", "\n$UFW_ADDED_HEADER\n(None)\n", "$UFW_ADDED_HEADER ufw allow 22/tcp\n",
-        ufwAddedText("nonsense"), ufwAddedText("(None)\nufw allow 80/tcp"), ufwAddedText("ufw open 22/tcp"), ufwAddedText("ufw allow 80/tcp 22/tcp"),
+        ufwAddedText("nonsense"), ufwAddedText("(None)\nufw allow 80/tcp"), ufwAddedText("ufw open 22/tcp"), ufwAddedText("other allow 80/tcp"), ufwAddedText("ufw allow 80/tcp 22/tcp"),
         ufwAddedText("ufw allow to any port 80 port 22"), ufwAddedText("ufw allow to any port 80 to any port 22"),
-        ufwAddedText("ufw allow 'Web"), ufwAddedText("ufw allow 'Web'x"), ufwAddedText("ufw allow to any port")] {
+        ufwAddedText("ufw allow 'Web"), ufwAddedText("ufw allow 80/tcp'comment'"), ufwAddedText("ufw allow to any port"), ufwAddedText("ufw allow from any app")] {
         assert ufwRefused(ufwAnswer("Status: inactive\n", added, "", .None, mut asked))
     }
     assert asked.is_empty()
