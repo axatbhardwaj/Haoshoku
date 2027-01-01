@@ -93,9 +93,15 @@ priv fn writeAppearanceTemplate(move fd: std.os.Fd, bytes: [u8], mode: u32)
     std.sys.set_file_mode(fd, mode)?
 }
 
-priv fn discardAppearanceTemplate(path: std.path.OsPath, owned: std.sys.Stat) needs { std.sys.Fs } {
-    let stat = std.sys.Fs.stat_os(path) catch { _ => return }
-    if sameAppearanceEntry(owned, stat) { std.sys.Fs.remove_os(path) ?? () }
+priv fn discardAppearanceTemplate(path: std.path.OsPath, owned: std.sys.Stat)
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let stat = std.sys.Fs.stat_os(path) catch {
+        std.sys.IoError { kind, path: label } => {
+            if kind is .NotFound { return }
+            fail std.sys.io(kind, label)
+        },
+    }
+    if sameAppearanceEntry(owned, stat) { std.sys.Fs.remove_os(path)? }
 }
 
 priv fn publishAppearanceTemplate(directory: str, parent: std.sys.Stat, dest: str, bytes: [u8],
@@ -112,7 +118,7 @@ priv fn publishAppearanceTemplate(directory: str, parent: std.sys.Stat, dest: st
             fail std.sys.io(kind, dest)
         },
     }
-    defer discardAppearanceTemplate(name, owned)
+    defer discardAppearanceTemplate(name, owned)?
     writeAppearanceTemplate(move fd, bytes, mode)?
     let staged = std.sys.Fs.stat_os(name)?
     if !sameAppearanceEntry(owned, staged) || (staged.mode.to_u32() & 0o777) != mode ||
@@ -136,11 +142,11 @@ priv fn publishAppearanceTemplate(directory: str, parent: std.sys.Stat, dest: st
     }
 }
 
-priv fn appearanceTemplateLinkCurrent(dest: str, bytes: Vec<u8>) -> bool needs { std.sys.Fs } {
-    let stat = appearanceFollowStat(dest) catch { _ => return false }
+priv fn appearanceTemplateLinkCurrent(dest: str, bytes: Vec<u8>) -> bool
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let stat = appearanceFollowStat(dest)?
     if !(stat.kind is .File) { return false }
-    let current = readAppearanceTemplate(dest, stat, true) catch { _ => return false }
-    current == bytes
+    readAppearanceTemplate(dest, stat, true)? == bytes
 }
 
 priv fn installAppearanceTemplate(theme: str, config: str, previous: Option<Vec<u8>>,
@@ -161,7 +167,7 @@ priv fn installAppearanceTemplate(theme: str, config: str, previous: Option<Vec<
     let mode = template.stat.mode.to_u32() & 0o777
     if existing is .Some(stat) {
         if stat.kind is .Symlink {
-            if !appearanceTemplateLinkCurrent(dest, template.bytes) {
+            if !(appearanceTemplateLinkCurrent(dest, template.bytes) ?? false) {
                 warn("Preserving personal Hyprland template link at $dest; it does not match the current checkout.")
             }
             return
