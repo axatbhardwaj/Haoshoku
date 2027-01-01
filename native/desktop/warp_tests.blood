@@ -1,0 +1,267 @@
+namespace haoshoku_desktop
+
+priv const WARP_OLD: str = "[appearance.themes]\nsystem_theme = true # personal\n\ttheme = 'builtin'\n"
+priv const WARP_THEME: str = "theme = { custom = { name = \"Elysian\", path = \"/theme.yaml\" } }"
+
+test "Warp changes only its three fields and preserves unrelated broken text" {
+    let original = "[appearance.themes] # heading\r\n  system_theme\t= true \t# keep\r\n\ttheme = { old = '#' }  # keep\r\n"
+    original.push("other = 'kept'\r\n\r\n[appearance.window]\r\noverride_opacity=72\r\n[other]\r\nbroken elsewhere!\r\n")
+    let expected = "[appearance.themes] # heading\r\n  system_theme\t= false \t# keep\r\n\t$WARP_THEME  # keep\r\n"
+    expected.push("other = 'kept'\r\n\r\n[appearance.window]\r\noverride_opacity=77\r\n[other]\r\nbroken elsewhere!\r\n")
+    assert patchWarpSettings(original, "/theme.yaml") == .Some(expected.clone())
+    assert patchWarpSettings(expected, "/theme.yaml") == .Some(expected)
+}
+
+test "Warp inserts missing fields and tables and escapes the theme path" {
+    let theme = "theme = { custom = { name = \"Elysian\", path = \"/a\\\\\\\"b\\n.yaml\" } }"
+    let tail = "\n[appearance.window]\noverride_opacity = 77\n"
+    let fresh = "[appearance.themes]\nsystem_theme = false\n$theme\n$tail"
+    assert patchWarpSettings("", "/a\\\"b\n.yaml") == .Some(fresh)
+    let original = "[appearance.themes] # here\r\nsystem_theme = true"
+    let expected = "[appearance.themes] # here\r\n$WARP_THEME\r\nsystem_theme = false\r\n\r\n[appearance.window]\r\noverride_opacity = 77\r\n"
+    assert patchWarpSettings(original, "/theme.yaml") == .Some(expected)
+}
+
+test "Warp refuses multiline text and ambiguous definitions" {
+    for input in [
+        "[personal]\nnote = \"\"\"\n[appearance.themes]\ntheme = 'fake'\n\"\"\"\n",
+        "[appearance.themes]\ntheme = 'one'\ntheme = 'two'\n",
+        "[appearance.themes]\n[ appearance . themes ]\n",
+        "[appearance.themes]\n\"theme\" = 'one'\n",
+        "appearance = { themes = { theme = 'one' } }\n",
+        "[appearance]\nthemes.theme = 'one'\n",
+        "[[appearance.themes]]\ntheme = 'one'\n",
+        "[appearance.themes.theme.custom]\nname = 'current'\n",
+        "[appearance.themes]\ntheme = { custom = {\n name = 'current'\n} }\n",
+    ] {
+        assert patchWarpSettings(input, "/theme.yaml").is_none()
+    }
+}
+
+test "Warp resolves both roots and deploys assets on an unchanged settings rerun" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close()?
+        let root = temp.path()
+        let home = "$root/home"
+        let standard = resolveWarpPaths(home)
+        assert standard.settings == "$home/.config/warp-terminal/settings.toml"
+        assert standard.themePath == "$home/.local/share/warp-terminal/themes/elysian.yaml"
+        let config = "$root/config"
+        let data = "$root/data"
+        let paths = resolveWarpPaths(home, config, data)
+        let tabs = "$root/configs/warp/tab_configs"
+        desktopFixture("$tabs/first.toml", "title = 'first'\n", 0o640)?
+        desktopFixture("$tabs/.toml", b"hidden basename")?
+        desktopFixture("$tabs/dir.toml/inner.toml", b"directory")?
+        std.sys.Fs.symlink("first.toml", "$tabs/linked.toml")?
+        desktopFixture(paths.settings, b"")?
+        let warns: Vec<str> = []
+        configureWarp(home, root, { _ => () }, { msg => warns.push(msg.clone()) }, config, data)?
+        assert warns.len() == 1 && warns[0].contains("elysian.yaml")
+        let settings = std.sys.Fs.read_text(paths.settings)?
+        assert settings.contains("override_opacity = 77")
+        let inode = std.sys.Fs.lstat(paths.settings)?.inode
+        let pref = paths.xdgTerminalPreference
+        assert std.sys.Fs.read_text(pref)?.ends_with("dev.warp.Warp.desktop\n")
+        assert std.sys.Fs.read("$pref.haoshoku-first-capture")?.is_empty()
+        let freshMode = modeUnderUmask("$root/mode-reference")?
+        assert desktopMode(std.sys.Fs.lstat(pref)?) == freshMode
+        assert desktopMode(std.sys.Fs.lstat("$pref.haoshoku-first-capture")?) == freshMode
+        let tabDir = paths.tabConfigDir
+        assert desktopMode(std.sys.Fs.lstat("$tabDir/first.toml")?) == 0o640
+        assert std.sys.Fs.list(paths.tabConfigDir)?.len() == 1
+        desktopFixture("$tabs/second.toml", "title = 'second'\n")?
+        desktopFixture("$root/configs/warp/themes/elysian.yaml", "name: Elysian\n", 0o640)?
+        configureWarp(home, root, { _ => () }, { msg => warns.push(msg.clone()) }, config, data)?
+        assert warns.len() == 1
+        assert std.sys.Fs.read_text(paths.themePath)? == "name: Elysian\n"
+        assert desktopMode(std.sys.Fs.lstat(paths.themePath)?) == 0o640
+        assert std.sys.Fs.list(paths.tabConfigDir)?.len() == 2
+        assert std.sys.Fs.lstat(paths.settings)?.inode == inode
+        let name = paths.settings
+        assert !std.sys.Fs.exists("$name.bak")?
+    }
+}
+
+test "Warp backs up settings once and warns after splitting a hard link" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close()?
+        let root = temp.path()
+        let home = "$root/home"
+        let paths = resolveWarpPaths(home)
+        let file = paths.settings
+        let other = "$root/other"
+        desktopFixture(file, WARP_OLD, 0o640)?
+        std.sys.Fs.link_os(std.path.OsPath.from_str(file), std.path.OsPath.from_str(other))?
+        let reports: Vec<str> = []
+        let splits: Vec<str> = []
+        desktopFixture("$root/configs/warp/themes/elysian.yaml", b"name: Elysian\n")?
+        configureWarp(home, root, { msg => reports.push(msg.clone()) }, { msg => splits.push(msg.clone()) })?
+        let backup = "$file.bak"
+        assert reports.contains(desktopBackupMessage(file, backup))
+        assert splits == [desktopHardLinkWarning(file)]
+        assert std.sys.Fs.read_text(backup)? == WARP_OLD
+        assert std.sys.Fs.read_text(other)? == WARP_OLD
+        assert desktopMode(std.sys.Fs.lstat(backup)?) == 0o640
+        assert desktopMode(std.sys.Fs.lstat(file)?) == 0o640
+        let settingId = std.sys.Fs.lstat(file)?.inode
+        let saved = std.sys.Fs.lstat(backup)?.inode
+        configureWarp(home, root, { msg => reports.push(msg.clone()) }, { msg => splits.push(msg.clone()) })?
+        assert splits.len() == 1
+        assert std.sys.Fs.lstat(file)?.inode == settingId
+        assert std.sys.Fs.lstat(backup)?.inode == saved
+    }
+}
+
+test "Warp preserves a settings link target and accepts an independent capture through a linked root" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close()?
+        let root = temp.path()
+        let config = "$root/config"
+        let home = "$root/home"
+        let paths = resolveWarpPaths(home, config)
+        let file = paths.settings
+        let pref = paths.xdgTerminalPreference
+        let capture = "$pref.haoshoku-first-capture"
+        desktopFixture("$root/regular/warp-terminal/placeholder", b"")?
+        desktopFixture("$root/regular/xdg-terminals.list", "existing choice\n", 0o640)?
+        desktopFixture("$root/personal/settings", WARP_OLD, 0o600)?
+        desktopFixture("$root/personal/capture", "capture\r\n", 0o610)?
+        std.sys.Fs.symlink("regular", config)?
+        std.sys.Fs.symlink("personal/settings", "$root/hop")?
+        std.sys.Fs.symlink("$root/hop", file)?
+        std.sys.Fs.symlink("../personal/capture", capture)?
+        let notes: Vec<str> = []
+        configureWarp(home, root, { msg => notes.push(msg.clone()) }, { _ => () }, config)?
+        assert std.sys.Fs.lstat(file)?.kind is .File
+        assert desktopMode(std.sys.Fs.lstat(file)?) == modeUnderUmask("$root/reference")?
+        assert std.sys.Fs.read_text("$root/personal/settings")? == WARP_OLD
+        assert std.sys.Fs.read_link("$root/hop")? == "personal/settings"
+        assert std.sys.Fs.read_link(config)? == "regular"
+        assert std.sys.Fs.read_link(capture)? == "../personal/capture"
+        assert std.sys.Fs.read_text(capture)? == "capture\r\n"
+        assert desktopMode(std.sys.Fs.lstat("$file.bak")?) == 0o600
+        assert std.sys.Fs.read_text("$pref.bak")? == "existing choice\n"
+        assert desktopMode(std.sys.Fs.lstat("$pref.bak")?) == 0o640
+        let backups = [msg.replace(desktopBackupMessage(pref, ""), "") for msg in notes if msg.contains("to $pref.bak.")]
+        assert backups.len() == 1
+        assert std.sys.Fs.read_text(backups[0])? == "existing choice\n"
+    }
+}
+
+test "Warp reports skipped assets accurately and still selects the terminal when settings are ambiguous" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close()?
+        let root = temp.path()
+        let home = "$root/home"
+        let paths = resolveWarpPaths(home)
+        let file = paths.settings
+        let tabs = paths.tabConfigDir
+        let before = "[appearance.themes]\ntheme = 'first'\ntheme = 'duplicate'\n"
+        desktopFixture(file, before)?
+        desktopFixture("$root/configs/warp/tab_configs/one.toml", b"title = 'new'")?
+        desktopFixture("$tabs/one.toml", b"title = 'mine'", 0o400)?
+        desktopFixture("$root/configs/warp/themes/elysian.yaml", b"name: Elysian\n")?
+        desktopFixture(paths.themePath, b"name: Mine\n", 0o400)?
+        let notes: Vec<str> = []
+        let warns: Vec<str> = []
+        configureWarp(home, root, { msg => notes.push(msg.clone()) }, { msg => warns.push(msg.clone()) })?
+        assert warns.len() == 1 && warns[0].contains(file)
+        assert std.sys.Fs.read_text(file)? == before
+        assert !std.sys.Fs.exists("$file.bak")?
+        assert std.sys.Fs.read_text("$tabs/one.toml")? == "title = 'mine'"
+        assert std.sys.Fs.read_text(paths.themePath)? == "name: Mine\n"
+        assert notes.contains(desktopReadOnlyMessage("$tabs/one.toml"))
+        assert notes.contains(desktopReadOnlyMessage(paths.themePath))
+        assert !notes.contains("Deployed Warp tab configs.")
+        assert !notes.contains("Deployed Warp Elysian theme.")
+        assert std.sys.Fs.read_text(paths.xdgTerminalPreference)?.ends_with("dev.warp.Warp.desktop\n")
+    }
+}
+
+test "Warp skips protected settings before backing up and leaves a matching file quiet" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close()?
+        let root = temp.path()
+        desktopFixture("$root/configs/warp/themes/elysian.yaml", b"name: Elysian\n")?
+        for kind in ["plain", "linked", "root-owned", "unreadable", "matching"] {
+            let external = std.sys.Env.var("HAOSHOKU_WARP_ROOT_HOME") ?? ""
+            if kind == "root-owned" && external.is_empty() { continue }
+            let home = if kind == "root-owned" { external } else { "$root/$kind" }
+            let paths = resolveWarpPaths(home)
+            let file = paths.settings
+            let target = if kind == "linked" { "$root/linked-original" } else { file.clone() }
+            let original = if kind == "matching" { patchWarpSettings(WARP_OLD, paths.themePath) ?? "" } else { WARP_OLD }
+            if kind != "root-owned" { desktopFixture(target, original, 0o400)? }
+            if kind == "linked" {
+                std.sys.Fs.make_dir_all(desktopParent(file)?)?
+                std.sys.Fs.symlink(target, file)?
+            }
+            let fd = std.sys.Fs.open(target, .Read)?
+            defer std.sys.Fs.close(move fd)?
+            if kind == "unreadable" { std.sys.set_file_mode(fd, 0)? }
+            let entry = std.sys.Fs.lstat(file)?
+            let expected: Vec<str> = if kind == "matching" { [] } else { [desktopReadOnlyMessage(file)] }
+            for _ in 0..2 {
+                let warns: Vec<str> = []
+                configureWarp(home, root, { _ => () }, { msg => warns.push(msg.clone()) })?
+                assert warns == expected
+                assert sameDesktopFile(entry, std.sys.Fs.lstat(file)?)
+                assert std.bytes.cmp(std.sys.Fs.read_exact_at(fd, 0, original.len())?, original) == .Equal
+                assert !std.sys.Fs.exists("$file.bak")? && !std.sys.Fs.exists("$file.haoshoku-first-capture")?
+                if kind == "linked" { assert std.sys.Fs.read_link(file)? == target }
+                assert std.sys.Fs.read_text(paths.themePath)? == "name: Elysian\n"
+            }
+        }
+    }
+}
+
+test "Warp detects an intervening settings edit before making a backup" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close()?
+        let root = temp.path()
+        let path = "$root/settings.toml"
+        desktopFixture(path, WARP_OLD, 0o600)?
+        let snapshot = inspectDesktopPath(path)?
+        let before = desktopBytes(snapshot)?
+        let after = patchWarpSettings(WARP_OLD, "/theme.yaml") ?? fail std.sys.io(.Invalid, path)
+        let current = WARP_OLD.replace("builtin", "changed")
+        {
+            let fd = std.sys.Fs.open(path, .WriteOnly)?
+            defer std.sys.Fs.close(move fd)?
+            std.sys.Fs.write_all(fd, current)?
+        }
+        let saved = try saveWarpSettings(snapshot, before, after, { _ => () }, { _ => () })
+        assert saved.is_err()
+        assert std.sys.Fs.read_text(path)? == current
+        assert !std.sys.Fs.exists("$path.bak")?
+    }
+}
+
+test "Warp deploys tabs before preference and leaves theme and settings alone if preference fails" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close()?
+        let root = temp.path()
+        let paths = resolveWarpPaths(root)
+        let config = "$root/.config"
+        desktopFixture(paths.settings, WARP_OLD)?
+        desktopFixture("$root/configs/warp/tab_configs/one.toml", b"title = 'one'")?
+        desktopFixture("$root/configs/warp/themes/elysian.yaml", b"name: Elysian")?
+        let fd = std.sys.Fs.open(config, .Read)?
+        defer std.sys.Fs.close(move fd)?
+        std.sys.set_file_mode(fd, 0o500)?
+        let result = try configureWarp(root, root, { _ => () }, { _ => () })
+        std.sys.set_file_mode(fd, 0o700)?
+        assert result.is_err()
+        assert std.sys.Fs.list(paths.tabConfigDir)?.len() == 1
+        assert !std.sys.Fs.exists(paths.themePath)?
+        assert std.sys.Fs.read_text(paths.settings)? == WARP_OLD
+    }
+}
