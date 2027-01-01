@@ -1,0 +1,209 @@
+namespace haoshoku_tooling
+
+priv struct GhStackTrace {
+    result: GhStackResult,
+    lookups: Vec<str>,
+    commands: Vec<Vec<str>>,
+    logs: Vec<(GhStackLogLevel, str)>,
+    nextSteps: Vec<(str, str)>,
+}
+
+priv fn ghStackListArgs() -> Vec<str> { ["gh", "extension", "list"] }
+
+priv fn ghStackInstallArgs() -> Vec<str> { ["gh", "extension", "install", "github/gh-stack"] }
+
+priv fn ghStackCompleted(code: u8, stdout: str = "") -> GhStackCommandResult {
+    .Completed(haoshoku_runtime.Outcome { code, stdout: stdout.clone() })
+}
+
+priv fn ghStackTrace(found: bool, replies: Vec<GhStackCommandResult>) -> GhStackTrace {
+    let lookups: Vec<str> = []
+    let commands: Vec<Vec<str>> = []
+    let logs: Vec<(GhStackLogLevel, str)> = []
+    let nextSteps: Vec<(str, str)> = []
+    let options = haoshoku_runtime.Options {
+        cwd: "/synthetic working dir", env: .Some(["PATH=/synthetic/bin", "HOME=/synthetic"]),
+        timeoutMs: 2000, stdout: .Forward, stderr: .Quiet,
+    }
+    let result = installGhStack(options,
+        { name => lookups.push(name.clone()); found },
+        { argv, opts =>
+            assert opts.cwd == "/synthetic working dir"
+            assert opts.env == .Some(["PATH=/synthetic/bin", "HOME=/synthetic"])
+            assert opts.timeoutMs == 2000
+            assert opts.ignoreInput && opts.stdout is .Capture && opts.stderr is .Capture
+            let index = commands.len()
+            commands.push(argv.clone())
+            if index < replies.len() { replies[index].clone() } else { ghStackCompleted(99) }
+        },
+        { level, message => logs.push((level, message.clone())) },
+        { step, message => nextSteps.push((step.clone(), message.clone())) })
+    GhStackTrace { result, lookups, commands, logs, nextSteps }
+}
+
+priv fn assertGhStackFailure(trace: GhStackTrace, message: str,
+    guidance: str = "Resolve the GitHub CLI error, then run haoshoku --gh-stack.") {
+    assert trace.result is .Failed
+    assert trace.logs == [(GhStackLogLevel.Warning, "$message — skipping gh-stack installation and continuing.")]
+    assert trace.nextSteps == [("gh-stack", "$message. $guidance")]
+}
+
+test "gh-stack detection requires the exact ECMAScript whitespace token" {
+    for output in ["github/gh-stack", "gh stack\tgithub/gh-stack\tv0.1.0",
+        "other\r\ngithub/gh-stack\r\nnext", "before\u{00a0}github/gh-stack\u{feff}after",
+        "before\u{2028}github/gh-stack\u{2029}after"] {
+        assert ghStackIsInstalled(output)
+    }
+    for output in ["", "gh dash\tdlvhdr/gh-dash\tv4.12.0\ngh foo\towner/other\tv1.0.0",
+        "xgithub/gh-stack", "github/gh-stack-extra", "gh-stack", "Github/gh-stack",
+        "https://github/gh-stack", "github/gh-stack,v1", "x\u{0085}github/gh-stack",
+        "github/gh-stack\u{0085}x", "x\u{200b}github/gh-stack"] {
+        assert !ghStackIsInstalled(output)
+    }
+}
+
+test "gh-stack missing CLI performs no command and records install guidance" {
+    let trace = ghStackTrace(false, [])
+    assert trace.result is .MissingGh
+    assert trace.lookups == ["gh"] && trace.commands.is_empty()
+    assert trace.logs == [(GhStackLogLevel.Info, "GitHub CLI (gh) is not on PATH. Skipping gh-stack extension.")]
+    assert trace.nextSteps == [("gh-stack",
+        "GitHub CLI is missing. Install GitHub CLI, then run gh auth login and haoshoku --gh-stack.")]
+}
+
+test "gh-stack listed extension skips installation and stays quiet" {
+    let trace = ghStackTrace(true, [ghStackCompleted(0, "gh stack\tgithub/gh-stack\tv0.1.0")])
+    assert trace.result is .AlreadyInstalled
+    assert trace.lookups == ["gh"] && trace.commands == [ghStackListArgs()]
+    assert trace.logs.is_empty() && trace.nextSteps.is_empty()
+}
+
+test "gh-stack successful fresh install runs only noninteractive list and install" {
+    let trace = ghStackTrace(true, [ghStackCompleted(0, "gh dash\tdlvhdr/gh-dash\tv4.12.0"),
+        .Completed(haoshoku_runtime.Outcome { code: 0, stdoutCapped: true, stderrCapped: true })])
+    assert trace.result is .Installed
+    assert trace.lookups == ["gh"] && trace.commands == [ghStackListArgs(), ghStackInstallArgs()]
+    assert trace.logs == [(GhStackLogLevel.Success, "Installed GitHub gh-stack extension.")]
+    assert trace.nextSteps.is_empty()
+}
+
+test "gh-stack nonzero listing cannot trigger installation" {
+    for stdout in ["", "github/gh-stack"] {
+        let trace = ghStackTrace(true, [ghStackCompleted(1, stdout)])
+        assert trace.commands == [ghStackListArgs()]
+        assertGhStackFailure(trace, "Could not list GitHub CLI extensions (exit code 1)")
+    }
+}
+
+test "gh-stack nonzero installation warns and records retry guidance" {
+    let trace = ghStackTrace(true, [ghStackCompleted(0), ghStackCompleted(17)])
+    assert trace.commands == [ghStackListArgs(), ghStackInstallArgs()]
+    assertGhStackFailure(trace, "GitHub gh-stack extension installation failed (exit code 17)")
+}
+
+test "gh-stack exit four records sign-in guidance at either stage" {
+    let listed = ghStackTrace(true, [ghStackCompleted(4)])
+    assert listed.commands == [ghStackListArgs()]
+    assertGhStackFailure(listed, "GitHub CLI is not authenticated", "Run gh auth login, then haoshoku --gh-stack.")
+    let installed = ghStackTrace(true, [ghStackCompleted(0), ghStackCompleted(4)])
+    assert installed.commands == [ghStackListArgs(), ghStackInstallArgs()]
+    assertGhStackFailure(installed, "GitHub CLI is not authenticated", "Run gh auth login, then haoshoku --gh-stack.")
+}
+
+test "gh-stack reports spawn errors for the stage that failed" {
+    let listed = ghStackTrace(true, [.SpawnFailed("synthetic spawn error")])
+    assert listed.commands == [ghStackListArgs()]
+    assertGhStackFailure(listed, "Could not list GitHub CLI extensions (synthetic spawn error)")
+    let installed = ghStackTrace(true, [ghStackCompleted(0), .SpawnFailed("authentication required")])
+    assert installed.commands == [ghStackListArgs(), ghStackInstallArgs()]
+    assertGhStackFailure(installed, "GitHub gh-stack extension installation failed (authentication required)")
+}
+
+test "gh-stack signal and timeout override normal exit status at either stage" {
+    let cases: Vec<(haoshoku_runtime.Outcome, str)> = [
+        (haoshoku_runtime.Outcome { code: 0, signal: 15 }, "signal 15"),
+        (haoshoku_runtime.Outcome { code: 4, timedOut: true }, "timed out"),
+    ]
+    for (outcome, reason) in cases {
+        let listed = ghStackTrace(true, [.Completed(outcome.clone())])
+        assert listed.commands == [ghStackListArgs()]
+        assertGhStackFailure(listed, "Could not list GitHub CLI extensions ($reason)")
+        let installed = ghStackTrace(true, [ghStackCompleted(0), .Completed(outcome.clone())])
+        assert installed.commands == [ghStackListArgs(), ghStackInstallArgs()]
+        assertGhStackFailure(installed, "GitHub gh-stack extension installation failed ($reason)")
+    }
+}
+
+test "gh-stack truncated list cannot prove installation or absence" {
+    for stdout in ["", "github/gh-stack"] {
+        let trace = ghStackTrace(true, [.Completed(haoshoku_runtime.Outcome { code: 0,
+            stdout: stdout.clone(), stdoutCapped: true })])
+        assert trace.commands == [ghStackListArgs()]
+        assertGhStackFailure(trace, "Could not list GitHub CLI extensions (output truncated)")
+    }
+    let trace = ghStackTrace(true, [.Completed(haoshoku_runtime.Outcome {
+        code: 0, stdout: "github/gh-stack", stderrCapped: true,
+    })])
+    assert trace.commands == [ghStackListArgs()]
+    assert trace.result is .AlreadyInstalled && trace.nextSteps.is_empty()
+}
+
+test "gh-stack standalone exit status maps every setup result" {
+    assert GhStackResult.Installed.standaloneExitCode() == 0
+    assert GhStackResult.AlreadyInstalled.standaloneExitCode() == 0
+    assert GhStackResult.MissingGh.standaloneExitCode() == 1
+    assert GhStackResult.Failed.standaloneExitCode() == 1
+}
+
+priv fn writeFakeGh(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Truncate)?
+    defer std.sys.Fs.close(move fd)?
+    std.sys.Fs.write_all(fd, r#"#!/bin/sh
+[ "$HOME" = "$PWD" ] && [ ! -t 0 ] && [ ! -t 1 ] && [ ! -t 2 ] || exit 80
+printf '[%s]\n' "$@" >> argv
+case "$*" in
+    "extension list") if [ -f installed ]; then printf 'gh stack\tgithub/gh-stack\tv0.1.0\n'; fi ;;
+    "extension install github/gh-stack") : > installed ;;
+    *) exit 81 ;;
+esac
+"#)?
+    std.sys.set_file_mode(fd, 0o700)?
+}
+
+priv fn runFakeGhStack(dir: str, mut levels: Vec<GhStackLogLevel>, mut steps: Vec<str>) -> GhStackResult
+    needs { std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Net,
+        std.sys.Poll, std.sys.Signals } {
+    let options = haoshoku_runtime.Options {
+        cwd: dir.clone(), env: .Some(["PATH=$dir", "HOME=$dir"]), timeoutMs: 3000,
+    }
+    installGhStack(options,
+        { program => haoshoku_runtime.commandExists(std.path.join(dir, program)) },
+        { argv, opts => .Completed(haoshoku_runtime.execute(argv, opts)) },
+        { level, _ => levels.push(level) },
+        { _, message => steps.push(message.clone()) })
+}
+
+test "gh-stack uses only fake executable argv and is idempotent on readback" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let dir = tmp.path()
+        let fake = tmp.join("gh")?
+        writeFakeGh(fake)?
+        let levels: Vec<GhStackLogLevel> = []
+        let steps: Vec<str> = []
+        assert runFakeGhStack(dir, mut levels, mut steps) is .Installed
+        assert runFakeGhStack(dir, mut levels, mut steps) is .AlreadyInstalled
+        assert levels == [GhStackLogLevel.Success] && steps.is_empty()
+        assert std.sys.Fs.read_text(tmp.join("argv")?)? ==
+            "[extension]\n[list]\n[extension]\n[install]\n[github/gh-stack]\n[extension]\n[list]\n"
+
+        // A missing interpreter fails the spawn, even though gh still exists.
+        std.sys.write_text(fake, "#!$dir/missing-interpreter\n")?
+        assert runFakeGhStack(dir, mut levels, mut steps) is .Failed
+        assert levels == [GhStackLogLevel.Success, GhStackLogLevel.Warning]
+        assert steps == ["Could not list GitHub CLI extensions (exit code 127). Resolve the GitHub CLI error, then run haoshoku --gh-stack."]
+        assert std.sys.Fs.read_text(tmp.join("argv")?)? ==
+            "[extension]\n[list]\n[extension]\n[install]\n[github/gh-stack]\n[extension]\n[list]\n"
+    }
+}
