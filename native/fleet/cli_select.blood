@@ -2,8 +2,8 @@ namespace haoshoku_fleet
 
 priv struct ArchCliPaths { stable: str, nightly: str, pacman: str }
 priv enum CliSelection {
-    Reuse(str, str),
-    Npm(Vec<str>),
+    Reuse(str, str, Option<str>),
+    Npm(Vec<str>, Option<str>),
     Packaged(str, str),
     Hold(str),
 }
@@ -50,26 +50,31 @@ priv fn selectCli(paths: CliPaths, env: Vec<str>, ambient: Vec<str>, latest: str
 
     let onLocal = if resolved is .Some(found) { sameCliParent(found, paths.alias)? } else { false }
     if local.origin is .Managed(entry) {
-        if !onLocal { return .Hold(CLI_ORIGIN_GUIDANCE) }
+        if !onLocal && (arch.is_some() || resolved.is_some() || !cliExecutable(alias)?) {
+            return .Hold(CLI_ORIGIN_GUIDANCE)
+        }
         let .Some(version) = selectedCliVersion(alias, latest, env, runner) else {
             return .Hold(CLI_VERSION_GUIDANCE)
         }
         if !validMetadata(entry, version) { return .Hold(CLI_ORIGIN_GUIDANCE) }
-        if haoshoku_shared.meetsT3Floor(version) { return .Reuse(alias, version) }
+        let warning: Option<str> = if arch is .Some(system) {
+            archNpmShadowWarning(system, alias, version, env, runner)
+        } else { .None }
+        if haoshoku_shared.meetsT3Floor(version) { return .Reuse(alias, version, warning) }
         let previous: Vec<str> = [version]
         if arch is .Some(system) {
             let (valid, nightly) = observedNightly(system, env, latest, runner)?
             if !valid { return .Hold(CLI_VERSION_GUIDANCE) }
             if nightly is .Some(seen) { previous.push(seen.clone()) }
         }
-        return .Npm(previous)
+        return .Npm(previous, warning)
     }
     if local.origin is .NewerThanStable { return .Hold(CLI_VERSION_GUIDANCE) }
     if local.packageOccupied || (!(local.origin is .Absent) && !nightlyAlias && !packagedAlias) {
         return .Hold(CLI_ORIGIN_GUIDANCE)
     }
     let .Some(system) = arch else {
-        return if resolved.is_none() { .Npm([]) } else { .Hold(CLI_ORIGIN_GUIDANCE) }
+        return if resolved.is_none() { .Npm([], .None) } else { .Hold(CLI_ORIGIN_GUIDANCE) }
     }
     let packagedPath = if resolved is .Some(found) {
         !onLocal && sameCliParent(found, system.stable)?
@@ -87,7 +92,7 @@ priv fn selectCli(paths: CliPaths, env: Vec<str>, ambient: Vec<str>, latest: str
         }
         if !haoshoku_shared.meetsT3Floor(version) { return .Hold(CLI_VERSION_GUIDANCE) }
         if (packagedPath && !nightlyAlias) || (onLocal && packagedAlias) {
-            return .Reuse(if packagedAlias { alias } else { system.stable.clone() }, version)
+            return .Reuse(if packagedAlias { alias } else { system.stable.clone() }, version, .None)
         }
         let (valid, _) = observedNightly(system, env, version, runner)?
         if !valid { return .Hold(CLI_VERSION_GUIDANCE) }
@@ -98,7 +103,22 @@ priv fn selectCli(paths: CliPaths, env: Vec<str>, ambient: Vec<str>, latest: str
     if !valid { return .Hold(CLI_VERSION_GUIDANCE) }
     let bounds: Vec<str> = []
     if previous is .Some(seen) { bounds.push(seen.clone()) }
-    .Npm(bounds)
+    .Npm(bounds, .None)
+}
+
+priv fn archNpmShadowWarning(system: ArchCliPaths, alias: str, version: str, env: Vec<str>,
+    runner: (Vec<str>, haoshoku_runtime.Options) -> haoshoku_runtime.Outcome)
+    -> Option<str> needs { std.sys.Fs } {
+    let stable = system.stable
+    if (cliEntry(stable) ?? .None).is_none() { return .None }
+    let packaged = if (ownedArchCli(stable, system.pacman, "t3code-bin", env, runner) ?? false) {
+        let output = cliProbe([stable.clone(), "--version"], env, runner) ?? ""
+        haoshoku_shared.parseT3Version(output) ?? "unknown version"
+    } else { "unknown version" }
+    let localPath = if alias.len() <= 256 { std.path.OsPath.from_str(alias).display_safe() }
+        else { "~/.local/bin/t3" }
+    let packagedPath = std.path.OsPath.from_str(stable).display_safe()
+    .Some("T3 on PATH is $localPath ($version), shadowing packaged $packagedPath ($packaged). Inspect these installs.")
 }
 
 priv fn observedNightly(system: ArchCliPaths, env: Vec<str>, ceiling: str,
