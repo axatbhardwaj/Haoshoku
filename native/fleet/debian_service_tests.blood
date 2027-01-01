@@ -30,7 +30,8 @@ priv fn paritySystem(home: str, mode: str, argv: Vec<str>, options: haoshoku_run
     if argv == ["node", "--version"] {
         assert options.timeoutMs == 5000
         parityEvent(home, "node")
-        return parityReply(if mode == "node-install-fails" { 1 } else { 0 }, "v24.10.0")
+        let fresh = mode == "node-install-recovers" && !(std.sys.Fs.exists("$home/node-installed") ?? false)
+        return parityReply(if mode == "node-install-fails" || fresh { 1 } else { 0 }, "v24.10.0")
     }
     if argv[0] == "/fixture/curl" {
         parityEvent(home, "stable")
@@ -110,11 +111,18 @@ priv fn paritySetup(home: str, mode: str, root: bool, mut events: Vec<str>)
         assert opts.env == .Some(env.clone())
         paritySystem(home, mode, argv, opts)
     }, { argv, opts =>
-        assert mode == "node-install-fails"
-        assert opts.env == .Some(env.clone()) && opts.stdout is .Quiet && opts.stderr is .Quiet
+        assert mode == "node-install-fails" || mode == "node-install-recovers"
+        assert opts.env == .Some(env.clone()) && !opts.ignoreInput
+        assert opts.stdout is .Forward && opts.stderr is .Forward
+        if argv == ["sudo", "apt", "install", "-y", "nodejs"] {
+            assert mode == "node-install-recovers"
+            std.sys.write_text("$home/node-installed", "synthetic") ?? assert false
+            parityEvent(home, "node-package")
+            return parityReply(0)
+        }
         assert argv[0] == "bash" && argv[1] == "-c" && argv.contains("https://deb.nodesource.com/setup_24.x")
         parityEvent(home, "node-install")
-        parityReply(1)
+        parityReply(if mode == "node-install-fails" { 1 } else { 0 })
     }, { cli =>
         parityEvent(home, "desktop")
         assert cli.version == "0.1.4" && cli.env == env
@@ -240,5 +248,18 @@ test "debianOutput holds on a nonzero signaled or timed-out service install" {
             assert report.dropIns.len() == 5 && report.commands.len() == 1
             assert reason.contains("service install --base-dir") && !reason.contains("SYNTHETIC_PRIVATE")
         }
+    }
+}
+
+test "debianOutput preserves Node installer forwarding and inherited input" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let home = tmp.join("user")?
+        parityHome(home)?
+        let events: Vec<str> = []
+        assert paritySetup(home, "node-install-recovers", true, mut events) is .Ready
+        assert events == ["login", "node", "node-install", "node-package", "node", "stable", "desktop",
+            "connect", "unlink", "connect", "install", "is-active", "https"]
     }
 }
