@@ -1,0 +1,210 @@
+namespace haoshoku_fleet
+
+priv const SSH_ON: str = "{\"Config\":{\"PrivateNodeKey\":\"private-marker\"},\"RunSSH\":true}"
+priv const SSH_OFF: str = "{\"Config\":{\"PrivateNodeKey\":\"private-marker\"},\"RunSSH\":false}"
+priv const SSH_STATUS: str = "tailscale status --json"
+priv const SSH_PREFS: str = "tailscale debug prefs"
+priv const SSH_SET: str = "tailscale set --ssh"
+
+priv struct SshRun { outcome: FleetSshOutcome, trace: Vec<str>, warnings: Vec<str> }
+
+priv fn sshRequest(home: str) -> FleetSshRequest {
+    FleetSshRequest { home: home.clone(), hostname: "io", os: .Arch, source: .Fixture(FLEET_SSH_MANIFEST.clone()) }
+}
+
+priv fn sshOutput(text: str, code: u8 = 0) -> std.sys.BytesOutput {
+    std.sys.BytesOutput { status: .Code(code), stdout: text.clone().into_bytes().into_vec() }
+}
+
+/// Answer each query from its list, repeating the last answer. No command starts.
+priv fn runSsh(request: FleetSshRequest, reports: Vec<str>, prefs: Vec<str>, setCode: u8 = 0) -> SshRun
+    needs { std.sys.Fs, std.sys.Process } {
+    let trace: Vec<str> = []
+    let warnings: Vec<str> = []
+    let statuses: u64 = 0
+    let checks: u64 = 0
+    let outcome = configureFleetSsh(request, { argv =>
+        let line = std.text.join(argv, " ")
+        trace.push(line.clone())
+        if line == SSH_STATUS {
+            statuses += 1
+            sshOutput(reports[std.num.min(statuses, reports.len()) - 1])
+        } else if line == SSH_PREFS {
+            checks += 1
+            sshOutput(prefs[std.num.min(checks, prefs.len()) - 1])
+        } else {
+            assert line == SSH_SET
+            sshOutput("private-marker", setCode)
+        }
+    }, { message => warnings.push(message.clone()) })
+    for message in warnings { assert !message.contains("private-marker") }
+    SshRun { outcome, trace, warnings }
+}
+
+priv fn sshPeers() -> str {
+    let book = sshPeer("iobook", "[\"ssh-ed25519 TkVX\"]")
+    let box = sshPeer("iobox", "[\"ssh-ed25519 Qk9Y\"]")
+    sshReport("{$book,$box,${sshPeer("iosatellite", "null", false)}}")
+}
+
+priv fn sshFailure(run: SshRun) -> FleetSshFailure {
+    if run.outcome is .Failed(failure) {
+        assert !failure.message.contains("private-marker")
+        return failure.clone()
+    }
+    assert false
+    FleetSshFailure { step: "", message: "", stopsSetup: false }
+}
+
+priv fn sshFile(path: str, text: str, mode: u32) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 0o600)?
+    defer std.sys.Fs.close(move fd)?
+    std.sys.Fs.write_all(fd, text)?
+    std.sys.set_file_mode(fd, mode)?
+}
+
+priv fn sshEmpty(home: str) -> bool needs { std.sys.Fs } { (std.sys.Fs.list(home) ?? []).is_empty() }
+
+test "fleetSshHost refuses or skips before any command or file" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let home = tmp.path()
+        let hosts: Vec<(str, haoshoku_arguments.Os)> = [("unknown", .Arch), ("IO", .Arch), ("vps", .Debian),
+            ("vps", .Arch), ("io", .Debian), ("io", .Unknown)]
+        for (hostname, os) in hosts {
+            for device in ["", "pc", "laptop", "iobox", "iosatellite"] {
+                for standalone in [true, false] {
+                    let request = sshRequest(home)
+                    request.hostname = hostname.clone()
+                    request.os = os
+                    request.standalone = standalone
+                    if device != "" { request.deviceType = .Some(device.clone()) }
+                    let run = runSsh(request, [sshPeers()], [SSH_ON.clone()])
+                    assert run.trace.is_empty() && run.warnings.is_empty() && sshEmpty(home)
+                    if standalone || device == "iosatellite" {
+                        let failure = sshFailure(run)
+                        assert failure.stopsSetup && failure.message.contains("Arch fleet host")
+                    } else { assert run.outcome is .Skipped(_) }
+                }
+            }
+        }
+    }
+}
+
+test "fleetSshManifest is validated before any command or file" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        for (device, stops) in [("pc", false), ("iobox", true), ("iosatellite", true)] {
+            let request = sshRequest(tmp.path())
+            request.source = .Fixture("{\"tailnet\":\"private-marker\"}")
+            request.deviceType = .Some(device.clone())
+            let run = runSsh(request, [sshPeers()], [SSH_ON.clone()])
+            let failure = sshFailure(run)
+            assert failure.stopsSetup == stops && failure.message.contains("Invalid fleet manifest")
+            assert run.trace.is_empty() && sshEmpty(tmp.path())
+        }
+    }
+}
+
+test "fleetSshPreflight needs a Running report for the exact tailnet" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        for report in ["", "{", sshPeers().replace("Running", "NeedsLogin"), sshPeers().replace("Running", "Stopped"),
+            sshPeers().replace("\"lab.t1\"", "\"other.t1\""), sshPeers().replace("MagicDNSSuffix", "Suffix")] {
+            for hostname in ["io", "iobook", "iobox", "iosatellite"] {
+                for standalone in [true, false] {
+                    let request = sshRequest(tmp.path())
+                    request.hostname = hostname.clone()
+                    request.standalone = standalone
+                    let run = runSsh(request, [report.clone()], [SSH_OFF.clone()])
+                    assert run.trace == [SSH_STATUS.clone()] && sshEmpty(tmp.path())
+                    if standalone || hostname == "iosatellite" {
+                        let failure = sshFailure(run)
+                        assert failure.stopsSetup && failure.step == "Tailscale SSH"
+                        assert failure.message.contains("lab.t1") && run.warnings.is_empty()
+                    } else {
+                        assert run.outcome is .Skipped(_)
+                        assert run.warnings.len() == 1 && run.warnings[0].contains("Skipping fleet SSH")
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "fleetSshEnable runs only when needed and rechecks identity around it" {
+    provide { std.sys.Host } {
+        for enabled in [true, false] {
+            let tmp = std.r#test.TempDir.new()?
+            defer tmp.close()?
+            let run = runSsh(sshRequest(tmp.path()), [sshPeers()],
+                if enabled { [SSH_ON.clone()] } else { [SSH_OFF.clone(), SSH_ON.clone()] })
+            assert run.outcome is .Configured && run.warnings.is_empty()
+            let trace: Vec<str> = if enabled { [SSH_STATUS.clone(), SSH_PREFS.clone(), SSH_STATUS.clone()] }
+                else { [SSH_STATUS.clone(), SSH_PREFS.clone(), SSH_STATUS.clone(), SSH_SET.clone(), SSH_PREFS.clone(), SSH_STATUS.clone()] }
+            assert run.trace == trace
+        }
+    }
+}
+
+test "fleetSshIdentity lost later stops before enabling and before writing" {
+    provide { std.sys.Host } {
+        let good = sshPeers()
+        for bad in [good.replace("Running", "Stopped"), good.replace("\"lab.t1\"", "\"other.t1\"")] {
+            let tmp = std.r#test.TempDir.new()?
+            defer tmp.close()?
+            let first = runSsh(sshRequest(tmp.path()), [good.clone(), bad.clone()], [SSH_OFF.clone(), SSH_ON.clone()])
+            assert sshFailure(first).step == "Tailscale SSH"
+            assert first.trace == [SSH_STATUS.clone(), SSH_PREFS.clone(), SSH_STATUS.clone()] && sshEmpty(tmp.path())
+            let second = runSsh(sshRequest(tmp.path()), [good.clone(), good.clone(), bad.clone()], [SSH_OFF.clone(), SSH_ON.clone()])
+            assert sshFailure(second).step == "Tailscale SSH"
+            assert second.trace.len() == 6 && second.trace[3] == SSH_SET && sshEmpty(tmp.path())
+        }
+    }
+}
+
+test "fleetSshFailures name the step and stop both workers but not desktops" {
+    provide { std.sys.Host } {
+        let bad = sshReport("{${sshPeer("iobook", "[\"ssh-ed25519 TkVX\\nHost private-marker\"]")},${sshPeer("io", "[\"bad\"]")}}")
+        let cases: Vec<(str, Vec<str>, u8, str)> = [("Tailscale SSH", ["{}"], 0, sshPeers()),
+            ("Tailscale SSH", [SSH_OFF.clone()], 0, sshPeers()), ("Tailscale SSH", [SSH_OFF.clone(), SSH_ON.clone()], 1, sshPeers()),
+            ("Fleet SSH key refresh", [SSH_OFF.clone(), SSH_ON.clone()], 0, bad)]
+        for (step, prefs, code, report) in cases {
+            for (hostname, stops) in [("io", false), ("iobook", false), ("iobox", true), ("iosatellite", true)] {
+                let tmp = std.r#test.TempDir.new()?
+                defer tmp.close()?
+                let request = sshRequest(tmp.path())
+                request.hostname = hostname.clone()
+                if hostname == "iobook" && step == "Fleet SSH key refresh" { continue }
+                let run = runSsh(request, [report.clone()], prefs, code)
+                let failure = sshFailure(run)
+                assert failure.step == step && failure.stopsSetup == stops && sshEmpty(tmp.path())
+                assert failure.message.contains("$step failed") && failure.message.contains("haoshoku --fleet-ssh")
+                if step != "Tailscale SSH" || prefs[0] == "{}" { assert !run.trace.contains(SSH_SET) }
+                request.standalone = true
+                assert sshFailure(runSsh(request, [report.clone()], prefs, code)).stopsSetup
+            }
+        }
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let request = sshRequest(tmp.path())
+        request.deviceType = .Some("iobox")
+        assert sshFailure(runSsh(request, [sshPeers()], ["{}"])).stopsSetup
+    }
+}
+
+test "fleetSshRunner captures exact bytes and reports a missing command" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let path = tmp.join("fake-tailscale")?
+        assert runFleetCommand([path.clone(), "status"]).spawn.is_some()
+        sshFile(path, "#!/bin/sh\nprintf '%s:\\377' \"$$*\"\nexit 3\n", 0o700)?
+        let result = runFleetCommand([path, "debug", "a b"])
+        assert result.status == .Code(3) && result.stdout.len() == 11 && result.stdout[10] == 255
+        assert !fleetCommandSucceeded(result) && fleetCommandSucceeded(sshOutput(""))
+    }
+}
