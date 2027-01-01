@@ -1,0 +1,139 @@
+namespace haoshoku_omarchy
+
+priv const OMAZED_TEST_HOOK: str = "configs/omarchy/hooks/theme-set.d/haoshoku-zed-glass"
+priv const OMAZED_TEST_HOOK_BODY: str = "#!/bin/bash\n# fixture hook\n"
+
+priv struct OmazedFixture {
+    home: str,
+    assets: str,
+    settings: str,
+    hook: str,
+    legacy: str,
+    personal: str,
+    helper: str,
+}
+
+priv fn omazedFixture(root: str) -> OmazedFixture {
+    let home = "$root/space containing home"
+    OmazedFixture {
+        home: home,
+        assets: "$root/assets",
+        settings: "$home/.config/zed/settings.json",
+        hook: "$home/.config/omarchy/hooks/theme-set.d/haoshoku-zed-glass",
+        legacy: "$home/.config/zed/themes/caelestia.json",
+        personal: "$home/.config/zed/themes/personal.json",
+        helper: "$home/.local/bin/haoshoku-zed-glass",
+    }
+}
+
+priv fn omazedRequest(fixture: OmazedFixture) -> OmazedRequest {
+    OmazedRequest {
+        home: fixture.home.clone(),
+        env: ["HOME=/discarded", "PATH=/first", "PATH=/fixture", "OMARCHY_PATH=/discarded", "KEEP=yes"],
+        assetRoot: .Some(fixture.assets.clone()),
+        timestamp: .Some(42),
+    }
+}
+
+priv fn writeOmazedFixture(path: str, text: str, mode: u32 = 0o600)
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let parent = std.path.parent(path) catch { _ => { assert false; return } }
+    std.sys.Fs.make_dir_all(parent)?
+    std.sys.Fs.write(path, std.bytes.of_str(text))?
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close(move fd)?
+    std.sys.set_file_mode(fd, mode)?
+}
+
+priv fn omazedMode(path: str) -> u32 needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.lstat(path)?.mode.to_u32() & 0o777
+}
+
+priv fn omazedTool(_binary: str, path: str) -> bool {
+    assert path == "/fixture"
+    true
+}
+
+priv fn omazedSilent(_message: str) {}
+
+priv fn omazedUnexpected(_message: str) { assert false }
+
+test "omazed setup sees edited settings and backup before hook and retirement" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close()?
+        let fixture = omazedFixture(temp.path())
+        let old = "{\n // keep this\n \"theme\": {\"dark\":\"Caelestia\"},\n \"personal\":{\"theme\":\"// literal\",\"number\":900719925474099300001},\n}\n"
+        let edited = old.replace("{\"dark\":\"Caelestia\"}", "\"Omazed\"")
+        writeOmazedFixture(fixture.settings, old, 0o640)?
+        writeOmazedFixture(fixture.legacy, "legacy")?
+        writeOmazedFixture(fixture.personal, "personal")?
+        writeOmazedFixture(fixture.helper, "personal helper", 0o750)?
+        writeOmazedFixture("${fixture.assets}/$OMAZED_TEST_HOOK", OMAZED_TEST_HOOK_BODY)?
+        let calls: u64 = 0
+        let result = configureOmazed(omazedRequest(fixture), { argv, options =>
+            calls += 1
+            assert argv == ["omazed", "setup"]
+            assert options.cwd == "" && options.ignoreInput
+            assert options.env == .Some(["PATH=/first", "PATH=/fixture", "KEEP=yes",
+                "HOME=${fixture.home}", "OMARCHY_PATH=/usr/share/omarchy"])
+            assert (std.sys.Fs.read_text(fixture.settings) ?? "") == edited
+            assert (std.sys.Fs.read_text("${fixture.settings}.bak.42") ?? "") == old
+            assert !(std.sys.Fs.exists(fixture.hook) ?? true) && (std.sys.Fs.exists(fixture.legacy) ?? false)
+            haoshoku_runtime.Outcome { code: 0 }
+        }, omazedTool, omazedSilent, omazedUnexpected)?
+        assert calls == 1 && result.configured && result.retiredLegacyTheme
+        assert std.sys.Fs.read_text(fixture.settings)? == edited && omazedMode(fixture.settings)? == 0o640
+        assert omazedMode("${fixture.settings}.bak.42")? == 0o640
+        assert std.sys.Fs.read_text(fixture.hook)? == OMAZED_TEST_HOOK_BODY && omazedMode(fixture.hook)? == 0o755
+        assert !std.sys.Fs.exists(fixture.legacy)? && std.sys.Fs.read_text(fixture.personal)? == "personal"
+        assert std.sys.Fs.read_text(fixture.helper)? == "personal helper" && omazedMode(fixture.helper)? == 0o750
+    }
+}
+
+test "omazed failed setup restores original bytes and mode without replacing an occupied backup" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close()?
+        let fixture = omazedFixture(temp.path())
+        let old = "{/* theme */\"theme\":\"old\"}\n"
+        let backup = "${fixture.settings}.bak.42"
+        writeOmazedFixture(fixture.settings, old)?
+        writeOmazedFixture(backup, "older backup", 0o644)?
+        writeOmazedFixture(fixture.legacy, "legacy")?
+        let calls: u64 = 0
+        let result = configureOmazed(omazedRequest(fixture), { _, _ =>
+            calls += 1
+            assert (std.sys.Fs.read_text(fixture.settings) ?? "") == old.replace("\"old\"", "\"Omazed\"")
+            haoshoku_runtime.Outcome { code: 1 }
+        }, omazedTool, omazedUnexpected, omazedSilent)?
+        assert calls == 1 && !result.configured && !result.retiredLegacyTheme
+        assert std.sys.Fs.read_text(fixture.settings)? == old && omazedMode(fixture.settings)? == 0o600
+        assert std.sys.Fs.read_text(backup)? == "older backup" && omazedMode(backup)? == 0o644
+        assert std.sys.Fs.exists("$backup.1")?
+        assert std.sys.Fs.read_text("$backup.1")? == old && omazedMode("$backup.1")? == 0o600
+        assert std.sys.Fs.read_text(fixture.legacy)? == "legacy"
+        assert !std.sys.Fs.exists(fixture.hook)? && !std.sys.Fs.exists(fixture.helper)?
+    }
+}
+
+test "omazed failed setup preserves newer settings edits" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close()?
+        let fixture = omazedFixture(temp.path())
+        let old = "{\"theme\":\"old\"}"
+        let personal = "{\"theme\":\"personal\",\"unknown\":true}\n"
+        writeOmazedFixture(fixture.settings, old)?
+        let warnings: Vec<str> = []
+        let result = configureOmazed(omazedRequest(fixture), { _, _ =>
+            assert (std.sys.Fs.read_text(fixture.settings) ?? "") == "{\"theme\":\"Omazed\"}"
+            writeOmazedFixture(fixture.settings, personal, 0o640) catch { _ => assert false }
+            haoshoku_runtime.Outcome { code: 0, timedOut: true }
+        }, omazedTool, omazedUnexpected, { message => warnings.push(message.clone()) })?
+        assert !result.configured && !result.retiredLegacyTheme
+        assert std.sys.Fs.read_text(fixture.settings)? == personal && omazedMode(fixture.settings)? == 0o640
+        assert std.sys.Fs.read_text("${fixture.settings}.bak.42")? == old
+        assert warnings.len() == 1 && warnings[0].contains("rollback")
+    }
+}
