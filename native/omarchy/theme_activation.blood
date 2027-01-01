@@ -104,8 +104,15 @@ priv fn discardAppearanceTemplate(path: std.path.OsPath, owned: std.sys.Stat)
     if sameAppearanceEntry(owned, stat) { std.sys.Fs.remove_os(path)? }
 }
 
+priv fn warnHardLinkReplacement(path: str, entry: std.sys.Stat, warn: str -> ()) {
+    if entry.kind is .File && entry.nlink > 1 {
+        warn("Replaced hard-linked file $path. Each other name still holds the old content and is no longer linked to this file.")
+    }
+}
+
 priv fn publishAppearanceTemplate(directory: str, parent: std.sys.Stat, dest: str, bytes: [u8],
-    mode: u32, original: Option<AppearanceTemplate>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    mode: u32, original: Option<AppearanceTemplate>, warn: str -> ())
+    needs { std.sys.Fs } fails { std.sys.IoError } {
     let resolved = std.sys.Fs.resolve(directory)?
     if !sameAppearanceEntry(parent, appearanceFollowStat(resolved)?) { fail std.sys.io(.WouldBlock, dest) }
     let target = "$resolved/hyprland.lua.tpl"
@@ -136,6 +143,7 @@ priv fn publishAppearanceTemplate(directory: str, parent: std.sys.Stat, dest: st
             fail std.sys.io(.WouldBlock, dest)
         }
         std.sys.Fs.rename(temp, target)?
+        warnHardLinkReplacement(dest, entry, warn)
     } else {
         // Publish a complete new file without replacing a competing entry.
         std.sys.Fs.link_os(name, std.path.OsPath.from_str(target))?
@@ -182,5 +190,5 @@ priv fn installAppearanceTemplate(theme: str, config: str, previous: Option<Vec<
         mode = stat.mode.to_u32() & 0o777
         original = .Some(AppearanceTemplate { stat: stat, bytes: bytes })
     }
-    publishAppearanceTemplate(directory, parent, dest, template.bytes, mode, original)?
+    publishAppearanceTemplate(directory, parent, dest, template.bytes, mode, original, warn)?
 }
