@@ -1,53 +1,48 @@
 namespace haoshoku_tooling
 
+priv fn archPackageFixtureReader(path: str) -> str {
+    let retired = "bun\nbun-bin\nclaude-desktop\nopenai-codex-desktop\ncodex-desktop\nchatgpt\nantigravity\nantigravity-ide\nantigravity-bin\n"
+    let common = "$retired     # full-line comment\r\n\n nautilus \nyaru-icon-theme\nzed\nopencode-bin\nt3code-bin\n"
+    match path {
+        "/synthetic/common/paru_applist.txt" => "chromium\n$common",
+        "/synthetic/common/paru_applist_iobox.txt" => "1password-cli\n$common",
+        _ => { assert false; "" },
+    }
+}
+
 test "arch packages select both worker profiles and filter both files" {
-    provide { std.sys.Host } {
-        let tmp = std.r#test.TempDir.new()?
-        defer tmp.close()?
-        let root = tmp.path()
-        std.sys.Fs.make_dir_all("$root/common")?
-        let retired = "bun\nbun-bin\nclaude-desktop\nopenai-codex-desktop\ncodex-desktop\nchatgpt\nantigravity\nantigravity-ide\nantigravity-bin\n"
-        let common = "$retired     # full-line comment\r\n\n nautilus \nyaru-icon-theme\nzed\nopencode-bin\nt3code-bin\n"
-        std.sys.write_text("$root/common/paru_applist.txt", "chromium\n$common")?
-        std.sys.write_text("$root/common/paru_applist_iobox.txt", "1password-cli\n$common")?
-        for (profile, first) in [("pc", "chromium"), ("laptop", "chromium"),
-            ("iobox", "1password-cli"), ("iosatellite", "1password-cli")] {
-            assert readArchPackageList(root, profile, false)? ==
-                [first.clone(), "nautilus", "yaru-icon-theme", "zed", "opencode-bin", "t3code-bin"]
-            assert readArchPackageList(root, profile, true)? ==
-                [first.clone(), "zed", "opencode-bin", "t3code-bin"]
-        }
+    let root = "/synthetic"
+    for (profile, first) in [("pc", "chromium"), ("laptop", "chromium"),
+        ("iobox", "1password-cli"), ("iosatellite", "1password-cli")] {
+        assert readArchPackageList(root, profile, false, archPackageFixtureReader) ==
+            [first.clone(), "nautilus", "yaru-icon-theme", "zed", "opencode-bin", "t3code-bin"]
+        assert readArchPackageList(root, profile, true, archPackageFixtureReader) ==
+            [first.clone(), "zed", "opencode-bin", "t3code-bin"]
     }
 }
 
 test "arch packages propagate list read failures" {
-    provide { std.sys.Host } {
-        let tmp = std.r#test.TempDir.new()?
-        defer tmp.close()?
-        let root = tmp.path()
-        let selected = "$root/common/paru_applist_iobox.txt"
-        let absent = try {
-            let _ = readArchPackageList(root, "iobox", true)?
-            false
-        } catch {
-            std.sys.IoError { kind, path } => kind is .NotFound && path == selected,
-            std.Malformed { .. } => false,
-        }
-        assert absent
-
-        std.sys.Fs.make_dir_all("$root/common")?
-        let fd = std.sys.Fs.open(selected, .Truncate)?
-        defer std.sys.Fs.close(move fd)?
-        std.sys.Fs.write_all(fd, [255u8])?
-        let malformed = try {
-            let _ = readArchPackageList(root, "iobox", true)?
-            false
-        } catch {
-            std.sys.IoError { .. } => false,
-            std.Malformed { .. } => true,
-        }
-        assert malformed
+    let root = "/synthetic"
+    let absent = try {
+        let _ = readArchPackageList(root, "iobox", true) { path =>
+            fail std.sys.io(.NotFound, path)
+        }?
+        false
+    } catch {
+        std.sys.IoError { kind, path } =>
+            kind is .NotFound && path == "$root/common/paru_applist_iobox.txt",
     }
+    assert absent
+
+    let malformed = try {
+        let _ = readArchPackageList(root, "iobox", true) { _ =>
+            fail std.Malformed { at: 7 }
+        }?
+        false
+    } catch {
+        std.Malformed { at } => at == 7,
+    }
+    assert malformed
 }
 
 test "arch packages normalize names in input order without accepting shell syntax" {
