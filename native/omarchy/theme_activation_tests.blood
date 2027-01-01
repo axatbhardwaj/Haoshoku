@@ -1,7 +1,7 @@
 namespace haoshoku_omarchy
 
 test "appearance ignores symbolic templates and preserves personal links" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.os.Libc } {
         let temp = std.r#test.TempDir.new()?
         defer temp.close()?
         let root = temp.path()
@@ -36,7 +36,7 @@ test "appearance ignores symbolic templates and preserves personal links" {
 }
 
 test "appearance warns once after replacing a hard linked managed template" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.os.Libc } {
         let modes: Vec<u32> = [0o600, 0o640]
         for mode in modes {
             let temp = std.r#test.TempDir.new()?
@@ -85,7 +85,7 @@ test "appearance warns once after replacing a hard linked managed template" {
 }
 
 test "appearance leaves current template bytes and permissions alone" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.os.Libc } {
         let temp = std.r#test.TempDir.new()?
         defer temp.close()?
         let root = temp.path()
@@ -108,7 +108,7 @@ test "appearance leaves current template bytes and permissions alone" {
 }
 
 test "appearance refuses atomic template replacement when destination bytes have changed" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.os.Libc } {
         let temp = std.r#test.TempDir.new()?
         defer temp.close()?
         let directory = temp.path()
@@ -131,7 +131,7 @@ test "appearance refuses atomic template replacement when destination bytes have
 }
 
 test "appearance refuses atomic template creation when a personal link wins" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.os.Libc } {
         let temp = std.r#test.TempDir.new()?
         defer temp.close()?
         let directory = temp.path()
@@ -149,7 +149,7 @@ test "appearance refuses atomic template creation when a personal link wins" {
 }
 
 test "appearance refuses atomic template publication to a retargeted directory link" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.os.Libc } {
         let temp = std.r#test.TempDir.new()?
         defer temp.close()?
         let root = temp.path()
@@ -171,7 +171,7 @@ test "appearance refuses atomic template publication to a retargeted directory l
 }
 
 test "appearance warns when an updated checkout no longer supplies a template" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.os.Libc } {
         let temp = std.r#test.TempDir.new()?
         defer temp.close()?
         let root = temp.path()
