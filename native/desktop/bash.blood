@@ -8,16 +8,6 @@ pub struct BashResult {
     pub bashrcChanged: bool,
 }
 
-priv fn hasBashSourceLine(bytes: [u8]) -> bool {
-    let at: u64 = 0
-    while at < bytes.len() {
-        let start = at
-        let end = std.bytes.next_line(bytes, mut at)
-        if std.bytes.cmp(bytes[start..end], SOURCE_LINE) == .Equal { return true }
-    }
-    false
-}
-
 pub fn configureBash(home: str, projectRoot: str) -> BashResult
     needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
     let fragment = std.path.join(home, ".config/haoshoku/bashrc")
@@ -27,7 +17,8 @@ pub fn configureBash(home: str, projectRoot: str) -> BashResult
     let changed = copyDesktopAsset(source, fragment)?
     let startup = inspectDesktopPath(rc)?
     let before = desktopBytes(startup)?
-    if hasBashSourceLine(before) {
+    // Match the existing substring rule, including indented and commented uses.
+    if std.bytes.find(before, 0, before.len(), SOURCE_LINE) < before.len() {
         return BashResult { changed: changed, bashrcChanged: false }
     }
     let after = std.bytes.Bytes.with_capacity(before.len() + SOURCE_LINE.len() + 40)
