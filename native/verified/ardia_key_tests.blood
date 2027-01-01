@@ -128,7 +128,8 @@ test "ardiaTrust refuses every unpinned download before any privileged command" 
         let wrong = "$pub${ardiaFpr("B7B4D2851BB44561DD10C03B484742F0A39B0332")}"
         let lower = "$pub${ardiaFpr("a7b4d2851bb44561dd10c03b484742f0a39b0332")}"
         for shown in ["", wrong.clone(), "$wrong$ARDIA_SUB${ardiaFpr(ARDIA_KEY_PIN)}", "$good$wrong",
-            lower, ardiaListing("r"), ardiaListing("d")] {
+            "$pub${ardiaFpr("")}${ardiaFpr(ARDIA_KEY_PIN)}", lower, ardiaListing("r"),
+            ardiaListing("d")] {
             let (result, steps, left) = trustArdia(ArdiaFake {
                 signed: ardiaListing("f"), shown: shown.clone(),
             })?
