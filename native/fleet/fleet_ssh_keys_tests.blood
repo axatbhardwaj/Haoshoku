@@ -107,11 +107,13 @@ test "fleetSshPeerReport judges only matching online peers and lets the last nam
     }
 }
 
-test "fleetSshPreference accepts only a single boolean" {
+test "fleetSshPreference takes the last value and accepts only a boolean" {
     assert fleetSshPreference("{\"Private\":{\"RunSSH\":true},\"RunSSH\":false}") == .Some(false)
     assert fleetSshPreference("{\"RunSSH\":true}\n") == .Some(true)
+    assert fleetSshPreference("{\"RunSSH\":false,\"RunSSH\":true}") == .Some(true)
+    assert fleetSshPreference("{\"RunSSH\":\"no\",\"RunSSH\":false}") == .Some(false)
     for prefs in ["", "{", "{}", "null", "[true]", "true", "{\"RunSSH\":\"true\"}", "{\"RunSSH\":1}", "{\"RunSSH\":null}",
-        "{\"RunSSH\":true}{}", "{\"RunSSH\":false,\"RunSSH\":true}", "{\"runSSH\":true}"] {
+        "{\"RunSSH\":true}{}", "{\"RunSSH\":true,\"RunSSH\":1}", "{\"runSSH\":true}"] {
         assert fleetSshPreference(prefs).is_none()
     }
 }
