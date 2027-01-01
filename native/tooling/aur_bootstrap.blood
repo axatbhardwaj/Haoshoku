@@ -1,0 +1,55 @@
+namespace haoshoku_tooling
+
+priv fn installParuInTemporaryDirectory(temporaryRoot: str, options: haoshoku_runtime.Options,
+    runner: (Vec<str>, haoshoku_runtime.Options) -> haoshoku_runtime.Outcome, warn: (str) -> ()) -> bool
+    needs { std.sys.Fs } {
+    if !temporaryRoot.starts_with("/") {
+        warn("Could not create a temporary build directory for paru.")
+        return false
+    }
+    let (pid, nonce) = std.sys.Fs.temp_seed("haoshoku-paru")
+    let build = std.os.temp_name(temporaryRoot, "haoshoku-paru", pid, nonce)
+    std.sys.Fs.create_dir_mode(build, 0o700) catch {
+        _ => {
+            warn("Could not create a temporary build directory for paru.")
+            return false
+        },
+    }
+    defer {
+        std.sys.Fs.remove_tree(build) catch {
+            _ => warn("Could not clean up the temporary paru build directory.")
+        }
+    }
+
+    let opts = options.clone()
+    opts.cwd = build.clone()
+    let cloned = runner(["git", "clone", "https://aur.archlinux.org/paru.git", "."], opts)
+    let ok = archCommandSucceeded(cloned) &&
+        archCommandSucceeded(runner(["makepkg", "-si", "--noconfirm"], opts))
+    if !ok { warn("paru installation failed; AUR package installs may be unavailable.") }
+    ok
+}
+
+/// Use the caller's command lookup before and after a bootstrap attempt.
+/// temporaryRoot is an absolute directory for disposable builds.
+pub fn ensureAurHelper(temporaryRoot: str, options: haoshoku_runtime.Options, commandExists: (str) -> bool,
+    runner: (Vec<str>, haoshoku_runtime.Options) -> haoshoku_runtime.Outcome,
+    info: (str) -> (), warn: (str) -> ()) -> Option<AurHelper> needs { std.sys.Fs } {
+    if resolveAurHelper(commandExists) is .Some(helper) {
+        let name = helper.command()
+        info("$name is available for AUR packages.")
+        return .Some(helper)
+    }
+    let installed = if commandExists("paru") {
+        info("Paru is already installed.")
+        true
+    } else {
+        info("Installing paru...")
+        installParuInTemporaryDirectory(temporaryRoot, options, runner, warn)
+    }
+    let helper = resolveAurHelper(commandExists)
+    if helper.is_none() && installed {
+        warn("paru is not on PATH after installation; AUR package installs will be unavailable.")
+    }
+    helper
+}
