@@ -111,28 +111,6 @@ test "git profiles writes only identity after failed keygen and retains inherite
     }
 }
 
-test "git profiles rejects preexisting linked public key before invoking keygen" {
-    provide { std.sys.Host } {
-        let tmp = std.r#test.TempDir.new()?
-        defer tmp.close()?
-        let home = tmp.join("home")?
-        let input = gitTestInput(home, tmp.join("stage")?)?
-        std.sys.Fs.make_dir_all("$home/.ssh")?
-        let publicKey = "$home/.ssh/personal_key.pub"
-        let unrelated = tmp.join("sentinel")?
-        std.sys.write_text(unrelated, "unrelated")?
-        std.sys.Fs.link_os(std.path.OsPath.from_str(unrelated), std.path.OsPath.from_str(publicKey))?
-        let commands: Vec<str> = []
-        let failure = try {
-            let _ = configureGit(input, { _, _ => .Declined }, gitTestAnswer,
-                { argv, _ => commands.push(argv[0].clone()); haoshoku_runtime.Outcome { code: 0 } }, gitTestIgnore)?
-            ""
-        } catch { std.sys.IoError { path, .. } => path }
-        assert failure == publicKey && commands == ["ssh-agent"]
-        assert std.sys.Fs.read_text(unrelated)? == "unrelated"
-    }
-}
-
 test "git profiles reuses a linked private key without generation or add" {
     provide { std.sys.Host } {
         let tmp = std.r#test.TempDir.new()?
@@ -144,11 +122,145 @@ test "git profiles reuses a linked private key without generation or add" {
         std.sys.Fs.create_dir("$home/.ssh")?
         std.sys.write_text(target, "key marker")?
         std.sys.Fs.symlink(target, key)?
+        std.sys.Fs.symlink("personal_key.pub", "$key.pub")?
         let commands: Vec<str> = []
         let _ = configureGit(input, { _, _ => .Declined }, gitTestAnswer,
             { argv, _ => commands.push(argv[0].clone()); haoshoku_runtime.Outcome { code: 0 } }, gitTestIgnore)?
         assert commands == ["ssh-agent"]
         assert std.sys.Fs.read_link(key)? == target && std.sys.Fs.read_text(target)? == "key marker"
         assert std.sys.Fs.read_text("$home/dev/.gitconfig.dev")?.contains("signingkey = $key")
+    }
+}
+
+test "git profiles keeps every occupied key name and continues unsigned" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let sentinel = tmp.join("sentinel")?
+        std.sys.write_text(sentinel, "sentinel public bytes")?
+        // Looping names are occupied even when a followed lookup fails.
+        for fixture in ["private-directory", "public-directory", "public-file", "public-hardlink",
+            "public-link", "private-dangling", "public-dangling", "private-loop", "public-loop"] {
+            let home = tmp.join(fixture)?
+            let stage = "$home-stage"
+            let input = gitTestInput(home, stage)?
+            let ssh = "$home/.ssh"
+            let key = "$ssh/personal_key"
+            let publicKey = "$key.pub"
+            std.sys.Fs.create_dir(ssh)?
+            let path = if fixture.starts_with("private-") { key.clone() } else { publicKey.clone() }
+            if fixture.ends_with("-directory") { std.sys.Fs.create_dir(path)? }
+            else if fixture == "public-file" || fixture == "private-loop" {
+                std.sys.write_text(publicKey, "sentinel public bytes")?
+            }
+            if fixture == "public-hardlink" {
+                std.sys.Fs.link_os(std.path.OsPath.from_str(sentinel), std.path.OsPath.from_str(path))?
+            }
+            if fixture == "public-link" { std.sys.Fs.symlink(sentinel, path)? }
+            if fixture.ends_with("-dangling") { std.sys.Fs.symlink("missing", path)? }
+            if fixture == "private-loop" { std.sys.Fs.symlink("personal_key", path)? }
+            if fixture == "public-loop" { std.sys.Fs.symlink("personal_key.pub", path)? }
+            let original = std.sys.Fs.lstat(path)?
+            let commands: Vec<str> = []
+            let warnings: Vec<str> = []
+            let result = configureGit(input, { _, _ => .Declined }, gitTestAnswer,
+                { argv, _ => commands.push(argv[0].clone()); haoshoku_runtime.Outcome { code: 0 } },
+                { level, message => if level is .Warning { warnings.push(message.clone()) } }) catch {
+                std.sys.IoError { .. } => { assert false; return },
+            }
+            assert result is .Configured(_) && commands == ["ssh-agent"]
+            assert warnings[0].contains("skipping generation") && warnings[0].contains(path)
+            assert std.sys.Fs.lstat(path)?.inode == original.inode
+            if fixture == "public-file" || fixture == "private-loop" || fixture == "public-hardlink" || fixture == "public-link" {
+                assert std.sys.Fs.read_text(publicKey)? == "sentinel public bytes"
+            }
+            assert !std.sys.Fs.read_text("$home/dev/.gitconfig.dev")?.contains("signingkey")
+            assert std.sys.Fs.read_text("$home/.gitconfig")? == GIT_TEST_PERSONAL
+            assert std.sys.Fs.list(stage)?.is_empty()
+        }
+        assert std.sys.Fs.read_text(sentinel)? == "sentinel public bytes"
+    }
+}
+
+test "git profiles isolates either blocked key from the other profile" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        for blocked in ["work", "personal"] {
+            let home = tmp.join(blocked)?
+            let stage = "$home-stage"
+            let input = gitTestInput(home, stage)?
+            let ssh = "$home/.ssh"
+            let occupied = "$ssh/${blocked}_key"
+            let normal = if blocked == "work" { "$ssh/personal_key" } else { "$ssh/work_key" }
+            std.sys.Fs.create_dir(ssh)?
+            std.sys.Fs.create_dir(occupied)?
+            let commands: Vec<Vec<str>> = []
+            let result = configureGit(input, { _, _ => .Accepted }, gitTestAnswer,
+                { argv, _ => commands.push(argv.clone()); haoshoku_runtime.Outcome { code: 0 } }, gitTestIgnore) catch {
+                std.sys.IoError { .. } => { assert false; return },
+            }
+            assert result is .Configured(_) && commands.len() == 3
+            assert commands[0] == ["ssh-agent", "-s"] && commands[1][6] == normal
+            assert commands[2] == ["ssh-add", normal.clone()]
+            let work = std.sys.Fs.read_text("$home/Work/.gitconfig.work")?
+            let personal = std.sys.Fs.read_text("$home/dev/.gitconfig.dev")?
+            assert work.contains("signingkey") == (blocked == "personal")
+            assert personal.contains("signingkey") == (blocked == "work")
+            assert std.sys.Fs.read_text("$home/.gitconfig")? == "$GIT_TEST_PERSONAL$GIT_TEST_WORK"
+            assert std.sys.Fs.list(stage)?.is_empty()
+        }
+    }
+}
+
+test "git profiles preserves partial keygen output and reuses the private file on rerun" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let home = tmp.join("home")?
+        let stage = tmp.join("stage")?
+        let input = gitTestInput(home, stage)?
+        let key = "$home/.ssh/personal_key"
+        let commands: Vec<str> = []
+        let warnings: Vec<str> = []
+        let _ = configureGit(input, { _, _ => .Declined }, gitTestAnswer, { argv, _ =>
+            commands.push(argv[0].clone())
+            if argv[0] == "ssh-keygen" {
+                assert argv[6] == key
+                std.sys.write_text(key, "partial fixture bytes") ?? ()
+                haoshoku_runtime.Outcome { code: 17 }
+            } else { haoshoku_runtime.Outcome { code: 0 } }
+        }, { level, message => if level is .Warning { warnings.push(message.clone()) } })?
+        assert commands == ["ssh-agent", "ssh-keygen"]
+        assert warnings[0] == "ssh-keygen failed (exit 17) for personal — writing gitconfig WITHOUT SSH signing so future commits aren't blocked by a missing key."
+        assert warnings.len() == 2
+        let config = "$home/dev/.gitconfig.dev"
+        assert !std.sys.Fs.read_text(config)?.contains("signingkey")
+        let rerun: Vec<str> = []
+        let _ = configureGit(input, { _, _ => .Declined }, gitTestAnswer,
+            { argv, _ => rerun.push(argv[0].clone()); haoshoku_runtime.Outcome { code: 0 } }, gitTestIgnore)?
+        assert rerun == ["ssh-agent"] && std.sys.Fs.read_text(key)? == "partial fixture bytes"
+        assert std.sys.Fs.read_text(config)?.contains("signingkey = $key")
+        assert !std.sys.Fs.exists("$key.pub")? && std.sys.Fs.list(stage)?.is_empty()
+    }
+}
+
+test "git profiles skips generation when a lookup fails for another reason" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let home = tmp.join("home")?
+        let options = gitTestInput(home, tmp.join("stage")?)?.options
+        let prefix = "abcdefghijklmnopqrstuvwxyz"
+        let key = "$home/$prefix$prefix$prefix$prefix$prefix$prefix$prefix$prefix$prefix$prefix"
+        let invoked = false
+        let warnings: Vec<str> = []
+        let signing = prepareGitKey(key, "personal", "fixture@example.test", options,
+            { _, _ => invoked = true; haoshoku_runtime.Outcome { code: 1 } },
+            { level, message => if level is .Warning { warnings.push(message.clone()) } }) catch {
+            std.sys.IoError { .. } => { assert false; return },
+        }
+        assert !signing && !invoked && warnings.len() == 1
+        assert warnings[0].contains("skipping generation")
     }
 }
