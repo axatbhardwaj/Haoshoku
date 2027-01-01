@@ -57,11 +57,13 @@ priv fn runArdiaFake(mut fake: ArdiaFake, argv: Vec<str>, options: haoshoku_runt
     if argv == ["/usr/bin/pacman-conf", "GPGDir"] {
         step = "GPGDir"
         out.stdout = "/fixture/keyring/\n"
-    } else if argv[argv.len() - 1] == "--list-keys" {
+    } else if argv == ["/usr/bin/gpg", "--homedir", "/fixture/keyring/", "--batch",
+        "--no-auto-check-trustdb", "--status-fd", "1", "--with-colons", "--list-keys"] {
         if fake.ring is .Some(ring) { return ring.clone() }
         return haoshoku_runtime.Outcome { code: 0, stdout: ardiaRing() }
-    } else if argv[argv.len() - 2] == "--list-keys" {
-        assert argv[2] == "/fixture/keyring/" && argv[argv.len() - 1] == ARDIA_KEY_PIN
+    } else if argv == ["/usr/bin/gpg", "--homedir", "/fixture/keyring/", "--batch",
+        "--no-auto-check-trustdb", "--status-fd", "1", "--with-colons", "--list-keys",
+        ARDIA_KEY_PIN] {
         step = "list"
         out.stdout = fake.local.clone()
         if fake.local.is_empty() {
