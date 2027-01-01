@@ -113,7 +113,7 @@ priv fn readFleetSshOriginal(path: str) -> FleetSshOriginal
 }
 
 /// The cache and fragment are replaced whole, so any line that is not ours refuses setup.
-priv fn fleetSshManagedText(file: FleetSshFile, layout: FleetSshLayout, owned: str -> bool) -> str
+priv fn fleetSshManagedText(file: FleetSshFile, owned: str -> bool) -> str
     fails { FleetSshProblem } {
     let .Some(original) = file.original.clone() else { return "" }
     let text = std.text.from_utf8(original.bytes) catch {
@@ -124,13 +124,48 @@ priv fn fleetSshManagedText(file: FleetSshFile, layout: FleetSshLayout, owned: s
             message: "${file.path} has lines that fleet SSH did not write. Move them to another file, then remove it",
         }
     }
-    if file.target != file.path && (file.target.starts_with("${layout.ssh}/") ||
-        file.target.starts_with("${layout.fragments}/") || (text.is_empty() && !fleetSshNamed(file))) {
-        fail FleetSshProblem {
-            message: "${file.path} links to ${file.target}, which is not a fleet SSH file. Remove the link",
+    if text.is_empty() { requireFleetSshName(file)? }
+    text
+}
+
+/// Nothing but the name identifies an empty file, so the next run could not accept another one.
+priv fn requireFleetSshName(file: FleetSshFile) fails { FleetSshProblem } {
+    if fleetSshNamed(file) { return }
+    fail FleetSshProblem {
+        message: "${file.path} links to ${file.target}, which is or would become empty. Give the target the same name",
+    }
+}
+
+/// Decide by name before reading content. A linked file must not be, or be shared with,
+/// another SSH file. Within the SSH directory only a name starting with config may hold the config.
+priv fn checkFleetSshTarget(file: FleetSshFile, layout: FleetSshLayout, config: bool)
+    needs { std.sys.Fs } fails { FleetSshProblem, std.sys.IoError } {
+    let linked = file.target != file.path
+    if config && !linked { return }
+    if linked && (file.target.starts_with("${layout.ssh}/") || file.target.starts_with("${layout.fragments}/")) &&
+        !(config && fleetSshLeaf(file.target).starts_with("config")) {
+        fail FleetSshProblem { message: "${file.path} links to ${file.target}, which is another SSH file. Remove the link" }
+    }
+    for directory in [layout.ssh.clone(), layout.fragments.clone()] {
+        if layout.missing.contains(directory) { continue }
+        for entry in std.sys.Fs.list(directory)? {
+            let other = "$directory/${entry.name}"
+            if other == file.path || !(std.sys.Fs.lstat(other)?.kind is .Symlink) { continue }
+            if fleetSshLinkTarget(directory, other)? == file.target {
+                fail FleetSshProblem { message: "$other and ${file.path} lead to the same file. Remove one link" }
+            }
         }
     }
-    text
+}
+
+/// A dangling link still names the file it would share once that file exists.
+priv fn fleetSshLinkTarget(directory: str, link: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.resolve(link) catch {
+        std.sys.IoError { .. } => {
+            let target = std.sys.Fs.read_link(link)?
+            std.path.normalize(if target.starts_with("/") { target } else { "$directory/$target" })
+        },
+    }
 }
 
 priv fn fleetSshNamed(file: FleetSshFile) -> bool { fleetSshLeaf(file.path) == fleetSshLeaf(file.target) }
