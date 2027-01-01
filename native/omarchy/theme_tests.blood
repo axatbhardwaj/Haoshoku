@@ -83,6 +83,187 @@ test "appearance preserves dirty checkout and existing personal template" {
     }
 }
 
+test "appearance refreshes a managed template before applying a clean theme update" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close()?
+        let home = temp.path()
+        let theme = appearanceThemePath(home)
+        let source = "$theme/themed/hyprland.lua.tpl"
+        let dest = "$home/.config/omarchy/themed/hyprland.lua.tpl"
+        seedAppearanceTheme(theme, true)?
+        appearanceFixtureWrite(source, "old pin")?
+        appearanceFixtureWrite(dest, "old pin")?
+        let fd = std.sys.Fs.open(dest, .Read)?
+        defer std.sys.Fs.close(move fd)?
+        std.sys.set_file_mode(fd, 0o640)?
+        let warnings: Vec<str> = []
+        let applied = false
+        let result = configureOmarchyAppearance(appearanceRequest(home), { argv, _ =>
+            if argv[0] == "omarchy" {
+                let bytes: Option<str> = try std.sys.Fs.read_text(dest)
+                assert bytes == .Some("new pin")
+                applied = true
+            }
+            if argv[1] == "checkout" {
+                assert argv == ["git", "checkout", "--detach", TEST_REVISION]
+                appearanceFixtureWrite(source, "new pin") catch { _ => assert false }
+            }
+            haoshoku_runtime.Outcome { code: 0, stdout: if argv[1] == "remote" { TEST_ORIGIN } else { "" } }
+        }, { _, _ => false }, { _ => () }, { message => warnings.push(message.clone()) })
+        assert result.status is .Configured && !result.installed && applied
+        assert warnings.is_empty()
+        assert std.sys.Fs.read_text(dest)? == "new pin"
+        assert (std.sys.Fs.lstat(dest)?.mode & 0o777) == 0o640
+    }
+}
+
+test "appearance keeps edited and concurrently edited templates with a warning" {
+    provide { std.sys.Host } {
+        for concurrent in [false, true] {
+            let temp = std.r#test.TempDir.new()?
+            defer temp.close()?
+            let home = temp.path()
+            let theme = appearanceThemePath(home)
+            let source = "$theme/themed/hyprland.lua.tpl"
+            let dest = "$home/.config/omarchy/themed/hyprland.lua.tpl"
+            seedAppearanceTheme(theme, true)?
+            appearanceFixtureWrite(source, "old pin")?
+            appearanceFixtureWrite(dest, if concurrent { "old pin" } else { "personal" })?
+            let warnings: Vec<str> = []
+            let result = configureOmarchyAppearance(appearanceRequest(home), { argv, _ =>
+                if argv[1] == "checkout" {
+                    if concurrent { appearanceFixtureWrite(dest, "personal") catch { _ => assert false } }
+                    appearanceFixtureWrite(source, "new pin") catch { _ => assert false }
+                }
+                haoshoku_runtime.Outcome { code: 0, stdout: if argv[1] == "remote" { TEST_ORIGIN } else { "" } }
+            }, { _, _ => false }, { _ => () }, { message => warnings.push(message.clone()) })
+            assert result.status is .Configured
+            assert std.sys.Fs.read_text(dest)? == "personal"
+            assert warnings.len() == 1 && warnings[0].contains("Preserving personal")
+            assert warnings[0].contains(dest)
+        }
+    }
+}
+
+test "appearance follows linked theme and template directories" {
+    provide { std.sys.Host } {
+        for linkedCheckout in [false, true] {
+            let temp = std.r#test.TempDir.new()?
+            defer temp.close()?
+            let home = temp.path()
+            let theme = appearanceThemePath(home)
+            let templates = "$home/.config/omarchy/themed"
+            let checkout = if linkedCheckout { "$home/actual-theme" } else { theme.clone() }
+            let sourceDir = "$home/template-source"
+            let destDir = "$home/template-destination"
+            seedAppearanceTheme(checkout, true)?
+            if linkedCheckout {
+                std.sys.Fs.make_dir_all("$home/.config/omarchy/themes")?
+                std.sys.Fs.symlink(checkout, theme)?
+            }
+            appearanceFixtureWrite("$sourceDir/hyprland.lua.tpl", "old pin")?
+            appearanceFixtureWrite("$destDir/hyprland.lua.tpl", "old pin")?
+            std.sys.Fs.symlink(sourceDir, "$checkout/themed")?
+            std.sys.Fs.symlink(destDir, templates)?
+            let result = configureOmarchyAppearance(appearanceRequest(home), { argv, opts =>
+                if argv[0] == "git" { assert opts.cwd == checkout }
+                if argv[1] == "checkout" {
+                    appearanceFixtureWrite("$sourceDir/hyprland.lua.tpl", "new pin") catch { _ => assert false }
+                }
+                haoshoku_runtime.Outcome { code: 0, stdout: if argv[1] == "remote" { TEST_ORIGIN } else { "" } }
+            }, { _, _ => false }, { _ => () }, { _ => assert false })
+            assert result.status is .Configured && result.themePath == .Some(theme.clone())
+            assert std.sys.Fs.read_text("$destDir/hyprland.lua.tpl")? == "new pin"
+            assert std.sys.Fs.read_link(templates)? == destDir
+            assert std.sys.Fs.read_link("$checkout/themed")? == sourceDir
+            if linkedCheckout { assert std.sys.Fs.read_link(theme)? == checkout }
+        }
+    }
+}
+
+test "appearance keeps a linked legacy checkout when staging would replace its link" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close()?
+        let home = temp.path()
+        let theme = appearanceThemePath(home)
+        let checkout = "$home/legacy"
+        seedAppearanceTheme(checkout, true)?
+        std.sys.Fs.make_dir_all("$home/.config/omarchy/themes")?
+        std.sys.Fs.symlink(checkout, theme)?
+        let warned = false
+        let result = configureOmarchyAppearance(appearanceRequest(home), { argv, opts =>
+            assert opts.cwd == checkout
+            let value = match argv[1] {
+                "remote" => "/local/old-theme",
+                "rev-parse" => if argv[2] == "HEAD" { TEST_LEGACY } else { checkout.clone() },
+                _ => { assert false; "" },
+            }
+            haoshoku_runtime.Outcome { code: 0, stdout: value }
+        }, { _, _ => false }, { _ => assert false }, { message =>
+            assert message.contains("legacy theme replacement")
+            warned = true
+        })
+        assert result.status is .Conflict && warned
+        assert std.sys.Fs.read_link(theme)? == checkout
+        assert std.sys.Fs.read_text("$checkout/backgrounds/$TEST_BACKGROUND")? == "wallpaper"
+    }
+}
+
+test "appearance refuses to apply a theme through a retargeted checkout link" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close()?
+        let home = temp.path()
+        let theme = appearanceThemePath(home)
+        let checkout = "$home/checked"
+        let other = "$home/personal"
+        seedAppearanceTheme(checkout, true)?
+        seedAppearanceTheme(other, true)?
+        std.sys.Fs.make_dir_all("$home/.config/omarchy/themes")?
+        std.sys.Fs.symlink(checkout, theme)?
+        let warned = false
+        let result = configureOmarchyAppearance(appearanceRequest(home), { argv, opts =>
+            assert argv[0] == "git" && opts.cwd == checkout
+            if argv[1] == "fetch" {
+                std.sys.Fs.remove(theme) catch { _ => assert false }
+                std.sys.Fs.symlink(other, theme) catch { _ => assert false }
+            }
+            haoshoku_runtime.Outcome { code: 0, stdout: if argv[1] == "remote" { TEST_ORIGIN } else { "" } }
+        }, { _, _ => false }, { _ => assert false }, { message =>
+            assert message.contains("theme directory link changed")
+            warned = true
+        })
+        assert result.status is .Conflict && warned
+        assert std.sys.Fs.read_link(theme)? == other
+    }
+}
+
+test "appearance fails when the configured template directory cannot receive a template" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close()?
+        let home = temp.path()
+        let theme = appearanceThemePath(home)
+        let templates = "$home/.config/omarchy/themed"
+        seedAppearanceTheme(theme, true)?
+        appearanceFixtureWrite("$theme/themed/hyprland.lua.tpl", "new pin")?
+        std.sys.Fs.symlink("$home/missing", templates)?
+        let warned = false
+        let result = configureOmarchyAppearance(appearanceRequest(home), { argv, _ =>
+            assert argv[0] == "git"
+            haoshoku_runtime.Outcome { code: 0, stdout: if argv[1] == "remote" { TEST_ORIGIN } else { "" } }
+        }, { _, _ => false }, { _ => assert false }, { message =>
+            assert message.contains("template")
+            warned = true
+        })
+        assert result.status is .ApplyFailed && warned
+        assert std.sys.Fs.read_link(templates)? == "$home/missing"
+        assert !appearanceEntryExists("$home/missing")
+    }
+}
+
 test "appearance preserves unrelated checkout even when remote has legacy revision" {
     provide { std.sys.Host } {
         let temp = std.r#test.TempDir.new()?
