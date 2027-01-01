@@ -81,9 +81,8 @@ priv const FLEET_SSH_LEFT_OFF: str = "Tailscale SSH was not turned on"
 /// State says what this run did about Tailscale SSH. It ends the one warning for a read-only config. If that
 /// config can be written by now, it gets the Include, but without Tailscale SSH setup is not finished.
 priv fn publishFleetSsh(home: str, fleet: haoshoku_shared.Fleet, own: str, report: str, warn: str -> (),
-    first: str = "Tailscale SSH was already on and stays on", late: str = "")
+    state: str)
     needs { std.sys.Fs, std.sys.Process } fails { FleetSshFailed } {
-    let state = if late.is_empty() { first.clone() } else { late.clone() }
     let written: Vec<str> = []
     let step = FLEET_SSH_CONFIG_STEP.clone()
     let message = try {
