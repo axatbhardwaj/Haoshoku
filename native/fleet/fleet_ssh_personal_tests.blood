@@ -19,6 +19,7 @@ test "fleetSshPersonal files behind managed names are never rewritten" {
         let blocks = "config.d/haoshoku-fleet"
         let keys = "known_hosts_fleet"
         let port = SSH_OLD_BLOCK.replace("  Strict", "  Port 2222\n  Strict")
+        let identified = SSH_OLD_BLOCK.replace("  Strict", "  IdentityFile ~/.ssh/id_old\n  Strict")
         // Managed name, the file under home it links to (or none) and its content.
         let cases: Vec<(str, str, str)> = [
             ("config", ".ssh/known_hosts", "git.example $SSH_KEY_LINE\n"),
@@ -46,6 +47,21 @@ test "fleetSshPersonal files behind managed names are never rewritten" {
             // Fleet-style text in a neighbouring file still belongs to that file.
             (keys.clone(), ".ssh/known_hosts", SSH_OLD_KEYS.clone()),
             (blocks.clone(), ".ssh/config.d/other", SSH_OLD_BLOCK.clone()),
+            // Host and port are client keywords, yet these lines are host keys.
+            ("config", ".ssh/known_hosts", "host $SSH_KEY_LINE\n"),
+            ("config", "dotfiles/hosts", "port\tssh-rsa QUJD\n"),
+            ("config", "dotfiles/hosts", "host ssh-future AAAAQUJD\n"),
+            ("config", "dotfiles/keys", "tunnel=\"0\" $SSH_KEY_LINE\n"),
+            ("config", ".ssh/known_hosts", SSH_USER.clone()),
+            ("config", ".ssh/config.d/other", SSH_USER.clone()),
+            // Values that the manifest can never hold.
+            (blocks.clone(), "", identified.replace("id_old", "keys/personal")),
+            (blocks.clone(), "", identified.replace("id_old", "..")),
+            (blocks.clone(), "", SSH_OLD_BLOCK.replace("User a", "User a.b")),
+            (blocks.clone(), "", SSH_OLD_BLOCK.replace("gone", "gone_2")),
+            (blocks.clone(), "", "$SSH_OLD_BLOCK\n$SSH_OLD_BLOCK"),
+            (keys.clone(), "", "*,*.lab.t1 $SSH_KEY_LINE\n"),
+            (keys.clone(), "", "gone_2,gone_2.lab.t1 $SSH_KEY_LINE\n"),
         ]
         let touched = ""
         for i in 0..cases.len() {
@@ -62,6 +78,70 @@ test "fleetSshPersonal files behind managed names are never rewritten" {
             touched.push(sshTouched("$i", home)?)
         }
         assert touched == ""
+    }
+}
+
+test "fleetSshShared targets of other SSH names are refused" {
+    provide { std.sys.Host } {
+        let touched = ""
+        for (name, text) in [("config", SSH_USER), ("config.d/haoshoku-fleet", SSH_OLD_BLOCK), ("known_hosts_fleet", SSH_OLD_KEYS)] {
+            for other in ["known_hosts", "authorized_keys", "config.d/other"] {
+                let tmp = std.r#test.TempDir.new()?
+                defer tmp.close()?
+                let home = tmp.path()
+                for path in ["$home/.ssh", "$home/.ssh/config.d", "$home/dotfiles"] { sshDirectory(path, 0o755)? }
+                sshFile("$home/dotfiles/shared", text, 0o640)?
+                for link in [name.clone(), other.clone()] { std.sys.Fs.symlink("$home/dotfiles/shared", "$home/.ssh/$link")? }
+                touched.push(sshTouched("$name=$other", home)?)
+            }
+        }
+        // Ordinary known_hosts led to the cache itself, before or after the cache exists.
+        for occupied in [true, false] {
+            let tmp = std.r#test.TempDir.new()?
+            defer tmp.close()?
+            let home = tmp.path()
+            sshDirectory("$home/.ssh", 0o700)?
+            if occupied { sshFile("$home/.ssh/known_hosts_fleet", SSH_OLD_KEYS, 0o600)? }
+            std.sys.Fs.symlink("known_hosts_fleet", "$home/.ssh/known_hosts")?
+            touched.push(sshTouched("known_hosts>cache $occupied", home)?)
+        }
+        assert touched == ""
+    }
+}
+
+test "fleetSshEmptied files behave the same on every run" {
+    provide { std.sys.Host } {
+        let alone = FLEET_SSH_MANIFEST.replace("\"iobook\"", "\"io\"")
+        let lonely = "${alone[0..alone.find("},") ?? 0]}}]}"
+        let results = ""
+        for (name, target) in [("known_hosts_fleet", ""), ("known_hosts_fleet", "known_hosts_fleet"),
+            ("known_hosts_fleet", "ssh-file"), ("config.d/haoshoku-fleet", ""),
+            ("config.d/haoshoku-fleet", "haoshoku-fleet"), ("config.d/haoshoku-fleet", "ssh-file")] {
+            let tmp = std.r#test.TempDir.new()?
+            defer tmp.close()?
+            let home = tmp.path()
+            for path in ["$home/.ssh", "$home/.ssh/config.d", "$home/dotfiles"] { sshDirectory(path, 0o755)? }
+            let old = if name == "known_hosts_fleet" { SSH_OLD_KEYS } else { SSH_OLD_BLOCK }
+            if target == "" { sshFile("$home/.ssh/$name", old, 0o640)? }
+            else {
+                sshFile("$home/dotfiles/$target", old, 0o640)?
+                std.sys.Fs.symlink("$home/dotfiles/$target", "$home/.ssh/$name")?
+            }
+            let request = sshRequest(home)
+            if name != "known_hosts_fleet" { request.source = .Fixture(lonely.clone()) }
+            let before = sshTree(home, true)?
+            for _ in 0..2 {
+                let run = runSsh(request, [sshReport("null")], [SSH_OFF.clone(), SSH_ON.clone()])
+                let now = sshTree(home, true)?
+                let refused = run.outcome is .Failed(_) && run.trace == [SSH_STATUS.clone()] && now == before
+                let emptied = std.sys.Fs.read("$home/.ssh/$name")?.is_empty()
+                results.push(if refused { "refused " } else if emptied { "emptied " } else { "other " })
+                before = now
+            }
+            results.push("| ")
+        }
+        let kept = "emptied emptied | emptied emptied | refused refused | "
+        assert results == "$kept$kept"
     }
 }
 
