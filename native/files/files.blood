@@ -6,6 +6,15 @@ pub struct CopyOptions {
     pub timestamp: Option<i64> = .None
 }
 
+/// Save a live file's bytes beside the requested entry and return the reserved backup path.
+pub fn backupFile(path: str) -> Option<str>
+    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    if fileTarget(path)?.is_none() { return .None }
+    let (bytes, mode) = readBackupSource(path)?
+    let stamp = std.sys.Clock.wall().ns / 1000000
+    .Some(backups(path, bytes, mode & 0o666, stamp)?)
+}
+
 pub fn safeCopyFile(src: str, dest: str, options: CopyOptions) -> bool
     needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
     guardedCopyFile(src, dest, options) { _ => () }?
@@ -168,19 +177,22 @@ priv fn permissions(path: str) -> u32 needs { std.sys.Fs } fails { std.sys.IoErr
     std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?.mode.to_u32() & 0o777
 }
 
+// Read the bytes and their mode from the same descriptor.
+priv fn readBackupSource(path: str) -> (Vec<u8>, u32)
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .ReadNonBlock)?
+    defer std.sys.Fs.close(move fd)?
+    let contents = std.sys.Fs.read_regular_bounded_fd(fd, std.u64.MAX)?
+    (contents.into_vec(), std.sys.Fs.stat_fd(fd)?.mode.to_u32())
+}
+
 priv fn backups(dest: str, previous: Vec<u8>, mode: u32, stamp: i64) -> str
     needs { std.sys.Fs } fails { std.sys.IoError } {
     let capture = "${dest}.haoshoku-first-capture"
     if entryId(capture)?.is_none() {
         let orig = "${dest}.orig"
         if fileTarget(orig)?.is_some() {
-            // Read the bytes and their mode from the same file.
-            let (bytes, origMode) = {
-                let fd = std.sys.Fs.open(orig, .ReadNonBlock)?
-                defer std.sys.Fs.close(move fd)?
-                let contents = std.sys.Fs.read_regular_bounded_fd(fd, std.u64.MAX)?
-                (contents.into_vec(), std.sys.Fs.stat_fd(fd)?.mode.to_u32())
-            }
+            let (bytes, origMode) = readBackupSource(orig)?
             let _ = reserve(capture, bytes, mode & origMode)?
         } else {
             let _ = reserve(capture, previous, mode)?
