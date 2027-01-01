@@ -337,12 +337,15 @@ priv fn ardiaChain(link: str, target: str, levels: u64, relative: bool)
     needs { std.sys.Fs } fails { std.sys.IoError } {
     let parent = std.path.parent(link) ?? "/"
     let current = link.clone()
-    for i in 0..levels {
-        let next = if i + 1 == levels { target.clone() } else { "hop-$i" }
+    for i in 1..levels {
+        let next = "hop-$i"
         let absolute = "$parent/$next"
-        std.sys.Fs.symlink(if relative { next.clone() } else { absolute.clone() }, current)?
-        current = absolute.clone()
+        if relative { std.sys.Fs.symlink(next, current)? }
+        else { std.sys.Fs.symlink(absolute, current)? }
+        current = absolute
     }
+    if relative { std.sys.Fs.symlink(target, current)? }
+    else { std.sys.Fs.symlink("$parent/$target", current)? }
 }
 
 test "Ardia follows ancestor chains but refuses linked directories and files" {
@@ -395,7 +398,7 @@ test "Ardia leaves broken and looping config ancestors alone" {
             assert !result.ok && !result.changed && result.warning.is_empty()
             assert std.sys.Fs.list(home)?.len() == 2
             assert std.sys.Fs.lstat("$home/.config")?.kind is .Symlink
-            assert std.sys.Fs.lstat("$home/hop-0")?.kind is .Symlink
+            assert std.sys.Fs.lstat("$home/hop-1")?.kind is .Symlink
         }
     }
 }
