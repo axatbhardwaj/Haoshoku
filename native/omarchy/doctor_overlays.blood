@@ -79,7 +79,7 @@ priv fn checkDoctorOverlayLoaders(main: str, mut findings: Vec<DoctorFinding>) {
 priv fn doctorOverlayLines(code: str) -> Vec<str> {
     let lines: Vec<str> = []
     for raw in code.split("\n") {
-        let line = std.text.trim(raw)
+        let line = doctorTrimOutput(raw)
         if !line.is_empty() && line != haoshoku_shared.STEAM_AUTOSTART_LINE &&
             line != haoshoku_shared.OMAKADE_AUTOSTART_LINE {
             lines.push(line)
