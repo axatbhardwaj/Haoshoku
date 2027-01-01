@@ -1,0 +1,125 @@
+namespace haoshoku_tooling
+
+test "supportedNodeSkips according to the caller's predicate" {
+    let reads: u64 = 0
+    let checks: Vec<Option<str>> = []
+    let result = ensureNode24Runtime(.Fleet, haoshoku_runtime.Options {},
+        { => reads += 1; .Some("v20.19.0") },
+        { version => checks.push(version.clone()); version == .Some("v20.19.0") },
+        { _, _ => assert false; haoshoku_runtime.Outcome { code: 127 } },
+        { _ => "install" }, { _ => "refusal" }, { _ => assert false }, { _ => assert false })
+    assert result == .Some("v20.19.0") && reads == 1
+    assert checks == [.Some("v20.19.0")]
+}
+
+priv struct NodeTrace {
+    result: Option<str>,
+    reads: u64,
+    checks: Vec<Option<str>>,
+    commands: Vec<Vec<str>>,
+    infos: Vec<str>,
+    errors: Vec<str>,
+}
+
+priv fn nodeTrace(mode: NodeInstallMode, current: Option<str>, installed: Option<str>,
+    outcomes: Vec<haoshoku_runtime.Outcome>) -> NodeTrace {
+    let reads: u64 = 0
+    let checks: Vec<Option<str>> = []
+    let commands: Vec<Vec<str>> = []
+    let infos: Vec<str> = []
+    let errors: Vec<str> = []
+    let opts = haoshoku_runtime.Options {
+        cwd: "/fixture", env: .Some(["HOME=/fixture"]), stdout: .Forward, stderr: .Forward,
+    }
+    let result = ensureNode24Runtime(mode, opts,
+        { =>
+            reads += 1
+            if reads == 1 { current.clone() } else { installed.clone() }
+        },
+        { version =>
+            checks.push(version.clone())
+            version == .Some("node plus npm")
+        },
+        { argv, options =>
+            assert options.cwd == "/fixture" && options.env == .Some(["HOME=/fixture"])
+            assert options.stdout is .Forward && options.stderr is .Forward
+            assert !options.ignoreInput && options.timeoutMs == 0
+            let index = commands.len()
+            assert index < outcomes.len()
+            commands.push(argv.clone())
+            outcomes[index].clone()
+        },
+        { version => "install for ${version ?? "missing"}" },
+        { version => "incompatible: ${version ?? "missing"}" },
+        { message => infos.push(message.clone()) },
+        { message => errors.push(message.clone()) })
+    NodeTrace { result, reads, checks, commands, infos, errors }
+}
+
+priv fn nodeExit(code: u8) -> haoshoku_runtime.Outcome {
+    haoshoku_runtime.Outcome { code }
+}
+
+priv fn nodeSource(script: str) -> Vec<str> {
+    ["bash", "-c", "set -o pipefail; $script", "installer", "curl", "-q", "-fsSL",
+        "https://deb.nodesource.com/setup_24.x"]
+}
+
+test "nodeReadback uses the caller's predicate after the exact install steps" {
+    let cases: Vec<(NodeInstallMode, str, Vec<str>)> = [
+        (.Fleet, r#""$@" | sudo bash -"#, ["sudo", "apt", "install", "-y", "nodejs"]),
+        (.SudoAptGet, r#""$@" | sudo bash -"#, ["sudo", "apt-get", "install", "-y", "nodejs"]),
+        (.RootAptGet, r#""$@" | bash -"#, ["apt-get", "install", "-y", "nodejs"]),
+    ]
+    for (mode, script, apt) in cases {
+        let trace = nodeTrace(mode, .Some("v24.10.0"), .Some("node plus npm"), [nodeExit(0), nodeExit(0)])
+        assert trace.result == .Some("node plus npm") && trace.reads == 2
+        assert trace.checks == [.Some("v24.10.0"), .Some("node plus npm")]
+        assert trace.commands == [nodeSource(script), apt.clone()]
+        assert trace.infos == ["install for v24.10.0"] && trace.errors.is_empty()
+    }
+}
+
+test "nodeStepStops after NodeSource or apt fails" {
+    let source = nodeSource(r#""$@" | sudo bash -"#)
+    let apt: Vec<str> = ["sudo", "apt", "install", "-y", "nodejs"]
+    let repositoryFailure = nodeTrace(.Fleet, .None, .Some("node plus npm"), [nodeExit(7)])
+    assert repositoryFailure.result.is_none() && repositoryFailure.reads == 1
+    assert repositoryFailure.checks == [.None] && repositoryFailure.commands == [source.clone()]
+    assert repositoryFailure.infos == ["install for missing"]
+    assert repositoryFailure.errors == ["Could not configure the NodeSource Node.js 24 repository."]
+
+    let aptFailure = nodeTrace(.Fleet, .None, .Some("node plus npm"), [nodeExit(0), nodeExit(100)])
+    assert aptFailure.result.is_none() && aptFailure.reads == 1
+    assert aptFailure.checks == [.None] && aptFailure.commands == [source, apt]
+    assert aptFailure.infos == ["install for missing"]
+    assert aptFailure.errors == ["Could not install Node.js 24."]
+}
+
+test "nodeStepStops on a signal or timeout even with exit zero" {
+    let outcomes: Vec<haoshoku_runtime.Outcome> = [
+        haoshoku_runtime.Outcome { code: 0, signal: 15 },
+        haoshoku_runtime.Outcome { code: 0, timedOut: true },
+    ]
+    for abnormal in outcomes {
+        let repository = nodeTrace(.Fleet, .None, .Some("node plus npm"), [abnormal.clone()])
+        assert repository.result.is_none() && repository.reads == 1
+        assert repository.commands.len() == 1
+        assert repository.errors == ["Could not configure the NodeSource Node.js 24 repository."]
+
+        let apt = nodeTrace(.Fleet, .None, .Some("node plus npm"), [nodeExit(0), abnormal.clone()])
+        assert apt.result.is_none() && apt.reads == 1
+        assert apt.commands.len() == 2 && apt.errors == ["Could not install Node.js 24."]
+    }
+}
+
+test "nodeReadback refuses a missing or incompatible installed runtime" {
+    let readbacks: Vec<Option<str>> = [.None, .Some("v22.15.0")]
+    for installed in readbacks {
+        let trace = nodeTrace(.Fleet, .Some("v20.19.0"), installed.clone(), [nodeExit(0), nodeExit(0)])
+        assert trace.result.is_none() && trace.reads == 2
+        assert trace.checks == [.Some("v20.19.0"), installed.clone()]
+        assert trace.commands.len() == 2 && trace.infos == ["install for v20.19.0"]
+        assert trace.errors == ["incompatible: ${installed ?? "missing"}"]
+    }
+}
