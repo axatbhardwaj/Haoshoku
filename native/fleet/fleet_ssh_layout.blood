@@ -55,7 +55,8 @@ priv fn checkFleetSshDirectory(root: str, directory: str)
     }
 }
 
-priv fn fleetSshDirectory(root: str, path: str, mut missing: Vec<str>) -> str
+/// A linked directory must be named like an SSH one. Home itself never qualifies.
+priv fn fleetSshDirectory(root: str, path: str, names: Vec<str>, mut missing: Vec<str>) -> str
     needs { std.sys.Fs } fails { FleetSshProblem, std.sys.IoError } {
     if fleetSshEntry(path)?.is_none() {
         missing.push(path.clone())
@@ -63,6 +64,9 @@ priv fn fleetSshDirectory(root: str, path: str, mut missing: Vec<str>) -> str
     }
     let target = resolveFleetSsh(path)?
     checkFleetSshDirectory(root, target)?
+    if target != path && (target == root || !names.contains(fleetSshLeaf(target))) {
+        fail FleetSshProblem { message: "$path links to $target, which is not clearly an SSH directory. Check the link" }
+    }
     target
 }
 
@@ -74,8 +78,8 @@ priv fn fleetSshLayout(home: str) -> FleetSshLayout
     let root = resolveFleetSsh(home)?
     checkFleetSshDirectory(root, root)?
     let missing: Vec<str> = []
-    let ssh = fleetSshDirectory(root, "$root/.ssh", mut missing)?
-    let fragments = fleetSshDirectory(root, "$ssh/config.d", mut missing)?
+    let ssh = fleetSshDirectory(root, "$root/.ssh", [".ssh", "ssh"], mut missing)?
+    let fragments = fleetSshDirectory(root, "$ssh/config.d", ["config.d"], mut missing)?
     FleetSshLayout { root, ssh, fragments, missing }
 }
 
@@ -108,18 +112,41 @@ priv fn readFleetSshOriginal(path: str) -> FleetSshOriginal
     FleetSshOriginal { id: fleetSshId(stat, path)?, mode, bytes: std.sys.Fs.read_exact_at(fd, 0, stat.len)? }
 }
 
-/// The cache and fragment are replaced whole, so a linked one must already be ours.
+/// The cache and fragment are replaced whole, so any line that is not ours refuses setup.
 priv fn fleetSshManagedText(file: FleetSshFile, layout: FleetSshLayout, owned: str -> bool) -> str
     fails { FleetSshProblem } {
     let .Some(original) = file.original.clone() else { return "" }
     let text = std.text.from_utf8(original.bytes) catch {
         std.Malformed { .. } => fail FleetSshProblem { message: "${file.path} is not valid text. Move it aside" },
     }
+    if !owned(text) {
+        fail FleetSshProblem {
+            message: "${file.path} has lines that fleet SSH did not write. Move them to another file, then remove it",
+        }
+    }
     if file.target != file.path && (file.target.starts_with("${layout.ssh}/") ||
-        file.target.starts_with("${layout.fragments}/") || !owned(text)) {
+        file.target.starts_with("${layout.fragments}/") || (text.is_empty() && !fleetSshNamed(file))) {
         fail FleetSshProblem {
             message: "${file.path} links to ${file.target}, which is not a fleet SSH file. Remove the link",
         }
     }
     text
+}
+
+priv fn fleetSshNamed(file: FleetSshFile) -> bool { fleetSshLeaf(file.path) == fleetSshLeaf(file.target) }
+
+priv fn fleetSshLeaf(path: str) -> str {
+    let parts = path.split("/")
+    parts[parts.len() - 1].clone()
+}
+
+/// Only an unlinked config may hold anything. A link could name keys or another program's file.
+priv fn fleetSshConfigBytes(file: FleetSshFile) -> Vec<u8> fails { FleetSshProblem } {
+    let .Some(original) = file.original.clone() else { return [] }
+    if file.target != file.path && !clientFleetSshConfig(original.bytes, fleetSshNamed(file)) {
+        fail FleetSshProblem {
+            message: "${file.path} links to ${file.target}, which is not clearly an SSH client config. Check the link",
+        }
+    }
+    original.bytes
 }
