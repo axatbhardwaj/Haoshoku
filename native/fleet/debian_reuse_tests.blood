@@ -1,44 +1,89 @@
 namespace haoshoku_fleet
 
+priv fn checkDebianReuse(home: str, activity: str, enabled: bool, listener: T3ServiceListener,
+    accepts: bool, definition: str = "existing service")
+    needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let prefix = "$home/.local"
+    let unit = debianTestUnit(home)
+    let alias = "$prefix/bin/t3"
+    cliNpmFixture(prefix, "0.1.4", "bin/t3.js", "existing CLI")?
+    std.sys.Fs.make_dir_all("$unit.d")?
+    std.sys.write_text(unit, definition)?
+    std.sys.write_text("$unit.d/personal.conf", "personal")?
+    let original = std.sys.Fs.lstat(unit)?.file_id()
+    let currentActivity = activity.clone()
+    let currentEnabled = enabled
+    let listeners: u64 = 0
+    let readiness: u64 = 0
+    let warnings: u64 = 0
+    let env: Vec<str> = ["HOME=$home", "PATH=$prefix/bin"]
+    let result = prepareT3Service(home, env, "0.1.4", { argv, opts =>
+        assert opts.env == .Some(env.clone()) && opts.ignoreInput
+        assert opts.timeoutMs == (if argv[0] == "systemctl" { 60000 } else { 5000 })
+        assert opts.stdout is .Quiet && opts.stderr is .Quiet
+        if argv[0] == alias {
+            assert argv == [alias.clone(), "--version"]
+            debianTestOutcome(0, "0.1.4")
+        } else {
+            assert argv[0] == "systemctl" && argv[1] == "--user"
+            if argv[2] == "show" {
+                let state = if currentEnabled { "enabled" } else { "disabled" }
+                let observed = currentActivity.clone()
+                if currentActivity == "activating" { currentActivity = "inactive" }
+                debianTestOutcome(0, "LoadState=loaded\nUnitFileState=$state\nActiveState=$observed\nFragmentPath=$unit\n")
+            } else {
+                assert argv == ["systemctl", "--user", "enable", "--now", "t3code.service"]
+                currentActivity = "active"
+                currentEnabled = true
+                debianTestOutcome(0)
+            }
+        }
+    }, { _ =>
+        .Some([T3ServiceEdit { file: .Unit, content: .Some(std.bytes.of_str(definition)) }])
+    }, { _ =>
+        listeners += 1
+        listener
+    }, { _ =>
+        assert (std.sys.Fs.exists("$home/warned") ?? false) == !(listener is .Loopback)
+        readiness += 1
+        accepts
+    }, { message =>
+        assert message.contains("listener")
+        std.sys.write_text("$home/warned", "listener warning") ?? assert false
+        warnings += 1
+    })
+    assert (result is .Accepted) == accepts && listeners == 1 && readiness == 1
+    assert warnings == (if listener is .Loopback { 0 } else { 1 })
+    assert std.sys.Fs.lstat(unit)?.file_id() == original
+    assert std.sys.Fs.read_text("$unit.d/personal.conf")? == "personal"
+    assert cliEntry("$prefix/.haoshoku-t3-install")?.is_none()
+}
+
 test "debianRecovery verifies an unchanged active service without resetting it" {
     provide { std.sys.Host } {
         let tmp = std.r#test.TempDir.new()?
         defer tmp.close()?
-        let home = tmp.join("user")?
-        let prefix = "$home/.local"
-        let unit = debianTestUnit(home)
-        let alias = "$prefix/bin/t3"
-        cliNpmFixture(prefix, "0.1.4", "bin/t3.js", "existing CLI")?
-        std.sys.Fs.make_dir_all("$unit.d")?
-        std.sys.write_text(unit, "existing service")?
-        std.sys.write_text("$unit.d/personal.conf", "personal")?
-        let original = std.sys.Fs.lstat(unit)?.file_id()
-        let listeners: u64 = 0
-        let readiness: u64 = 0
-        let env: Vec<str> = ["HOME=$home", "PATH=$prefix/bin"]
-        let result = prepareT3Service(home, env, "0.1.4", { argv, opts =>
-            assert opts.env == .Some(env.clone()) && opts.timeoutMs == 5000 && opts.ignoreInput
-            assert opts.stdout is .Quiet && opts.stderr is .Quiet
-            if argv[0] == alias {
-                assert argv == [alias.clone(), "--version"]
-                debianTestOutcome(0, "0.1.4")
-            } else {
-                assert argv[0] == "systemctl" && argv[1] == "--user" && argv[2] == "show"
-                debianTestOutcome(0, debianTestProperties(unit, true, true, true))
-            }
-        }, { _ =>
-            .Some([T3ServiceEdit { file: .Unit, content: .Some(std.bytes.of_str("existing service")) }])
-        }, { _ =>
-            listeners += 1
-            .Loopback
-        }, { _ =>
-            readiness += 1
-            true
-        })
-        assert result is .Accepted && listeners == 1 && readiness == 1
-        assert std.sys.Fs.lstat(unit)?.file_id() == original
-        assert std.sys.Fs.read_text("$unit.d/personal.conf")? == "personal"
-        assert cliEntry("$prefix/.haoshoku-t3-install")?.is_none()
+        checkDebianReuse(tmp.join("home")?, "active", true, .Loopback, true)?
+    }
+}
+
+test "debianRecovery enables an unchanged failed service and other inactive installations" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        checkDebianReuse(tmp.join("failed")?, "failed", true, .Loopback, true)?
+        checkDebianReuse(tmp.join("inactive")?, "inactive", true, .Loopback, true)?
+        checkDebianReuse(tmp.join("disabled")?, "active", false, .Loopback, true)?
+        checkDebianReuse(tmp.join("activating")?, "activating", false, .Loopback, true)?
+    }
+}
+
+test "debianRecovery with an unreadable listener still requires readiness" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        checkDebianReuse(tmp.join("unverified")?, "active", true, .Unverified, true)?
+        checkDebianReuse(tmp.join("missing")?, "active", true, .Missing, false)?
     }
 }
 
@@ -59,10 +104,19 @@ test "debianRecovery holds before service changes when the unit is an untrusted 
             assert argv[0] == "systemctl" && argv[1] == "--user" && argv[2] == "show"
             debianTestOutcome(0, debianTestProperties(unit, true, true, true))
         }, { _ => .Some([T3ServiceEdit { file: .Unit, content: .Some(std.bytes.of_str("replacement")) }]) },
-            { _ => assert false; .Unverified }, { _ => assert false; false })
+            { _ => assert false; .Unverified }, { _ => assert false; false }, { _ => assert false })
         assert result is .Held
         assert std.sys.Fs.read_link(unit)? == outside
         assert std.sys.Fs.read_text(outside)? == "unrelated"
         assert std.sys.Fs.read_text("$prefix/bin/t3")? == "existing CLI"
+    }
+}
+
+test "debianRecovery reuses units on both sides of the former size limit" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        checkDebianReuse(tmp.join("at-limit")?, "active", true, .Loopback, true, "#".repeat(65536))?
+        checkDebianReuse(tmp.join("above-limit")?, "active", true, .Loopback, true, "#".repeat(65537))?
     }
 }
