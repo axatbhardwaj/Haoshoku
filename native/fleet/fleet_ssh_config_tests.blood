@@ -1,0 +1,45 @@
+namespace haoshoku_fleet
+
+priv const SSH_TAILSCALE_POLICY: str = "  UserKnownHostsFile ~/.ssh/known_hosts_fleet\n  StrictHostKeyChecking yes\n"
+
+priv fn sshTailscaleBlock(name: str, user: str) -> str {
+    "Host $name\n  HostName $name.lab.t1\n  User $user\n$SSH_TAILSCALE_POLICY"
+}
+
+test "fleetSshBlocks writes every other host with its own policy and no self block" {
+    provide { std.sys.Host } {
+        let fleet = sshFleet()?
+        let text = fleetSshBlocks(fleet, "io")
+        assert text == std.text.join([sshTailscaleBlock("iobook", "fixture"), sshTailscaleBlock("iobox", "worker"),
+            sshTailscaleBlock("iosatellite", "fixture"),
+            "Host vps\n  HostName vps.lab.t1\n  User root\n  IdentityFile ~/.ssh/id_fixture\n  StrictHostKeyChecking accept-new\n",
+            "Host spare\n  HostName spare.lab.t1\n  User guest\n  StrictHostKeyChecking accept-new\n"], "\n")
+        let other = fleetSshBlocks(fleet, "iobox")
+        assert other.starts_with(sshTailscaleBlock("io", "fixture")) && !other.contains("Host iobox\n")
+        assert ownedFleetSshBlocks(text, "lab.t1") && ownedFleetSshBlocks(other, "lab.t1")
+    }
+}
+
+priv fn sshIncluded(text: str) -> str {
+    std.text.from_utf8(withFleetSshInclude(text.clone().into_bytes().into_vec())) ?? "not text"
+}
+
+test "fleetSshInclude is single and first while other bytes stay in place" {
+    let include = "Include config.d/haoshoku-fleet\n"
+    let others = "Include config.d/haoshoku-fleet2\nInclude config.d/*\n#${include}Includeconfig.d/haoshoku-fleet\nInclude x config.d/haoshoku-fleet\nInclude\n"
+    for (before, after) in [("", ""),
+        ("Host a\n  User b", "Host a\n  User b"),
+        ("\n# user\r\n\r\nHost a\r\n\tUser b\n\n", "\n# user\r\n\r\nHost a\r\n\tUser b\n\n"),
+        ("# top\n${include}Host a\n", "# top\nHost a\n"),
+        ("\n# user\n\nHost a\n  User b\n\n  Include config.d/haoshoku-fleet", "\n# user\n\nHost a\n  User b\n\n"),
+        ("${include}Match all\n\t iNCLUDE \t config.d/haoshoku-fleet \t\r\nPort 2\n$include", "Match all\nPort 2\n"),
+        ("Include config.d/haoshoku-fleet\r", ""),
+        (others.clone(), others),
+        ("INCLUDE Config.D/Haoshoku-FLEET\r\n\nHost a\ninclude CONFIG.D/haoshoku-fleet", "\nHost a\n")] {
+        assert sshIncluded(before) == "$include$after"
+        assert sshIncluded("$include$after") == "$include$after"
+    }
+    let bytes: Vec<u8> = b"# caf\xe9\0\nHost a\n"
+    let next = withFleetSshInclude(bytes)
+    assert bytes[5] == 233 && next.slice(include.len(), next.len()) == bytes
+}
