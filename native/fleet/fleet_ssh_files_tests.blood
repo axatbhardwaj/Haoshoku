@@ -39,6 +39,9 @@ priv const SSH_USER: str = "# mine\r\nHost a\n  User b"
 priv const SSH_KEY_LINE: str = "ssh-ed25519 AAAAC3NzFIXTURE"
 priv const SSH_BLOCKS: str = "config.d/haoshoku-fleet"
 priv const SSH_CACHE: str = "known_hosts_fleet"
+/// Names of the user's own files that OpenSSH or the manifest gives a meaning.
+priv const SSH_OWN: [str; 10] = ["known_hosts", "known_hosts.old", "authorized_keys", "rc", "environment", "id_fixture",
+    "id_fixture.pub", "id_fixture-cert.pub", "id_ed25519.pub", "id_rsa-cert.pub"]
 priv const SSH_MANAGED: [str; 3] = ["config", SSH_BLOCKS, SSH_CACHE]
 
 priv fn setUpSsh(home: str, on: bool = false) -> SshRun needs { std.sys.Fs, std.sys.Process } {
@@ -90,7 +93,7 @@ test "fleetSshClosed folders stop setup before any command and are never opened 
     provide { std.sys.Host } {
         let ssh = " Run chmod 700 ~/.ssh."
         let fragments = " Run chmod 700 ~/.ssh/config.d."
-        let maybe = " exists, also run chmod 700 ~/.ssh/config.d."
+        let maybe = " exists and is not a link, also run chmod 700 ~/.ssh/config.d."
         // Modes of ~/.ssh and config.d. Reading and entering are both needed.
         let cases: Vec<(u32, u32, Vec<str>)> = [(0o300, 0o700, [ssh.clone()]), (0o600, 0o700, [ssh.clone(), maybe.clone()]),
             (0, 0, [ssh.clone(), maybe.clone()]), (0o300, 0, [ssh.clone(), fragments.clone()]), (0o700, 0o300, [fragments.clone()]),
@@ -116,16 +119,28 @@ test "fleetSshClosed folders stop setup before any command and are never opened 
                 checkSshSetup(home, SSH_USER)?
             }
         }
-        // Broken files that could be read are not looked at either. Home itself is only named.
+        // Broken files that could be read are not looked at either. Home itself and what a link leads through are only named.
         let broken: Vec<(str, str, u32)> = [(".ssh/", "", 0o700), (".ssh/config", "-> missing", 0), (".ssh/$SSH_CACHE", "-> missing", 0),
             (".ssh/config.d/", "", 0o600)]
-        for (entries, text) in [(broken, fragments), ([(".ssh", "-> .", 0), ("/", "", 0o300)], " cannot be opened.")] {
+        let through: Vec<(str, str, u32)> = [("dotfiles/", "", 0o600), (".ssh", "-> dotfiles/ssh", 0)]
+        for (entries, text) in [(broken, "$fragments Until"), ([(".ssh", "-> .", 0), ("/", "", 0o300)], " Running"),
+            (through, " Open that folder first. If ")] {
             let home = sshTemp()?
             sshLayout(home, entries)?
             let run = setUpSsh(home)
             assert haoshoku_runtime.execute(["/usr/bin/chmod", "700", home.clone()]).code == 0
             let message = sshUnconfirmed(run, false)
-            assert run.trace.is_empty() && message.contains(text) && message.contains("chmod") == text.contains("chmod")
+            assert run.trace.is_empty() && message.contains("cannot be opened.$text")
+        }
+        // A hidden config.d may lead back to home. Following the message keeps the permissions of home.
+        for folder in [".ssh", "dotfiles"] {
+            let home = sshTemp()?
+            sshLayout(home, [("/", "", 0o755), ("$folder/", "", 0o700), ("$folder/config.d", "-> ~/", 0), ("$folder/", "", 0o600)])?
+            if folder != ".ssh" { sshLayout(home, [(".ssh", "-> $folder", 0)])? }
+            assert sshUnconfirmed(setUpSsh(home), false).contains("$ssh If $home/.ssh/config.d$maybe")
+            assert haoshoku_runtime.execute(["/usr/bin/chmod", "700", "$home/.ssh"]).code == 0
+            let run = setUpSsh(home)
+            assert run.outcome is .Configured && run.warnings.len() == 1 && sshMode(home)? == 0o755
         }
     }
 }
@@ -169,7 +184,8 @@ priv fn sshOutcome(entries: Vec<(str, str, u32)>) -> str needs { std.sys.Env, st
     if names.contains(".ssh/latin") { std.sys.Fs.write("$home/.ssh/config", b"# caf\xe9\r\nHost a\n  User b")? }
     let ssh = "$home/.ssh"
     let user = std.sys.Fs.read("$ssh/config") ?? []
-    let own = ["known_hosts", "authorized_keys", "id_fixture", "id_fixture.pub", "config.d/personal"]
+    let own = [name.clone() for name in SSH_OWN]
+    own.push("config.d/personal")
     let states = [sshState("$ssh/$name") for name in SSH_MANAGED]
     let ownStates = [sshState("$ssh/$name") for name in own]
     let before = sshTree(parent)?
@@ -230,7 +246,7 @@ test "fleetSshLinks and other ordinary layouts are written as today" {
                 (".ssh/config", "-> ../dotfiles/config", 0)]),
             ("writable by others", [(".ssh/", "", 0o720), (".ssh/config.d/", "", 0o702), (".ssh/config", SSH_USER.clone(), 0o620),
                 (blocks.clone(), SSH_OLD_BLOCK.clone(), 0o602), (keys.clone(), SSH_OLD_KEYS.clone(), 0o602)]),
-            ("sibling config", [(".ssh/config.main", SSH_USER.clone(), 0o600), (".ssh/config", "-> config.main", 0)]),
+            ("sibling config", [(".ssh/config.work", SSH_USER.clone(), 0o600), (".ssh/config", "-> config.work", 0)]),
             ("sibling fragment", [(".ssh/config.d/other", SSH_OLD_BLOCK.clone(), 0o600), (blocks.clone(), "-> other", 0)]),
             ("config shared with a personal fragment", [(".ssh/config.d/other", SSH_USER.clone(), 0o600),
                 (".ssh/config", "-> config.d/other", 0)]),
