@@ -82,7 +82,7 @@ test "ardiaLookup needs a complete fingerprint for every key in the full listing
         let cut = ring[0..ring.len() - 1].clone()
         for report in ["pub:\n", pub.clone(), "$pub${ardiaFpr("")}", "$pub${ardiaFpr("2222")}",
             "$pub$notHex", "$pub$ARDIA_SUB$own", "$own$pub", "$pub$ring", "$ring$pub",
-            "$ring$pub$ARDIA_SUB$other", "$ring$ARDIA_SUB", "$ring$own", "$ring$ring", "${ring}sec:-\n", cut,
+            "$ring$pub$ARDIA_SUB$other", "$ring$ARDIA_SUB", "$ring$own", "$ring$other", "$ring$ring", "${ring}sec:-\n", cut,
             "$ring[GNUPG:] FAILURE gpg-exit 33554433\n", "$ring[GNUPG:] NODATA 1\n"] {
             refusesArdiaLookup(ArdiaFake { ring: .Some(.{ code: 0, stdout: report.clone() }) })?
         }
