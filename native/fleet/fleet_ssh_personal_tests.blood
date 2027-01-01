@@ -28,7 +28,11 @@ test "fleetSshPersonal content in a managed file stops only that file" {
         caches.push(("stuck cache", [(".ssh/$SSH_BLOCKS", SSH_OLD_BLOCK.clone(), 0o600),
             (".ssh/$SSH_CACHE", SSH_OLD_KEYS.replace("lab.t1", "old.t1"), 0o600)]))
         assert otherSshOutcomes(caches, SSH_CACHE)? == ""
-        assert sshOutcome(sshBehind("config", "dotfiles/key", "-----BEGIN SYNTHETIC-----\nQUJD\n"))? == "config"
+        // Keys may have any name. An Include would break them.
+        for text in ["-----BEGIN SYNTHETIC-----\nQUJD\n", "---- BEGIN SSH2 PUBLIC KEY ----\nQUJD\n", "PuTTY-User-Key-File-3: ssh-rsa\n",
+            "$SSH_KEY_LINE me\n", "ecdsa-sha2-nistp256 QUJD\n", "sk-ssh-ed25519@openssh.com QUJD me"] {
+            for target in ["", "dotfiles/key", ".ssh/work.pub"] { assert sshOutcome(sshBehind("config", target, text))? == "config" }
+        }
     }
 }
 
@@ -38,15 +42,14 @@ test "fleetSshShared files are left alone under every managed name" {
             let up = if name == SSH_BLOCKS { "../" } else { "" }
             let cases: Vec<(str, Vec<(str, str, u32)>)> = []
             let keys = "host $SSH_KEY_LINE\n"
-            for own in ["known_hosts", "authorized_keys", "id_fixture"] {
+            for own in SSH_OWN {
                 cases.push(("$name leads to $own", [(".ssh/$own", text.clone(), 0o640), (".ssh/$name", "-> $up$own", 0)]))
                 cases.push(("$name leads to keys in $own", [(".ssh/$own", keys.clone(), 0o640), (".ssh/$name", "-> $up$own", 0)]))
                 cases.push(("$own leads to $name", [(".ssh/$name", text.clone(), 0o640), (".ssh/$own", "-> $name", 0)]))
                 cases.push(("$own leads to missing $name", [(".ssh/$own", "-> $name", 0)]))
                 cases.push(("$own is a hard link of $name", [(".ssh/$name", text.clone(), 0o640), (".ssh/$own", "=> ~/.ssh/$name", 0)]))
-                let shared = sshBehind(name, "dotfiles/shared", text)
-                shared.push((".ssh/$own", "-> ~/dotfiles/shared", 0))
-                cases.push(("$name and $own share a file", shared))
+                cases.push(("$name and $own share a file", [("dotfiles/shared", text.clone(), 0o640),
+                    (".ssh/$name", "-> ~/dotfiles/shared", 0), (".ssh/$own", "-> ~/dotfiles/shared", 0)]))
             }
             assert otherSshOutcomes(cases, name)? == ""
         }
