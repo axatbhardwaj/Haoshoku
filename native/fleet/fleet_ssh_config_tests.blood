@@ -26,6 +26,7 @@ priv fn sshIncluded(text: str) -> str {
 
 test "fleetSshInclude is single and first while other bytes stay in place" {
     let include = "Include config.d/haoshoku-fleet\n"
+    let others = "Include config.d/haoshoku-fleet2\nInclude config.d/*\n#${include}Includeconfig.d/haoshoku-fleet\nInclude x config.d/haoshoku-fleet\nInclude\n"
     for (before, after) in [("", ""),
         ("Host a\n  User b", "Host a\n  User b"),
         ("\n# user\r\n\r\nHost a\r\n\tUser b\n\n", "\n# user\r\n\r\nHost a\r\n\tUser b\n\n"),
@@ -33,11 +34,8 @@ test "fleetSshInclude is single and first while other bytes stay in place" {
         ("\n# user\n\nHost a\n  User b\n\n  Include config.d/haoshoku-fleet", "\n# user\n\nHost a\n  User b\n\n"),
         ("${include}Match all\n\t iNCLUDE \t config.d/haoshoku-fleet \t\r\nPort 2\n$include", "Match all\nPort 2\n"),
         ("Include config.d/haoshoku-fleet\r", ""),
-        ("Include config.d/haoshoku-fleet2\nInclude config.d/*\n#Include config.d/haoshoku-fleet\n",
-            "Include config.d/haoshoku-fleet2\nInclude config.d/*\n#Include config.d/haoshoku-fleet\n"),
-        ("INCLUDE Config.D/Haoshoku-FLEET\r\n\nHost a\ninclude CONFIG.D/haoshoku-fleet", "\nHost a\n"),
-        ("Includeconfig.d/haoshoku-fleet\nInclude x config.d/haoshoku-fleet\nInclude\n",
-            "Includeconfig.d/haoshoku-fleet\nInclude x config.d/haoshoku-fleet\nInclude\n")] {
+        (others.clone(), others),
+        ("INCLUDE Config.D/Haoshoku-FLEET\r\n\nHost a\ninclude CONFIG.D/haoshoku-fleet", "\nHost a\n")] {
         assert sshIncluded(before) == "$include$after"
         assert sshIncluded("$include$after") == "$include$after"
     }
