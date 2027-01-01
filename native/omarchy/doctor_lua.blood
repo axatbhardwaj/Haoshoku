@@ -83,39 +83,44 @@ priv fn doctorLuaWordByte(byte: u8) -> bool {
     std.text.is_ascii_alnum(byte) || byte == 95
 }
 
-priv fn doctorLuaRequire(code: str, start: u64) -> Option<DoctorOverlayRequire> {
+// Match the CLI's literal pattern, whose quoted arguments do not interpret escapes.
+priv fn doctorRequireLiteral(code: str, start: u64) -> Option<DoctorLuaString> {
+    if start >= code.len() { return .None }
+    let quote = code.byte(start)
+    if quote != 34 && quote != 39 { return doctorLuaLongString(code, start) }
+    let bodyStart = start + 1
+    let closing = if quote == 34 { "\"" } else { "'" }
+    let bodyEnd = bodyStart + (code[bodyStart..code.len()].find(closing) ?? return .None)
+    if code[bodyStart..bodyEnd].contains("\n") { return .None }
+    .Some(DoctorLuaString { bodyStart, bodyEnd, end: bodyEnd + 1, closed: true })
+}
+
+priv fn doctorLuaRequire(code: str, start: u64) -> Option<DoctorLuaString> {
     if !code.matches_at(start, "require") { return .None }
     if start > 0 {
         let previous = code.byte(start - 1)
         if doctorLuaWordByte(previous) || previous == 46 || previous == 58 { return .None }
     }
-    let arg = std.text.skip_bytes(code, start + 7, std.text.is_ascii_space)
-    let parenthesized = code.matches_at(arg, "(")
-    let value = if parenthesized { std.text.skip_bytes(code, arg + 1, std.text.is_ascii_space) } else { arg }
-    let .Some(literal) = doctorLuaString(code, value) else { return .None }
+    let arg = doctorSkipLuaSpace(code, start + 7)
+    let value = if code.matches_at(arg, "(") { doctorSkipLuaSpace(code, arg + 1) } else { arg }
+    let .Some(literal) = doctorRequireLiteral(code, value) else { return .None }
     if !literal.closed { return .None }
-    let name = std.text.trim(code[literal.bodyStart..literal.bodyEnd])
-    if !name.starts_with(DOCTOR_OVERLAY_PREFIX) { return .None }
-    let end = if parenthesized {
-        let closing = std.text.skip_bytes(code, literal.end, std.text.is_ascii_space)
-        if !code.matches_at(closing, ")") { return .None }
-        closing + 1
-    } else {
-        literal.end
-    }
-    .Some(DoctorOverlayRequire { start, end, module: name[DOCTOR_OVERLAY_PREFIX.len()..name.len()].clone() })
+    let closing = doctorSkipLuaSpace(code, literal.end)
+    let end = if code.matches_at(closing, ")") { closing + 1 } else { literal.end }
+    .Some(DoctorLuaString { bodyStart: literal.bodyStart, bodyEnd: literal.bodyEnd, end, closed: true })
 }
 
-/// Recognize literal loader calls in comment-free source. Skip string tokens
-/// so a loader example in a Lua string cannot stand in for an active loader.
+/// Recognize the CLI's literal pattern in comment-free source, including quoted examples.
 priv fn doctorOverlayRequires(code: str) -> Vec<DoctorOverlayRequire> {
     let calls: Vec<DoctorOverlayRequire> = []
     let i = 0
     while i < code.len() {
-        if doctorLuaRequire(code, i) is .Some(call) {
-            i = call.end
-            calls.push(call)
-        } else if doctorLuaString(code, i) is .Some(literal) {
+        if doctorLuaRequire(code, i) is .Some(literal) {
+            let name = doctorTrimOutput(code[literal.bodyStart..literal.bodyEnd])
+            if name.starts_with(DOCTOR_OVERLAY_PREFIX) {
+                calls.push(DoctorOverlayRequire { start: i, end: literal.end,
+                    module: name[DOCTOR_OVERLAY_PREFIX.len()..name.len()].clone() })
+            }
             i = literal.end
         } else {
             i += 1
