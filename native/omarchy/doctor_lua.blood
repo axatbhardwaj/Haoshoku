@@ -32,10 +32,9 @@ priv fn doctorLuaString(source: str, start: u64) -> Option<DoctorLuaString> {
         if byte == quote {
             return .Some(DoctorLuaString { bodyStart, bodyEnd: i, end: i + 1, closed: true })
         }
-        if byte == 10 || byte == 13 { break }
-        if byte == 92 && i + 1 < source.len() {
-            i += if source.matches_at(i + 1, "\r\n") { 2 } else { 1 }
-        }
+        // The CLI stops at LF, including the LF after an escaped CR.
+        if byte == 10 { break }
+        if byte == 92 && i + 1 < source.len() { i += 1 }
         i += 1
     }
     .Some(DoctorLuaString { bodyStart, bodyEnd: i, end: i, closed: false })
