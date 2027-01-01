@@ -1,10 +1,9 @@
 namespace haoshoku_fleet
 
-priv fn sshDirectory(path: str, mode: u32) needs { std.sys.Fs } fails { std.sys.IoError } {
-    if !std.sys.Fs.exists(path)? { std.sys.Fs.create_dir_mode(path, 0o700)? }
-    let fd = std.sys.Fs.open(path, .Read)?
-    defer std.sys.Fs.close(move fd)?
-    std.sys.set_file_mode(fd, mode)?
+/// Entries for text behind a managed name, directly or through a link to another file under home.
+priv fn sshBehind(name: str, target: str, text: str) -> Vec<(str, str, u32)> {
+    if target == "" { return [(".ssh/$name", text.clone(), 0o640)] }
+    [(target.clone(), text.clone(), 0o640), (".ssh/$name", "-> ~/$target", 0)]
 }
 
 priv fn sshMode(path: str) -> u32 needs { std.sys.Fs } fails { std.sys.IoError } {
@@ -33,171 +32,180 @@ priv const SSH_KEYS: str = "iobook,iobook.lab.t1 ssh-ed25519 TkVX\niobox,iobox.l
 priv const SSH_OLD_KEYS: str = "iobook,iobook.lab.t1 ssh-ed25519 T0xE\n"
 priv const SSH_OLD_BLOCK: str = "Host gone\n  HostName gone.lab.t1\n  User a\n  StrictHostKeyChecking accept-new\n"
 priv const SSH_USER: str = "# mine\r\nHost a\n  User b"
-priv const SSH_MANAGED: [str; 3] = ["config", "config.d/haoshoku-fleet", "known_hosts_fleet"]
+priv const SSH_BLOCKS: str = "config.d/haoshoku-fleet"
+priv const SSH_CACHE: str = "known_hosts_fleet"
+priv const SSH_MANAGED: [str; 3] = ["config", SSH_BLOCKS, SSH_CACHE]
 
 priv fn setUpSsh(home: str) -> SshRun needs { std.sys.Fs, std.sys.Process } {
     runSsh(sshRequest(home), [sshPeers()], [SSH_OFF.clone(), SSH_ON.clone()])
 }
 
-priv fn checkSshFiles(ssh: str, user: str) needs { std.sys.Fs, std.sys.Process }
+priv fn sshStable(home: str) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let before = sshTree(home, true)?
+    assert setUpSsh(home).outcome is .Configured && sshTree(home, true)? == before
+}
+
+/// Set up once and check every managed file against the user text expected after the Include.
+priv fn checkSshSetup(home: str, user: str) needs { std.sys.Fs, std.sys.Process }
     fails { std.sys.IoError, std.Malformed, haoshoku_shared.FleetError } {
+    let ssh = "$home/.ssh"
+    assert setUpSsh(home).outcome is .Configured
     assert std.sys.Fs.read_text("$ssh/config")? == "Include config.d/haoshoku-fleet\n$user"
     assert std.sys.Fs.read_text("$ssh/config.d/haoshoku-fleet")? == fleetSshBlocks(sshFleet()?, "io")
     assert std.sys.Fs.read_text("$ssh/known_hosts_fleet")? == SSH_KEYS
 }
 
-/// An established layout whose permissions differ from the private defaults.
-priv fn existingSsh(home: str) needs { std.sys.Fs } fails { std.sys.IoError } {
-    sshDirectory("$home/.ssh", 0o755)?
-    sshDirectory("$home/.ssh/config.d", 0o750)?
-    sshFile("$home/.ssh/config", SSH_USER, 0o644)?
-    sshFile("$home/.ssh/config.d/haoshoku-fleet", SSH_OLD_BLOCK, 0o640)?
-    sshFile("$home/.ssh/known_hosts_fleet", SSH_OLD_KEYS, 0o444)?
+/// An empty home, or an established layout whose permissions differ from the private defaults.
+priv fn sshHome(existing: bool) -> str needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    let home = sshTemp()?
+    if !existing { return home }
+    sshLayout(home, [(".ssh/", "", 0o755), (".ssh/config.d/", "", 0o750), (".ssh/config", SSH_USER.clone(), 0o644),
+        (".ssh/config.d/haoshoku-fleet", SSH_OLD_BLOCK.clone(), 0o640), (".ssh/known_hosts_fleet", SSH_OLD_KEYS.clone(), 0o444)])?
+    home
 }
 
 test "fleetSshFirstRun creates private files and a rerun changes nothing" {
     provide { std.sys.Host } {
-        let tmp = std.r#test.TempDir.new()?
-        defer tmp.close()?
-        let home = tmp.path()
-        assert setUpSsh(home).outcome is .Configured
-        checkSshFiles("$home/.ssh", "")?
+        let home = sshTemp()?
+        checkSshSetup(home, "")?
         for name in ["", "/config.d"] { assert sshMode("$home/.ssh$name")? == 0o700 }
         for name in SSH_MANAGED { assert sshMode("$home/.ssh/$name")? == 0o600 }
         assert std.sys.Fs.list("$home/.ssh")?.len() == 3 && std.sys.Fs.list("$home/.ssh/config.d")?.len() == 1
-        let before = sshTree(home, true)?
-        assert setUpSsh(home).outcome is .Configured
-        assert sshTree(home, true)? == before
+        sshStable(home)?
     }
 }
 
 test "fleetSshPermissions and unrelated files stay as the user left them" {
     provide { std.sys.Host } {
-        let tmp = std.r#test.TempDir.new()?
-        defer tmp.close()?
-        let home = tmp.path()
+        let home = sshHome(true)?
         let ssh = "$home/.ssh"
-        existingSsh(home)?
         let others = ["known_hosts", "authorized_keys", "id_fixture", "id_fixture.pub", "config.d/personal"]
-        for name in others { sshFile("$ssh/$name", "private $name\n", if name.ends_with("fixture") { 0o600 } else { 0o664 })? }
         let before: Vec<str> = []
-        for name in others { before.push(sshTree("$ssh/$name", true)?) }
-        assert setUpSsh(home).outcome is .Configured
-        checkSshFiles(ssh, SSH_USER)?
+        for name in others {
+            sshLayout(ssh, [(name.clone(), "private $name\n", if name.ends_with("fixture") { 0o600 } else { 0o664 })])?
+            before.push(sshTree("$ssh/$name", true)?)
+        }
+        checkSshSetup(home, SSH_USER)?
         for (name, mode) in [("config", 0o644u32), ("config.d/haoshoku-fleet", 0o640u32), ("known_hosts_fleet", 0o444u32),
             ("config.d", 0o750u32)] { assert sshMode("$ssh/$name")? == mode }
         assert sshMode(ssh)? == 0o755
         for i in 0..others.len() { assert sshTree("$ssh/${others[i]}", true)? == before[i] }
         assert std.sys.Fs.list(ssh)?.len() == 7 && std.sys.Fs.list("$ssh/config.d")?.len() == 2
-        let after = sshTree(home, true)?
-        assert setUpSsh(home).outcome is .Configured && sshTree(home, true)? == after
+        sshStable(home)?
     }
 }
 
-test "fleetSshLinks keep pointing to their updated dotfiles" {
+test "fleetSshLinks keep pointing to identified dotfiles with their bytes and modes" {
     provide { std.sys.Host } {
-        for (name, old) in [("config", SSH_USER), ("config.d/haoshoku-fleet", SSH_OLD_BLOCK), ("known_hosts_fleet", SSH_OLD_KEYS),
-            ("config", ""), ("config.d/haoshoku-fleet", ""), ("known_hosts_fleet", "")] {
-            let tmp = std.r#test.TempDir.new()?
-            defer tmp.close()?
-            let home = tmp.path()
-            for path in ["$home/.ssh", "$home/.ssh/config.d", "$home/dotfiles"] { sshDirectory(path, 0o755)? }
-            // Only the name can identify an empty file.
-            let file = if old == "" { fleetSshLeaf(name) } else { "ssh-file" }
-            sshFile("$home/dotfiles/$file", old, 0o640)?
-            let link = if name.contains("/") { "../../dotfiles/$file" } else { "../dotfiles/$file" }
-            std.sys.Fs.symlink(link, "$home/.ssh/$name")?
-            assert setUpSsh(home).outcome is .Configured
-            assert std.sys.Fs.read_link("$home/.ssh/$name")? == link && sshMode("$home/dotfiles/$file")? == 0o640
-            checkSshFiles("$home/.ssh", if name == "config" { old } else { "" })?
-            assert std.sys.Fs.list("$home/dotfiles")?.len() == 1
-            let before = sshTree(home, true)?
-            assert setUpSsh(home).outcome is .Configured && sshTree(home, true)? == before
+        // Only the managed name can identify a file without settings.
+        let cases: Vec<(str, str, Vec<u8>)> = [
+            ("config", "dotfiles/ssh-file", std.bytes.of_str(SSH_USER)),
+            (SSH_BLOCKS.clone(), "dotfiles/ssh-file", std.bytes.of_str(SSH_OLD_BLOCK)),
+            (SSH_CACHE.clone(), "dotfiles/ssh-file", std.bytes.of_str(SSH_OLD_KEYS)),
+            ("config", "dotfiles/config", b""),
+            (SSH_BLOCKS.clone(), "dotfiles/haoshoku-fleet", b""),
+            (SSH_CACHE.clone(), "dotfiles/known_hosts_fleet", b""),
+            ("config", "dotfiles/config", b"# only notes\n"),
+            ("config", ".ssh/config.main", b"Host a\n  User b"),
+            ("config", "dotfiles/mine", b"\n# mine\nhost=a\n\tIdentityFile \"~/.ssh/a b\"\nSERVERALIVEINTERVAL 5\n"),
+            ("config", "dotfiles/latin", b"# caf\xe9\r\nMatch host=\"a b\"\r\n\tUser=me\xe9"),
+        ]
+        for (name, target, old) in cases {
+            let home = sshTemp()?
+            sshLayout(home, [(".ssh/", "", 0o755), (".ssh/config.d/", "", 0o755), ("dotfiles/", "", 0o755)])?
+            let up = if name == SSH_BLOCKS { "../.." } else { ".." }
+            let link = if target == "dotfiles/ssh-file" { "$up/$target" } else { "$home/$target" }
+            sshLayout(home, [(target.clone(), "", 0o604), (".ssh/$name", "-> $link", 0)])?
+            std.sys.Fs.write("$home/$target", old.slice(0, old.len()))?
+            let mode = sshMode("$home/$target")?
+            if name == "config" { assert setUpSsh(home).outcome is .Configured } else { checkSshSetup(home, "")? }
+            assert std.sys.Fs.read_link("$home/.ssh/$name")? == link && sshMode("$home/$target")? == mode
+            let include = std.bytes.of_str("Include config.d/haoshoku-fleet\n")
+            let config = std.sys.Fs.read("$home/.ssh/config")?
+            let user = if name == "config" { old.slice(0, old.len()) } else { [] }
+            assert config.slice(0, include.len()) == include && config.slice(include.len(), config.len()) == user
+            assert std.sys.Fs.list("$home/dotfiles")?.len() == (if target.starts_with("dotfiles/") { 1 } else { 0 })
+            sshStable(home)?
         }
-        let tmp = std.r#test.TempDir.new()?
-        defer tmp.close()?
-        let home = tmp.path()
-        for path in ["$home/dotfiles", "$home/dotfiles/ssh"] { sshDirectory(path, 0o755)? }
-        std.sys.Fs.symlink("dotfiles/ssh", "$home/.ssh")?
-        assert setUpSsh(home).outcome is .Configured && std.sys.Fs.read_link("$home/.ssh")? == "dotfiles/ssh"
-        checkSshFiles("$home/dotfiles/ssh", "")?
+        for target in ["dotfiles/ssh", "dotfiles/.ssh", "dotfiles/ssh/.ssh"] {
+            let home = sshTemp()?
+            sshLayout(home, [("dotfiles/", "", 0o755), ("dotfiles/ssh/", "", 0o755), ("$target/", "", 0o755),
+                ("dotfiles/config.d/", "", 0o755), (".ssh", "-> $target", 0)])?
+            // The plain name leaves config.d for setup to create.
+            if target != "dotfiles/ssh" { sshLayout(home, [(".ssh/config.d", "-> ~/dotfiles/config.d", 0)])? }
+            checkSshSetup(home, "")?
+            assert std.sys.Fs.read_link("$home/.ssh")? == target
+            assert std.sys.Fs.list("$home/.ssh/config.d")?.len() == 1
+        }
     }
 }
 
-priv fn unsafeSsh(kind: str, home: str, outside: str) needs { std.sys.Fs } fails { std.sys.IoError } {
-    let ssh = "$home/.ssh"
-    let blocks = "$ssh/config.d/haoshoku-fleet"
-    let keys = "$ssh/known_hosts_fleet"
-    if kind == "dangling home link" { std.sys.Fs.symlink("$home/missing", ssh)?; return }
-    if kind == "ssh outside home" { std.sys.Fs.symlink(outside, ssh)?; return }
-    if kind == "ssh is a file" { sshFile(ssh, "mine", 0o600)?; return }
-    for path in [ssh.clone(), "$ssh/config.d", "$home/dotfiles"] { sshDirectory(path, 0o700)? }
-    match kind {
-        "group-writable home" => sshDirectory(home, 0o770)?,
-        "group-writable ssh" => sshDirectory(ssh, 0o720)?,
-        "world-writable fragments" => sshDirectory("$ssh/config.d", 0o702)?,
-        "group-writable config" => sshFile("$ssh/config", SSH_USER, 0o620)?,
-        "world-writable fragment" => sshFile(blocks, SSH_OLD_BLOCK, 0o602)?,
-        "world-writable cache" => sshFile(keys, SSH_OLD_KEYS, 0o602)?,
-        "config is a directory" => sshDirectory("$ssh/config", 0o700)?,
-        "cache is a directory" => sshDirectory(keys, 0o700)?,
-        "cache is not text" => std.sys.Fs.write(keys, [255])?,
-        "hard link" => {
-            sshFile("$home/dotfiles/config", SSH_USER, 0o600)?
-            std.sys.Fs.link_os(std.path.OsPath.from_str("$home/dotfiles/config"), std.path.OsPath.from_str("$ssh/config"))?
+/// Try every layout in its own home and name those that setup did not refuse cleanly: with the
+/// right step and path, without quoting a file, and before any effect.
+priv fn acceptedSshLayouts(cases: Vec<(str, Vec<(str, str, u32)>)>) -> str
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let accepted = ""
+    for (kind, entries) in cases {
+        // Equal lengths need a real prefix check. The name ssh would pass for a linked SSH directory.
+        let parent = sshTemp()?
+        let home = "$parent/ssh"
+        sshLayout(parent, [("ssh/", "", 0o700), ("off/", "", 0o700)])?
+        let names = [entry.0.clone() for entry in entries]
+        for directory in ["dotfiles", ".ssh", ".ssh/config.d"] {
+            if names.contains(directory) { break }
+            sshLayout(home, [("$directory/", "", 0o700)])?
         }
-        "dangling config" => std.sys.Fs.symlink("missing", "$ssh/config")?,
-        "dangling fragment" => std.sys.Fs.symlink("$home/missing", blocks)?,
-        "dangling cache" => std.sys.Fs.symlink("missing", keys)?,
-        "looping config" => std.sys.Fs.symlink("config", "$ssh/config")?,
-        "config outside home" => { sshFile("$outside/config", SSH_USER, 0o600)?; std.sys.Fs.symlink("$outside/config", "$ssh/config")? }
-        "config in a shared directory" => {
-            sshFile("$home/dotfiles/config", SSH_USER, 0o600)?
-            sshDirectory("$home/dotfiles", 0o770)?
-            std.sys.Fs.symlink("../dotfiles/config", "$ssh/config")?
+        sshLayout(home, entries)?
+        if kind == "cache is not text" { std.sys.Fs.write("$home/.ssh/$SSH_CACHE", [255])? }
+        if kind == "hard link" {
+            std.sys.Fs.link_os(std.path.OsPath.from_str("$home/dotfiles/config"), std.path.OsPath.from_str("$home/.ssh/config"))?
         }
-        "fragment linked to other data" => {
-            sshFile("$home/dotfiles/a", SSH_USER, 0o600)?
-            std.sys.Fs.symlink("$home/dotfiles/a", blocks)?
-        }
-        "cache linked to other data" => {
-            sshFile("$home/dotfiles/a", "git.example ssh-ed25519 T0xE\n", 0o600)?
-            std.sys.Fs.symlink("$home/dotfiles/a", keys)?
-        }
-        "cache linked to empty known_hosts" => { sshFile("$ssh/known_hosts", "", 0o600)?; std.sys.Fs.symlink("known_hosts", keys)? }
-        "fragment linked to an empty sibling" => { sshFile("$ssh/config.d/mine", "", 0o600)?; std.sys.Fs.symlink("mine", blocks)? }
-        _ => {
-            assert kind == "two names for one file"
-            sshFile("$home/dotfiles/a", SSH_OLD_BLOCK, 0o600)?
-            std.sys.Fs.symlink("$home/dotfiles/a", "$ssh/config")?
-            std.sys.Fs.symlink("$home/dotfiles/a", blocks)?
-        }
+        let cache = kind.contains("cache") || names.contains(".ssh/$SSH_CACHE")
+        let before = sshTree(parent, true)?
+        let run = setUpSsh(home)
+        let refused = if run.outcome is .Failed(failure) {
+            failure.step == (if cache { "Fleet SSH key refresh" } else { "Fleet SSH config" }) &&
+                failure.message.contains(home) && !failure.message.contains("AAAA") && !failure.message.contains("mine")
+        } else { false }
+        if !refused || run.trace != ["status"] || sshTree(parent, true)? != before { accepted.push("$kind; ") }
     }
+    accepted
 }
 
 test "fleetSshUnsafe layouts are refused before enabling or changing anything" {
     provide { std.sys.Host } {
-        for kind in ["dangling home link", "ssh outside home", "ssh is a file", "group-writable home", "group-writable ssh",
-            "world-writable fragments", "group-writable config", "world-writable fragment", "world-writable cache",
-            "config is a directory", "cache is a directory", "cache is not text", "hard link", "dangling config",
-            "dangling fragment", "dangling cache", "looping config", "config outside home", "config in a shared directory",
-            "fragment linked to other data", "cache linked to other data", "cache linked to empty known_hosts",
-            "fragment linked to an empty sibling", "two names for one file"] {
-            let tmp = std.r#test.TempDir.new()?
-            defer tmp.close()?
-            let home = tmp.join("home")?
-            // The same length as home, so only a real prefix check can tell them apart.
-            let outside = tmp.join("away")?
-            sshDirectory(home, 0o700)?
-            sshDirectory(outside, 0o700)?
-            unsafeSsh(kind, home, outside)?
-            let before = sshTree(tmp.path(), true)?
-            let run = setUpSsh(home)
-            let failure = sshFailure(run)
-            assert failure.step == (if kind.contains("cache") { "Fleet SSH key refresh" } else { "Fleet SSH config" })
-            assert failure.message.contains(home)
-            assert run.trace == [SSH_STATUS.clone()] && sshTree(tmp.path(), true)? == before
-        }
+        let blocks = ".ssh/$SSH_BLOCKS"
+        let keys = ".ssh/$SSH_CACHE"
+        let cases: Vec<(str, Vec<(str, str, u32)>)> = [
+            ("dangling home link", [(".ssh", "-> ~/missing", 0)]),
+            ("ssh outside home", [(".ssh", "-> ~/../off", 0)]),
+            ("ssh is a file", [(".ssh", "mine", 0o600)]),
+            ("group-writable home", [("/", "", 0o770)]),
+            ("group-writable ssh", [(".ssh/", "", 0o720)]),
+            ("world-writable fragments", [(".ssh/config.d/", "", 0o702)]),
+            ("group-writable config", [(".ssh/config", SSH_USER.clone(), 0o620)]),
+            ("world-writable fragment", [(blocks.clone(), SSH_OLD_BLOCK.clone(), 0o602)]),
+            ("world-writable cache", [(keys.clone(), SSH_OLD_KEYS.clone(), 0o602)]),
+            ("config is a directory", [(".ssh/config/", "", 0o700)]),
+            ("cache is a directory", [("$keys/", "", 0o700)]),
+            ("cache is not text", [(keys.clone(), "", 0o600)]),
+            ("hard link", [("dotfiles/config", SSH_USER.clone(), 0o600)]),
+            ("dangling config", [(".ssh/config", "-> missing", 0)]),
+            ("dangling fragment", [(blocks.clone(), "-> ~/missing", 0)]),
+            ("dangling cache", [(keys.clone(), "-> missing", 0)]),
+            ("looping config", [(".ssh/config", "-> config", 0)]),
+            ("config outside home", [("../off/config", SSH_USER.clone(), 0o600), (".ssh/config", "-> ~/../off/config", 0)]),
+            ("config in a shared directory", [("dotfiles/config", SSH_USER.clone(), 0o600), ("dotfiles/", "", 0o770),
+                (".ssh/config", "-> ../dotfiles/config", 0)]),
+            ("fragment linked to other data", [("dotfiles/a", SSH_USER.clone(), 0o600), (blocks.clone(), "-> ~/dotfiles/a", 0)]),
+            ("cache linked to other data", [("dotfiles/a", "git.example ssh-ed25519 T0xE\n", 0o600),
+                (keys.clone(), "-> ~/dotfiles/a", 0)]),
+            ("cache linked to empty known_hosts", [(".ssh/known_hosts", "", 0o600), (keys.clone(), "-> known_hosts", 0)]),
+            ("fragment linked to an empty sibling", [(".ssh/config.d/other", "", 0o600), (blocks.clone(), "-> other", 0)]),
+            ("two names for one file", [("dotfiles/a", SSH_OLD_BLOCK.clone(), 0o600), (".ssh/config", "-> ~/dotfiles/a", 0),
+                (blocks.clone(), "-> ~/dotfiles/a", 0)]),
+        ]
+        assert acceptedSshLayouts(cases)? == ""
         assert sshFailure(setUpSsh("relative/home")).message.contains("absolute")
     }
 }
@@ -228,17 +236,13 @@ test "fleetSshRollback restores the same files after any failed publication and 
     provide { std.sys.Host } {
         for existing in [true, false] {
             for name in SSH_MANAGED {
-                let tmp = std.r#test.TempDir.new()?
-                defer tmp.close()?
-                let home = tmp.path()
-                if existing { existingSsh(home)? }
+                let home = sshHome(existing)?
                 let before = sshTree(home, false)?
                 let failure = sshFailure(setUpWithFault(home, "deny", "$home/.ssh/$name"))
                 assert failure.step == (if name == "known_hosts_fleet" { "Fleet SSH key refresh" } else { "Fleet SSH config" })
                 assert failure.message.contains("$home/.ssh/$name") && !failure.message.contains("Could not undo")
                 assert sshTree(home, false)? == before
-                assert setUpSsh(home).outcome is .Configured
-                checkSshFiles("$home/.ssh", if existing { SSH_USER } else { "" })?
+                checkSshSetup(home, if existing { SSH_USER } else { "" })?
             }
         }
     }
@@ -247,10 +251,7 @@ test "fleetSshRollback restores the same files after any failed publication and 
 test "fleetSshRace never replaces a file that changed or appeared meanwhile" {
     provide { std.sys.Host } {
         for existing in [true, false] {
-            let tmp = std.r#test.TempDir.new()?
-            defer tmp.close()?
-            let home = tmp.path()
-            if existing { existingSsh(home)? }
+            let home = sshHome(existing)?
             let failure = sshFailure(setUpWithFault(home, "edit", "$home/.ssh/config"))
             assert failure.step == "Fleet SSH config"
             assert std.sys.Fs.read_text("$home/.ssh/config")? == "edited meanwhile\n"
