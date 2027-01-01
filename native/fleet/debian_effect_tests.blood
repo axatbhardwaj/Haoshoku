@@ -59,7 +59,7 @@ test "debianParity updates an already installed service with an older record" {
     }
 }
 
-test "debianParity follows drop-in links and preserves existing permissions and private files" {
+test "debianDropIn replaces managed links and preserves the user's files and permissions" {
     provide { std.sys.Host } {
         let tmp = std.r#test.TempDir.new()?
         defer tmp.close()?
@@ -77,6 +77,7 @@ test "debianParity follows drop-in links and preserves existing permissions and 
         let target = "$actual/loopback-target"
         std.sys.write_text(path, "old path")?
         setCliMode(path, 0o640)?
+        std.sys.Fs.link_os(std.path.OsPath.from_str(path), std.path.OsPath.from_str("$actual/personal.conf"))?
         std.sys.write_text(target, "old bind")?
         setCliMode(target, 0o600)?
         std.sys.Fs.symlink("loopback-target", "$actual/axstack-loopback.conf")?
@@ -107,17 +108,20 @@ test "debianParity follows drop-in links and preserves existing permissions and 
         let .Ready(report) = paritySetup(home, "normal", false, mut events) else { assert false; return }
         assert report.dropIns == ["axstack-path.conf", "axstack-tailscale.conf", "axstack-loopback.conf", "removed axstack-sandbox.conf"]
         assert std.sys.Fs.read_link("$unit.d")? == actual
-        assert std.sys.Fs.read_link("$actual/axstack-loopback.conf")? == "loopback-target"
-        assert std.sys.Fs.read_link("$actual/axstack-tailscale.conf")? == "new-serve-target"
+        assert std.sys.Fs.read_text("$actual/personal.conf")? == "old path"
+        assert std.sys.Fs.read_text(target)? == "old bind"
+        assert std.sys.Fs.lstat("$actual/axstack-loopback.conf")?.kind is .File
+        assert std.sys.Fs.lstat("$actual/axstack-tailscale.conf")?.kind is .File
         assert std.sys.Fs.read_link("$actual/browser-sandbox.conf")? == "missing-sandbox"
         assert !std.sys.Fs.exists("$actual/axstack-sandbox.conf")?
         assert std.sys.Fs.read_text(path)? == "[Service]\nEnvironment=\"PATH=%h/.local/bin:%h/.bun/bin:%h/.grok/bin:/usr/local/bin:/usr/bin:/bin\"\n"
-        assert std.sys.Fs.read_text(target)? == "[Service]\nEnvironment=\"T3CODE_HOST=127.0.0.1\"\n"
-        assert std.sys.Fs.read_text("$actual/new-serve-target")? == "[Service]\nEnvironment=T3CODE_TAILSCALE_SERVE=true\n"
+        assert std.sys.Fs.read_text("$actual/axstack-loopback.conf")? == "[Service]\nEnvironment=\"T3CODE_HOST=127.0.0.1\"\n"
+        assert std.sys.Fs.read_text("$actual/axstack-tailscale.conf")? == "[Service]\nEnvironment=T3CODE_TAILSCALE_SERVE=true\n"
+        assert !std.sys.Fs.exists("$actual/new-serve-target")?
         assert std.sys.Fs.lstat(path)?.mode.to_u32() & 0o777 == 0o640
         assert std.sys.Fs.lstat(target)?.mode.to_u32() & 0o777 == 0o600
-        assert std.sys.Fs.lstat("$actual/new-serve-target")?.mode.to_u32() & 0o777 == newMode
-        assert std.sys.Fs.list(actual)?.len() == 6
+        assert std.sys.Fs.lstat("$actual/axstack-loopback.conf")?.mode.to_u32() & 0o777 == newMode
+        assert std.sys.Fs.lstat("$actual/axstack-tailscale.conf")?.mode.to_u32() & 0o777 == newMode
         assert std.sys.Fs.read_text(unit)? == "existing service"
         for (file, bytes) in [(op, "private op"), (settings, "private settings"), (token, "SYNTHETIC_PRIVATE")] {
             assert std.sys.Fs.read_text(file)? == bytes
