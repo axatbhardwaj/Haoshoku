@@ -1,0 +1,180 @@
+namespace haoshoku_omarchy
+
+pub struct PluginRequest {
+    home: str,
+    env: Vec<str>,
+    probe: haoshoku_shared.OmarchyProbe = .Unattempted,
+    catalog: PluginCatalogSource = .Packaged,
+}
+
+@derive(Copy)
+pub enum PluginStatus { Completed, Refused, Failed }
+
+@derive(Copy)
+pub enum PluginConfigureAction { Disable }
+
+pub struct PluginConfigureFailure { id: str, action: PluginConfigureAction, targetId: str }
+pub struct PluginAuthRequirement { id: str, requirement: str }
+
+pub struct PluginSummary {
+    status: PluginStatus = .Completed,
+    message: Option<str> = .None,
+    snapshotUnavailable: bool = false,
+    installed: Vec<str> = [],
+    enabled: Vec<str> = [],
+    alreadyReady: Vec<str> = [],
+    failed: Vec<str> = [],
+    configured: Vec<str> = [],
+    configureFailed: Vec<PluginConfigureFailure> = [],
+    manualAuthChecklist: Vec<PluginAuthRequirement> = [],
+}
+
+priv const MEETING_RECORDER: str = "jankeesvw.meeting-recorder"
+
+priv fn pluginCommandSucceeded(outcome: haoshoku_runtime.Outcome) -> bool {
+    outcome.code == 0 && outcome.signal == 0 && !outcome.timedOut
+}
+
+priv fn snapshotReason(issue: SnapshotIssue) -> str {
+    match issue {
+        .CommandFailed(code) => "plugin list exited with code $code",
+        .IncompleteOutput => "plugin list output was incomplete",
+        .InvalidJson => "plugin list returned invalid JSON",
+        .NotArray => "plugin list did not return an array",
+        .InvalidEntry => "plugin list contained an invalid or ambiguous entry",
+        .NoFirstParty => "plugin list contained no first-party record",
+    }
+}
+
+priv fn printPluginAuth(items: Vec<PluginAuthRequirement>, info: str -> ()) {
+    if items.is_empty() { return }
+    info("Omarchy plugins needing manual auth:")
+    for item in items { info("  - ${item.id}: ${item.requirement}") }
+}
+
+priv fn installPlugin(plugin: PluginSpec, home: str,
+    run: Vec<str> -> bool, warn: str -> ()) -> bool needs { std.sys.Fs } {
+    let id = plugin.id.clone()
+    let installed = match plugin.source {
+        .Remote(url) => run(["omarchy", "plugin", "add", url.clone(), "--enable", "--yes"]),
+        .Local(path) => {
+            ensureLocalPlugin(home, id, path) catch {
+                std.sys.IoError { .. } => {
+                    warn("Omarchy plugin $id could not link its local package. Check that the package is installed.")
+                    return false
+                }
+            }
+            // Ask Omarchy to enable the link even if the rescan reports a failure.
+            if !run(["omarchy-shell", "shell", "rescanPlugins"]) {
+                warn("Omarchy plugin $id rescan failed. Attempting to enable it.")
+            }
+            run(["omarchy", "plugin", "enable", id.clone()])
+        },
+    }
+    if !installed { warn("Omarchy plugin $id could not be installed.") }
+    installed
+}
+
+priv fn displacePlugins(plugin: PluginSpec, states: Map<str, bool>, run: Vec<str> -> bool,
+    warn: str -> (), mut summary: PluginSummary) {
+    let .Some(targets) = plugin.disableOnInstall else { return }
+    let id = plugin.id.clone()
+    let allSucceeded = true
+    for target in targets {
+        if states.lookup(target) != .Some(true) { continue }
+        if !run(["omarchy", "plugin", "disable", target.clone()]) {
+            allSucceeded = false
+            summary.configureFailed.push(PluginConfigureFailure {
+                id: id.clone(), action: .Disable, targetId: target.clone(),
+            })
+            warn("Omarchy plugin $id could not disable $target. The installed plugin was retained.")
+        }
+    }
+    if allSucceeded { summary.configured.push(id.clone()) }
+}
+
+priv fn reconcilePlugin(plugin: PluginSpec, states: Map<str, bool>, home: str,
+    run: Vec<str> -> bool, success: str -> (), warn: str -> (), mut summary: PluginSummary) -> bool needs { std.sys.Fs } {
+    let id = plugin.id.clone()
+    match states.lookup(id) {
+        .Some(true) => summary.alreadyReady.push(id.clone()),
+        .Some(false) => {
+            if !run(["omarchy", "plugin", "enable", id.clone()]) {
+                warn("Omarchy plugin $id could not be enabled.")
+                summary.failed.push(id.clone())
+                return false
+            }
+            summary.enabled.push(id.clone())
+            success("Enabled Omarchy plugin $id.")
+        },
+        .None => {
+            if !installPlugin(plugin, home, run, warn) {
+                summary.failed.push(id.clone())
+                return false
+            }
+            summary.installed.push(id.clone())
+            success("Installed Omarchy plugin $id.")
+            displacePlugins(plugin, states, run, warn, mut summary)
+        },
+    }
+    true
+}
+
+/// Reconcile plugin liveness from one trusted inventory. A failed deployment
+/// is distinct from a refused version, an unavailable inventory, or reported
+/// per-plugin failures that completion leaves for the caller to handle.
+pub fn configureOmarchyPlugins(request: PluginRequest,
+    runner: (Vec<str>, haoshoku_runtime.Options) -> haoshoku_runtime.Outcome,
+    info: str -> (), success: str -> (), warn: str -> ()) -> PluginSummary
+    needs { std.sys.Fs, std.sys.Process } {
+    let gate = haoshoku_shared.checkOmarchyV4(request.probe, request.env, runner, warn)
+    if gate is .Refused(message) { return PluginSummary { status: .Refused, message: .Some(message) } }
+
+    let plugins = loadPluginCatalog(request.catalog) catch {
+        PluginCatalogError { message } => {
+            warn(message)
+            return PluginSummary { status: .Failed, message: .Some(message) }
+        }
+    }
+    let summary = PluginSummary {}
+    for plugin in plugins {
+        if plugin.manualAuth is .Some(requirement) {
+            if !requirement.is_empty() {
+                summary.manualAuthChecklist.push(PluginAuthRequirement { id: plugin.id.clone(), requirement: requirement.clone() })
+            }
+        }
+    }
+    let snapshot = readPluginSnapshot(request.env, request.home, runner)
+    match snapshot {
+        .Unavailable(issue) => {
+            summary.snapshotUnavailable = true
+            warn("Skipping all Omarchy plugin work: ${snapshotReason(issue)}.")
+        },
+        .Ready(inventory) => {
+            let states: Map<str, bool> = Map.new()
+            for item in inventory.entries {
+                states.insert(item.id.clone(), item.enabled == .Some(true))
+            }
+            let recorderReady = false
+            for plugin in plugins {
+                let ready = reconcilePlugin(plugin, states, request.home, { argv =>
+                    pluginCommandSucceeded(haoshoku_shared.runOmarchy(argv, request.env, request.home, runner))
+                }, success, warn, mut summary)
+                if ready && plugin.id == MEETING_RECORDER { recorderReady = true }
+            }
+            if recorderReady {
+                ensureMeetingRecorderSuperwhisperAction(request.home) catch {
+                    std.sys.IoError { .. } => {
+                        let message = "Cannot configure the Meeting Recorder Superwhisper action."
+                        warn(message)
+                        summary.status = .Failed
+                        summary.message = .Some(message)
+                        false
+                    }
+                }
+            }
+        },
+    }
+    printPluginAuth(summary.manualAuthChecklist, info)
+    summary
+}
