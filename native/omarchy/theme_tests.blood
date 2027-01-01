@@ -264,6 +264,86 @@ test "appearance preserves a write-only linked template and still applies all ap
     }
 }
 
+priv fn checkDirectTemplateUpdate(scenario: str)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.os.Libc }
+    fails { std.sys.IoError, std.Malformed } {
+    let temp = std.r#test.TempDir.new()?
+    defer temp.close()?
+    let home = temp.path()
+    let theme = appearanceThemePath(home)
+    let config = "$home/.config/omarchy"
+    let directory = "$config/themed"
+    let dest = "$directory/hyprland.lua.tpl"
+    let source = "$theme/themed/hyprland.lua.tpl"
+    let alias = "$home/alias"
+    let oldPin = "old pin with a longer tail"
+    let writeOnly = scenario == "write-only"
+    let missing = scenario == "missing"
+    seedAppearanceTheme(theme, true)?
+    appearanceFixtureWrite(source, oldPin)?
+    std.sys.Fs.make_dir_all(directory)?
+    if !missing {
+        appearanceFixtureWrite(dest, oldPin)?
+        std.sys.Fs.link_os(std.path.OsPath.from_str(dest), std.path.OsPath.from_str(alias))?
+    }
+    let fd = std.sys.Fs.open(if missing { source } else { dest }, .Read)?
+    defer std.sys.Fs.close(move fd)?
+    std.sys.set_file_mode(fd, if writeOnly { 0o200 } else { 0o640 })?
+    let before = std.sys.Fs.stat_fd(fd)?
+    let folder = std.sys.Fs.open(directory, .Read)?
+    defer std.sys.Fs.close(move folder)?
+    if !writeOnly { std.sys.set_file_mode(folder, 0o500)? }
+    defer std.sys.set_file_mode(folder, 0o700)?
+    if writeOnly {
+        assert settingsFileWritable(dest)
+        let unreadable: Option<str> = try std.sys.Fs.read_text(dest)
+        assert unreadable.is_none()
+    } else { assert !settingsFileWritable(directory) }
+    let warnings: Vec<str> = []
+    let applied: Vec<Vec<str>> = []
+    let result = configureOmarchyAppearance(appearanceRequest(home, ",\"iconSet\":\"Papercraft\""), { argv, _ =>
+        if argv[0] == "omarchy" { applied.push(argv.clone()) }
+        if argv[1] == "checkout" { appearanceFixtureWrite(source, "new pin") catch { _ => assert false } }
+        let output = if argv[1] == "remote" { TEST_ORIGIN }
+            else if argv == ["omarchy", "icons", "list"] { "Papercraft\n" } else { "" }
+        haoshoku_runtime.Outcome { code: 0, stdout: output }
+    }, { _, _ => true }, { _ => () }, { message => warnings.push(message.clone()) })
+    assert result.status is .Configured
+    assert applied == [["omarchy", "icons", "list"], ["omarchy", "theme", "set", "elysian"],
+        ["omarchy", "theme", "bg", "set", "$theme/backgrounds/$TEST_BACKGROUND"], ["omarchy", "font", "set", TEST_FONT],
+        ["omarchy", "icons", "current"], ["omarchy", "icons", "set", "Papercraft"]]
+    assert std.sys.Fs.list(directory)?.len() == (if missing { 0 } else { 1 })
+    if missing || writeOnly {
+        assert warnings.len() == 1 && warnings[0].contains(dest)
+        if missing { return }
+        assert warnings[0].contains("Preserving personal")
+    } else { assert warnings.is_empty() }
+    let after = std.sys.Fs.lstat(dest)?
+    assert sameAppearanceEntry(before, after) && before.mode == after.mode && after.nlink == 2
+    assert sameAppearanceEntry(after, std.sys.Fs.lstat(alias)?)
+    if writeOnly {
+        assert after.len == before.len && after.modified.ns == before.modified.ns && after.changed.ns == before.changed.ns
+        assert std.sys.Fs.read_exact_at(fd, 0, before.len)? == std.bytes.of_str(oldPin)
+    } else {
+        assert std.sys.Fs.read_text(dest)? == "new pin" && std.sys.Fs.read_text(alias)? == "new pin"
+        installAppearanceTemplate(theme, config, .None, { _ => assert false })?
+        let rerun = std.sys.Fs.lstat(dest)?
+        assert sameAppearanceEntry(after, rerun) && rerun.modified.ns == after.modified.ns && rerun.changed.ns == after.changed.ns
+    }
+}
+
+test "appearance preserves a direct write-only template and still applies all appearance commands" {
+    provide { std.sys.Host, std.os.Libc } { checkDirectTemplateUpdate("write-only")? }
+}
+
+test "appearance refreshes a direct managed template in place in an unwritable directory" {
+    provide { std.sys.Host, std.os.Libc } { checkDirectTemplateUpdate("managed")? }
+}
+
+test "appearance warns on direct template publication failure and still applies all appearance commands" {
+    provide { std.sys.Host, std.os.Libc } { checkDirectTemplateUpdate("missing")? }
+}
+
 test "appearance keeps edited and concurrently edited templates with a warning" {
     provide { std.sys.Host, std.os.Libc } {
         for concurrent in [false, true] {
