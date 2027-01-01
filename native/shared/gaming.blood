@@ -1,0 +1,4 @@
+namespace haoshoku_shared
+
+pub const STEAM_AUTOSTART_LINE: str = r#"o.exec_on_start("[workspace special:steam silent] uwsm-app -- steam")"#
+pub const OMAKADE_AUTOSTART_LINE: str = r#"o.launch_on_start("omakade")"#
