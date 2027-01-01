@@ -483,7 +483,7 @@ test "omazed reports the resolved suffixed backup before declining a stale setti
         let path = "$dir/settings.json"
         let backup = "$path.bak.42"
         let old = "{\"theme\":\"old\"}\n"
-        let personal = "{\"theme\":\"newer edit\"}\n"
+        let personal = "{\"theme\":\"new\"}\n"
         writeOmazedFixture(path, old, 0o640)?
         writeOmazedFixture(backup, "existing backup", 0o600)?
         let alias = "$root/alias"
@@ -499,7 +499,9 @@ test "omazed reports the resolved suffixed backup before declining a stale setti
                 assert (std.sys.Fs.read_text(path) ?? "") == old
                 assert (std.sys.Fs.read_text("$backup.1") ?? "") == old
                 assert (omazedMode("$backup.1") ?? 0) == 0o640
-                let changed = try writeOmazedFixture(path, personal, 0o640)
+                let fd = std.sys.Fs.open(path, .WriteOnly) catch { _ => { assert false; return } }
+                defer std.sys.Fs.close_quiet(move fd)
+                let changed = try std.sys.Fs.write_all(fd, std.bytes.of_str(personal))
                 assert changed.is_ok()
             }, { message => warnings.push(message.clone()) })?
         assert infos == ["Backed up Zed settings to $backup.1."]
