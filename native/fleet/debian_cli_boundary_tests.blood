@@ -1,0 +1,44 @@
+namespace haoshoku_fleet
+
+test "debianParity guards npm preparation when an unselected packaged nightly is newer" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let home = tmp.join("user")?
+        let prefix = "$home/.local"
+        let system = "$home/system"
+        let nightly = "$system/t3-nightly"
+        let pacman = "$system/pacman"
+        std.sys.Fs.make_dir_all(system)?
+        fakeCliFile(nightly, "nightly")?
+        fakeCliFile(pacman, "synthetic package owner lookup")?
+        cliNpmFixture(prefix, "0.0.99", "bin/t3.js", "old CLI")?
+        let tools = "$home/.bun/bin"
+        std.sys.Fs.make_dir_all(tools)?
+        fakeCliFile("$tools/node", "synthetic node")?
+        fakeCliFile("$tools/npm", "synthetic npm")?
+        let inspected: Vec<str> = []
+        let installs: u64 = 0
+        let result = prepareCli(home, ["PATH=$prefix/bin:$tools"], "0.1.4",
+            .Some(ArchCliPaths { stable: "$system/t3", nightly: nightly.clone(), pacman: pacman.clone() }),
+            { => true }, { argv, _ =>
+                inspected.push(argv[0].clone())
+                if argv == ["$prefix/bin/t3", "--version"] { return parityReply(0, "0.0.99") }
+                if argv == [pacman.clone(), "-Qqo", nightly.clone()] { return parityReply(0, "t3code-nightly-bin") }
+                if argv == [nightly.clone(), "--version"] { return parityReply(0, "0.1.5-nightly.1") }
+                if argv == ["$tools/node", "--version"] { return parityReply(0, "v24.10.0") }
+                if argv == ["$tools/npm", "--version"] { return parityReply(0, "10.0.0") }
+                if argv[0] == "$tools/npm" && argv[4] == "install" {
+                    installs += 1
+                    return parityReply(1)
+                }
+                assert false
+                parityReply(1)
+            }, { _ => assert false; false })
+        assert result is .Held && installs == 0
+        assert inspected == ["$prefix/bin/t3", pacman, nightly.clone()]
+        assert std.sys.Fs.read_text("$prefix/bin/t3")? == "old CLI"
+        assert std.sys.Fs.read_text(nightly)? == "nightly"
+        assert !std.sys.Fs.exists("$prefix/.haoshoku-t3-install")?
+    }
+}

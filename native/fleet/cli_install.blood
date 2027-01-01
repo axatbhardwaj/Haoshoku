@@ -7,9 +7,8 @@ pub struct PreparedT3Cli {
     env: Vec<str>,
     warning: Option<str> = .None,
 }
-/// Accepted commits the CLI after the synchronous service callback succeeds.
-/// A later commit or cleanup failure can still return Held. Reconcile service
-/// state with CLI recovery before assuming which executable is active.
+/// Only Accepted confirms CLI preparation and cleanup. Start service work
+/// after that result, so CLI recovery can never undo a service upgrade.
 pub enum T3CliPreparation { Accepted(PreparedT3Cli), Held(str) }
 
 priv const CLI_PREREQUISITES: str =
@@ -22,8 +21,8 @@ priv const CLI_SERVICE_REFUSED: str = "The service declined the prepared T3 CLI.
 /// Use the returned absolute executable with the supplied environment when
 /// ~/.local/bin is missing from PATH.
 /// Run both entry points as the owner of the trusted home. Pending CLI changes
-/// recover on the next call. The service caller reconciles its own interrupted
-/// changes and returns true only after successful service acceptance.
+/// recover on the next call. Accept the verified executable immediately,
+/// then configure the service after this function returns Accepted.
 pub fn prepareT3Cli(home: str, env: Vec<str>, latest: str,
     runner: (Vec<str>, haoshoku_runtime.Options) -> haoshoku_runtime.Outcome,
     accept: PreparedT3Cli -> bool) -> T3CliPreparation needs { std.sys.Fs } {
@@ -31,10 +30,9 @@ pub fn prepareT3Cli(home: str, env: Vec<str>, latest: str,
 }
 
 /// The Arch caller provides a fresh identity check before filesystem effects.
-/// The synchronous accept callback receives the executable with backups still
-/// available. Return true only after service acceptance, or false to restore.
-/// Surface the optional warning when a managed npm CLI shadows packaged T3.
-/// Keep all service-side recovery inside that callback before returning false.
+/// Accept the verified CLI before doing service work. The callback runs
+/// while CLI backups are still available. Wait for Accepted before starting
+/// the service. Surface the optional warning for a shadowed packaged CLI.
 pub fn prepareArchT3Cli(home: str, ambient: Vec<str>, latest: str, guard: () -> bool,
     runner: (Vec<str>, haoshoku_runtime.Options) -> haoshoku_runtime.Outcome,
     accept: PreparedT3Cli -> bool) -> T3CliPreparation needs { std.sys.Fs } {
