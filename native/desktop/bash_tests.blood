@@ -49,6 +49,13 @@ test "Bash deploys the asset and appends exactly once to fresh and existing star
             assert std.sys.Fs.lstat(rc)?.inode == before.inode
             assert std.sys.Fs.lstat(fragment)?.inode == fragmentBefore.inode
             assert std.sys.Fs.read_text("$home/unrelated")? == "keep me\n"
+            if index == 2 {
+                std.sys.Fs.write("$root/configs/bash/haoshoku.bash", b"# revised managed asset\n")?
+                let refreshed = configureBash(home, root)?
+                assert refreshed.changed && !refreshed.bashrcChanged
+                assert std.sys.Fs.read_text(fragment)? == "# revised managed asset\n"
+                assert std.sys.Fs.lstat(rc)?.inode == before.inode
+            }
         }
     }
 }
@@ -125,5 +132,24 @@ test "Bash does not replace a dangling startup link" {
         assert refused.is_err()
         assert std.sys.Fs.read_link("$home/.bashrc")? == "missing-startup"
         assert !std.sys.Fs.exists("$home/missing-startup")?
+    }
+}
+
+test "Bash refuses a fragment link that aliases the user's startup file" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close()?
+        let root = temp.path()
+        let home = "$root/home"
+        let fragment = "$home/.config/haoshoku/bashrc"
+        desktopFixture("$root/configs/bash/haoshoku.bash", BASH_FIXTURE)?
+        desktopFixture("$home/.bashrc", "personal\n", 0o640)?
+        std.sys.Fs.make_dir_all("$home/.config/haoshoku")?
+        std.sys.Fs.symlink("../../.bashrc", fragment)?
+        let refused = try configureBash(home, root)
+        assert refused.is_err()
+        assert std.sys.Fs.read_link(fragment)? == "../../.bashrc"
+        assert std.sys.Fs.read_text("$home/.bashrc")? == "personal\n"
+        assert !std.sys.Fs.exists("$home/.bashrc.haoshoku-first-capture")?
     }
 }
