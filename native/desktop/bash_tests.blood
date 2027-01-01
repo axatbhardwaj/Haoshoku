@@ -1,0 +1,129 @@
+namespace haoshoku_desktop
+
+priv const BASH_FIXTURE: str = "alias fixture='printf synthetic'\n"
+priv const BASH_STARTUP: str = "\n# Haoshoku managed shell additions\n[[ -r \"$$HOME/.config/haoshoku/bashrc\" ]] && source \"$$HOME/.config/haoshoku/bashrc\"\n"
+
+priv fn desktopFixture(path: str, bytes: [u8], mode: u32 = 0o644)
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let dir = std.path.parent(path) catch { _ => fail std.sys.io(.Invalid, path) }
+    std.sys.Fs.make_dir_all(dir)?
+    let name = std.path.OsPath.from_str(path)
+    let fd = std.sys.Fs.open_mode_os(name, .CreateNew, 0o600)?
+    defer std.sys.Fs.close(move fd)?
+    std.sys.Fs.write_all(fd, bytes)?
+    std.sys.set_file_mode(fd, mode)?
+}
+
+test "Bash deploys the asset and appends exactly once to fresh and existing startup bytes" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close()?
+        let root = temp.path()
+        desktopFixture("$root/configs/bash/haoshoku.bash", BASH_FIXTURE)?
+        std.sys.Fs.write("$root/mode-reference", b"reference\n")?
+        let freshMode = std.sys.Fs.lstat("$root/mode-reference")?.mode.to_u32() & 0o777
+        let variants: Vec<Vec<u8>> = [[], [255, 13, 10, 128], b"personal\r\n"]
+        for index in 0..variants.len() {
+            let home = "$root/home-$index"
+            let rc = "$home/.bashrc"
+            let fragment = "$home/.config/haoshoku/bashrc"
+            let old = variants[index].clone()
+            std.sys.Fs.make_dir_all(home)?
+            desktopFixture("$home/unrelated", "keep me\n")?
+            if index != 0 { desktopFixture(rc, old, 0o640)? }
+
+            let first = configureBash(home, root)?
+            assert first.changed && first.bashrcChanged
+            assert std.sys.Fs.read_text(fragment)? == BASH_FIXTURE
+            let expected = std.bytes.Bytes.from_vec(old.clone())
+            if index == 1 { expected.push_byte(10) }
+            expected.push_str(BASH_STARTUP)
+            let updated = std.sys.Fs.read(rc)?
+            assert updated == expected.into_vec()
+            let before = std.sys.Fs.lstat(rc)?
+            assert before.mode.to_u32() & 0o777 == (if index == 0 { freshMode } else { 0o640 })
+            let fragmentBefore = std.sys.Fs.lstat(fragment)?
+            let second = configureBash(home, root)?
+            assert !second.changed && !second.bashrcChanged
+            assert std.sys.Fs.read(rc)? == updated
+            assert std.sys.Fs.lstat(rc)?.inode == before.inode
+            assert std.sys.Fs.lstat(fragment)?.inode == fragmentBefore.inode
+            assert std.sys.Fs.read_text("$home/unrelated")? == "keep me\n"
+        }
+    }
+}
+
+test "Bash preserves linked startup and managed fragment entries and their target modes" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close()?
+        let root = temp.path()
+        let home = "$root/home"
+        let config = "$root/config-home"
+        let fragment = "$root/profile/fragment"
+        let startup = "$root/profile/startup"
+        desktopFixture("$root/configs/bash/haoshoku.bash", BASH_FIXTURE)?
+        desktopFixture(startup, "# personal\n", 0o600)?
+        desktopFixture(fragment, "old fragment\n", 0o640)?
+        std.sys.Fs.make_dir_all("$config/haoshoku")?
+        std.sys.Fs.make_dir_all(home)?
+        std.sys.Fs.symlink("../config-home", "$home/.config")?
+        std.sys.Fs.symlink("../../profile/fragment", "$config/haoshoku/bashrc")?
+        std.sys.Fs.symlink("../profile/startup", "$home/.bashrc")?
+
+        let first = configureBash(home, root)?
+        assert first.changed && first.bashrcChanged
+        assert std.sys.Fs.read_link("$home/.config")? == "../config-home"
+        assert std.sys.Fs.read_link("$config/haoshoku/bashrc")? == "../../profile/fragment"
+        assert std.sys.Fs.read_link("$home/.bashrc")? == "../profile/startup"
+        assert std.sys.Fs.read_text(startup)? == "# personal\n$BASH_STARTUP"
+        assert std.sys.Fs.read_text(fragment)? == BASH_FIXTURE
+        assert std.sys.Fs.lstat(startup)?.mode.to_u32() & 0o777 == 0o600
+        assert std.sys.Fs.lstat(fragment)?.mode.to_u32() & 0o777 == 0o640
+        assert std.sys.Fs.read_text("${fragment}.haoshoku-first-capture")? == "old fragment\n"
+        let second = configureBash(home, root)?
+        assert !second.changed && !second.bashrcChanged
+    }
+}
+
+test "Bash leaves startup alone when the fragment source or destination fails" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close()?
+        let root = temp.path()
+        let home = "$root/home"
+        let fragment = "$home/.config/haoshoku/bashrc"
+        let rc = "$home/.bashrc"
+        desktopFixture(rc, "personal\n", 0o600)?
+        let before = std.sys.Fs.lstat(rc)?
+        let missing = try configureBash(home, root)
+        assert missing.is_err()
+        assert std.sys.Fs.list(home)?.len() == 1
+
+        desktopFixture("$root/configs/bash/haoshoku.bash", BASH_FIXTURE)?
+        std.sys.Fs.make_dir_all("$home/.config/haoshoku")?
+        std.sys.Fs.symlink("missing-target", fragment)?
+        let dangling = try configureBash(home, root)
+        assert dangling.is_err()
+        assert std.sys.Fs.read_link(fragment)? == "missing-target"
+        assert !std.sys.Fs.exists("$home/.config/haoshoku/missing-target")?
+        assert std.sys.Fs.read_text(rc)? == "personal\n"
+        assert std.sys.Fs.lstat(rc)?.inode == before.inode
+    }
+}
+
+test "Bash does not replace a dangling startup link" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close()?
+        let root = temp.path()
+        let home = "$root/home"
+        desktopFixture("$root/configs/bash/haoshoku.bash", BASH_FIXTURE)?
+        std.sys.Fs.make_dir_all(home)?
+        std.sys.Fs.symlink("missing-startup", "$home/.bashrc")?
+        let refused = try configureBash(home, root)
+        assert refused.is_err()
+        assert std.sys.Fs.read_link("$home/.bashrc")? == "missing-startup"
+        assert !std.sys.Fs.exists("$home/missing-startup")?
+    }
+}
