@@ -53,43 +53,52 @@ priv fn fleetSshBlank(byte: u8) -> bool { byte == 32 || byte == 9 }
 
 /// True only for text this library could have written for the same tailnet, including
 /// hosts since removed from the manifest. Any other line belongs to the user.
-priv fn ownedFleetSshBlocks(text: str, tailnet: str) -> bool {
-    if text.is_empty() { return true }
-    if !text.ends_with("\n") { return false }
-    for block in text[0..text.len() - 1].clone().split("\n\n") {
-        let lines = block.split("\n")
-        if lines.len() < 4 { return false }
-        let name = fleetSshValue(lines[0], "Host ")
-        if name.is_empty() || lines[1] != "  HostName $name.$tailnet" { return false }
-        if fleetSshValue(lines[2], "  User ").is_empty() { return false }
-        let policy = std.text.join(lines.slice(3, lines.len()), "\n")
-        if policy == "  UserKnownHostsFile ~/.ssh/known_hosts_fleet\n  StrictHostKeyChecking yes" { continue }
-        let identified = lines.len() == 5 && !fleetSshValue(lines[3], "  IdentityFile ~/.ssh/").is_empty()
-        if lines.len() != 4 && !identified { return false }
-        if lines[lines.len() - 1] != "  StrictHostKeyChecking accept-new" { return false }
+/// Read the values back, validate them as a manifest and compare the generated text.
+priv fn ownedFleetSshBlocks(text: str, tailnet: str) -> bool needs { std.sys.Fs, std.sys.Process } {
+    let rows: Vec<str> = []
+    if !text.is_empty() {
+        for block in text.split("\n\n") {
+            let lines = block.split("\n")
+            if lines.len() < 4 { return false }
+            let identity = fleetSshValue(lines[3], "  IdentityFile ~/.ssh/")
+            rows.push(fleetSshRow(fleetSshValue(lines[0], "Host "), fleetSshValue(lines[2], "  User "),
+                lines[3].starts_with("  UserKnownHostsFile "), identity))
+        }
     }
-    true
+    let .Some(fleet) = fleetSshRecovered(rows, tailnet) else { return false }
+    fleetSshBlocks(fleet, "") == text
 }
 
-/// The single word after a prefix, or nothing.
-priv fn fleetSshValue(line: str, prefix: str) -> str {
-    if !line.starts_with(prefix) { return "" }
-    let value = line[prefix.len()..line.len()].clone()
-    for i in 0..value.len() {
-        if value.byte(i) <= 32 { return "" }
-    }
-    value
-}
-
-priv fn ownedFleetSshCache(text: str, tailnet: str) -> bool {
+priv fn ownedFleetSshCache(text: str, tailnet: str) -> bool needs { std.sys.Fs, std.sys.Process } {
+    let names: Vec<str> = []
     for line in text.split("\n") {
         if line.is_empty() { continue }
         let name = line[0..line.find(",") ?? 0].clone()
         let prefix = "$name,$name.$tailnet "
-        if name.is_empty() || !line.starts_with(prefix) { return false }
-        if !validFleetSshKey(line[prefix.len()..line.len()].clone()) { return false }
+        if !line.starts_with(prefix) || !validFleetSshKey(line[prefix.len()..line.len()].clone()) { return false }
+        if !names.contains(name) { names.push(name) }
     }
-    true
+    fleetSshRecovered([fleetSshRow(name, "root", true, "") for name in names], tailnet).is_some()
+}
+
+priv fn fleetSshValue(line: str, prefix: str) -> str {
+    if line.starts_with(prefix) { line[prefix.len()..line.len()].clone() } else { "" }
+}
+
+/// Quotes or escapes in a value cannot pass: the text generated from them would differ.
+priv fn fleetSshRow(name: str, user: str, tailscale: bool, identity: str) -> str {
+    let transport = if tailscale { "tailscale" } else { "openssh" }
+    let file = if identity.is_empty() { "" } else { ",\"identityFile\":\"$identity\"" }
+    "{\"hostname\":\"$name\",\"role\":\"access\",\"os\":\"debian\",\"sshUser\":\"$user\",\"transport\":\"$transport\"$file}"
+}
+
+priv fn fleetSshRecovered(rows: Vec<str>, tailnet: str) -> Option<haoshoku_shared.Fleet>
+    needs { std.sys.Fs, std.sys.Process } {
+    let hosts = std.text.join(rows, ",")
+    let fleet = haoshoku_shared.loadFleet(.Fixture("{\"name\":\"fleet\",\"tailnet\":\"$tailnet\",\"hosts\":[$hosts]}")) catch {
+        haoshoku_shared.FleetError { .. } => return .None,
+    }
+    .Some(fleet)
 }
 
 // Client keywords from ssh_config(5), with older names that OpenSSH still reads.
@@ -112,6 +121,21 @@ priv const SSH_CLIENT_KEYWORDS: str = r#" addkeystoagent addressfamily batchmode
  usekeychain useprivilegedport user userknownhostsfile useroaming verifyhostkeydns versionaddendum visualhostkey
  warnweakcrypto xauthlocation "#
 
+// A key type with a value after it is a host key or an authorized key.
+priv const SSH_KEY_TYPES: str = r#" ssh-ed25519 ssh-rsa ssh-dss ecdsa-sha2-nistp256 ecdsa-sha2-nistp384
+ ecdsa-sha2-nistp521 sk-ssh-ed25519@openssh.com sk-ecdsa-sha2-nistp256@openssh.com "#
+
+priv fn fleetSshKeyLine(line: [u8]) -> bool {
+    let types = SSH_KEY_TYPES.replace("\n", "")
+    let after = false
+    for word in std.text.from_utf8_lossy(line).replace("\t", " ").trim().split(" ") {
+        if word.is_empty() { continue }
+        if after || word.starts_with("AAAA") { return true }
+        after = types.contains(" $word ")
+    }
+    false
+}
+
 /// A linked config must read as client configuration on every line. Without any
 /// setting the file says nothing about itself, so its name must be the managed one.
 priv fn clientFleetSshConfig(bytes: Vec<u8>, named: bool) -> bool {
@@ -129,6 +153,7 @@ priv fn clientFleetSshConfig(bytes: Vec<u8>, named: bool) -> bool {
         let word = std.text.ascii_lower_str(std.text.from_utf8_lossy(bytes.view_of()[first..from]))
         if word.is_empty() || !known.contains(" $word ") { return false }
         if from == end || !(fleetSshBlank(bytes[from]) || bytes[from] == 61 || bytes[from] == 34) { return false }
+        if fleetSshKeyLine(bytes.view_of()[first..end]) { return false }
         settings = true
     }
     settings || named
