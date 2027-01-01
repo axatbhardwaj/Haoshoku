@@ -1,0 +1,170 @@
+namespace haoshoku_desktop
+
+priv fn desktopLinkCasePath(role: ParityLinkCase) -> str {
+    match role {
+        .Startup => PARITY_RC,
+        .Fragment => PARITY_FRAGMENT,
+        .Config => PARITY_CONFIG,
+        .Preference => PARITY_PREFERENCE,
+        _ => PARITY_CAPTURE,
+    }
+}
+
+priv fn desktopFirstLinkTarget(role: ParityLinkCase, leaf: str) -> str {
+    let relative = match role { .Startup => "", .Fragment => "../../", .Config => "../../", _ => "../" }
+    "${relative}dots/$leaf"
+}
+
+priv fn countDesktopHardLinkWarnings(messages: Vec<str>) -> u64 {
+    let count: u64 = 0
+    for message in messages {
+        if message.contains("other hard links still hold the old content") &&
+            message.contains("no longer linked to this file") { count += 1 }
+    }
+    count
+}
+
+priv fn checkLiveDesktopChain(role: ParityLinkCase)
+    needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { std.sys.IoError, std.Malformed } {
+    withDesktopFixture(.Both) { fixture =>
+        let freshMode = modeUnderUmask("${fixture.root}/mode-reference")?
+        let subject = desktopLinkCasePath(role)
+        let isBash = role is .Startup || role is .Fragment
+        let changedTarget = isBash || role is .Config
+        for count in [2u64, 3] {
+            for absolute in [false, true] {
+                let home = "${fixture.root}/chain-$count-$absolute"
+                let target = "$home/dots/target"
+                let alias = "$home/dots/other-name"
+                let original = if role is .Preference { PARITY_PERSONAL } else { PARITY_SAVED }
+                let oldMode: u32 = if count == 2 { 0o600 } else { 0o640 }
+                desktopFixture(target, original, oldMode)?
+                std.sys.Fs.link_os(std.path.OsPath.from_str(target), std.path.OsPath.from_str(alias))?
+                let requested = "$home/$subject"
+                std.sys.Fs.make_dir_all(desktopParent(requested)?)?
+                let links: Vec<str> = [requested.clone(), "$home/dots/link1"]
+                if count == 3 { links.push("$home/dots/link2") }
+                let destinations: Vec<str> = []
+                for i in 0..links.len() {
+                    let next = if i + 1 == links.len() { target.clone() } else { links[i + 1].clone() }
+                    let name = std.path.file_name(next) ?? next.clone()
+                    let text = if absolute { next } else if i == 0 { desktopFirstLinkTarget(role, name) } else { name }
+                    std.sys.Fs.symlink(text, links[i])?
+                    destinations.push(text)
+                }
+                let oldInode = std.sys.Fs.lstat(target)?.inode
+                let firstMessages: Vec<str> = []
+                let repeatMessages: Vec<str> = []
+                if isBash {
+                    let first = try configureBashWithInfo(home, fixture.root, { msg => firstMessages.push(msg.clone()) })
+                    let firstTree = parityTree(home)?
+                    let second = try configureBashWithInfo(home, fixture.root, { msg => repeatMessages.push(msg.clone()) })
+                    assert first is .Ok(flags) && flags.changed && flags.bashrcChanged
+                    assert second is .Ok(flags) && !flags.changed && !flags.bashrcChanged
+                    assertSameParityTree(home, firstTree)?
+                    assert repeatMessages == ["bashrc unchanged — skipping"]
+                } else {
+                    let first = try configureGhosttyWithInfo(home, fixture.root, "", { msg => firstMessages.push(msg.clone()) })
+                    let firstTree = parityTree(home)?
+                    let second = try configureGhosttyWithInfo(home, fixture.root, "", { msg => repeatMessages.push(msg.clone()) })
+                    assert first.is_ok() && second.is_ok()
+                    assertSameParityTree(home, firstTree)?
+                    assert repeatMessages == ["config unchanged — skipping", "Configured Ghostty."]
+                }
+
+                for i in 0..links.len() {
+                    if !(i == 0 && role is .Preference) { assert std.sys.Fs.read_link(links[i])? == destinations[i] }
+                }
+                let expected = match role {
+                    .Startup => "$original$BASH_STARTUP",
+                    .Fragment => BASH_FIXTURE,
+                    .Config => GHOSTTY_FIXTURE,
+                    _ => original.clone(),
+                }
+                assertDesktopFile(target, expected, oldMode)?
+                assertDesktopFile(alias, original, oldMode)?
+                assert std.sys.Fs.lstat(alias)?.inode == oldInode
+                assert (std.sys.Fs.lstat(target)?.inode != oldInode) == changedTarget
+                assert countDesktopHardLinkWarnings(firstMessages) == (if changedTarget { 1 } else { 0 })
+                assert countDesktopHardLinkWarnings(repeatMessages) == 0
+                if role is .Preference {
+                    assertDesktopFile(requested, GHOSTTY_PREFERENCE, freshMode)?
+                    assertDesktopFile("$home/$PARITY_CAPTURE", original, oldMode)?
+                }
+                if role is .CaptureLive { assertDesktopFile("$home/$PARITY_PREFERENCE", GHOSTTY_PREFERENCE, freshMode)? }
+            }
+        }
+    }?
+}
+
+test "Bash startup follows live two- and three-link chains" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed } { checkLiveDesktopChain(.Startup)? }
+}
+
+test "Bash fragment follows live two- and three-link chains" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed } { checkLiveDesktopChain(.Fragment)? }
+}
+
+test "Ghostty config follows live two- and three-link chains" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed } { checkLiveDesktopChain(.Config)? }
+}
+
+test "terminal choice replaces the first link and preserves live chain targets" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed } { checkLiveDesktopChain(.Preference)? }
+}
+
+test "an independent first capture can be a live two- or three-link chain" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed } { checkLiveDesktopChain(.CaptureLive)? }
+}
+
+test "regular hard links warn after a swap and failed swaps stay silent" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed } {
+        withDesktopFixture(.Both) { fixture =>
+            let roles: Vec<ParityLinkCase> = [.Startup, .Fragment, .Config, .Preference]
+            for i in 0..roles.len() {
+                let role = roles[i]
+                let home = "${fixture.root}/hardlink-$i"
+                let relative = desktopLinkCasePath(role)
+                let path = "$home/$relative"
+                let alias = "$home/other-name"
+                desktopFixture(path, PARITY_PERSONAL, 0o640)?
+                std.sys.Fs.link_os(std.path.OsPath.from_str(path), std.path.OsPath.from_str(alias))?
+                for attempt in 0..2 {
+                    let messages: Vec<str> = []
+                    let atWarning: Vec<str> = []
+                    let isBash = role is .Startup || role is .Fragment
+                    if isBash {
+                        let _ = configureBashWithInfo(home, fixture.root, { msg =>
+                            messages.push(msg.clone())
+                            if msg.contains("other hard links still hold the old content") {
+                                atWarning.push(std.sys.Fs.read_text(path) ?? "")
+                            }
+                        })?
+                    } else {
+                        configureGhosttyWithInfo(home, fixture.root, "", { msg =>
+                            messages.push(msg.clone())
+                            if msg.contains("other hard links still hold the old content") {
+                                atWarning.push(std.sys.Fs.read_text(path) ?? "")
+                            }
+                        })?
+                    }
+                    if attempt == 0 { assert atWarning == [std.sys.Fs.read_text(path)?] }
+                    assert countDesktopHardLinkWarnings(messages) == (if attempt == 0 { 1 } else { 0 })
+                    assertDesktopFile(alias, PARITY_PERSONAL, 0o640)?
+                    assert std.sys.Fs.lstat(path)?.inode != std.sys.Fs.lstat(alias)?.inode
+                }
+            }
+
+            desktopFixture(fixture.fragment, PARITY_SAVED, 0o640)?
+            let other = "${fixture.home}/other-name"
+            std.sys.Fs.link_os(std.path.OsPath.from_str(fixture.fragment), std.path.OsPath.from_str(other))?
+            std.sys.Fs.make_dir_all("${fixture.fragment}.orig")?
+            let messages: Vec<str> = []
+            let failed = try configureBashWithInfo(fixture.home, fixture.root, { msg => messages.push(msg.clone()) })
+            assert failed.is_err()
+            assert countDesktopHardLinkWarnings(messages) == 0
+            assertDesktopFile(fixture.fragment, PARITY_SAVED, 0o640)?
+            assert std.sys.Fs.lstat(fixture.fragment)?.inode == std.sys.Fs.lstat(other)?.inode
+        }?
+    }
+}
