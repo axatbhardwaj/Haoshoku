@@ -1,0 +1,38 @@
+namespace haoshoku_tooling
+
+/// Install the portable set, optional AUR package and available Omarchy GPU support.
+pub fn installGamingPackages(helper: Option<AurHelper>, isOmarchy: bool, env: Vec<str>,
+    options: haoshoku_runtime.Options,
+    commandExists: (str) -> bool, runner: (Vec<str>, haoshoku_runtime.Options) -> haoshoku_runtime.Outcome,
+    info: (str) -> ()) -> bool {
+    let repository = runner(["sudo", "-n", "pacman", "-S", "--needed", "--noconfirm", "steam",
+        "gamemode", "lib32-gamemode", "gamescope", "mangohud", "lib32-mangohud"], options)
+    let proton = if helper is .Some(available) {
+        archCommandSucceeded(runner([available.command(), "-S", "--needed", "--noconfirm", "protonup-rs-bin"],
+            options))
+    } else { false }
+
+    let gpu = if isOmarchy && commandExists("omarchy-install-gaming-gpu-lib32") {
+        archCommandSucceeded(runner(["omarchy-install-gaming-gpu-lib32"], omarchyPackageOptions(env, options)))
+    } else {
+        if !isOmarchy { info("Skipping GPU-specific 32-bit packages outside Omarchy.") }
+        true
+    }
+    archCommandSucceeded(repository) && proton && gpu
+}
+
+/// Check the current pacman database after Setup's package batch.
+pub fn installJetBrainsNerdFont(options: haoshoku_runtime.Options,
+    runner: (Vec<str>, haoshoku_runtime.Options) -> haoshoku_runtime.Outcome,
+    info: (str) -> (), warn: (str) -> ()) -> bool {
+    let installed = getInstalledPackages(options, runner, warn)
+    if installed.contains("ttf-jetbrains-mono-nerd") ||
+        installed.contains("ttf-jetbrains-mono-nerd-basic") { return true }
+
+    info("Installing JetBrains Mono Nerd Font...")
+    let result = runner(["sudo", "-n", "pacman", "-S", "--needed", "--noconfirm", "ttf-jetbrains-mono-nerd"],
+        options)
+    let ok = archCommandSucceeded(result)
+    if !ok { warn("JetBrains Mono Nerd Font installation failed.") }
+    ok
+}

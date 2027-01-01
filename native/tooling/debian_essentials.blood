@@ -1,0 +1,22 @@
+namespace haoshoku_tooling
+
+/// Keep both package installs independent of the update and upgrade result.
+pub fn installEssentials(options: haoshoku_runtime.Options,
+    runner: (Vec<str>, haoshoku_runtime.Options) -> haoshoku_runtime.Outcome,
+    info: (str) -> (), warn: (str) -> ()) {
+    info("Updating system and installing essentials...")
+    if archCommandSucceeded(runner(["sudo", "apt", "update"], options)) {
+        if !archCommandSucceeded(runner(["sudo", "apt", "upgrade", "-y"], options)) {
+            warn("apt upgrade failed; continuing with Debian essentials.")
+        }
+    } else {
+        warn("apt update failed; skipping upgrade and continuing with Debian essentials.")
+    }
+    if !archCommandSucceeded(runner(["sudo", "apt", "install", "-y", "curl", "wget", "git", "vim", "ufw",
+        "fail2ban"], options)) {
+        warn("Debian essentials installation failed; continuing.")
+    }
+    if !archCommandSucceeded(runner(["sudo", "apt", "install", "-y", "software-properties-common"], options)) {
+        warn("Could not install software-properties-common. Some PPAs might not work.")
+    }
+}

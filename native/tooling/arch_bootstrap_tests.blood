@@ -1,0 +1,129 @@
+namespace haoshoku_tooling
+
+priv fn packageOperationEnv() -> Vec<str> {
+    ["PATH=/synthetic/bin", "HOME=/synthetic home", "OMARCHY_PATH=/stale", "OMARCHY_PATH=/also-stale"]
+}
+
+priv fn packageOperationOptions() -> haoshoku_runtime.Options {
+    haoshoku_runtime.Options {
+        cwd: "/synthetic working dir", env: .Some(packageOperationEnv()),
+        ignoreInput: true, timeoutMs: 3700, stdout: .Forward, stderr: .Quiet,
+    }
+}
+
+priv fn assertPackageOperationOptions(opts: haoshoku_runtime.Options, omarchy: bool = false) {
+    assert opts.cwd == "/synthetic working dir" && opts.ignoreInput && opts.timeoutMs == 3700
+    assert opts.stdout is .Forward && opts.stderr is .Quiet
+    let env: Vec<str> = if omarchy {
+        ["PATH=/synthetic/bin", "HOME=/synthetic home", "OMARCHY_PATH=/usr/share/omarchy"]
+    } else { packageOperationEnv() }
+    assert opts.env == .Some(env)
+}
+
+test "package operations refresh stops before base on ordinary Arch failure" {
+    let calls: Vec<Vec<str>> = []
+    let warnings: Vec<str> = []
+    let ready = prepareArchPackageManager(false, packageOperationEnv(), packageOperationOptions(),
+        { argv, opts =>
+            assertPackageOperationOptions(opts)
+            calls.push(argv.clone())
+            haoshoku_runtime.Outcome { code: 23 }
+        }, { _ => () }, { message => warnings.push(message.clone()) })
+    assert !ready
+    assert calls == [["sudo", "-n", "pacman", "-Syu", "--noconfirm"]]
+    assert warnings.len() == 1 && warnings[0].contains("System refresh")
+}
+
+test "package operations refresh and base use full Arch commands" {
+    let calls: Vec<Vec<str>> = []
+    let ready = prepareArchPackageManager(false, packageOperationEnv(), packageOperationOptions(),
+        { argv, opts =>
+            assertPackageOperationOptions(opts)
+            calls.push(argv.clone())
+            haoshoku_runtime.Outcome { code: 0 }
+        }, { _ => () }, { _ => assert false })
+    assert ready
+    assert calls == [["sudo", "-n", "pacman", "-Syu", "--noconfirm"],
+        ["sudo", "-n", "pacman", "-S", "--needed", "--noconfirm", "base-devel", "git"]]
+}
+
+test "package operations Omarchy refresh sets env and failed base stops preparation" {
+    let calls: Vec<Vec<str>> = []
+    let warnings: Vec<str> = []
+    let ready = prepareArchPackageManager(true, packageOperationEnv(), packageOperationOptions(),
+        { argv, opts =>
+            assertPackageOperationOptions(opts, calls.is_empty())
+            calls.push(argv.clone())
+            haoshoku_runtime.Outcome { code: 0, signal: if calls.len() == 2 { 15 } else { 0 } }
+        }, { _ => () }, { message => warnings.push(message.clone()) })
+    assert !ready
+    assert calls == [["omarchy", "update", "-y"],
+        ["sudo", "-n", "pacman", "-S", "--needed", "--noconfirm", "base-devel", "git"]]
+    assert warnings.len() == 1 && warnings[0].contains("base-devel/git")
+}
+
+test "package operations Rust skips when both commands resolve" {
+    let probes: Vec<str> = []
+    let result = ensureRustToolchain("/synthetic curl", packageOperationOptions(),
+        { name => probes.push(name.clone()); true },
+        { _, _ => assert false; haoshoku_runtime.Outcome { code: 1 } }, { _ => () })
+    assert result
+    assert probes == ["rustc", "cargo"]
+}
+
+test "package operations Rust installs on either missing probe with exact policy" {
+    for available in ["rustc", "cargo", ""] {
+        let probes: Vec<str> = []
+        let calls: Vec<Vec<str>> = []
+        let result = ensureRustToolchain("/synthetic curl", packageOperationOptions(),
+            { name => probes.push(name.clone()); name == available },
+            { argv, opts =>
+                assertPackageOperationOptions(opts)
+                calls.push(argv.clone())
+                haoshoku_runtime.Outcome { code: 0, timedOut: available.is_empty() }
+            }, { _ => () })
+        assert result == !available.is_empty()
+        assert probes == (if available == "rustc" { ["rustc", "cargo"] } else { ["rustc"] })
+        assert calls == [["bash", "-c", r#"set -o pipefail; "$@" | sh -s -- -y"#, "installer",
+            "/synthetic curl", "-q", "https://sh.rustup.rs", "-sSf"]]
+    }
+}
+
+test "package operations dev tools continue from failed uv to Foundry" {
+    let probes: Vec<str> = []
+    let calls: Vec<Vec<str>> = []
+    let warnings: Vec<str> = []
+    let result = installDevTools("/synthetic curl", packageOperationOptions(),
+        { name => probes.push(name.clone()); false },
+        { argv, opts =>
+            assertPackageOperationOptions(opts)
+            calls.push(argv.clone())
+            haoshoku_runtime.Outcome { code: if calls.len() == 1 { 22 } else { 0 } }
+        }, { _ => () }, { message => warnings.push(message.clone()) })
+    assert !result.uv && result.foundry
+    assert probes == ["uv", "foundryup"]
+    assert calls == [
+        ["bash", "-c", r#"set -o pipefail; "$@" | sh"#, "installer",
+            "/synthetic curl", "-q", "-LsSf", "https://astral.sh/uv/install.sh"],
+        ["bash", "-c", r#"set -o pipefail; "$@" | bash"#, "installer",
+            "/synthetic curl", "-q", "-L", "https://foundry.paradigm.xyz"],
+    ]
+    assert warnings.len() == 1 && warnings[0].contains("uv")
+}
+
+test "package operations dev tools probe independently and skip on rerun" {
+    let calls: Vec<Vec<str>> = []
+    let warnings: Vec<str> = []
+    let installed = installDevTools("/synthetic curl", packageOperationOptions(),
+        { name => name == "uv" }, { argv, _ =>
+            calls.push(argv.clone())
+            haoshoku_runtime.Outcome { code: 1 }
+        }, { _ => () }, { message => warnings.push(message.clone()) })
+    assert installed.uv && !installed.foundry
+    assert calls.len() == 1 && calls[0].contains("https://foundry.paradigm.xyz")
+    assert warnings.len() == 1 && warnings[0].contains("Foundry")
+    let again = installDevTools("/synthetic curl", packageOperationOptions(),
+        { _ => true }, { _, _ => assert false; haoshoku_runtime.Outcome { code: 1 } },
+        { _ => () }, { _ => assert false })
+    assert again.uv && again.foundry
+}

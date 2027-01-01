@@ -1,6 +1,6 @@
 namespace haoshoku_tooling
 
-pub enum NodeInstallMode { Fleet, SudoAptGet, RootAptGet }
+pub enum NodeInstallMode { Fleet, SudoAptGet }
 
 /// T3's Node engine range. Other callers provide their own predicate.
 pub fn isT3NodeVersionSupported(version: Option<str>) -> bool {
@@ -45,9 +45,8 @@ pub fn ensureNode24Runtime(mode: NodeInstallMode, options: haoshoku_runtime.Opti
     if isRuntimeSupported(current) { return current }
     info(installMessage(current))
 
-    let sink = if mode is .RootAptGet { InstallerSink.BashStdin } else { InstallerSink.SudoBashStdin }
     let repository = runInstaller("curl", ["-fsSL", "https://deb.nodesource.com/setup_24.x"],
-        sink, options, runner)
+        .SudoBashStdin, options, runner)
     if !nodeInstallSucceeded(repository) {
         error("Could not configure the NodeSource Node.js 24 repository.")
         return .None
@@ -56,7 +55,6 @@ pub fn ensureNode24Runtime(mode: NodeInstallMode, options: haoshoku_runtime.Opti
     let apt: Vec<str> = match mode {
         .Fleet => ["sudo", "apt", "install", "-y", "nodejs"],
         .SudoAptGet => ["sudo", "apt-get", "install", "-y", "nodejs"],
-        .RootAptGet => ["apt-get", "install", "-y", "nodejs"],
     }
     if !nodeInstallSucceeded(runner(apt, options)) {
         error("Could not install Node.js 24.")

@@ -1,0 +1,109 @@
+namespace haoshoku_tooling
+
+pub struct ArchPackageBatchResult {
+    installed: Vec<str> = [],
+    // Includes both installed packages and excluded direct requests.
+    skipped: Vec<str> = [],
+    failed: Vec<str> = [],
+    held: Vec<str> = [],
+    missing: Vec<str> = [],
+    invalid: Vec<str> = [],
+}
+
+@derive(Copy)
+priv enum ArchPackageState { Installed, Skipped, Failed, Held, Missing }
+
+@derive(Copy)
+priv enum ArchPackageSource { Repository, Aur(AurHelper) }
+
+priv fn archInstallArgv(source: ArchPackageSource, packages: Vec<str>, batch: bool) -> Vec<str> {
+    let argv: Vec<str> = match source {
+        .Repository => ["sudo", "-n", "pacman", "-S", "--needed", "--noconfirm"],
+        .Aur(helper) => [helper.command(), "-S", "--needed", "--noconfirm"],
+    }
+    if batch && source is .Aur(_) { argv.push("--batchinstall") }
+    for name in packages {
+        if source is .Aur(_) && name == ARCH_STABLE_T3 {
+            argv.push("aur/t3code-bin")
+        } else { argv.push(name.clone()) }
+    }
+    argv
+}
+
+priv fn installArchPackageGroup(packages: Vec<str>, source: ArchPackageSource,
+    options: haoshoku_runtime.Options,
+    runner: (Vec<str>, haoshoku_runtime.Options) -> haoshoku_runtime.Outcome,
+    warn: (str) -> (), mut status: Map<str, ArchPackageState>) {
+    if packages.is_empty() { return }
+    let outcome = runner(archInstallArgv(source, packages, true), options)
+    if archCommandSucceeded(outcome) {
+        for package in packages { status.insert(package.clone(), .Installed) }
+        return
+    }
+    let installed = getInstalledPackages(options, runner, warn)
+    for package in packages {
+        let ok = installed.contains(package) ||
+            archCommandSucceeded(runner(archInstallArgv(source, [package.clone()], false), options))
+        status.insert(package.clone(), if ok { .Installed } else { .Failed })
+    }
+}
+
+/// Attempt repository then AUR batches and return each category in request order.
+/// Apply the same exclusions to direct requests and file entries.
+pub fn installArchPackageBatch(packages: Vec<str>, aurHelper: Option<AurHelper>,
+    options: haoshoku_runtime.Options, commandExists: (str) -> bool,
+    runner: (Vec<str>, haoshoku_runtime.Options) -> haoshoku_runtime.Outcome,
+    warn: (str) -> ()) -> ArchPackageBatchResult {
+    let names = normalizeArchPackageNames(packages)
+    let status: Map<str, ArchPackageState> = Map.new()
+    let needsSnapshot = false
+    for name in names.valid {
+        if excludedArchPackage(name) { status.insert(name.clone(), .Skipped) }
+        else { needsSnapshot = true }
+    }
+    let installed = if needsSnapshot { getInstalledPackages(options, runner, warn) } else { [] }
+    let repository: Vec<str> = []
+    let aur: Vec<str> = []
+
+    for name in names.valid {
+        if excludedArchPackage(name) { continue }
+        let stable = name == ARCH_STABLE_T3
+        if installed.contains(name) {
+            let state = if stable && !stableArchT3Installed(aurHelper, options, runner, warn) {
+                ArchPackageState.Held
+            } else { ArchPackageState.Skipped }
+            status.insert(name.clone(), state)
+        } else if stable && unmanagedArchT3Present(installed, commandExists) {
+            let floor = haoshoku_shared.T3_VERSION_FLOOR
+            warn("T3 stable migration held: existing nightly or unmanaged T3 installation. Inspect its version and origin against stable >=$floor before replacing packages; automatic downgrade is disabled. Continuing with unrelated packages.")
+            status.insert(name.clone(), .Held)
+        } else if !stable && archPackageInRepository(name, options, runner) {
+            repository.push(name.clone())
+        } else if aurHelper is .Some(helper) && archPackageInAur(name, helper, options, runner) {
+            aur.push(name.clone())
+        } else {
+            status.insert(name.clone(), .Missing)
+        }
+    }
+
+    installArchPackageGroup(repository, .Repository, options, runner, warn, mut status)
+    if aurHelper is .Some(helper) {
+        installArchPackageGroup(aur, .Aur(helper), options, runner, warn, mut status)
+    }
+    if (status.get(ARCH_STABLE_T3) ?? .Missing) is .Installed &&
+        !stableArchT3Installed(aurHelper, options, runner, warn) {
+        status.insert(ARCH_STABLE_T3.clone(), .Held)
+    }
+
+    let result = ArchPackageBatchResult { invalid: names.invalid }
+    for name in names.valid {
+        match status.get(name) ?? .Missing {
+            .Installed => result.installed.push(name.clone()),
+            .Skipped => result.skipped.push(name.clone()),
+            .Failed => result.failed.push(name.clone()),
+            .Held => result.held.push(name.clone()),
+            .Missing => result.missing.push(name.clone()),
+        }
+    }
+    result
+}

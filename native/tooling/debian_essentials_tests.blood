@@ -1,0 +1,31 @@
+namespace haoshoku_tooling
+
+test "package operations Debian upgrade is conditional and installs are independent" {
+    let update: Vec<str> = ["sudo", "apt", "update"]
+    let upgrade: Vec<str> = ["sudo", "apt", "upgrade", "-y"]
+    let essentials: Vec<str> = ["sudo", "apt", "install", "-y", "curl", "wget", "git", "vim", "ufw", "fail2ban"]
+    let properties: Vec<str> = ["sudo", "apt", "install", "-y", "software-properties-common"]
+    let failures: Vec<Vec<Vec<str>>> = [[], [update.clone(), properties.clone()],
+        [upgrade.clone(), essentials.clone()]]
+    for failed in failures {
+        let calls: Vec<Vec<str>> = []
+        let warnings: Vec<str> = []
+        installEssentials(packageOperationOptions(), { argv, opts =>
+            assertPackageOperationOptions(opts)
+            calls.push(argv.clone())
+            haoshoku_runtime.Outcome { code: if failed.contains(argv) { 12 } else { 0 } }
+        }, { _ => () }, { message => warnings.push(message.clone()) })
+        if failed.contains(update) {
+            assert calls == [update.clone(), essentials.clone(), properties.clone()]
+            assert warnings.len() == 2 && warnings[0].contains("apt update") &&
+                warnings[1].contains("software-properties-common")
+        } else {
+            assert calls == [update.clone(), upgrade.clone(), essentials.clone(), properties.clone()]
+            if failed.is_empty() { assert warnings.is_empty() }
+            else {
+                assert warnings.len() == 2 && warnings[0].contains("apt upgrade") &&
+                    warnings[1].contains("essentials")
+            }
+        }
+    }
+}

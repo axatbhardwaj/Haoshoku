@@ -69,7 +69,6 @@ test "nodeReadback uses the caller's predicate after the exact install steps" {
     let cases: Vec<(NodeInstallMode, str, Vec<str>)> = [
         (.Fleet, r#""$@" | sudo bash -"#, ["sudo", "apt", "install", "-y", "nodejs"]),
         (.SudoAptGet, r#""$@" | sudo bash -"#, ["sudo", "apt-get", "install", "-y", "nodejs"]),
-        (.RootAptGet, r#""$@" | bash -"#, ["apt-get", "install", "-y", "nodejs"]),
     ]
     for (mode, script, apt) in cases {
         let trace = nodeTrace(mode, .Some("v24.10.0"), .Some("node plus npm"), [nodeExit(0), nodeExit(0)])
