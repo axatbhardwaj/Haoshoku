@@ -1,0 +1,51 @@
+namespace haoshoku_fleet
+
+priv const DEBIAN_ACTIVE: Vec<str> = ["systemctl", "--user", "is-active", "--quiet", "t3code.service"]
+
+priv fn recordDebianCommand(argv: Vec<str>, label: str, env: Vec<str>,
+    runner: (Vec<str>, haoshoku_runtime.Options) -> haoshoku_runtime.Outcome, mut report: DebianT3Report) -> bool {
+    if !debianCommand(argv, env, runner, false) { return false }
+    report.commands.push(label.clone())
+    true
+}
+
+priv fn debianUnitCommand(action: str, cli: PreparedT3Cli, desktop: DebianT3Desktop,
+    runner: (Vec<str>, haoshoku_runtime.Options) -> haoshoku_runtime.Outcome,
+    mut report: DebianT3Report) -> Option<str> {
+    let label = "${debianQuote(cli.executable)} service $action --base-dir ${debianQuote(desktop.baseDir)}"
+    let argv: Vec<str> = [cli.executable.clone(), "service", action.clone(), "--base-dir", desktop.baseDir.clone()]
+    if !recordDebianCommand(argv, label, cli.env, runner, mut report) {
+        return .Some("T3 service configuration failed. Retry with $label")
+    }
+    .None
+}
+
+priv fn debianManager(home: str, cli: PreparedT3Cli, desktop: DebianT3Desktop, update: bool,
+    runner: (Vec<str>, haoshoku_runtime.Options) -> haoshoku_runtime.Outcome,
+    mut report: DebianT3Report) -> Option<str> needs { std.sys.Fs } {
+    let changed = !report.dropIns.is_empty()
+    if update || !debianExists(debianServiceUnit(home)) {
+        let error = debianUnitCommand("install", cli, desktop, runner, mut report)
+        if error.is_some() { return error }
+    } else {
+        if changed && !recordDebianCommand(["systemctl", "--user", "daemon-reload"],
+            "systemctl --user daemon-reload", cli.env, runner, mut report) {
+            return .Some("T3 service configuration failed. Retry with systemctl --user daemon-reload")
+        }
+        let enabled = debianCommand(["systemctl", "--user", "is-enabled", "--quiet", "t3code.service"],
+            cli.env, runner, true)
+        let active = debianCommand(DEBIAN_ACTIVE, cli.env, runner, true)
+        if (!enabled || !active) && !recordDebianCommand(["systemctl", "--user", "enable", "--now", "t3code.service"],
+            "systemctl --user enable --now t3code.service", cli.env, runner, mut report) {
+            return .Some("T3 service configuration failed. Retry with systemctl --user enable --now t3code.service")
+        }
+        if changed && active {
+            let error = debianUnitCommand("restart", cli, desktop, runner, mut report)
+            if error.is_some() { return error }
+        }
+    }
+    if !debianCommand(DEBIAN_ACTIVE, cli.env, runner, false) {
+        return .Some("T3 service is not active. Inspect with systemctl --user is-active --quiet t3code.service")
+    }
+    .None
+}
