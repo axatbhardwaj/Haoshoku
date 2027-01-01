@@ -207,3 +207,51 @@ test "git profiles backs up linked global content and preserves a matching rerun
         assert std.sys.Fs.stat(target)?.modified == modified && std.sys.Fs.list(home)?.len() == count
     }
 }
+
+test "git profiles personal setup ignores an unused Work file" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let home = tmp.join("home")?
+        let input = gitTestInput(home, tmp.join("stage")?)?
+        std.sys.write_text("$home/Work", "untouched")?
+        let _ = gitTestConfigure(input)?
+        assert std.sys.Fs.read_text("$home/Work")? == "untouched"
+        assert std.sys.Fs.read_text("$home/.gitconfig")? == GIT_TEST_PERSONAL
+        assert std.sys.Fs.read_text("$home/dev/.gitconfig.dev")?.contains("personal@example.test")
+    }
+}
+
+test "git profiles personal setup ignores an unused Work link loop" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let home = tmp.join("home")?
+        let input = gitTestInput(home, tmp.join("stage")?)?
+        std.sys.Fs.symlink("Work", "$home/Work")?
+        let _ = gitTestConfigure(input)?
+        assert std.sys.Fs.read_link("$home/Work")? == "Work"
+        assert std.sys.Fs.read_text("$home/.gitconfig")? == GIT_TEST_PERSONAL
+    }
+}
+
+test "git profiles moves legacy work over a dangling link when work is declined" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let home = tmp.join("home")?
+        let input = gitTestInput(home, tmp.join("stage")?)?
+        std.sys.Fs.create_dir("$home/work")?
+        std.sys.Fs.create_dir("$home/Work")?
+        let legacy = "$home/work/.gitconfig.work"
+        let target = "$home/Work/.gitconfig.work"
+        std.sys.write_text(legacy, "existing work identity")?
+        let original = std.sys.Fs.stat(legacy)?
+        std.sys.Fs.symlink("missing", target)?
+        let _ = gitTestConfigure(input)?
+        assert !std.sys.Fs.exists(legacy)? && !std.sys.Fs.exists("$home/Work/missing")?
+        assert std.sys.Fs.stat(target)?.inode == original.inode
+        assert std.sys.Fs.read_text(target)? == "existing work identity"
+        assert std.sys.Fs.read_text("$home/.gitconfig")? == "$GIT_TEST_PERSONAL$GIT_TEST_WORK"
+    }
+}
