@@ -1,0 +1,170 @@
+namespace haoshoku_fleet
+
+priv struct ServiceJournal {
+    prior: ServiceState,
+    parent: str,
+    drop: str,
+    unit: str,
+    before: CliLive,
+    candidate: CliLive,
+    swaps: Vec<ServiceSwap>,
+}
+
+priv fn serviceStage(paths: CliPaths) -> str { "${paths.state}/service" }
+
+priv fn stageServiceEdits(paths: CliPaths, edits: Vec<T3ServiceEdit>, prior: ServiceState,
+    before: CliLive, candidate: CliLive, needsRestart: bool)
+    -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let stage = serviceStage(paths)
+    std.sys.Fs.create_dir_mode(stage, 0o700)?
+    let unit = serviceUnit(paths)
+    let unitBefore = serviceFileId(unit)?
+    let swaps: Vec<ServiceSwap> = []
+    let slots: Vec<u64> = []
+    for edit in edits {
+        let slot = serviceSlot(edit.file)
+        if slots.contains(slot) { fail std.sys.io(.Invalid, "") }
+        slots.push(slot)
+        if stageServiceFile(unit, stage, slot, edit.content)? is .Some(swap) { swaps.push(swap) }
+    }
+    if !prior.installed && !slots.contains(0) { fail std.sys.io(.Invalid, "") }
+    if swaps.is_empty() && !needsRestart { return false }
+    checkServiceParents(paths, true)?
+    let directory = std.path.parent(unit) ?? ""
+    let device = std.sys.Fs.lstat(stage)?.dev
+    if device != std.sys.Fs.lstat(directory)?.dev || device != std.sys.Fs.lstat("$unit.d")?.dev {
+        fail std.sys.io(.Invalid, "")
+    }
+    let parent = cliId(directory)?
+    let drop = cliId("$unit.d")?
+    let was = if prior.installed { if prior.enabled { "enabled" } else { "disabled" } } else { "missing" }
+    let running = if prior.active { "active" } else { "inactive" }
+    let record = "$was,$running,$parent,$drop,${before.alias},${before.package},${candidate.alias},${candidate.package},$unitBefore"
+    for swap in swaps { record = "$record,${swap.slot},${swap.old},${swap.next}" }
+    std.sys.Fs.symlink(record, "$stage/pending")?
+    true
+}
+
+priv fn validServiceFileId(id: str) -> bool {
+    if id == "-" { return true }
+    let parts = id.split(":")
+    if parts.len() != 6 { return false }
+    for i in 0..5 {
+        let part = parts[i]
+        if part.is_empty() || (part.parse_u64() ?? 0) == 0 && part != "0" { return false }
+    }
+    let timestamp = parts[5].parse_i64() ?? return false
+    "$timestamp" == parts[5]
+}
+
+priv fn readServiceJournal(stage: str, phase: str) -> ServiceJournal
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fields = std.sys.Fs.read_link("$stage/$phase")?.split(",")
+    if fields.len() < 9 || fields.len() > 9 + 3 * SERVICE_FILES.len() || (fields.len() - 9) % 3 != 0 {
+        fail std.sys.io(.Invalid, "")
+    }
+    let prior = match fields[0] {
+        "enabled" => ServiceState { installed: true, enabled: true, active: fields[1] == "active" },
+        "disabled" => ServiceState { installed: true, enabled: false, active: fields[1] == "active" },
+        "missing" => NO_SERVICE,
+        _ => fail std.sys.io(.Invalid, ""),
+    }
+    if (!prior.installed && fields[1] != "inactive") || (fields[1] != "active" && fields[1] != "inactive") ||
+        fields[2] == "-" || fields[3] == "-" { fail std.sys.io(.Invalid, "") }
+    for index in 2..8 {
+        if !cliJournalIdValid(fields[index]) { fail std.sys.io(.Invalid, "") }
+    }
+    let unit = fields[8].clone()
+    if !validServiceFileId(unit) || prior.installed != (unit != "-") { fail std.sys.io(.Invalid, "") }
+    let swaps: Vec<ServiceSwap> = []
+    let slots: Vec<u64> = []
+    let index: u64 = 9
+    while index < fields.len() {
+        let slot = fields[index].parse_u64() ?? SERVICE_FILES.len()
+        let old = fields[index+1]
+        let next = fields[index+2]
+        if slot >= SERVICE_FILES.len() || "$slot" != fields[index] || slots.contains(slot) ||
+            !validServiceFileId(old) || !validServiceFileId(next) || old == next ||
+            (slot == 0 && (next == "-" || old != unit)) { fail std.sys.io(.Invalid, "") }
+        slots.push(slot)
+        swaps.push(ServiceSwap { slot, old: old.clone(), next: next.clone() })
+        index += 3
+    }
+    ServiceJournal { prior, parent: fields[2].clone(), drop: fields[3].clone(), unit,
+        before: CliLive { alias: fields[4].clone(), package: fields[5].clone() },
+        candidate: CliLive { alias: fields[6].clone(), package: fields[7].clone() }, swaps }
+}
+
+priv fn validateServiceParents(paths: CliPaths, journal: ServiceJournal)
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    checkServiceParents(paths, false)?
+    let unit = serviceUnit(paths)
+    if cliId(std.path.parent(unit) ?? "")? != journal.parent || cliId("$unit.d")? != journal.drop {
+        fail std.sys.io(.WouldBlock, "")
+    }
+    let editsUnit = false
+    for swap in journal.swaps { if swap.slot == 0 { editsUnit = true } }
+    if !editsUnit && serviceFileId(unit)? != journal.unit { fail std.sys.io(.WouldBlock, "") }
+}
+
+priv fn verifyServiceCli(paths: CliPaths, wanted: CliLive) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let actual = cliLive(paths)?
+    if wanted.alias != actual.alias || wanted.package != actual.package { fail std.sys.io(.WouldBlock, "") }
+}
+
+priv fn publishServiceEdits(paths: CliPaths) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let stage = serviceStage(paths)
+    let journal = readServiceJournal(stage, "pending")?
+    validateServiceParents(paths, journal)?
+    verifyServiceCli(paths, journal.candidate)?
+    let unit = serviceUnit(paths)
+    for swap in journal.swaps { publishServiceFile(unit, stage, swap)? }
+}
+
+priv fn checkServiceStage(stage: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let .Some(s) = cliEntry(stage)? else { return false }
+    let parent = std.sys.Fs.lstat(std.path.parent(stage) ?? "")?
+    if !safeCliDirectory(s) || s.mode.to_u32() & 0o077 != 0 || s.dev != parent.dev {
+        fail std.sys.io(.Invalid, "")
+    }
+    let entries = std.sys.Fs.list_lossless(stage)?
+    if !entries.invalid.is_empty() { fail std.sys.io(.Invalid, "") }
+    let phases: Vec<str> = ["pending", "restoring", "accepted"]
+    let phaseCount: u64 = 0
+    for entry in entries.entries {
+        if phases.contains(entry.name) {
+            phaseCount += 1
+            if !(std.sys.Fs.lstat("$stage/${entry.name}")?.kind is .Symlink) {
+                fail std.sys.io(.Invalid, "")
+            }
+        } else {
+            let known = false
+            for slot in 0..SERVICE_FILES.len() {
+                if entry.name == "next-$slot" || entry.name == "old-$slot" { known = true }
+            }
+            if !known { fail std.sys.io(.Invalid, "") }
+            let _ = serviceFileId("$stage/${entry.name}")?
+        }
+    }
+    if phaseCount > 1 { fail std.sys.io(.Invalid, "") }
+    true
+}
+
+priv fn servicePhase(stage: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    for phase in ["pending", "restoring", "accepted"] {
+        if cliEntry("$stage/$phase")?.is_some() { return phase.clone() }
+    }
+    ""
+}
+
+priv fn verifyPublishedService(paths: CliPaths) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let stage = serviceStage(paths)
+    let j = readServiceJournal(stage, "pending")?
+    validateServiceParents(paths, j)?
+    verifyServiceCli(paths, j.candidate)?
+    verifyServiceSlots(stage, j.swaps)?
+    let unit = serviceUnit(paths)
+    for swap in j.swaps {
+        if serviceSwapState(unit, stage, swap)? != .Published { fail std.sys.io(.WouldBlock, "") }
+    }
+}
