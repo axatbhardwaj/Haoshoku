@@ -5,7 +5,7 @@ test "firewall stops with the profile name when its report is missing or unclear
     let good = ufwProfileText(name, "80/tcp")
     let none: Option<str> = .None
     for report in [none, .Some("Profile: $name\nTitle: Web\n"), .Some(ufwProfileText("Other", "80/tcp")),
-        .Some("$good${ufwProfileText("OpenSSH", "22/tcp")}"), .Some("$good$good"), .Some(good.replace("Profile: $name\n", "")),
+        .Some("$good${ufwProfileText("OpenSSH", "22/tcp")}"), .Some("Profile: $name\n$good"), .Some(good.replace("Profile: $name\n", "")),
         .Some("${good}Ports:\n  80/tcp\n"), .Some(ufwProfileText(name, "not-ports")), .Some(ufwProfileText(name, "22/tcp bad/udp")),
         .Some(ufwProfileText(name, "")), .Some(ufwProfileText(name, "0/tcp")), .Some(ufwProfileText(name, "65536/tcp")),
         .Some(ufwProfileText(name, "99999999999999999999/tcp")), .Some(ufwProfileText(name, "443:80/tcp"))] {
@@ -27,7 +27,7 @@ test "firewall never looks up an invalid profile name" {
 
 test "firewall judges a profile by its ports and not by its name" {
     for (name, ports, expected) in [("Nginx Full", "80,443/tcp", "clean"), ("Apache Full", "80/tcp 443/tcp", "clean"), ("Postfix", "25/tcp", "clean"),
-        ("UDP and web", "22/udp 80,443/tcp", "clean"), ("HTTP", "80/tcp 22/tcp", "public"), ("https", "80/tcp 22/tcp", "public"),
+        ("UDP and web", "22/udp 80,443/tcp", "clean"), ("HTTP", "80/tcp 22/tcp", "public"), ("https", "22/tcp 80/tcp", "public"),
         ("Out of band", "22/tcp", "public"), ("Out of band", "80,22,443/tcp", "public"), ("Out of band", "20:25/tcp", "public"),
         ("Out of band", "22/udp 20:25/tcp", "public"), ("Out of band", "22", "public")] {
         let report: Option<str> = .Some(ufwProfileText(name, ports))
