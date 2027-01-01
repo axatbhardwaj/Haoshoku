@@ -592,3 +592,70 @@ test "Ardia skips a needed edit on a read-only mount" {
         assert std.sys.Fs.list("$root/ardia")?.len() == 1
     }
 }
+
+const ARDIA_NEWER: str = "{\"settings\":{\"openLinksInLittleArdia\":false},\"newer\":true}"
+
+// Another program saves the same file in place. Same inode, new content.
+priv fn saveNewerArdia(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Truncate)?
+    defer std.sys.Fs.close(move fd)?
+    std.sys.Fs.write_all(fd, ARDIA_NEWER)?
+}
+
+// Both layers refuse every staged file. A missed early check then ends in
+// io-error or unchanged, so the final check before rename cannot hide it.
+priv layer ArdiaEditedBeforeRead: std.sys.Fs needs { std.sys.Fs } {
+    fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } {
+        if how is .ReadNonBlockNoFollow { saveNewerArdia(path)? }
+        std.sys.Fs.open(path, how)?
+    }
+    fn open_mode_os(path: std.path.OsPath, _how: std.sys.OpenHow, _mode: u32) -> std.os.Fd
+        fails { std.sys.IoError } {
+        fail std.sys.io(.NotPermitted, path.display_safe())
+    }
+    ..
+}
+
+priv layer ArdiaEditedBeforeWriteCheck: std.sys.Fs needs { std.sys.Fs } {
+    fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } {
+        if how is .ReadWriteNoFollow { saveNewerArdia(path)? }
+        std.sys.Fs.open(path, how)?
+    }
+    fn open_mode_os(path: std.path.OsPath, _how: std.sys.OpenHow, _mode: u32) -> std.os.Fd
+        fails { std.sys.IoError } {
+        fail std.sys.io(.NotPermitted, path.display_safe())
+    }
+    ..
+}
+
+test "Ardia stops before staging when the file changes before it is read" {
+    provide { std.sys.Host, ArdiaEditedBeforeRead } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let root = tmp.join("config")?
+        let path = ardiaFixture(root, "{}")?
+        let old = std.sys.Fs.stat(path)?
+        let result = configureArdiaSettings(root, root)
+        assert result.reason == "concurrent-edit" && result.message.contains("run setup again")
+        assert !result.ok && !result.changed && result.warning.is_empty()
+        assert std.sys.Fs.read_text(path)? == ARDIA_NEWER
+        assert std.sys.Fs.stat(path)?.file_id() == old.file_id()
+        assert std.sys.Fs.list("$root/ardia")?.len() == 1
+    }
+}
+
+test "Ardia stops before staging when the file changes before the write check" {
+    provide { std.sys.Host, ArdiaEditedBeforeWriteCheck } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let root = tmp.join("config")?
+        let path = ardiaFixture(root, "{}")?
+        let old = std.sys.Fs.stat(path)?
+        let result = configureArdiaSettings(root, root)
+        assert result.reason == "concurrent-edit" && result.message.contains("run setup again")
+        assert !result.ok && !result.changed && result.warning.is_empty()
+        assert std.sys.Fs.read_text(path)? == ARDIA_NEWER
+        assert std.sys.Fs.stat(path)?.file_id() == old.file_id()
+        assert std.sys.Fs.list("$root/ardia")?.len() == 1
+    }
+}

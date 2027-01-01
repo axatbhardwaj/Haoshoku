@@ -1,0 +1,339 @@
+namespace haoshoku_verified
+
+// The write function here only records requests and returns a chosen answer.
+// It proves what these steps ask for and report, never a filesystem effect.
+const BROWSER_FLEET: str = "{\"name\":\"lab\",\"tailnet\":\"test.net\",\"hosts\":[]}"
+const FLAGS_LABEL: str = "~/.config/brave-origin-flags.conf"
+
+priv fn bytesOf(text: str) -> Vec<u8> { text.clone().into_bytes().into_vec() }
+priv fn same(got: Vec<u8>, want: Vec<u8>) -> bool { got == want }
+priv fn liveFile(text: str) -> BrowserFile { BrowserFile { state: .Live, mode: 0o600, before: bytesOf(text) } }
+priv fn wrote() -> BrowserWrite { .Written { target: "", backup: .None, splitHardLinks: false } }
+
+priv struct Request { path: str, options: BrowserWriteOptions, text: Vec<u8> }
+
+// Like the agreed contract, ask edit first and use the answer only for a change.
+priv fn answer(path: str, options: BrowserWriteOptions, file: BrowserFile, reply: BrowserWrite,
+    mut requests: Vec<Request>, edit: BrowserFile -> Option<Vec<u8>>) -> BrowserWrite {
+    let .Some(text) = edit(file) else { return .Unchanged }
+    requests.push(Request { path: path.clone(), options, text })
+    reply.clone()
+}
+
+priv fn said(step: BrowserStep) -> str {
+    let lines: Vec<str> = []
+    for message in step.messages {
+        lines.push(match message {
+            .Info(text) => "info $text",
+            .Success(text) => "success $text",
+            .Warning(text) => "warning $text",
+        })
+    }
+    std.text.join(lines, "\n")
+}
+
+// The real device step, which repairs a broken config.
+priv fn chooseDevice(home: str) needs { std.sys.Fs, std.sys.Process }
+    fails { haoshoku_shared.FleetError, std.sys.IoError, std.Malformed } {
+    let input = haoshoku_shared.DeviceInputs { home: home.clone(), hostname: "lab", isTTY: false, forced: "pc", source: .Fixture(BROWSER_FLEET) }
+    let _ = haoshoku_shared.promptDeviceType(input, { => .Detected(.None) }, { _ => .Skip }, { _ => () }, { _ => () })?
+}
+
+test "browser capture separates missing, unreadable and exact malformed bytes" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let home = tmp.path().clone()
+        let path = tmp.join(".haoshoku.json")?
+        assert captureBrowserOriginal(home) is .Missing
+        let raw: Vec<u8> = [123, 255, 13, 10]
+        std.sys.Fs.write(path, raw)?
+        let .Bytes(saved) = captureBrowserOriginal(home) else { assert false; return }
+        assert saved == raw
+        let fd = std.sys.Fs.open(path, .Read)?
+        defer std.sys.Fs.close(move fd)?
+        std.sys.set_file_mode(fd, 0)?
+        assert captureBrowserOriginal(home) is .Unreadable
+        std.sys.Fs.remove(path)?
+        std.sys.Fs.make_dir_all(path)?
+        assert captureBrowserOriginal(home) is .Unreadable
+    }
+}
+
+test "browser capture follows working chains and separates one dangling link" {
+    provide { std.sys.Host } {
+        for relative in [true, false] {
+            for levels in [1u64, 2u64, 3u64] {
+                let tmp = std.r#test.TempDir.new()?
+                defer tmp.close()?
+                let home = tmp.path().clone()
+                ardiaChain("$home/.haoshoku.json", "real", levels, relative)?
+                let broken = captureBrowserOriginal(home)
+                if levels == 1 { assert broken is .DanglingLink } else { assert broken is .BrokenLink }
+                std.sys.write_text("$home/real", "{}")?
+                let .Bytes(saved) = captureBrowserOriginal(home) else { assert false; return }
+                assert saved == bytesOf("{}")
+            }
+            for target in ["no-folder/real", ".haoshoku.json"] {
+                let tmp = std.r#test.TempDir.new()?
+                defer tmp.close()?
+                ardiaChain(tmp.join(".haoshoku.json")?, target, 1, relative)?
+                assert captureBrowserOriginal(tmp.path()) is .BrokenLink
+            }
+        }
+    }
+}
+
+test "browser steps treat one dangling config link differently" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let home = tmp.path().clone()
+        let requests: Vec<Request> = []
+        let missing = BrowserFile { state: .MissingTarget, target: "$home/real" }
+        let created = configureChromiumProfiles(home, .DanglingLink) { path, options, edit =>
+            answer(path, options, missing, wrote(), mut requests, edit)
+        }
+        assert created.status is .Written && requests.len() == 1
+        assert same(requests[0].text, bytesOf(planChromiumProfiles(.Missing, .Missing).bytes ?? ""))
+        let flags = configureBraveOriginFlags(home, .DanglingLink, "", { => true }) { _, _, _ => assert false; wrote() }
+        assert flags.status is .Skipped
+        assert said(flags) == "warning Unreadable ~/.haoshoku.json; leaving brave-origin-flags.conf unchanged."
+        let broken = configureChromiumProfiles(home, .BrokenLink) { _, _, _ => assert false; wrote() }
+        assert broken.status is .Skipped
+        assert said(broken) == "warning ~/.haoshoku.json is a broken link; leaving it unchanged."
+    }
+}
+
+test "browser steps refuse a malformed original after the device step repaired it" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let home = tmp.path().clone()
+        let path = tmp.join(".haoshoku.json")?
+        std.sys.write_text(path, "{broken")?
+        let original = captureBrowserOriginal(home)
+        chooseDevice(home)?
+        assert haoshoku_shared.readDeviceType(home) { _ => assert false } == "pc"
+        let profiles = configureChromiumProfiles(home, original) { _, _, _ => assert false; wrote() }
+        assert profiles.status is .Skipped
+        assert said(profiles) == "warning Malformed ~/.haoshoku.json; leaving it unchanged."
+        let flags = configureBraveOriginFlags(home, original, "", { => true }) { _, _, _ => assert false; wrote() }
+        assert flags.status is .Skipped
+        assert said(flags) == "warning Malformed ~/.haoshoku.json; leaving brave-origin-flags.conf unchanged."
+    }
+}
+
+test "browser profiles edit the fresh config after the device choice" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let home = tmp.path().clone()
+        let original = captureBrowserOriginal(home)
+        chooseDevice(home)?
+        let fresh = std.sys.Fs.read_text("$home/.haoshoku.json")?
+        let requests: Vec<Request> = []
+        let step = configureChromiumProfiles(home, original) { path, options, edit =>
+            answer(path, options, liveFile(fresh), wrote(), mut requests, edit)
+        }
+        assert step.status is .Written && said(step) == "info Seeded Haoshoku setup configuration."
+        assert requests.len() == 1 && requests[0].path == "$home/.haoshoku.json"
+        let asked = requests[0].options
+        assert asked.publication is .SwapOrInPlaceForLink && !asked.versionedBackup && asked.freshMode == 0o666
+        let text = std.text.from_utf8_lossy(requests[0].text.view_of())
+        assert fresh.contains("\"deviceType\"")
+        assert text == fresh.replace("\n}", ",\"chromiumProfiles\":[$FLUX_JSON]\n}")
+    }
+}
+
+test "browser profiles keep a registry or a broken file found at either read" {
+    let custom = "{\"chromiumProfiles\":[{\"id\":\"own\",\"class\":\"own\",\"monitor\":\"DP-2\"}]}"
+    let gone = configureChromiumProfiles("/home", .Bytes(bytesOf(custom))) { _, _, _ => assert false; wrote() }
+    assert gone.status is .Unchanged && gone.messages.is_empty()
+    let requests: Vec<Request> = []
+    for (text, expected) in [(custom, ""), ("{broken", "warning Malformed ~/.haoshoku.json; leaving it unchanged.")] {
+        let step = configureChromiumProfiles("/home", .Bytes(bytesOf("{}"))) { path, options, edit =>
+            answer(path, options, liveFile(text), wrote(), mut requests, edit)
+        }
+        assert said(step) == expected && requests.is_empty()
+        if expected.is_empty() { assert step.status is .Unchanged } else { assert step.status is .Skipped }
+    }
+}
+
+test "browser profiles keep every other byte of a config with invalid UTF-8" {
+    for prior in ["", ",\"chromiumProfiles\" : [false]"] {
+        let text = "{\"note\":\"!\",\"é\":1$prior }\r\n"
+        let after = if prior.is_empty() { text.replace("1 }", "1,\"chromiumProfiles\":[$FLUX_JSON] }") }
+            else { text.replace("[false]", "[$FLUX_JSON]") }
+        let raw = bytesOf(text)
+        let expected = bytesOf(after)
+        raw[9] = 255
+        expected[9] = 255
+        let requests: Vec<Request> = []
+        let step = configureChromiumProfiles("/home", .Bytes(raw.clone())) { path, options, edit =>
+            answer(path, options, BrowserFile { state: .Live, before: raw.clone() }, wrote(), mut requests, edit)
+        }
+        assert step.status is .Written && requests.len() == 1
+        assert same(requests[0].text, expected)
+    }
+}
+
+test "browser flags check for Brave before reading anything" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let home = tmp.path().clone()
+        // The folder would fail as a stock file, and the config is unreadable.
+        let step = configureBraveOriginFlags(home, .Unreadable, home, { => false }) { _, _, _ => assert false; wrote() }
+        assert step.status is .Skipped
+        assert said(step) == "info Brave Origin not found. Skipping flags configuration."
+        assert std.sys.Fs.list(home)?.is_empty()
+        let invalid = BrowserOriginal.Bytes(bytesOf("{\"braveOriginFlags\":[]}"))
+        let refused = configureBraveOriginFlags(home, invalid, home, { => true }) { _, _, _ => assert false; wrote() }
+        assert refused.status is .Skipped && said(refused).contains("Invalid braveOriginFlags")
+    }
+}
+
+test "browser flags use system stock, then local stock, then the built-in list" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let home = tmp.join("home")?
+        let system = tmp.join("system")?
+        let stock = "$home/.local/share/omarchy/config"
+        let original = BrowserOriginal.Bytes(bytesOf("{\"braveOriginFlags\":{\"extra\":[\"--mine\"]}}"))
+        std.sys.write_text(system, "--system\n")?
+        std.sys.Fs.make_dir_all("$stock/chrome-flags.conf")?
+        let requests: Vec<Request> = []
+        // An unreadable local file does not matter while the system one exists.
+        for round in 0..4u64 {
+            if round == 1 { std.sys.Fs.remove(system)? }
+            if round == 2 {
+                std.sys.Fs.remove_tree("$stock/chrome-flags.conf")?
+                std.sys.write_text("$stock/chrome-flags.conf", "--local\n")?
+            }
+            if round == 3 { std.sys.Fs.remove("$stock/chrome-flags.conf")? }
+            let step = configureBraveOriginFlags(home, original, system, { => true }) { path, options, edit =>
+                answer(path, options, BrowserFile { state: .Absent }, wrote(), mut requests, edit)
+            }
+            if round == 1 {
+                assert step.status is .Failed && requests.len() == 1
+                assert said(step).contains("$stock/chrome-flags.conf") && said(step).contains("left unchanged")
+            } else { assert step.status is .Written && said(step) == "success Brave Origin flags written." }
+        }
+        assert requests.len() == 3
+        assert same(requests[0].text, bytesOf("--system\n--mine\n")) && same(requests[1].text, bytesOf("--local\n--mine\n"))
+        let builtin = planBraveOriginFlags(true, .Missing, .None, .None).bytes ?? ""
+        assert same(requests[2].text, bytesOf("$builtin--mine\n"))
+        let asked = requests[0].options
+        assert requests[0].path == "$home/.config/brave-origin-flags.conf"
+        assert asked.publication is .SwapOrInPlaceForLink && asked.versionedBackup && asked.freshMode == 0o666
+        assert std.sys.Fs.exists("$home/.config")?
+    }
+}
+
+test "browser flags leave a linked flags file alone" {
+    provide { std.sys.Host } {
+        for levels in [1u64, 2u64, 3u64] {
+            let tmp = std.r#test.TempDir.new()?
+            defer tmp.close()?
+            let home = tmp.path().clone()
+            std.sys.Fs.make_dir_all("$home/.config")?
+            ardiaChain("$home/.config/brave-origin-flags.conf", "real", levels, levels == 2)?
+            for text in ["", "--mine\n"] {
+                // First a link to nothing, then a working one.
+                if !text.is_empty() { std.sys.write_text("$home/.config/real", text)? }
+                let step = configureBraveOriginFlags(home, .Missing, "", { => true }) { _, _, _ => assert false; wrote() }
+                assert step.status is .Skipped
+                assert said(step) == "warning $FLAGS_LABEL is a symlink; leaving it unchanged."
+            }
+        }
+    }
+}
+
+test "browser steps are silent when a read-only file is already correct" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let home = tmp.path().clone()
+        let denied = BrowserWrite.Denied { target: "" }
+        let requests: Vec<Request> = []
+        let flags = planBraveOriginFlags(true, .Missing, .None, .None).bytes ?? ""
+        let config = "{\"chromiumProfiles\":[$FLUX_JSON]}"
+        for current in [flags.clone(), "--old\n"] {
+            let step = configureBraveOriginFlags(home, .Missing, "", { => true }) { path, options, edit =>
+                answer(path, options, liveFile(current), denied, mut requests, edit)
+            }
+            if current == flags { assert step.status is .Unchanged && step.messages.is_empty() && requests.is_empty() }
+            else { assert step.status is .Skipped && requests.len() == 1 }
+        }
+        for current in [config.clone(), "{}"] {
+            let step = configureChromiumProfiles(home, .Missing) { path, options, edit =>
+                answer(path, options, liveFile(current), denied, mut requests, edit)
+            }
+            if current == config { assert step.status is .Unchanged && step.messages.is_empty() && requests.len() == 1 }
+            else { assert said(step) == "warning Skipped ~/.haoshoku.json because setup cannot write to it. Check file permissions and run setup again." }
+        }
+    }
+}
+
+test "browser flags report the real backup after a write and after later failures" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let home = tmp.path().clone()
+        let path = "$home/.config/brave-origin-flags.conf"
+        for target in [path.clone(), "$home/real/brave-origin-flags.conf"] {
+            let name = if target == path { FLAGS_LABEL.clone() } else { "$FLAGS_LABEL (which points to $target)" }
+            let backup = Option.Some("$target.bak.7")
+            let retry = "run setup again."
+            for (reply, last) in [
+                (BrowserWrite.Written { target: target.clone(), backup: backup.clone(), splitHardLinks: false },
+                    "success Brave Origin flags written."),
+                (.ChangedSinceRead { target: target.clone(), backup: backup.clone() },
+                    "warning $FLAGS_LABEL changed during setup. Review the file and $retry"),
+                (.WriteFailed { target: target.clone(), backup: backup.clone(), kind: .Denied },
+                    "warning Could not write $name (Permission denied). Check the file and $retry"),
+            ] {
+                let requests: Vec<Request> = []
+                let step = configureBraveOriginFlags(home, .Missing, "", { => true }) { asked, options, edit =>
+                    answer(asked, options, liveFile("--old\n"), reply, mut requests, edit)
+                }
+                assert step.backup == backup
+                assert said(step) == "info Backed up $name to $target.bak.7.\n$last"
+                match reply {
+                    .Written { .. } => assert step.status is .Written,
+                    .WriteFailed { .. } => assert step.status is .Failed,
+                    _ => assert step.status is .Skipped,
+                }
+            }
+        }
+    }
+}
+
+test "browser steps name the reason and both paths when a write is refused" {
+    let link = "~/.haoshoku.json (which points to /data/config)"
+    for (reply, expected) in [
+        (BrowserWrite.Denied { target: "/data/config" }, "Skipped $link because setup cannot write to it. Check file permissions and run setup again."),
+        (.Refused { reason: "link loop", path: "/home/.haoshoku.json" }, "Skipped ~/.haoshoku.json: link loop. It was left unchanged."),
+    ] {
+        let requests: Vec<Request> = []
+        let step = configureChromiumProfiles("/home", .Missing) { path, options, edit =>
+            answer(path, options, liveFile("{}"), reply, mut requests, edit)
+        }
+        assert step.status is .Skipped && step.backup.is_none() && said(step) == "warning $expected"
+    }
+}
+
+test "browser steps warn about other hard links once and only after a swap" {
+    let notice = "warning ~/.haoshoku.json was replaced. Other hard links retain the old content and are no longer linked to this file."
+    for split in [true, false] {
+        let requests: Vec<Request> = []
+        let reply = BrowserWrite.Written { target: "", backup: .None, splitHardLinks: split }
+        let step = configureChromiumProfiles("/home", .Missing) { path, options, edit =>
+            answer(path, options, liveFile("{}"), reply, mut requests, edit)
+        }
+        let done = "info Seeded Haoshoku setup configuration."
+        assert said(step) == (if split { "$done\n$notice" } else { done })
+    }
+}
