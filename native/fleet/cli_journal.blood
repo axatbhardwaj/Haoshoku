@@ -24,7 +24,7 @@ priv fn beginCliStage(paths: CliPaths) needs { std.sys.Fs } fails { std.sys.IoEr
     // Reserve the fixed name before making any scratch directories. flock on
     // canonical home serializes Haoshoku processes including linked homes.
     std.sys.Fs.symlink(CLI_STAGE_OWNER, "$state-owner")?
-    std.sys.Fs.make_dir_all(state)?
+    std.sys.Fs.create_dir_mode(state, 0o700)?
 }
 
 priv fn cliJournalIdValid(id: str) -> bool {
