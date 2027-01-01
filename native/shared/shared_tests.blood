@@ -1,0 +1,18 @@
+namespace haoshoku_shared
+
+test "curl returns the runner's failure without retrying" {
+    let calls: u64 = 0
+    let result = runCurl("/usr/bin/curl", [], haoshoku_runtime.Options {}) { argv, opts =>
+        calls += 1
+        assert argv == ["/usr/bin/curl", "-q"]
+        assert !opts.ignoreInput && opts.timeoutMs == 0 && opts.env.is_none()
+        haoshoku_runtime.Outcome {
+            code: 124, signal: 15, timedOut: true, elapsedMs: 503,
+            stdout: "partial", stderr: "expired", stdoutCapped: true, stderrCapped: true,
+        }
+    }
+    assert calls == 1
+    assert result.code == 124 && result.signal == 15 && result.timedOut
+    assert result.elapsedMs == 503 && result.stdoutCapped && result.stderrCapped
+    assert result.stdout == "partial" && result.stderr == "expired"
+}
