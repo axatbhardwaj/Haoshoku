@@ -75,9 +75,11 @@ priv fn serviceBeforeCliRecovery(paths: CliPaths, cliPhase: str, allowed: bool, 
     }
     let unit = serviceUnit(paths)
     let published = true
+    let original = true
     for swap in j.swaps {
         let state = serviceSwapState(unit, stage, swap)?
         if state != .Published { published = false }
+        if state != .Original { original = false }
         if (committed && state != .Published) || (phase == "restoring" && state != .Original) {
             fail std.sys.io(.WouldBlock, "")
         }
@@ -86,11 +88,13 @@ priv fn serviceBeforeCliRecovery(paths: CliPaths, cliPhase: str, allowed: bool, 
         finishServiceStage(paths)?
     } else if phase == "pending" {
         let live = cliLive(paths)?
-        // A failed state is eligible only while the journaled candidate's
-        // executable and complete service definition are still published.
+        // Clear persistent failure only on a fully published candidate or
+        // an installed prior definition whose journaled files are intact.
         let candidate = cliPhase != "discard" && published &&
             live.alias == j.candidate.alias && live.package == j.candidate.package
-        quiesceService(unit, !j.prior.enabled, env, runner, candidate)?
+        let target: QuiesceTarget = if candidate { .Candidate }
+            else if original && j.prior.installed { .Prior } else { .Observed }
+        quiesceService(unit, !j.prior.enabled, env, runner, target)?
     }
 }
 
