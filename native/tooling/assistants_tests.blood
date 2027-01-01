@@ -1,0 +1,178 @@
+namespace haoshoku_tooling
+
+priv struct AssistantTrace {
+    result: AssistantInstallResult,
+    probes: Vec<str>,
+    nodeReads: u64,
+    commands: Vec<Vec<str>>,
+    errors: Vec<str>,
+}
+
+priv fn assistantOptions() -> haoshoku_runtime.Options {
+    haoshoku_runtime.Options { cwd: "/fixture", env: .Some(["HOME=/fixture", "PATH=/custom/bin"]),
+        stdout: .Forward, stderr: .Quiet, timeoutMs: 1200, ignoreInput: true }
+}
+
+priv fn retainsAssistantOptions(options: haoshoku_runtime.Options) {
+    assert options.cwd == "/fixture" && options.env == .Some(["HOME=/fixture", "PATH=/custom/bin"])
+    assert options.stdout is .Forward && options.stderr is .Quiet
+    assert options.timeoutMs == 1200 && options.ignoreInput
+}
+
+priv fn codexTrace(platform: CodexPlatform, present: Vec<str>, npmAfterApt: bool, nodeAfterApt: bool,
+    outcomes: Vec<haoshoku_runtime.Outcome>) -> AssistantTrace {
+    let nodeReads: u64 = 0
+    let npmProbes: u64 = 0
+    let probes: Vec<str> = []
+    let commands: Vec<Vec<str>> = []
+    let errors: Vec<str> = []
+    let result = installCodex(platform, "/fixture", assistantOptions(),
+        { name =>
+            probes.push(name.clone())
+            if name == "npm" { npmProbes += 1 }
+            present.contains(name) || (name == "npm" && npmProbes > 1 && npmAfterApt)
+        },
+        { =>
+            nodeReads += 1
+            if nodeReads > 1 && nodeAfterApt { .Some("v24.10.0") } else { .None }
+        },
+        { argv, options =>
+            retainsAssistantOptions(options)
+            let index = commands.len()
+            commands.push(argv.clone())
+            if index < outcomes.len() { outcomes[index].clone() }
+            else { haoshoku_runtime.Outcome { code: 127 } }
+        }, { _ => () }, { message => errors.push(message.clone()) })
+    AssistantTrace { result, probes, nodeReads, commands, errors }
+}
+
+priv fn assistantExit(code: u8) -> haoshoku_runtime.Outcome {
+    haoshoku_runtime.Outcome { code }
+}
+
+priv fn npmInstallArgv() -> Vec<str> {
+    ["npm", "install", "--global", "--prefix", "/fixture/.local", "@openai/codex"]
+}
+
+priv fn nodeSourceArgv() -> Vec<str> {
+    ["bash", "-c", r#"set -o pipefail; "$@" | sudo bash -"#, "installer", "curl", "-q", "-fsSL",
+        "https://deb.nodesource.com/setup_24.x"]
+}
+
+priv fn nodeAptArgv() -> Vec<str> {
+    ["sudo", "apt-get", "install", "-y", "nodejs"]
+}
+
+test "assistant Codex uses the existing command before any prerequisites" {
+    let trace = codexTrace(.Debian, ["codex"], false, false, [])
+    assert trace.result is .AlreadyInstalled
+    assert trace.probes == ["codex"] && trace.nodeReads == 0
+    assert trace.commands.is_empty() && trace.errors.is_empty()
+}
+
+test "assistant Codex keeps an executable at the local prefix outside PATH" {
+    let trace = codexTrace(.Debian, ["/fixture/.local/bin/codex"], false, false, [])
+    assert trace.result is .AlreadyInstalled
+    assert trace.probes == ["codex", "/fixture/.local/bin/codex"] && trace.nodeReads == 0
+    assert trace.commands.is_empty() && trace.errors.is_empty()
+}
+
+test "assistant Codex uses available npm and preserves its argument boundaries" {
+    for platform in [CodexPlatform.Arch, CodexPlatform.Debian] {
+        let trace = codexTrace(platform, ["npm"], false, false, [assistantExit(0)])
+        assert trace.result is .Installed
+        assert trace.probes == ["codex", "/fixture/.local/bin/codex", "/fixture/.bun/bin/codex", "npm"] && trace.nodeReads == 0
+        assert trace.commands == [npmInstallArgv()] && trace.errors.is_empty()
+    }
+}
+
+test "assistant Codex refuses missing npm on Arch without touching apt" {
+    let trace = codexTrace(.Arch, [], true, true, [])
+    assert trace.commands.is_empty()
+    assert trace.result is .NpmUnavailable
+    assert trace.probes == ["codex", "/fixture/.local/bin/codex", "/fixture/.bun/bin/codex", "npm"] && trace.nodeReads == 0
+    assert trace.errors.len() == 1
+}
+
+test "assistant Codex bootstraps fresh Debian and verifies Node and npm" {
+    let trace = codexTrace(.Debian, [], true, true, [assistantExit(0), assistantExit(0), assistantExit(0)])
+    assert trace.result is .Installed
+    assert trace.commands == [nodeSourceArgv(), nodeAptArgv(), npmInstallArgv()]
+    assert trace.probes == ["codex", "/fixture/.local/bin/codex", "/fixture/.bun/bin/codex", "npm", "node", "npm"]
+    assert trace.nodeReads == 2
+    assert trace.errors.is_empty()
+}
+
+test "assistant Codex stops at each failed Debian prerequisite" {
+    let failures: Vec<(bool, Vec<haoshoku_runtime.Outcome>, Vec<Vec<str>>, str)> = [
+        (true, [assistantExit(7)], [nodeSourceArgv()],
+            "Could not configure the NodeSource Node.js 24 repository."),
+        (true, [assistantExit(0), assistantExit(100)], [nodeSourceArgv(), nodeAptArgv()],
+            "Could not install Node.js 24."),
+        (false, [assistantExit(0), assistantExit(0)], [nodeSourceArgv(), nodeAptArgv()],
+            "Node.js and npm are required to install Codex CLI."),
+    ]
+    for (npmReady, outcomes, expectedArgv, message) in failures {
+        let trace = codexTrace(.Debian, [], npmReady, true, outcomes)
+        assert trace.commands == expectedArgv
+        assert trace.result is .NodeBootstrapFailed
+        assert trace.errors == [message.clone()]
+    }
+}
+
+test "assistant Codex refuses missing Node readback on Debian" {
+    let trace = codexTrace(.Debian, [], true, false, [assistantExit(0), assistantExit(0)])
+    assert trace.commands == [nodeSourceArgv(), nodeAptArgv()]
+    assert trace.result is .NodeBootstrapFailed && trace.nodeReads == 2
+    assert trace.errors == ["Node.js and npm are required to install Codex CLI."]
+}
+
+test "assistant Codex reports npm failures, signals and timeouts" {
+    for outcome in [assistantExit(1), haoshoku_runtime.Outcome { code: 0, signal: 15 },
+        haoshoku_runtime.Outcome { code: 0, timedOut: true }] {
+        let trace = codexTrace(.Arch, ["npm"], false, false, [outcome.clone()])
+        assert trace.result is .InstallFailed
+        assert trace.commands == [npmInstallArgv()] && trace.errors.len() == 1
+    }
+}
+
+priv fn claudeTrace(existing: bool, outcome: haoshoku_runtime.Outcome) -> AssistantTrace {
+    let probes: Vec<str> = []
+    let commands: Vec<Vec<str>> = []
+    let errors: Vec<str> = []
+    let result = installClaude("/fixture", assistantOptions(), { name => probes.push(name.clone()); existing },
+        { argv, options =>
+            retainsAssistantOptions(options)
+            commands.push(argv.clone())
+            outcome.clone()
+        }, { _ => () }, { message => errors.push(message.clone()) })
+    AssistantTrace { result, probes, nodeReads: 0, commands, errors }
+}
+
+test "assistant Claude skips the installer if its command exists" {
+    let trace = claudeTrace(true, assistantExit(7))
+    assert trace.result is .AlreadyInstalled
+    assert trace.probes == ["claude"] && trace.commands.is_empty() && trace.errors.is_empty()
+}
+
+test "assistant Claude uses the fixed curl flags and Bash sink and reports failures" {
+    let argv: Vec<str> = ["bash", "-c", r#"set -o pipefail; "$@" | bash"#, "installer", "curl", "-q",
+        "-fsSL", "https://claude.ai/install.sh"]
+    let installed = claudeTrace(false, assistantExit(0))
+    assert installed.result is .Installed && installed.errors.is_empty()
+    assert installed.probes == ["claude", "/fixture/.local/bin/claude"] && installed.commands == [argv.clone()]
+
+    for outcome in [assistantExit(7), haoshoku_runtime.Outcome { code: 0, signal: 15 },
+        haoshoku_runtime.Outcome { code: 0, timedOut: true }] {
+        let trace = claudeTrace(false, outcome)
+        assert trace.result is .InstallFailed && trace.errors.len() == 1
+        assert trace.probes == ["claude", "/fixture/.local/bin/claude"] && trace.commands == [argv.clone()]
+    }
+}
+
+test "assistant preserves an existing Debian Node when npm is missing" {
+    let trace = codexTrace(.Debian, ["node"], true, true, [])
+    assert trace.commands.is_empty()
+    assert trace.result is .NpmUnavailable && trace.nodeReads == 0
+    assert trace.errors.len() == 1 && trace.errors[0].contains("npm")
+}

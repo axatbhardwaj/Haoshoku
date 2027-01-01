@@ -1,0 +1,237 @@
+namespace haoshoku_tooling
+
+priv fn assistantPython(script: str, args: Vec<str>) -> str
+    needs { std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Net,
+        std.sys.Poll, std.sys.Signals } {
+    let command: Vec<str> = ["python3", "-I", "-B", "-c", script.clone()]
+    for arg in args { command.push(arg.clone()) }
+    let result = haoshoku_runtime.execute(command, haoshoku_runtime.Options { timeoutMs: 5000 })
+    assert result.code == 0 && result.signal == 0 && !result.timedOut
+    result.stdout
+}
+
+priv fn makeAssistantHome(root: str, home: str)
+    needs { std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Net,
+        std.sys.Poll, std.sys.Signals } {
+    let _ = assistantPython(r#"
+import os, sys
+from pathlib import Path
+root, home = map(Path, sys.argv[1:])
+for path in ['.claude/CLAUDE.md', '.claude/settings.json', '.claude/skills/personal/SKILL.md',
+             '.codex/AGENTS.md', '.codex/AGENTS.override.md', '.codex/config.toml',
+             '.codex/skills/personal/SKILL.md', 'alternate Claude/settings.json',
+             'alternate Claude/skills/extra/SKILL.md', 'alternate Codex/config.toml',
+             'alternate Codex/AGENTS.md', 'alternate Codex/skills/extra/SKILL.md',
+             '.bashrc', '.config/opencode/AGENTS.md', '.gemini/GEMINI.md']:
+    file = home / path
+    file.parent.mkdir(parents=True, exist_ok=True)
+    file.write_text('fixture ' + path + '\n')
+    file.chmod(0o640)
+os.link(home / '.claude/settings.json', home / 'settings-alias')
+(home / 'alternate Claude/CLAUDE.md').symlink_to('../.claude/CLAUDE.md')
+(home / '.local/bin').mkdir(parents=True)
+(home / 'custom/bin').mkdir(parents=True)
+(root / 'bin').mkdir()
+(root / 'stubs').mkdir()
+(root / 'trace').mkdir()
+
+def binary(path, body):
+    path.write_text('#!/bin/sh\n' + body + '\n')
+    path.chmod(0o751)
+
+binary(home / 'custom/bin/bun', 'printf "%s\\n" unexpected >> "$TRACE/bun"; exit 97')
+binary(root / 'stubs/assistant', 'printf "%s\\n" fixture-assistant')
+binary(root / 'stubs/node', 'printf "%s\\n" "$@" >> "$TRACE/node"; printf "v24.10.0\\n"')
+binary(root / 'stubs/npm', r'''
+printf '%s\n' "$#" "$@" >> "$TRACE/npm"
+/bin/cp "$STUBS/assistant" "$HOME/.local/bin/codex"
+''')
+binary(root / 'bin/sudo', r'''
+if [ "$1" = bash ]; then exec "$@"; fi
+printf '%s\n' "$#" "$@" >> "$TRACE/apt"
+[ "$#" = 4 ] && [ "$1" = apt-get ] && [ "$2" = install ] && [ "$3" = -y ] &&
+    [ "$4" = nodejs ] || exit 92
+/bin/ln -s "$STUBS/node" "$BIN/node" && /bin/ln -s "$STUBS/npm" "$BIN/npm"
+''')
+binary(root / 'bin/bash', r'''
+if [ "$1" = -c ]; then exec /bin/bash "$@"; fi
+printf '%s\n' "$#" "$@" >> "$TRACE/bash"
+IFS= read -r payload
+case "$payload" in
+  node) [ "$#" = 1 ] && [ "$1" = - ] ;;
+  claude) [ "$#" = 0 ] && /bin/cp "$STUBS/assistant" "$HOME/.local/bin/claude" ;;
+  *) exit 93 ;;
+esac
+''')
+binary(root / 'bin/curl', r'''
+printf '%s\n' "$#" "$@" >> "$TRACE/curl"
+[ "$#" = 3 ] && [ "$1" = -q ] && [ "$2" = -fsSL ] || exit 94
+case "$3" in
+  https://deb.nodesource.com/setup_24.x) printf 'node\n' ;;
+  https://claude.ai/install.sh) printf 'claude\n' ;;
+  *) exit 95 ;;
+esac
+''')
+"#, [root.clone(), home.clone()])
+}
+
+priv fn assistantHomeSnapshot(home: str, allowed: Vec<str>) -> str
+    needs { std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Net,
+        std.sys.Poll, std.sys.Signals } {
+    let args: Vec<str> = [home.clone()]
+    for path in allowed { args.push(path.clone()) }
+    assistantPython(r#"
+import hashlib, json, os, stat, sys
+from pathlib import Path
+home = Path(sys.argv[1])
+ignored = set(sys.argv[2:])
+snapshot = []
+for path in [home, *sorted(home.rglob('*'))]:
+    relative = str(path.relative_to(home))
+    entry = path.lstat()
+    if relative in ignored:
+        continue
+    data = [relative, entry.st_mode, entry.st_ino, entry.st_nlink, entry.st_uid, entry.st_gid]
+    if relative != '.local/bin' or not ignored:
+        data.extend([entry.st_size, entry.st_mtime_ns, entry.st_ctime_ns])
+    if stat.S_ISLNK(entry.st_mode):
+        data.append(os.readlink(path))
+    if stat.S_ISREG(entry.st_mode):
+        data.append(hashlib.sha256(path.read_bytes()).hexdigest())
+    snapshot.append(data)
+print(json.dumps(snapshot))
+"#, args)
+}
+
+priv fn assistantFixtureOptions(root: str, home: str, localOnPath: bool) -> haoshoku_runtime.Options {
+    let path = "$root/bin:$home/custom/bin"
+    if localOnPath { path = "$path:$home/.local/bin" }
+    haoshoku_runtime.Options { cwd: root.clone(), ignoreInput: true, timeoutMs: 5000,
+        env: .Some(["HOME=$home", "PATH=$path", "TRACE=$root/trace", "BIN=$root/bin", "STUBS=$root/stubs",
+            "CLAUDE_CONFIG_DIR=$home/alternate Claude", "CODEX_HOME=$home/alternate Codex"]) }
+}
+
+priv fn assistantFixtureWhich(root: str, home: str, localOnPath: bool, name: str) -> bool
+    needs { std.sys.Env, std.sys.Fs } {
+    if name.starts_with("/") { return haoshoku_runtime.commandExists(name) }
+    haoshoku_runtime.commandExists("$root/bin/$name") || haoshoku_runtime.commandExists("$home/custom/bin/$name") ||
+        (localOnPath && haoshoku_runtime.commandExists("$home/.local/bin/$name"))
+}
+
+test "assistant fake installs preserve the complete home and literal prefix on fresh Debian and rerun" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let root = tmp.path()
+        let home = tmp.join(r#"home $(synthetic) ; * "$HOME""#)?
+        makeAssistantHome(root, home)
+        let allowed: Vec<str> = [".local/bin/claude", ".local/bin/codex"]
+        let before = assistantHomeSnapshot(home, allowed)
+        let opts = assistantFixtureOptions(root, home, true)
+        let results: Vec<AssistantInstallResult> = [.Installed, .AlreadyInstalled]
+        let installedHome = ""
+        for expected in results {
+            let claude = installClaude(home, opts, { name => assistantFixtureWhich(root, home, true, name) },
+                { argv, options => haoshoku_runtime.execute(argv, options) }, { _ => () }, { _ => assert false })
+            let codex = installCodex(.Debian, home, opts, { name => assistantFixtureWhich(root, home, true, name) },
+                { =>
+                    let outcome = haoshoku_runtime.execute(["node", "--version"], opts)
+                    if outcome.code == 0 { .Some(outcome.stdout.trim()) } else { .None }
+                }, { argv, options => haoshoku_runtime.execute(argv, options) },
+                { _ => () }, { _ => assert false })
+            assert claude == expected && codex == expected
+            let after = assistantHomeSnapshot(home, [])
+            if expected is .Installed {
+                assert assistantHomeSnapshot(home, allowed) == before
+                for command in ["claude", "codex"] {
+                    let result = haoshoku_runtime.execute([command.clone()], opts)
+                    assert result.code == 0 && result.stdout == "fixture-assistant\n"
+                }
+                installedHome = after
+            } else {
+                assert after == installedHome
+            }
+        }
+        assert std.sys.Fs.read_text("$root/trace/curl")? ==
+            "3\n-q\n-fsSL\nhttps://claude.ai/install.sh\n3\n-q\n-fsSL\nhttps://deb.nodesource.com/setup_24.x\n"
+        assert std.sys.Fs.read_text("$root/trace/bash")? == "0\n1\n-\n"
+        assert std.sys.Fs.read_text("$root/trace/apt")? == "4\napt-get\ninstall\n-y\nnodejs\n"
+        assert std.sys.Fs.read_text("$root/trace/node")? == "--version\n"
+        assert std.sys.Fs.read_text("$root/trace/npm")? == "5\ninstall\n--global\n--prefix\n$home/.local\n@openai/codex\n"
+        assert !std.sys.Fs.exists("$root/trace/bun")?
+    }
+}
+
+test "assistant existing custom Claude and off-PATH Codex links leave the complete home untouched" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let root = tmp.path()
+        let home = tmp.join("existing home")?
+        makeAssistantHome(root, home)
+        std.sys.Fs.symlink("$root/stubs/assistant", "$home/custom/bin/claude")?
+        std.sys.Fs.symlink("$root/stubs/assistant", "$home/.local/bin/codex")?
+        let before = assistantHomeSnapshot(home, [])
+        let opts = assistantFixtureOptions(root, home, false)
+        assert installClaude(home, opts, { name => assistantFixtureWhich(root, home, false, name) },
+            { argv, options => haoshoku_runtime.execute(argv, options) }, { _ => () }, { _ => () }) is .AlreadyInstalled
+        assert installCodex(.Debian, home, opts, { name => assistantFixtureWhich(root, home, false, name) },
+            { => assert false; .None }, { argv, options => haoshoku_runtime.execute(argv, options) },
+            { _ => () }, { _ => () }) is .AlreadyInstalled
+        assert assistantHomeSnapshot(home, []) == before
+        assert !std.sys.Fs.exists("$root/trace/curl")? && !std.sys.Fs.exists("$root/trace/npm")?
+        assert !std.sys.Fs.exists("$root/trace/apt")? && !std.sys.Fs.exists("$root/trace/bun")?
+    }
+}
+
+test "assistant keeps local Claude outside PATH without calling the installer" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let root = tmp.path()
+        let home = tmp.join("local home")?
+        makeAssistantHome(root, home)
+        std.sys.Fs.symlink("$root/stubs/assistant", "$home/.local/bin/claude")?
+        let before = assistantHomeSnapshot(home, [])
+        let opts = assistantFixtureOptions(root, home, false)
+        let ran = false
+        let result = installClaude(home, opts, { name => assistantFixtureWhich(root, home, false, name) },
+            { _, _ => ran = true; haoshoku_runtime.Outcome { code: 1 } }, { _ => () }, { _ => () })
+        assert !ran
+        assert result is .AlreadyInstalled && assistantHomeSnapshot(home, []) == before
+    }
+}
+
+test "assistant preserves Bun-installed Codex outside PATH before Debian prerequisites" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let root = tmp.path()
+        let home = tmp.join("existing Bun user")?
+        makeAssistantHome(root, home)
+        let _ = assistantPython(r#"
+import os, sys
+from pathlib import Path
+home = Path(sys.argv[1])
+bin_dir = home / ".bun/bin"
+bin_dir.mkdir(parents=True)
+os.link(home / "custom/bin/bun", bin_dir / "bun")
+(bin_dir / "codex").symlink_to(Path(sys.argv[2]) / "stubs/assistant")
+"#, [home.clone(), root.clone()])
+        let before = assistantHomeSnapshot(home, [])
+        let opts = assistantFixtureOptions(root, home, false)
+        let probes: Vec<str> = []
+        let reads: u64 = 0
+        let result = installCodex(.Debian, home, opts, { name =>
+            probes.push(name.clone())
+            assistantFixtureWhich(root, home, false, name)
+        }, { => reads += 1; .None }, { argv, options => haoshoku_runtime.execute(argv, options) },
+            { _ => () }, { _ => () })
+        assert result is .AlreadyInstalled
+        assert probes == ["codex", "$home/.local/bin/codex", "$home/.bun/bin/codex"] && reads == 0
+        assert assistantHomeSnapshot(home, []) == before
+        for command in ["curl", "apt", "npm", "node", "bun", "bash"] {
+            assert !std.sys.Fs.exists("$root/trace/$command")?
+        }
+    }
+}

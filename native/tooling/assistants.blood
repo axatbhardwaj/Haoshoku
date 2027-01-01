@@ -1,0 +1,77 @@
+namespace haoshoku_tooling
+
+@derive(Copy)
+pub enum CodexPlatform { Arch, Debian }
+
+@derive(Copy, Eq)
+pub enum AssistantInstallResult { Installed, AlreadyInstalled, NpmUnavailable, NodeBootstrapFailed, InstallFailed }
+
+priv fn assistantInstallSucceeded(outcome: haoshoku_runtime.Outcome) -> bool {
+    outcome.code == 0 && outcome.signal == 0 && !outcome.timedOut
+}
+
+/// Install only the CLI. The caller supplies command discovery, execution and logging.
+pub fn installClaude(home: str, options: haoshoku_runtime.Options, commandExists: (str) -> bool,
+    runner: (Vec<str>, haoshoku_runtime.Options) -> haoshoku_runtime.Outcome,
+    info: (str) -> (), error: (str) -> ()) -> AssistantInstallResult {
+    if commandExists("claude") || commandExists(std.path.join(home, ".local/bin/claude")) {
+        info("Claude Code already installed.")
+        return .AlreadyInstalled
+    }
+    info("Installing Claude Code...")
+    let outcome = runInstaller("curl", ["-fsSL", "https://claude.ai/install.sh"], .Bash, options, runner)
+    if !assistantInstallSucceeded(outcome) {
+        error("Could not install Claude Code.")
+        return .InstallFailed
+    }
+    .Installed
+}
+
+/// Install Codex under the user's local prefix. The Node reader returns a version
+/// only for a successful, usable Node probe in the same environment as npm.
+pub fn installCodex(platform: CodexPlatform, home: str, options: haoshoku_runtime.Options,
+    commandExists: (str) -> bool, readNode: () -> Option<str>,
+    runner: (Vec<str>, haoshoku_runtime.Options) -> haoshoku_runtime.Outcome,
+    info: (str) -> (), error: (str) -> ()) -> AssistantInstallResult {
+    if commandExists("codex") {
+        info("Codex CLI already installed.")
+        return .AlreadyInstalled
+    }
+
+    let prefix = std.path.join(home, ".local")
+    if commandExists(std.path.join(prefix, "bin/codex")) {
+        info("Codex CLI already installed in the user-local prefix.")
+        return .AlreadyInstalled
+    }
+
+    // Previous releases installed Codex here. A new copy in .local/bin
+    // would shadow it on the T3 service PATH even when this shell misses it.
+    if commandExists(std.path.join(home, ".bun/bin/codex")) {
+        info("Codex CLI already installed in the Bun prefix.")
+        return .AlreadyInstalled
+    }
+
+    if !commandExists("npm") {
+        if platform is .Arch {
+            error("npm is required to install Codex CLI.")
+            return .NpmUnavailable
+        }
+        if commandExists("node") {
+            error("Install npm for the existing Node.js runtime before installing Codex CLI.")
+            return .NpmUnavailable
+        }
+        let installed = ensureNode24Runtime(.SudoAptGet, options, readNode,
+            { version => version.is_some() && commandExists("npm") }, runner,
+            { _ => "Installing Node.js 24 and npm for Codex CLI..." },
+            { _ => "Node.js and npm are required to install Codex CLI." }, info, error)
+        if installed.is_none() { return .NodeBootstrapFailed }
+    }
+
+    info("Installing Codex CLI...")
+    let outcome = runner(["npm", "install", "--global", "--prefix", prefix, "@openai/codex"], options)
+    if !assistantInstallSucceeded(outcome) {
+        error("Could not install Codex CLI.")
+        return .InstallFailed
+    }
+    .Installed
+}
