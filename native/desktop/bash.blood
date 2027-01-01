@@ -21,9 +21,11 @@ priv fn hasBashSourceLine(bytes: [u8]) -> bool {
 pub fn configureBash(home: str, projectRoot: str) -> BashResult
     needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
     let fragment = std.path.join(home, ".config/haoshoku/bashrc")
+    let rc = std.path.join(home, ".bashrc")
     let source = std.path.join(projectRoot, "configs/bash/haoshoku.bash")
+    checkDesktopCompanion(fragment, rc)?
     let changed = copyDesktopAsset(source, fragment)?
-    let startup = inspectDesktopPath(std.path.join(home, ".bashrc"))?
+    let startup = inspectDesktopPath(rc)?
     let before = desktopBytes(startup)?
     if hasBashSourceLine(before) {
         return BashResult { changed: changed, bashrcChanged: false }
