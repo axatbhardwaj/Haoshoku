@@ -1,0 +1,111 @@
+namespace haoshoku_fleet
+
+test "cliArchNpmShadow checks both packaged owners before a diagnostic version probe" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        for layout in ["verified", "absent", "foreign", "foreign-target", "malformed", "upgrade"] {
+            let home = tmp.join(layout)?
+            let system = "$home/.bun/bin"
+            let prefix = "$home/.local"
+            let alias = "$prefix/bin/t3"
+            let stable = "$system/t3"
+            let target = "$system/packaged-t3"
+            let pacman = "$system/pacman"
+            let oldVersion = if layout == "upgrade" { "0.0.99" } else { "0.1.3" }
+            std.sys.Fs.make_dir_all(system)?
+            cliNpmFixture(prefix, oldVersion, "bin/t3.mjs", "managed npm")?
+            fakeCliFile("$system/node", "node fixture")?
+            fakeCliFile("$system/npm", "npm fixture")?
+            if layout != "absent" {
+                fakeCliFile(target, "packaged CLI")?
+                std.sys.Fs.symlink(target, stable)?
+            }
+            let env: Vec<str> = ["PATH=$prefix/bin:$system", "PRIVATE=SYNTHETIC"]
+            let owners: u64 = 0
+            let packagedProbes: u64 = 0
+            let callbackWarning: Option<str> = .None
+            let preparedVersion = if layout == "upgrade" { "0.1.5" } else { oldVersion.clone() }
+            let result = prepareCli(home, env, "0.1.5",
+                .Some(ArchCliPaths { stable: stable.clone(), nightly: "$system/t3-nightly", pacman: pacman.clone() }),
+                { => true }, { argv, opts =>
+                    assert opts.env == .Some(archT3Environment(home, env))
+                    if argv[0] == pacman {
+                        assert argv == [pacman.clone(), "-Qqo", if owners == 0 { stable.clone() } else { target.clone() }]
+                        owners += 1
+                        let owner = if layout == "foreign" || (owners == 2 && layout == "foreign-target") {
+                            "t3code-bin SYNTHETIC_PRIVATE"
+                        } else { "t3code-bin" }
+                        haoshoku_runtime.Outcome { code: 0, stdout: owner }
+                    } else if argv[0] == "$system/npm" && argv.len() > 2 {
+                        assert layout == "upgrade" && argv[4] == "install"
+                        cliNpmFixture(argv[3], "0.1.5", "bin/t3.js", "upgraded CLI") ?? assert false
+                        haoshoku_runtime.Outcome { code: 0 }
+                    } else {
+                        assert argv.len() == 2 && argv[1] == "--version"
+                        let version = if argv[0] == stable {
+                            assert owners == 2
+                            packagedProbes += 1
+                            if layout == "malformed" { "t3 v0.1.4\nSYNTHETIC_PRIVATE" }
+                            else { "t3 v0.1.4+package" }
+                        } else if argv[0].starts_with("$prefix/") {
+                            if (std.sys.Fs.read_text(argv[0]) ?? "") == "upgraded CLI" { "0.1.5" }
+                            else { "t3 v$oldVersion" }
+                        }
+                        else if argv[0] == "$system/node" { "v24.10.0" }
+                        else if argv[0] == "$system/npm" { "10.0.0" }
+                        else { assert false; "" }
+                        haoshoku_runtime.Outcome { code: 0, stdout: version }
+                    }
+                }, { cli =>
+                    callbackWarning = cli.warning.clone()
+                    cli.executable == alias && cli.version == preparedVersion
+                })
+            let .Accepted(cli) = result else { assert false; return }
+            let expectedOwners: u64 = if layout == "absent" { 0 } else if layout == "foreign" { 1 } else { 2 }
+            assert owners == expectedOwners
+            assert packagedProbes == if layout == "verified" || layout == "malformed" || layout == "upgrade" { 1 } else { 0 }
+            assert std.sys.Fs.read_text(alias)? == if layout == "upgrade" { "upgraded CLI" } else { "managed npm" }
+            assert cli.warning == callbackWarning
+            if layout == "absent" {
+                assert cliEntry(stable)?.is_none() && cli.warning.is_none()
+            }
+            else {
+                let expected = if layout == "verified" || layout == "upgrade" { "0.1.4+package" }
+                    else { "unknown version" }
+                let warning = cli.warning ?? ""
+                assert warning.contains("$alias ($oldVersion)") && warning.contains("$stable ($expected)")
+                assert warning.contains("shadowing") && !warning.contains("SYNTHETIC_PRIVATE")
+                assert std.sys.Fs.read_link(stable)? == target
+                assert std.sys.Fs.read_text(target)? == "packaged CLI"
+            }
+        }
+    }
+}
+
+test "cliArchNpmAmbientShadow holds a different ambient command before either version probe" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let home = tmp.join("user")?
+        let prefix = "$home/.local"
+        let custom = "$home/custom"
+        let system = "$home/system"
+        std.sys.Fs.make_dir_all(custom)?
+        std.sys.Fs.make_dir_all(system)?
+        cliNpmFixture(prefix, "0.1.3", "bin/t3.js", "managed npm")?
+        fakeCliFile("$custom/t3", "ambient CLI")?
+        fakeCliFile("$system/t3", "packaged CLI")?
+        let result = prepareCli(home, ["PATH=$custom:$prefix/bin"], "0.1.5",
+            .Some(ArchCliPaths { stable: "$system/t3", nightly: "$system/t3-nightly", pacman: "$system/pacman" }),
+            { => true }, { _, _ =>
+                assert false
+                haoshoku_runtime.Outcome { code: 127 }
+            }, { _ => assert false; false })
+        let .Held(reason) = result else { assert false; return }
+        assert reason.contains("ambient and service PATH")
+        assert std.sys.Fs.read_text("$prefix/bin/t3")? == "managed npm"
+        assert std.sys.Fs.read_text("$custom/t3")? == "ambient CLI"
+        assert std.sys.Fs.read_text("$system/t3")? == "packaged CLI"
+    }
+}
