@@ -26,8 +26,8 @@ pub fn configureGhosttyWithInfo(home: str, projectRoot: str, xdgConfigHome: str,
     let config = std.path.join(paths.configDir, "config")
     let preference = paths.xdgTerminalPreference
     let capture = "${preference}.haoshoku-first-capture"
-    checkDesktopCompanion(config, preference)?
-    checkDesktopCompanion(config, capture)?
+    checkDesktopCompanion(config, preference, true)?
+    checkDesktopCompanion(config, capture, true)?
     checkDesktopCompanion(preference, capture)?
     let copied = copyDesktopAssetWithInfo(source, config, info)?
     if configureXdgTerminalPreferenceWithInfo(preference, "com.mitchellh.ghostty.desktop", info)? {
