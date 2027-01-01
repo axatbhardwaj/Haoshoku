@@ -1,0 +1,10 @@
+namespace haoshoku_shared
+
+/// Callers choose a trusted executable and own the endpoint policy and result checks.
+/// curl only suppresses its default config when -q is the first argument.
+pub fn runCurl(executable: str, policyArgs: Vec<str>, options: haoshoku_runtime.Options,
+    runner: (Vec<str>, haoshoku_runtime.Options) -> haoshoku_runtime.Outcome) -> haoshoku_runtime.Outcome {
+    let argv: Vec<str> = [executable.clone(), "-q"]
+    for arg in policyArgs { argv.push(arg.clone()) }
+    runner(argv, options)
+}
