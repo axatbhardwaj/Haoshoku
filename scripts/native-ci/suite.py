@@ -10,6 +10,7 @@ import sys
 
 
 VERSION = "0.0.26"
+ORIGINAL_MEMBERS = ("arguments", "files", "runtime", "versioning")
 TOKEN = re.compile(r'//[^\n]*|/\*[\s\S]*?\*/|"(?:\\.|[^"\\])*"|[A-Za-z_]\w*|[^\s]')
 
 
@@ -53,10 +54,14 @@ def workspace_members(native):
             f"native/workspace.blood must pin Blood {VERSION}")
     require(fields.get("members") == ["[", '"*"', "]"],
             'native/workspace.blood must use wildcard members ["*"]')
+    for name in ORIGINAL_MEMBERS:
+        require((native / name).is_dir(), f"{native / name} is a required workspace member")
 
     members = []
-    for path in sorted(native.glob("*/package.blood")):
-        name = f"haoshoku_{path.parent.name}"
+    for directory in sorted(path for path in native.iterdir() if path.is_dir()):
+        path = directory / "package.blood"
+        require(path.is_file(), f"{path} is required for every direct package directory")
+        name = f"haoshoku_{directory.name}"
         require(re.fullmatch(r"haoshoku_[a-z][a-z0-9_]*", name), f"invalid library name {name}")
         fields = manifest_fields(path, "Package")
         require(fields.get("name") == [f'"{name}"'], f"{path} must declare {name}")
@@ -64,8 +69,7 @@ def workspace_members(native):
         require("entry" not in fields, f"{path} must be a library without a program entry")
         caps = "".join(fields.get("caps", ["[", "]"]))
         require(re.fullmatch(r"\[(?:\.[A-Z][A-Za-z0-9]*)*\]", caps), f"invalid caps in {path}")
-        members.append(Member(path.parent, name, caps[1:-1].split(".")[1:], "ffi" in fields))
-    require(members, "native/workspace.blood has no package members")
+        members.append(Member(directory, name, caps[1:-1].split(".")[1:], "ffi" in fields))
     return members
 
 
@@ -104,7 +108,7 @@ def check_and_discover(native, members):
 
 
 def joined_tests(native, expected):
-    report = blood_json(native, "test")
+    report = blood_json(native, "test", "--engine", "native")
     summary = {key: report[key] for key in
                ("picked", "executed", "passed", "failed", "skipped", "refused", "omitted", "cached")}
     print(f"Joined native tests: {summary}", flush=True)
