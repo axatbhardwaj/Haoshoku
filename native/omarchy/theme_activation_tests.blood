@@ -13,16 +13,120 @@ test "appearance ignores symbolic templates and preserves personal links" {
         appearanceFixtureWrite(personal, "personal content")?
         std.sys.Fs.make_dir_all("$theme/themed")?
         std.sys.Fs.symlink(personal, source)?
-        installAppearanceTemplate(theme, config)?
+        installAppearanceTemplate(theme, config, .None, { _ => assert false })?
         assert !appearanceEntryExists(dest)
 
         std.sys.Fs.remove(source)?
         appearanceFixtureWrite(source, "from checkout")?
         std.sys.Fs.make_dir_all("$config/themed")?
         std.sys.Fs.symlink(personal, dest)?
-        installAppearanceTemplate(theme, config)?
+        let warned = false
+        installAppearanceTemplate(theme, config, .Some(std.bytes.of_str("personal content")), { message =>
+            assert message.contains("Preserving personal Hyprland template link")
+            warned = true
+        })?
+        assert warned
         assert std.sys.Fs.read_link(dest)? == personal
         assert std.sys.Fs.read_text(personal)? == "personal content"
         assert std.sys.Fs.read_text(source)? == "from checkout"
+        appearanceFixtureWrite(personal, "from checkout")?
+        installAppearanceTemplate(theme, config, .None, { _ => assert false })?
+        assert std.sys.Fs.read_link(dest)? == personal
+    }
+}
+
+test "appearance leaves current template bytes and permissions alone" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close()?
+        let root = temp.path()
+        let theme = "$root/theme"
+        let config = "$root/config"
+        let dest = "$config/themed/hyprland.lua.tpl"
+        appearanceFixtureWrite("$theme/themed/hyprland.lua.tpl", "current")?
+        appearanceFixtureWrite(dest, "current")?
+        let fd = std.sys.Fs.open(dest, .Read)?
+        defer std.sys.Fs.close(move fd)?
+        std.sys.set_file_mode(fd, 0o640)?
+        let original = std.sys.Fs.lstat(dest)?
+        installAppearanceTemplate(theme, config, .Some(std.bytes.of_str("current")), { _ => assert false })?
+        let actual = std.sys.Fs.lstat(dest)?
+        assert actual.inode == original.inode && (actual.mode & 0o777) == 0o640
+        assert std.sys.Fs.read_text(dest)? == "current"
+        assert std.sys.Fs.list("$config/themed")?.len() == 1
+    }
+}
+
+test "appearance refuses atomic template replacement when destination bytes have changed" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close()?
+        let directory = temp.path()
+        let dest = "$directory/hyprland.lua.tpl"
+        appearanceFixtureWrite(dest, "old pin")?
+        let old = AppearanceTemplate { stat: std.sys.Fs.lstat(dest)?, bytes: std.bytes.of_str("old pin") }
+        appearanceFixtureWrite(dest, "my edit")?
+        let failure = try publishAppearanceTemplate(directory, appearanceFollowStat(directory)?, dest,
+            std.bytes.of_str("new pin"), 0o644, .Some(old))
+        assert failure.is_err()
+        assert std.sys.Fs.read_text(dest)? == "my edit"
+        assert std.sys.Fs.list(directory)?.len() == 1
+    }
+}
+
+test "appearance refuses atomic template creation when a personal link wins" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close()?
+        let directory = temp.path()
+        let dest = "$directory/hyprland.lua.tpl"
+        let personal = "$directory/personal"
+        appearanceFixtureWrite(personal, "my edit")?
+        std.sys.Fs.symlink(personal, dest)?
+        let failure = try publishAppearanceTemplate(directory, appearanceFollowStat(directory)?, dest,
+            std.bytes.of_str("new pin"), 0o644, .None)
+        assert failure.is_err()
+        assert std.sys.Fs.read_link(dest)? == personal
+        assert std.sys.Fs.read_text(personal)? == "my edit"
+        assert std.sys.Fs.list(directory)?.len() == 2
+    }
+}
+
+test "appearance refuses atomic template publication to a retargeted directory link" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close()?
+        let root = temp.path()
+        let directory = "$root/themed"
+        let first = "$root/first"
+        let second = "$root/second"
+        std.sys.Fs.make_dir_all(first)?
+        std.sys.Fs.make_dir_all(second)?
+        std.sys.Fs.symlink(first, directory)?
+        let parent = appearanceFollowStat(directory)?
+        std.sys.Fs.remove(directory)?
+        std.sys.Fs.symlink(second, directory)?
+        let failure = try publishAppearanceTemplate(directory, parent, "$directory/hyprland.lua.tpl",
+            std.bytes.of_str("new pin"), 0o644, .None)
+        assert failure.is_err()
+        assert std.sys.Fs.list(first)?.is_empty() && std.sys.Fs.list(second)?.is_empty()
+        assert std.sys.Fs.read_link(directory)? == second
+    }
+}
+
+test "appearance warns when an updated checkout no longer supplies a template" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close()?
+        let root = temp.path()
+        let config = "$root/config"
+        let dest = "$config/themed/hyprland.lua.tpl"
+        appearanceFixtureWrite(dest, "old pin")?
+        let warned = false
+        installAppearanceTemplate("$root/theme", config, .Some(std.bytes.of_str("old pin")), { message =>
+            assert message.contains("no Hyprland template")
+            warned = true
+        })?
+        assert warned && std.sys.Fs.read_text(dest)? == "old pin"
     }
 }
