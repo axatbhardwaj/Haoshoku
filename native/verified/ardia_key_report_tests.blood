@@ -43,3 +43,11 @@ test "ardiaReport refuses missing, extra and ambiguous records" {
         assert soleArdiaPrimary(report) is .None
     }
 }
+
+// An empty fingerprint is a record already seen, not one still to come.
+test "ardiaReport refuses an empty primary fingerprint even when the pin follows" {
+    let primary = ardiaPub("-")
+    let pin = ardiaFpr(ARDIA_KEY_PIN)
+    assert soleArdiaPrimary("$primary$pin") is .Some(_)
+    assert soleArdiaPrimary("$primary${ardiaFpr("")}$pin") is .None
+}
