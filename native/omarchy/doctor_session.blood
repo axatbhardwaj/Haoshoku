@@ -1,0 +1,123 @@
+namespace haoshoku_omarchy
+
+priv const DOCTOR_MONITOR_FILE: str = ".config/hypr/hyprmoncfg-monitors.lua"
+
+/// Desktop findings in monitor, then config-error order. Home reads receive
+/// fixed relative paths. The injected runner receives the closed doctor probes.
+pub fn runOmarchyDoctorSession(scope: DoctorScope, env: Vec<str>, readHome: str -> Option<str>,
+    runner: (Vec<str>, haoshoku_runtime.Options) -> haoshoku_runtime.Outcome) -> Vec<DoctorFinding> {
+    let findings: Vec<DoctorFinding> = []
+    if !(scope is .Common(.Desktop)) { return findings }
+    if doctorMonitorFinding(env, readHome, runner) is .Some(finding) { findings.push(finding) }
+    if doctorConfigErrorFinding(env, runner) is .Some(finding) { findings.push(finding) }
+    findings
+}
+
+priv fn doctorJsWhitespace(charValue: std.text.Char) -> bool {
+    charValue == 0xfeff || (charValue != 0x85 && std.text.is_whitespace(charValue))
+}
+
+priv fn doctorTrimOutput(text: str) -> str {
+    let start = text.len()
+    let end: u64 = 0
+    let i: u64 = 0
+    while i < text.len() {
+        let scalar = std.text.decode_char(text, i)
+        if !doctorJsWhitespace(scalar.c) {
+            if start == text.len() { start = i }
+            end = i + scalar.len
+        }
+        i += scalar.len
+    }
+    if end == 0 { "" } else { text[start..end].clone() }
+}
+
+priv fn doctorSkipLuaSpace(code: str, start: u64) -> u64 {
+    let i = start
+    while i < code.len() {
+        let scalar = std.text.decode_char(code, i)
+        if !doctorJsWhitespace(scalar.c) { break }
+        i += scalar.len
+    }
+    i
+}
+
+priv fn doctorPanelDisabled(code: str) -> bool {
+    let name = "omarchy_monitor_panel_settings"
+    let offset: u64 = 0
+    while offset < code.len() {
+        let found = code[offset..code.len()].find(name) ?? return false
+        let start = offset + found
+        offset = start + name.len()
+        if start > 0 && doctorLuaWordByte(code.byte(start - 1)) { continue }
+        let equals = doctorSkipLuaSpace(code, offset)
+        if !code.matches_at(equals, "=") { continue }
+        let value = doctorSkipLuaSpace(code, equals + 1)
+        if !code.matches_at(value, "false") { continue }
+        let end = value + 5
+        if end == code.len() || !doctorLuaWordByte(code.byte(end)) { return true }
+    }
+    false
+}
+
+priv fn doctorMonitorFinding(env: Vec<str>, readHome: str -> Option<str>,
+    runner: (Vec<str>, haoshoku_runtime.Options) -> haoshoku_runtime.Outcome) -> Option<DoctorFinding> {
+    let overrides = readHome(DOCTOR_MONITOR_FILE) ?? ""
+    if !doctorPanelDisabled(doctorLuaCode(overrides)) { return .None }
+
+    let main = readHome(".config/hypr/hyprland.lua") ?? ""
+    if !doctorLuaCode(main).contains("hyprmoncfg-monitors") {
+        return .Some(DoctorFinding {
+            class: .SchemaDrift, area: "monitors",
+            message: "Leftover hyprmoncfg-monitors.lua is no longer loaded; see README/omarchy-workspaces.md.",
+            evidence: "~/$DOCTOR_MONITOR_FILE",
+        })
+    }
+
+    let result = runDoctorCommand(.MonitorService, env, runner)
+    // is-active deliberately exits nonzero for recognized inactive states.
+    let state = if result.stdoutCapped { "" } else { doctorTrimOutput(result.stdout) }
+    let finding = match state {
+        "inactive" | "failed" => DoctorFinding {
+            class: .Broken, area: "monitors",
+            message: "hyprmoncfg-monitors.lua disables Omarchy monitor settings but hyprmoncfgd is not running.",
+            evidence: "~/$DOCTOR_MONITOR_FILE",
+        },
+        "active" | "activating" | "reloading" => DoctorFinding {
+            class: .SchemaDrift, area: "monitors",
+            message: "Retired hyprmoncfg still owns monitor settings; see README/omarchy-workspaces.md.",
+            evidence: "hyprmoncfgd.service",
+        },
+        _ => DoctorFinding {
+            class: .Unverified, area: "monitors",
+            message: "User systemd is unavailable; hyprmoncfgd state is unknown.",
+            evidence: "exit ${result.code}",
+        },
+    }
+    .Some(finding)
+}
+
+priv fn doctorConfigErrorFinding(env: Vec<str>,
+    runner: (Vec<str>, haoshoku_runtime.Options) -> haoshoku_runtime.Outcome) -> Option<DoctorFinding> {
+    if appearanceEnvValue(env, "HYPRLAND_INSTANCE_SIGNATURE").is_empty() {
+        return .Some(DoctorFinding {
+            class: .Unverified, area: "hyprland", message: "No Hyprland session; config errors were not checked.",
+            evidence: "HYPRLAND_INSTANCE_SIGNATURE unset",
+        })
+    }
+
+    let result = runDoctorCommand(.ConfigErrors, env, runner)
+    if result.code != 0 || result.stdoutCapped {
+        return .Some(DoctorFinding {
+            class: .Unverified, area: "hyprland", message: "hyprctl could not reach Hyprland (stale session?).",
+            evidence: "exit ${result.code}",
+        })
+    }
+    let output = doctorTrimOutput(result.stdout)
+    if output.is_empty() { return .None }
+    let count = output.split("\n").len()
+    .Some(DoctorFinding {
+        class: .Broken, area: "hyprland", message: "Hyprland reports config errors; run hyprctl configerrors.",
+        evidence: "$count line(s)",
+    })
+}
