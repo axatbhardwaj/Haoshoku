@@ -1,0 +1,81 @@
+namespace haoshoku_omarchy
+
+test "omazed JSONC replaces only the outer value and keeps comments inside an object theme" {
+    let prefix = "// réglages\r\n{\r\n  \"theme\" /* key */ : /* before */ "
+    let previous = "{\"dark\":\"Caelestia /* string */\", /* palette */\r\n    \"nested\": [true, {\"name\": \"night\"},], // fallback\r\n  }"
+    let suffix = " /* after */,\r\n  \"other\": {\"theme\":\"Personal\",},\r\n  \"number\": -123456789012345678901234567890.001E+9999,\r\n}\r\n// end"
+    let selected = "\"Omazed\" /* palette */ // fallback\r\n"
+    let edited = editOmazedTheme("${prefix}${previous}${suffix}")?
+    assert edited == "${prefix}${selected}${suffix}"
+    assert editOmazedTheme(edited)? == edited
+}
+
+test "omazed JSONC uses decoded keys and leaves an already selected theme untouched" {
+    let original = r#"{"th\u0065me" : "\u004fmazed", "theme\u0000": false, "THEME": 1,}"#
+    assert editOmazedTheme(original)? == original
+    assert editOmazedTheme(r#"{"\u0074heme":null,"THeme":false}"#)? ==
+        r#"{"\u0074heme":"Omazed","THeme":false}"#
+    assert editOmazedTheme(r#"{"theme":[false, {}, []]}"#)? == r#"{"theme":"Omazed"}"#
+    assert editOmazedTheme(r#"{"theme":true/*toggled*/,"zoom":1e-2/*kept*/}"#)? ==
+        r#"{"theme":"Omazed"/*toggled*/,"zoom":1e-2/*kept*/}"#
+}
+
+test "omazed JSONC inserts a theme without modifying unknown fields or trailing commas" {
+    assert editOmazedTheme("{}")? == r#"{"theme":"Omazed"}"#
+    let empty = " \t{/* empty */ // ignored \"theme\": 1\r\n} \t\r\n"
+    assert editOmazedTheme(empty)? == " \t{/* empty */ // ignored \"theme\": 1\r\n\"theme\":\"Omazed\"} \t\r\n"
+    let prefix = r#"{"path":"https://example/a/*b*/\"x\"\\", "text":"// ☕", "nested":{"theme":false}"#
+    let member = r#", "theme":"Omazed""#
+    let beforeClose = " /* tail */ // last setting\n\t"
+    assert editOmazedTheme("${prefix}${beforeClose}}")? == "${prefix}${member}${beforeClose}}"
+    let trailing = " /* tail */ , // last setting\n\t}"
+    let edited = editOmazedTheme("${prefix}${trailing}")?
+    assert edited == "${prefix}${member}${trailing}"
+    assert editOmazedTheme(edited)? == edited
+}
+
+test "omazed JSONC refuses duplicate outer theme spellings while permitting duplicate unrelated keys" {
+    for input in [r#"{"theme":"Omazed","theme":null}"#, r#"{"theme":false,"th\u0065me":true}"#] {
+        let error = editOmazedTheme(input) catch {
+            OmazedJsoncError { message } => message,
+        }
+        assert error == "Zed settings contain more than one top-level theme."
+    }
+    let original = r#"{"nested":{"theme":0,"theme":1},"x":0,"x":1,"theme":"Omazed"}"#
+    assert editOmazedTheme(original)? == original
+}
+
+test "omazed JSONC refuses malformed documents even after an already selected theme" {
+    let invalid = [
+        "", "// empty", "null", "[]", "42", "{} {}", "{} /* unclosed", "{,}", "{\"theme\"}",
+        "{\"theme\": }", "{\"theme\": NaN}", "{\"theme\": Infinity}", "{\"theme\": truefalse}",
+        "{\"theme\": 01}", "{\"theme\": -.1}", "{\"theme\": 1.}", "{\"theme\": 1e+}",
+        "{\"theme\": [1,,]}", "{\"theme\": {\"x\": 1 \"y\": 2}}", "{\"x\": 1,,}",
+        "{\"theme\": \"a\n\"}", "{\"theme\": \"a\t\"}", "{\"theme\": \"a\\q\"}",
+        "{\"theme\": \"\\u20Z0\"}", "{\"theme\": \"\\u12\"}", "{\"theme\": \"x\\\"}",
+        "{\"theme\":\"Omazed\",\"other\":[false,}", "{\"theme\":\"Omazed\",\"other\":{x:true}}",
+    ]
+    for input in invalid {
+        let error = editOmazedTheme(input) catch {
+            OmazedJsoncError { message } => message,
+        }
+        assert error == "Zed settings must contain one valid JSONC object."
+    }
+}
+
+test "omazed JSONC bounds nesting and still accepts a deeply nested unrelated value" {
+    let nested = r#"{"theme":"Omazed","other":"#
+    for _ in 0..50 { nested.push("[") }
+    nested.push("null")
+    for _ in 0..50 { nested.push("]") }
+    nested.push("}")
+    assert editOmazedTheme(nested)? == nested
+
+    let excessive = r#"{"theme":"Omazed","other":"#
+    for _ in 0..512 { excessive.push("[") }
+    excessive.push("null")
+    for _ in 0..512 { excessive.push("]") }
+    excessive.push("}")
+    let error = editOmazedTheme(excessive) catch { OmazedJsoncError { message } => message }
+    assert error == "Zed settings must contain one valid JSONC object."
+}

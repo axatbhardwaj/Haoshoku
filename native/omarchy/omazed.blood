@@ -1,0 +1,97 @@
+namespace haoshoku_omarchy
+
+pub struct OmazedRequest {
+    home: str,
+    env: Vec<str> = [],
+    assetRoot: Option<str> = .None,
+    timestamp: Option<i64> = .None,
+}
+
+@derive(Copy)
+pub struct OmazedResult {
+    configured: bool = false,
+    retiredLegacyTheme: bool = false,
+}
+
+priv const OMAZED_HOOK_DIR: str = "omarchy/hooks/theme-set.d"
+priv const OMAZED_HOOK: str = "haoshoku-zed-glass"
+
+/// Select the Zed theme before running the packaged setup. Install the theme
+/// hook and retire the old theme only after setup succeeds.
+pub fn configureOmazed(request: OmazedRequest,
+    runner: (Vec<str>, haoshoku_runtime.Options) -> haoshoku_runtime.Outcome,
+    which: (str, str) -> bool, info: str -> (), warn: str -> ()) -> OmazedResult
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    let path = appearanceEnvValue(request.env, "PATH")
+    if !which("omarchy", path) || !which("omazed", path) {
+        info("Omazed or Omarchy is unavailable; skipping Zed theme sync.")
+        return OmazedResult {}
+    }
+    let home = request.home
+    if !std.path.is_abs(home) || home.contains("\0") {
+        warn("Omazed setup needs an absolute home directory.")
+        return OmazedResult {}
+    }
+    let config = std.path.join(home, ".config")
+    let zed = "$config/zed"
+    let edit = selectOmazedSettings(zed, request.timestamp) catch {
+        OmazedJsoncError { message } => {
+            warn("$message Skipping Omazed setup.")
+            return OmazedResult {}
+        },
+        std.Malformed { .. } | std.sys.IoError { .. } => {
+            warn("Could not safely update Zed settings for Omazed; skipping setup.")
+            return OmazedResult {}
+        },
+    }
+
+    let env = appearanceEnvWithHome(request.env, home)
+    let setup = haoshoku_shared.runOmarchy(["omazed", "setup"], env, "", runner)
+    if !appearanceCommandOk(setup) {
+        if edit is .Some(change) {
+            rollbackOmazedSettings(change) catch {
+                std.sys.IoError { .. } => {
+                    warn("Omazed setup failed and settings rollback was refused or failed. Check Zed settings and its per-edit backup if present.")
+                    return OmazedResult {}
+                },
+            }
+        }
+        warn("Omazed setup failed; keeping the existing Zed theme unchanged.")
+        return OmazedResult {}
+    }
+
+    installOmazedHook(config, request.assetRoot) catch {
+        std.sys.IoError { .. } => warn("Could not safely deploy the Zed theme hook for Omazed; continuing."),
+    }
+    let retired = retireOmazedLegacy("$zed/themes/caelestia.json")?
+    if retired { info("Removed the retired Caelestia Zed theme.") }
+    OmazedResult { configured: true, retiredLegacyTheme: retired }
+}
+
+priv fn installOmazedHook(config: str, root: Option<str>)
+    needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let assetRoot = match root {
+        .Some(path) => path.clone(),
+        .None => haoshoku_files.projectRoot()?,
+    }
+    let source = std.path.join(assetRoot, "configs/$OMAZED_HOOK_DIR/$OMAZED_HOOK")
+    let .Some(assetEntry) = omazedSnapshot(source)? else { fail std.sys.io(.NotFound, source) }
+    let .Some(asset) = assetEntry.file else {
+        fail std.sys.io(.NotFound, source)
+    }
+    let directory = openOmazedDirectory("$config/$OMAZED_HOOK_DIR")?
+    let old = omazedSnapshot(std.path.join(directory.resolved, OMAZED_HOOK))?
+    if old is .Some(entry) && entry.file is .Some(file) &&
+        omazedPermissions(file.stat) == 0o755 && file.bytes == asset.bytes {
+        return
+    }
+    let _ = publishOmazedFile(directory, OMAZED_HOOK, old, asset.bytes, 0o755)?
+}
+
+priv fn retireOmazedLegacy(path: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let .Some(entry) = omazedStat(path)? else { return false }
+    if entry.kind is .Dir { fail std.sys.io(.IsDir, path) }
+    if entry.kind is .Symlink && omazedFollowStat(path)?.is_none() { return false }
+    std.sys.Fs.remove(path)?
+    true
+}
