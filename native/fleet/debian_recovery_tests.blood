@@ -96,10 +96,28 @@ priv fn debianTestJoin(home: str, prior: str, fault: str)
     }, { _ =>
         listener += 1
         if fault == "listener" { .Missing } else { .Loopback }
-    }, { _ => ready += 1; fault == "none" })
+    }, { _ =>
+        ready += 1
+        if fault == "lost-cli-backup" {
+            let backup = "$prefix/.haoshoku-t3-install/old-package"
+            std.sys.Fs.rename(backup, "$home/displaced-package") ?? assert false
+        }
+        fault == "none" || fault == "lost-cli-backup"
+    })
 
     assert installs == 1
     assert std.sys.Fs.read_text("$drop/user.conf")? == "personal"
+    if fault == "lost-cli-backup" {
+        assert result is .Held
+        assert listener == 1 && ready == 1 && starts == ["new executable"] && !active
+        let journal = "$prefix/.haoshoku-t3-install"
+        assert std.sys.Fs.read_text("$journal/service/old-0")? == "old service"
+        assert std.sys.Fs.read_text("$home/displaced-package/bin/t3.js")? == "old executable"
+        assert std.sys.Fs.read_text(alias)? == "new executable"
+        assert std.sys.Fs.read_text(unit)? == "new service"
+        assert cliEntry("$journal/pending")?.is_some()
+        return
+    }
     assert cliEntry("$prefix/.haoshoku-t3-install")?.is_none()
     if fault == "none" {
         assert result is .Accepted && active && enabled
@@ -175,5 +193,13 @@ test "debianRecovery verifies that a successful enable actually enabled the serv
         let tmp = std.r#test.TempDir.new()?
         defer tmp.close()?
         debianTestJoin(tmp.join("home")?, "missing", "enable-lies")?
+    }
+}
+
+test "debianRecovery holds before acceptance if the prior CLI backup disappears" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        debianTestJoin(tmp.join("home")?, "active", "lost-cli-backup")?
     }
 }
