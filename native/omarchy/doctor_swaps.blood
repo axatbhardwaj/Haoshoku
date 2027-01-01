@@ -1,0 +1,115 @@
+namespace haoshoku_omarchy
+
+/// A direct child of a stock directory. Adapters keep any resolved reads
+/// inside the stock tree. Each name is a single path component.
+pub enum DoctorStockEntry { Directory(str), File(str) }
+
+priv const DOCTOR_SWAP_REGISTRY: str = "configs/omarchy/keybinding-swaps.json"
+
+priv enum DoctorSwapRegistry { Unreadable, MissingRows, Rows(Vec<u8>) }
+
+/// Read the fixed registry from the repository and the fixed stock tree under
+/// OMARCHY_PATH. A missing listing makes the tree unverified. A missing file
+/// contributes empty text, just as in the JavaScript doctor.
+pub fn runOmarchyDoctorSwaps(scope: DoctorScope, readRepo: str -> Option<str>,
+    listStock: str -> Option<Vec<DoctorStockEntry>>, readStock: str -> Option<str>) -> Vec<DoctorFinding> {
+    let findings: Vec<DoctorFinding> = []
+    if !(scope is .Common(.Desktop)) { return findings }
+
+    let registry = parseDoctorSwapRegistry(readRepo(DOCTOR_SWAP_REGISTRY) ?? "") catch {
+        std.json.Bad { .. } => .Unreadable,
+    }
+    if registry is .Unreadable {
+        return [DoctorFinding {
+            class: .Unverified, area: "keybindings", message: "$DOCTOR_SWAP_REGISTRY is unreadable.",
+        }]
+    }
+
+    let omarchyPath = haoshoku_shared.OMARCHY_PATH
+    let root = "$omarchyPath/default/hypr"
+    let .Some(stock) = doctorStockLua(root, listStock, readStock) else {
+        return [DoctorFinding {
+            class: .Unverified, area: "keybindings", message: "Stock Omarchy bindings are unreadable.",
+            evidence: root,
+        }]
+    }
+
+    let compared = doctorSwapFindings(registry, stock) catch { std.json.Bad { .. } => .None }
+    compared ?? [DoctorFinding {
+        class: .Broken, area: "keybindings", message: "Omarchy swap registry check failed.",
+        evidence: DOCTOR_SWAP_REGISTRY,
+    }]
+}
+
+priv fn parseDoctorSwapRegistry(text: str) -> DoctorSwapRegistry fails { std.json.Bad } {
+    let document = std.json.Cursor.new(text)
+    let .Some(root) = document.next_doc()? else { return .Unreadable }
+    if !document.at_end() || root.kind()? == .Null { return .Unreadable }
+    if root.kind()? != .Object { return .MissingRows }
+    let .Some(rows) = doctorSwapField(root, "swaps")? else { return .MissingRows }
+    .Rows(rows)
+}
+
+priv fn doctorSwapDrift(evidence: str) -> DoctorFinding {
+    DoctorFinding {
+        class: .SchemaDrift, area: "keybindings",
+        message: "Swap registry records a stock binding Omarchy no longer ships.",
+        evidence: evidence.clone(),
+    }
+}
+
+priv fn doctorSwapFindings(registry: DoctorSwapRegistry, stock: str) -> Option<Vec<DoctorFinding>>
+    fails { std.json.Bad } {
+    let .Rows(raw) = registry else { return .None }
+    let rows = std.json.Cursor.new(raw)
+    let findings: Vec<DoctorFinding> = []
+    let kind = rows.kind()?
+    if kind == .Str {
+        // A JSON string is iterable in JavaScript. Its characters have no
+        // previous_binding or hl_unbind property.
+        if !stock.contains("undefined") {
+            for _ in rows.as_str()?.chars() { findings.push(doctorSwapDrift("")) }
+        }
+        return .Some(findings)
+    }
+    if kind != .Array { return .None }
+    while rows.next_elem()? is .Some(row) {
+        let rowKind = row.kind()?
+        if rowKind == .Null { return .None }
+        let field: Option<Vec<u8>> = if rowKind == .Object {
+            doctorSwapField(row, "previous_binding")?
+        } else { .None }
+        let .Some(binding) = doctorSwapJsString(field)? else { return .None }
+        if stock.contains(binding) { continue }
+        let unbind: Option<Vec<u8>> = if rowKind == .Object {
+            doctorSwapField(row, "hl_unbind")?
+        } else { .None }
+        let .Some(evidence) = doctorSwapEvidence(unbind)? else { return .None }
+        findings.push(doctorSwapDrift(evidence))
+    }
+    .Some(findings)
+}
+
+priv fn doctorStockLua(dir: str, listStock: str -> Option<Vec<DoctorStockEntry>>,
+    readStock: str -> Option<str>) -> Option<str> {
+    let .Some(entries) = listStock(dir) else { return .None }
+    let chunks: Vec<str> = []
+    for entry in entries {
+        let name = match entry {
+            .Directory(name) | .File(name) => name.clone(),
+        }
+        if name.is_empty() || name == "." || name == ".." || name.contains("/") || name.contains("\u{0}") {
+            return .None
+        }
+        let path = "$dir/$name"
+        if entry is .Directory(_) {
+            let .Some(nested) = doctorStockLua(path, listStock, readStock) else { return .None }
+            chunks.push(nested)
+        } else if name.ends_with(".lua") {
+            chunks.push(readStock(path) ?? "")
+        } else {
+            chunks.push("")
+        }
+    }
+    .Some(std.text.join(chunks, "\n"))
+}
