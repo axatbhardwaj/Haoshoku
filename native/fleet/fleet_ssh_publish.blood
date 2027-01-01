@@ -26,12 +26,9 @@ priv fn prepareFleetSshDirectory(path: str, home: str) needs { std.sys.Fs } fail
 /// Read-only and always complete: the report, then key cache, fragment and the config with the Include.
 priv fn planFleetSsh(ssh: str, fleet: haoshoku_shared.Fleet, own: str, report: str) -> FleetSshPlan
     needs { std.sys.Fs, std.sys.Process } fails { FleetSshFailed } {
-    let step = FLEET_SSH_KEYS_STEP.clone()
+    let step = FLEET_SSH_CONFIG_STEP.clone()
     let plan = FleetSshPlan { files: [], warnings: [] }
     try {
-        // Judge the report first, even when the key cache is skipped.
-        let _ = fleetSshKeys(fleet, own, report, "")?
-        step = FLEET_SSH_CONFIG_STEP.clone()
         for path in [ssh.clone(), "$ssh/config.d"] { let _ = hasFleetSshDirectory(path)? }
         let names = fleetSshNames(ssh, fleet)
         let fragment = readFleetSshFile("$ssh/$FLEET_SSH_FRAGMENT", step)?
@@ -43,8 +40,9 @@ priv fn planFleetSsh(ssh: str, fleet: haoshoku_shared.Fleet, own: str, report: s
         let cache = readFleetSshFile("$ssh/known_hosts_fleet", step)?
         let cached = fleetSshText(cache) ?? "binary"
         let refreshed = ownedFleetSshCache(cached, fleet.tailnet) || (generated && ownedFleetSshCache(cached, previous))
+        // Judge the report even when the key cache is skipped.
+        let keys = fleetSshKeys(fleet, own, report, cached)?
         if !holdFleetSsh(cache, names, refreshed, mut plan) {
-            let keys = fleetSshKeys(fleet, own, report, cached)?
             for warning in keys.warnings { plan.warnings.push(warning.clone()) }
             cache.bytes = keys.text.into_bytes().into_vec()
             plan.files.push(cache)
@@ -56,9 +54,9 @@ priv fn planFleetSsh(ssh: str, fleet: haoshoku_shared.Fleet, own: str, report: s
         }
         let config = readFleetSshFile("$ssh/config", step)?
         let old = fleetSshBytes(config) ?? []
-        // A private key may have any name. An Include would break it.
-        let settings = !std.bytes.starts_with(old, std.bytes.of_str("-----BEGIN "))
-        if !holdFleetSsh(config, names, settings, mut plan) {
+        // A key may have any name. An Include would break it.
+        let found: Vec<str> = [start.clone() for start in SSH_KEY_STARTS if std.bytes.starts_with(old, std.bytes.of_str(start))]
+        if !holdFleetSsh(config, names, found.is_empty(), mut plan) {
             config.bytes = withFleetSshInclude(old)
             config.userOwned = true
             plan.files.push(config)
