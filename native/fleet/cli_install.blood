@@ -111,6 +111,7 @@ priv fn commitPreparedCli(paths: CliPaths, published: bool) -> bool needs { std.
     let servicePending = cliEntry("$stage/pending")?.is_some()
     if servicePending { verifyPublishedService(paths)? }
     if published {
+        if servicePending { verifyCliBackups(paths, readCliJournal("${paths.state}/pending")?, false)? }
         markCliAccepted(paths)?
     } else if servicePending {
         std.sys.Fs.rename("$stage/pending", "$stage/accepted")?
