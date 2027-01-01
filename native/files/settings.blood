@@ -9,6 +9,7 @@ pub struct SettingPath {
     directory: std.sys.Stat,
     entry: Option<std.sys.Stat>,
     state: SettingState,
+    links: Vec<std.sys.FileId>,
 }
 
 pub fn settingParent(path: str) -> str fails { std.sys.IoError } {
@@ -55,51 +56,92 @@ pub fn physicalSettingEntry(path: str) -> str needs { std.sys.Fs } fails { std.s
     std.path.join(std.sys.Fs.resolve(settingParent(path)?)?, name)
 }
 
-priv fn inspectSettingLink(path: str, physical: str) -> (str, SettingState)
-    needs { std.sys.Fs } fails { std.sys.IoError } {
+priv fn settingRefusal(kind: std.sys.IoKind, path: str) -> SettingRefusal
+    fails { std.sys.IoError } {
+    let reason: SettingRefusalReason = if settingDenied(kind) { .InaccessibleFolder }
+        else if kind is .NotDir { .NotRegularFile }
+        else if kind is .Other(code) && code == std.os.ELOOP { .Loop }
+        else { fail std.sys.io(kind, path) }
+    SettingRefusal { reason: reason, path: path.clone() }
+}
+
+priv fn inspectSettingLink(physical: str, allowMissingParent: bool) -> (str, SettingState, Vec<std.sys.FileId>)
+    needs { std.sys.Fs } fails { std.sys.IoError, SettingRefusal } {
     let hop = physical.clone()
+    let links: Vec<std.sys.FileId> = []
     for depth in 1..=40 {
+        let stat = std.sys.Fs.lstat(hop)?
+        if links.contains(identity(stat)) { fail SettingRefusal { reason: .Loop, path: hop } }
+        links.push(identity(stat))
         let link = std.sys.Fs.read_link(hop)?
         let parent = settingParent(hop)?
         let raw = if std.path.is_abs(link) { link.clone() } else { "$parent/$link" }
-        let target = physicalSettingEntry(raw)?
-        if target == physical || target == "$physical.orig" || target == "$physical.bak" ||
+        let target = physicalSettingEntry(raw) catch {
+            std.sys.IoError { kind, path } => fail settingRefusal(kind, path)?,
+        }
+        if target == "$physical.orig" || target == "$physical.bak" ||
             target.starts_with("$physical.bak.") || target == "$physical.haoshoku-first-capture" {
-            fail std.sys.io(.Invalid, "$path: link chain returns to the setting or its backup")
+            fail SettingRefusal { reason: .BackupAlias, path: target }
         }
         let slash = raw.ends_with("/")
-        let file = try { if slash { settingEntry(target)? } else { settingEntry(raw)? } } catch {
-            std.sys.IoError { kind, .. } => {
-                if kind is .NotDir { fail std.sys.io(.Invalid, "$path: linked target must be a regular file") }
-                fail std.sys.io(kind, path)
+        let entry = if slash { settingEntry(target)? } else { settingEntry(raw)? }
+        let .Some(stat) = entry else {
+            if !slash && depth == 1 {
+                if !allowMissingParent && !(followSettingPath(settingParent(raw)?)?.kind is .Dir) {
+                    fail SettingRefusal { reason: .NotRegularFile, path: target }
+                }
+                return (target, .BrokenLink(raw), links)
             }
-        }
-        let .Some(stat) = file else {
-            if depth == 1 { return (target, .BrokenLink(raw)) }
-            fail std.sys.io(.Invalid, "$path: link chain ends at a missing file")
+            fail SettingRefusal { reason: .BrokenChain, path: target }
         }
         if !slash && stat.kind is .Symlink { hop = target; continue }
-        if slash || !(stat.kind is .File) { fail std.sys.io(.Invalid, "$path: linked target must be a regular file") }
-        return (target, .Live(stat))
+        if slash || !(stat.kind is .File) { fail SettingRefusal { reason: .NotRegularFile, path: target } }
+        return (target, .Live(stat), links)
     }
-    fail std.sys.io(.Invalid, "$path: link chain loops or exceeds 40 links")
+    fail SettingRefusal { reason: .Loop, path: physical.clone() }
+}
+
+priv fn inspectSettingSnapshot(path: str, allowMissingParent: bool = false) -> SettingPath
+    needs { std.sys.Fs } fails { std.sys.IoError, SettingRefusal } {
+    let parent = settingParent(path)?
+    let directory = followSettingPath(parent) catch {
+        std.sys.IoError { kind, path } => fail settingRefusal(kind, path)?,
+    }
+    if !(directory.kind is .Dir) { fail SettingRefusal { reason: .NotRegularFile, path: parent } }
+    let entry = settingEntry(path) catch {
+        std.sys.IoError { kind, path } => fail settingRefusal(kind, path)?,
+    }
+    let physical = physicalSettingEntry(path) catch {
+        std.sys.IoError { kind, path } => fail settingRefusal(kind, path)?,
+    }
+    let noLinks: Vec<std.sys.FileId> = []
+    let (target, state, links) = if entry is .Some(stat) {
+        match stat.kind {
+            .Symlink => inspectSettingLink(physical, allowMissingParent) catch {
+                SettingRefusal { reason, path } => fail SettingRefusal { reason: reason, path: path },
+                std.sys.IoError { kind, path } => fail settingRefusal(kind, path)?,
+            },
+            .File => (physical.clone(), SettingState.Live(stat), noLinks),
+            _ => fail SettingRefusal { reason: .NotRegularFile, path: path.clone() },
+        }
+    } else { (physical.clone(), SettingState.Absent, noLinks) }
+    SettingPath { requested: path.clone(), physical: physical, target: target,
+        directory: directory, entry: entry, state: state, links: links }
 }
 
 pub fn inspectSettingPath(path: str) -> SettingPath needs { std.sys.Fs } fails { std.sys.IoError } {
-    let parent = settingParent(path)?
-    let directory = followSettingPath(parent)?
-    if !(directory.kind is .Dir) { fail std.sys.io(.NotDir, parent) }
-    let entry = settingEntry(path)?
-    let physical = physicalSettingEntry(path)?
-    let (target, state) = if entry is .Some(stat) {
-        match stat.kind {
-            .Symlink => inspectSettingLink(path, physical)?,
-            .File => (physical.clone(), SettingState.Live(stat)),
-            _ => fail std.sys.io(.Invalid, path),
-        }
-    } else { (physical.clone(), SettingState.Absent) }
-    SettingPath { requested: path.clone(), physical: physical, target: target,
-        directory: directory, entry: entry, state: state }
+    inspectSettingSnapshot(path, true) catch {
+        SettingRefusal { reason, path: failed } => {
+            match reason {
+                .BrokenChain => fail std.sys.io(.Invalid, "$path: link chain ends at a missing file ($failed)"),
+                .Loop => fail std.sys.io(.Invalid, "$path: link chain loops or exceeds 40 links"),
+                .InaccessibleFolder => fail std.sys.io(.Denied, failed),
+                .NotRegularFile => fail std.sys.io(.Invalid, "$path: setting must be a regular file"),
+                .BackupAlias => fail std.sys.io(.Invalid, "$path: link chain returns to the setting or its backup"),
+            }
+        },
+        std.sys.IoError { kind, path: failed } => fail std.sys.io(kind, failed),
+    }
 }
 
 priv fn sameSettingState(before: SettingState, after: SettingState) -> bool {
@@ -113,7 +155,7 @@ priv fn sameSettingState(before: SettingState, after: SettingState) -> bool {
 
 pub fn verifySettingPath(original: SettingPath) needs { std.sys.Fs } fails { std.sys.IoError } {
     let current = inspectSettingPath(original.requested)?
-    if current.target != original.target || current.physical != original.physical ||
+    if current.target != original.target || current.physical != original.physical || current.links != original.links ||
         !sameSettingEntry(original.directory, current.directory) ||
         !sameOptionalSettingFile(original.entry, current.entry) || !sameSettingState(original.state, current.state) {
         fail std.sys.io(.WouldBlock, original.requested)
@@ -204,6 +246,13 @@ pub fn publishSettingBytes(path: SettingPath, before: [u8], after: [u8], preserv
     }
     let dest = if publication is .ReplaceLink { path.physical.clone() } else { path.target.clone() }
     let stage = std.sys.AtomicFile.create(dest, if preserveMode.is_some() { 0o600 } else { 0o666 })?
+    publishStagedSetting(path, before, after, preserveMode, publication, move stage)?
+}
+
+priv fn publishStagedSetting(path: SettingPath, before: [u8], after: [u8], preserveMode: Option<u32>,
+    publication: SettingDestination, move stage: std.sys.AtomicFile)
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let dest = if publication is .ReplaceLink { path.physical.clone() } else { path.target.clone() }
     let (name, fd) = stage.into_parts()
     let owned = std.sys.Fs.stat_fd(fd) catch {
         std.sys.IoError { kind, .. } => {
@@ -218,14 +267,73 @@ pub fn publishSettingBytes(path: SettingPath, before: [u8], after: [u8], preserv
     if !sameSettingEntry(owned, staged) || settingMode(staged) != mode {
         fail std.sys.io(.WouldBlock, path.requested)
     }
-    verifySettingPath(path)?
+    verifySettingSnapshot(path, before)?
     if path.state is .Absent || publication is .CreateLinkedTarget {
         std.sys.Fs.link_os(name, std.path.OsPath.from_str(dest))?
         return
     }
+    let temporary = name.to_str() catch { std.Malformed { .. } => fail std.sys.io(.Invalid, path.requested) }
+    std.sys.Fs.rename(temporary, dest)?
+}
+
+priv fn verifySettingSnapshot(path: SettingPath, before: [u8])
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    verifySettingPath(path) catch {
+        std.sys.IoError { kind, path: failed } => {
+            if settingMoved(kind) || settingDenied(kind) || kind is .Invalid {
+                fail std.sys.io(.WouldBlock, path.requested)
+            }
+            fail std.sys.io(kind, failed)
+        }
+    }
     if path.state is .Live(_) && std.bytes.cmp(settingBytes(path)?, before) != .Equal {
         fail std.sys.io(.WouldBlock, path.requested)
     }
-    let temporary = name.to_str() catch { std.Malformed { .. } => fail std.sys.io(.Invalid, path.requested) }
-    std.sys.Fs.rename(temporary, dest)?
+}
+
+priv fn publishUpdatedSetting(path: SettingPath, before: [u8], after: [u8], mode: Option<u32>,
+    options: SettingOptions, attempting: () -> ()) -> bool
+    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let live = path.state is .Live(_)
+    if live && options.publication is .InPlace {
+        writeSettingInPlace(path, before, after, mode, attempting)?
+        return false
+    }
+    let canFallBack = live && options.publication is .SwapOrInPlaceForLink &&
+        path.entry is .Some(entry) && entry.kind is .Symlink
+    let fresh = options.freshMode & (options.modeCeiling ?? 0o777)
+    let stage = std.sys.AtomicFile.create(path.target, if live { 0o600 } else { fresh }) catch {
+        std.sys.IoError { kind, path: failed } => {
+            if canFallBack && settingDenied(kind) {
+                writeSettingInPlace(path, before, after, mode, attempting)?
+                return false
+            }
+            fail std.sys.io(kind, failed)
+        }
+    }
+    let destination: SettingDestination = if path.state is .BrokenLink(_) { .CreateLinkedTarget } else { .Target }
+    publishStagedSetting(path, before, after, mode, destination, move stage) catch {
+        std.sys.IoError { kind, path: failed } => {
+            if !live && kind is .Exists { fail std.sys.io(.WouldBlock, path.requested) }
+            fail std.sys.io(kind, failed)
+        }
+    }
+    settingHasHardLinks(path)
+}
+
+priv fn writeSettingInPlace(path: SettingPath, before: [u8], after: [u8], mode: Option<u32>, attempting: () -> ())
+    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let .Live(file) = path.state else { fail std.sys.io(.Invalid, path.requested) }
+    let fd = std.sys.Fs.open(path.target, .ReadWriteNoFollow)?
+    defer std.sys.Fs.close(move fd)?
+    lockWithin(fd, path.target)?
+    verifySettingSnapshot(path, before)?
+    if !sameSettingFile(file, std.sys.Fs.stat_fd(fd)?) ||
+        std.bytes.cmp(std.sys.Fs.read_exact_at(fd, 0, file.len)?, before) != .Equal {
+        fail std.sys.io(.WouldBlock, path.requested)
+    }
+    attempting()
+    if mode is .Some(next) && next != settingMode(file) { std.sys.set_file_mode(fd, next)? }
+    std.sys.Fs.write_all(fd, after)?
+    std.sys.Fs.truncate(fd, after.len())?
 }
