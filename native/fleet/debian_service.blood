@@ -11,15 +11,14 @@ pub enum DebianT3Result { Ready(DebianT3Report), Held(DebianT3Report, str) }
 
 /// Supply desktop discovery and operator access from the caller. The readiness
 /// callback must verify loopback and HTTPS before reporting the service ready.
-/// The backup callback saves existing drop-ins and returns the actual path.
+/// The info callback receives the actual path of each saved drop-in backup.
 /// Report the completed changes alongside any Held result.
 pub fn configureDebianT3(inputs: DebianT3Inputs,
     runner: (Vec<str>, haoshoku_runtime.Options) -> haoshoku_runtime.Outcome,
     installer: (Vec<str>, haoshoku_runtime.Options) -> haoshoku_runtime.Outcome,
     desktop: PreparedT3Cli -> Option<DebianT3Desktop>, operator: PreparedT3Cli -> bool,
-    ready: (PreparedT3Cli, DebianT3Desktop) -> bool,
-    backup: str -> Result<Option<str>, std.sys.IoError>, info: str -> (), warn: str -> ())
-    -> DebianT3Result needs { std.sys.Fs, std.sys.Env } {
+    ready: (PreparedT3Cli, DebianT3Desktop) -> bool, info: str -> (), warn: str -> ())
+    -> DebianT3Result needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
     let report = DebianT3Report {}
     let env = inputs.env
     if !debianCommand(["tailscale", "status"], env, runner, true) {
@@ -65,7 +64,7 @@ pub fn configureDebianT3(inputs: DebianT3Inputs,
     }
     if inputs.uid != 0 && !operator(cli) { warn("Could not verify the Tailscale operator. Check operator access before using Serve.") }
 
-    let backupHold = configureDebianDropIns(inputs.home, inputs.uid, backup, info, warn, mut report.dropIns)
+    let backupHold = configureDebianDropIns(inputs.home, inputs.uid, info, warn, mut report.dropIns)
     if backupHold is .Some(reason) { return .Held(report, reason.clone()) }
     if debianManager(inputs.home, cli, desktopPlan, update, runner, mut report) is .Some(reason) {
         return .Held(report, reason.clone())
