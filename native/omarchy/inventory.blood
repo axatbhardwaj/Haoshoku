@@ -1,0 +1,123 @@
+namespace haoshoku_omarchy
+
+pub struct PluginState {
+    id: str,
+    enabled: Option<bool> = .None,
+    clonedFrom: Option<str> = .None,
+}
+
+pub struct PluginInventory {
+    entries: Vec<PluginState>,
+    activeClones: Map<str, str>,
+}
+
+@derive(Copy)
+pub enum SnapshotIssue {
+    CommandFailed(u8),
+    IncompleteOutput,
+    InvalidJson,
+    NotArray,
+    InvalidEntry,
+    NoFirstParty,
+}
+
+pub enum PluginSnapshot {
+    Ready(PluginInventory),
+    Unavailable(SnapshotIssue),
+}
+
+priv fn validPluginId(id: str) -> bool {
+    if id.is_empty() || !std.text.is_ascii_alnum(id.byte(0)) { return false }
+    if id.ends_with(".") || id.contains("..") { return false }
+    for i in 1..id.len() {
+        let c = id.byte(i)
+        if !std.text.is_ascii_alnum(c) && c != 45 && c != 46 && c != 95 { return false }
+    }
+    true
+}
+
+priv fn parseEntry(row: std.json.Cursor) -> Option<PluginState> fails { std.json.Bad } {
+    let kind = row.kind()?
+    if kind == .Str { return .Some(PluginState { id: row.as_str()? }) }
+    if kind != .Object { return .None }
+
+    let id: Option<str> = .None
+    let enabled: Option<std.json.Cursor> = .None
+    let clonedFrom: Option<std.json.Cursor> = .None
+    let fields = row
+    while fields.next_field()? is .Some(field) {
+        if field.key_eq("id") {
+            if id.is_some() { return .None }
+            id = .Some(field.value.as_str()?)
+        } else if field.key_eq("enabled") {
+            if enabled.is_some() { return .None }
+            enabled = .Some(field.value)
+        } else if field.key_eq("clonedFrom") {
+            if clonedFrom.is_some() { return .None }
+            clonedFrom = .Some(field.value)
+        }
+    }
+
+    let .Some(name) = id else { return .None }
+    let state: Option<bool> = .None
+    if enabled is .Some(value) {
+        if value.kind()? != .Null { state = .Some(value.as_bool()?) }
+    }
+    let source: Option<str> = .None
+    if clonedFrom is .Some(value) {
+        if value.kind()? != .Null {
+            let from = value.as_str()?
+            if !from.is_empty() {
+                if !validPluginId(from) { return .None }
+                source = .Some(from)
+            }
+        }
+    }
+    .Some(PluginState { id: name, enabled: state, clonedFrom: source })
+}
+
+priv fn parseInventory(text: str) -> PluginSnapshot fails { std.json.Bad } {
+    let docs = std.json.Cursor.new(text)
+    let .Some(array) = docs.next_doc()? else { return .Unavailable(.InvalidJson) }
+    if !docs.at_end() { return .Unavailable(.InvalidJson) }
+    if array.kind()? != .Array { return .Unavailable(.NotArray) }
+
+    let entries: Vec<PluginState> = []
+    let activeClones: Map<str, str> = Map.new()
+    let seen: Set<str> = Set.new()
+    let firstParty = false
+    while array.next_elem()? is .Some(row) {
+        let parsed = parseEntry(row) catch { std.json.Bad { .. } => .None }
+        let .Some(state) = parsed else { return .Unavailable(.InvalidEntry) }
+        if !validPluginId(state.id) || !seen.insert(state.id.clone()) {
+            return .Unavailable(.InvalidEntry)
+        }
+        if row.kind()? == .Object && state.id.starts_with("omarchy.") { firstParty = true }
+        if state.enabled == .Some(true) && state.clonedFrom is .Some(source) {
+            activeClones.insert(state.id.clone(), source.clone())
+        }
+        entries.push(state)
+    }
+    if !firstParty { return .Unavailable(.NoFirstParty) }
+    .Ready(PluginInventory { entries, activeClones })
+}
+
+/// Bare IDs are installed entries with unknown state. A first-party record
+/// confirms that the shell scan is ready. Refusal never returns partial state.
+pub fn parsePluginSnapshot(text: str) -> PluginSnapshot {
+    // Runtime replaces malformed bytes. A literal replacement marker cannot
+    // be distinguished from decoder repair, so refuse that output.
+    if text.contains("�") { return .Unavailable(.InvalidJson) }
+    parseInventory(text) catch { std.json.Bad { .. } => .Unavailable(.InvalidJson) }
+}
+
+/// Callers own capability gates, reporting and any subsequent effects.
+pub fn readPluginSnapshot(env: Vec<str>, cwd: str,
+    runner: (Vec<str>, haoshoku_runtime.Options) -> haoshoku_runtime.Outcome) -> PluginSnapshot {
+    let listed = haoshoku_shared.runOmarchy(["omarchy", "plugin", "list", "--json"], env, cwd, runner)
+    if listed.signal != 0 || listed.timedOut || listed.stdoutCapped {
+        return .Unavailable(.IncompleteOutput)
+    }
+    if listed.code != 0 { return .Unavailable(.CommandFailed(listed.code)) }
+    parsePluginSnapshot(listed.stdout)
+}
