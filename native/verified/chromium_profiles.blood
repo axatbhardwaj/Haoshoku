@@ -1,0 +1,145 @@
+namespace haoshoku_verified
+
+const FLUX_PROFILE: str = "{\"id\":\"flux\",\"class\":\"chromium-flux\",\"monitor\":\"DP-1\",\"default\":true}"
+const OLD_DEFI_PROFILE: str = "{\"id\":\"defi\",\"class\":\"chromium-defi\",\"monitor\":\"DP-1\"}"
+
+priv fn profileToken(token: str, dot: bool) -> bool {
+    if token.is_empty() || !std.text.is_ascii_alnum(token.byte(0)) { return false }
+    for i in 1..token.len() {
+        let c = token.byte(i)
+        if !(std.text.is_ascii_alnum(c) || c == 95 || c == 45 || (dot && c == 46)) { return false }
+    }
+    true
+}
+
+priv fn profileField(row: std.json.Value, key: str) -> str {
+    let .Some(field) = row.get_view(key) else { return "" }
+    field.as_str() ?? ""
+}
+
+priv fn validRegistry(registry: std.json.Value) -> bool {
+    let .List { items } = registry else { return false }
+    if items.len() == 0 { return false }
+    let ids: Map<str, bool> = Map.new()
+    let classes: Map<str, bool> = Map.new()
+    let selected = false
+    for i in 0..items.len() {
+        let row = items[i]
+        let id = profileField(row, "id")
+        let className = profileField(row, "class")
+        if !profileToken(id, false) || !profileToken(className, true) ||
+            !profileToken(profileField(row, "monitor"), true) { return false }
+        if (ids.get(id) ?? false) || (classes.get(className) ?? false) { return false }
+        ids.insert(id, true)
+        classes.insert(className, true)
+        if row.get_view("default") is .Some(field) {
+            let .Some(active) = field.as_bool() else { return false }
+            if active && selected { return false }
+            selected = selected || active
+        }
+    }
+    true
+}
+
+priv fn profileNumber(raw: str, session: bool) -> str {
+    let n = std.num.parse_f64(raw) catch { std.Malformed { .. } => return raw.clone() }
+    if !n.is_finite() {
+        if !session { return "null" }
+        return if raw.starts_with("-") { "-Infinity" } else { "Infinity" }
+    }
+    if n == 0.0 { return "0" }
+    let shortest = std.json.encode(n)
+    if shortest.ends_with(".0") { return shortest[0..shortest.len() - 2].clone() }
+    let parts = shortest.split("e")
+    if parts.len() != 2 { return shortest }
+    let negative = parts[1].starts_with("-")
+    let exponent = parts[1].replace("-", "").replace("+", "").parse_u64() ?? 999
+    if (negative && exponent > 6) || exponent >= 21 { return shortest }
+    let sign = if n < 0.0 { "-" } else { "" }
+    let digits = parts[0].replace("-", "").replace(".", "")
+    if negative {
+        let zeros = "0".repeat(exponent - 1)
+        return "${sign}0.$zeros$digits"
+    }
+    let point = exponent + 1
+    if point >= digits.len() {
+        let zeros = "0".repeat(point - digits.len())
+        return "$sign$digits$zeros"
+    }
+    let left = digits[0..point]
+    let right = digits[point..digits.len()]
+    "$sign$left.$right"
+}
+
+// Indent only containers. Compact mode is also used for the order-sensitive
+// legacy match and for showing rejected session values.
+priv fn profileJson(value: std.json.Value, pretty: bool, pad: str = "") -> str {
+    let inner = if pretty { "$pad\t" } else { "" }
+    let newline = if pretty { "\n" } else { "" }
+    let parts: Vec<str> = []
+    if value.is_object() {
+        let colon = if pretty { ": " } else { ":" }
+        for key in browserKeys(value) {
+            let .Some(field) = value.get_view(key) else { continue }
+            let name = std.json.encode(key)
+            let content = profileJson(field, pretty, inner)
+            parts.push("$name$colon$content")
+        }
+    } else if value is .List { items } {
+        for i in 0..items.len() { parts.push(profileJson(items[i], pretty, inner)) }
+    } else if value is .Number { value: number } {
+        return profileNumber(number.text, false)
+    } else { return std.json.encode(value) }
+    let open = if value.is_object() { "{" } else { "[" }
+    let close = if value.is_object() { "}" } else { "]" }
+    if parts.is_empty() { return "$open$close" }
+    let body = std.text.join(parts, ",$newline$inner")
+    "$open$newline$inner$body$newline$pad$close"
+}
+
+priv enum ProfileDecision { Keep(BrowserPlan), Seed(std.json.Value, str) }
+
+priv fn profileDecision(input: BrowserConfig) -> ProfileDecision {
+    let read = browserRead(input)
+    if read is .Invalid(reason) {
+        let warning = if reason.starts_with("~") { "~/.haoshoku.json must be an object; leaving it unchanged." }
+            else { "Malformed ~/.haoshoku.json; leaving it unchanged." }
+        return .Keep(BrowserPlan { skipped: true, warning })
+    }
+    let .Valid(parsed) = read else { return .Keep(BrowserPlan { skipped: true }) }
+    let (root, marker) = preserveSurrogates(input, parsed)
+    if root.get_view("claudeSessionName") is .Some(field) {
+        if !field.is_null() && !profileToken(field.as_str() ?? "", false) {
+            let rejected = if field is .Number { value } { profileNumber(value.text, true) }
+                else { profileJson(field, false).replace(marker, "\\u") }
+            let warning = "Refusing to update ~/.haoshoku.json because claudeSessionName has rejected value $rejected; leaving the file unchanged. Set claudeSessionName to one name using letters, digits, underscores, or hyphens, or set it to null."
+            return .Keep(BrowserPlan { skipped: true, warning })
+        }
+    }
+    if root.get_view("chromiumProfiles") is .Some(rows) {
+        if validRegistry(rows) && profileJson(rows, false) != "[$FLUX_PROFILE,$OLD_DEFI_PROFILE]" {
+            return .Keep(BrowserPlan {})
+        }
+    }
+    .Seed(root, marker)
+}
+
+/// Check eligibility twice. Never write the stale pre-prompt copy.
+pub fn planChromiumProfiles(original: BrowserConfig, current: BrowserConfig) -> BrowserPlan {
+    if profileDecision(original) is .Keep(plan) { return plan.clone() }
+    match profileDecision(current) {
+        .Keep(plan) => plan.clone(),
+        .Seed(root, marker) => {
+            let config = std.json.object()
+            if root is .Object { keys, values } {
+                for i in 0..keys.len() { config.push(keys[i].clone(), values[i].clone()) }
+            }
+            let flux = std.json.Value.parse("[$FLUX_PROFILE]") catch {
+                std.json.Bad { .. } => return BrowserPlan { skipped: true }
+            }
+            config.push("chromiumProfiles", flux)
+            let bytes = profileJson(config.finish(), true).replace(marker, "\\u")
+            BrowserPlan { bytes: .Some("$bytes\n") }
+        },
+    }
+}
