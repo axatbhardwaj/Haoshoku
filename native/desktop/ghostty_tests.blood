@@ -369,7 +369,7 @@ test "atomic terminal publication rejects a same-size personal edit and clears i
             std.sys.Fs.write_all(fd, b"fresh\n")?
         }
         let current = std.sys.Fs.lstat(preference)?
-        assert path.file is .Some(original) && sameDesktopFile(original, current)
+        assert path.state is .Live(original) && sameDesktopFile(original, current)
         let refused = try publishDesktopBytes(path, before, "managed\n", .Some(0o640))
         assert refused.is_err()
         assert std.sys.Fs.read_text(preference)? == "fresh\n"
