@@ -1,0 +1,133 @@
+namespace haoshoku_tooling
+
+test "arch packages route exact argv and retry only targets absent after a failed batch" {
+    let snapshots: u64 = 0
+    let trace: Vec<Vec<str>> = []
+    let repoNames: Vec<str> = ["repo-present", "repo-fail", "repo-ok"]
+    let aurNames: Vec<str> = ["aur-ok", "aur-present", "aur-fail"]
+    let asked: Vec<str> = ["aur-ok", "already", "repo-present", "missing", "repo-fail",
+        "aur-present", "bun", "aur-fail", "repo-ok", "bun-bin", " aur-ok \n",
+        "bad;name", "--help", ".hidden", "evil\nname", " bad;name "]
+    let options = haoshoku_runtime.Options {
+        cwd: "/synthetic", env: .Some(["PATH=/synthetic"]), timeoutMs: 54321,
+        ignoreInput: false, stdout: .Forward, stderr: .Forward,
+    }
+    let result = installArchPackageBatch(asked, .Some(.Yay), options, { _ => false },
+        { argv, opts =>
+            trace.push(argv.clone())
+            assert opts.cwd == "/synthetic" && opts.env == .Some(["PATH=/synthetic"])
+            assert opts.timeoutMs == 54321
+            if argv[1] == "-Qq" {
+                assert opts.ignoreInput && opts.stdout is .Capture && opts.stderr is .Quiet
+                snapshots += 1
+                return haoshoku_runtime.Outcome { code: 0,
+                    stdout: match snapshots { 1 => "already\n", 2 => "repo-present\n",
+                        _ => "aur-present\n" } }
+            }
+            if argv[1] == "-Si" {
+                assert opts.ignoreInput && opts.stdout is .Quiet && opts.stderr is .Quiet
+                let available = if argv[0] == "pacman" { repoNames.contains(argv[2]) }
+                    else { aurNames.contains(argv[3]) }
+                return haoshoku_runtime.Outcome { code: if available { 0 } else { 1 } }
+            }
+            assert !opts.ignoreInput && opts.stdout is .Forward && opts.stderr is .Forward
+            let last = argv[argv.len() - 1]
+            let success = (last == "repo-ok" && argv.len() == 7) || last == "aur-ok"
+            haoshoku_runtime.Outcome { code: if success { 0 } else { 1 } }
+        }, { _ => assert false })
+    assert trace == [
+        ["pacman", "-Qq"],
+        ["pacman", "-Si", "aur-ok"], ["yay", "-Si", "--aur", "aur-ok"],
+        ["pacman", "-Si", "repo-present"],
+        ["pacman", "-Si", "missing"], ["yay", "-Si", "--aur", "missing"],
+        ["pacman", "-Si", "repo-fail"],
+        ["pacman", "-Si", "aur-present"], ["yay", "-Si", "--aur", "aur-present"],
+        ["pacman", "-Si", "aur-fail"], ["yay", "-Si", "--aur", "aur-fail"],
+        ["pacman", "-Si", "repo-ok"],
+        ["sudo", "-n", "pacman", "-S", "--needed", "--noconfirm", "repo-present", "repo-fail", "repo-ok"],
+        ["pacman", "-Qq"],
+        ["sudo", "-n", "pacman", "-S", "--needed", "--noconfirm", "repo-fail"],
+        ["sudo", "-n", "pacman", "-S", "--needed", "--noconfirm", "repo-ok"],
+        ["yay", "-S", "--needed", "--noconfirm", "--batchinstall", "aur-ok", "aur-present", "aur-fail"],
+        ["pacman", "-Qq"],
+        ["yay", "-S", "--needed", "--noconfirm", "aur-ok"],
+        ["yay", "-S", "--needed", "--noconfirm", "aur-fail"],
+    ]
+    assert result.installed == ["aur-ok", "repo-present", "aur-present", "repo-ok"]
+    assert result.skipped == ["already", "bun", "bun-bin"]
+    assert result.failed == ["repo-fail", "aur-fail"] && result.held.is_empty()
+    assert result.missing == ["missing"]
+    assert result.invalid == ["bad;name", "--help", ".hidden", "evil\nname"]
+}
+
+test "arch packages bypass all tools when there are no actionable inputs" {
+    let opts = haoshoku_runtime.Options {}
+    let empty = installArchPackageBatch([], .Some(.Yay), opts,
+        { _ => assert false; false }, { _, _ => assert false; haoshoku_runtime.Outcome { code: 0 } },
+        { _ => assert false })
+    assert empty.skipped.is_empty() && empty.invalid.is_empty()
+    let refused = installArchPackageBatch([" bun-bin ", "--help", "bun", "bun-bin"],
+        .Some(.Yay), opts, { _ => assert false; false },
+        { _, _ => assert false; haoshoku_runtime.Outcome { code: 0 } }, { _ => assert false })
+    assert refused.skipped == ["bun-bin", "bun"] && refused.invalid == ["--help"]
+    assert refused.installed.is_empty() && refused.failed.is_empty()
+}
+
+test "arch packages proceed after snapshot failure and find missing non-repository targets" {
+    let trace: Vec<Vec<str>> = []
+    let warnings: Vec<str> = []
+    let result = installArchPackageBatch(["missing", "ignore-partial", "repo"], .None,
+        haoshoku_runtime.Options {}, { _ => false }, { argv, _ =>
+            trace.push(argv.clone())
+            if argv == ["pacman", "-Qq"] {
+                return haoshoku_runtime.Outcome { code: 127, stdout: "ignore-partial\n" }
+            }
+            let ok = argv[0] == "sudo" || argv[2] == "repo"
+            haoshoku_runtime.Outcome { code: if ok { 0 } else { 1 } }
+        }, { message => warnings.push(message.clone()) })
+    assert trace == [["pacman", "-Qq"], ["pacman", "-Si", "missing"],
+        ["pacman", "-Si", "ignore-partial"], ["pacman", "-Si", "repo"],
+        ["sudo", "-n", "pacman", "-S", "--needed", "--noconfirm", "repo"]]
+    assert result.installed == ["repo"] && result.missing == ["missing", "ignore-partial"]
+    assert result.skipped.is_empty() && warnings.len() == 1
+}
+
+priv fn archPackageFixture(path: str, script: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Truncate)?
+    defer std.sys.Fs.close(move fd)?
+    std.sys.Fs.write_all(fd, script)?
+    std.sys.set_file_mode(fd, 0o700)?
+}
+
+test "arch packages execute only fake programs and pass literal arguments through Runtime" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let dir = tmp.path()
+        archPackageFixture(tmp.join("pacman")?, r#"#!/bin/sh
+printf 'pacman|%s\n' "$*" >> trace
+case "$1" in
+    -Qq) exit 0 ;;
+    -Si) [ "$2" = 'literal@a+b.c_9' ] ;;
+    *) exit 99 ;;
+esac
+"#)?
+        archPackageFixture(tmp.join("sudo")?, r#"#!/bin/sh
+printf 'sudo|%s\n' "$*" >> trace
+[ "$#" -eq 6 ] && [ "$1" = -n ] && [ "$2" = pacman ] &&
+[ "$3" = -S ] && [ "$4" = --needed ] && [ "$5" = --noconfirm ] &&
+[ "$6" = 'literal@a+b.c_9' ]
+"#)?
+        let opts = haoshoku_runtime.Options {
+            cwd: dir.clone(), env: .Some(["PATH=$dir", "HOME=$dir"]), ignoreInput: true,
+        }
+        let result = installArchPackageBatch(["literal@a+b.c_9", "evil;touch escaped", "aur"],
+            .Some(.Yay), opts, { _ => false }, { argv, options =>
+                haoshoku_runtime.execute(argv, options)
+            }, { _ => assert false })
+        assert result.installed == ["literal@a+b.c_9"] && result.invalid == ["evil;touch escaped"]
+        assert result.missing == ["aur"] && result.failed.is_empty()
+        assert std.sys.Fs.read_text(tmp.join("trace")?)? ==
+            "pacman|-Qq\npacman|-Si literal@a+b.c_9\npacman|-Si aur\nsudo|-n pacman -S --needed --noconfirm literal@a+b.c_9\n"
+    }
+}
