@@ -34,6 +34,7 @@ pub fn configureBashWithInfo(home: str, projectRoot: str, info: str -> ()) -> Ba
     let mode: Option<u32> = if startup.state is .Live(existing) { .Some(desktopMode(existing)) } else { .None }
     let publication: DesktopPublication = if broken { .CreateLinkedTarget } else { .Target }
     publishDesktopBytes(startup, before, after.view_of(), mode, publication)?
+    if desktopHasHardLinks(startup) { info(desktopHardLinkWarning(rc)) }
     info("Added Haoshoku Bash additions to ~/.bashrc")
     BashResult { changed: changed, bashrcChanged: true }
 }
