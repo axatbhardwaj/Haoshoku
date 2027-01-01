@@ -52,16 +52,18 @@ test "fleetSshInclude is single and first while other bytes stay in place" {
 }
 
 test "fleetSshOwnership recognizes generated text for this tailnet only" {
-    let host = "Host gone\n  HostName gone.lab.t1\n  User a\n$SSH_TAILSCALE_POLICY"
-    assert ownedFleetSshBlocks("", "lab.t1") && ownedFleetSshBlocks(host, "lab.t1")
-    for text in ["stale managed data\n", "Host gone\n", host.replace("lab.t1", "other.t1"), "$host\nHost mine\n  User b\n",
-        host.replace("HostName gone", "HostName private"), host.replace("Checking yes", "Checking no"), "# mine\n$host", "\n"] {
-        assert !ownedFleetSshBlocks(text, "lab.t1")
-    }
-    let line = "gone,gone.lab.t1 ssh-ed25519 T0xE\n"
-    assert ownedFleetSshCache("", "lab.t1") && ownedFleetSshCache("$line$line", "lab.t1")
-    for text in ["github.example ssh-ed25519 T0xE\n", "$line# mine\n", line.replace("lab.t1", "other.t1"),
-        ",.lab.t1 ssh-ed25519 T0xE\n", "a,b.lab.t1 ssh-ed25519 T0xE\n"] {
-        assert !ownedFleetSshCache(text, "lab.t1")
+    provide { std.sys.Host } {
+        let host = "Host gone\n  HostName gone.lab.t1\n  User a\n$SSH_TAILSCALE_POLICY"
+        assert ownedFleetSshBlocks("", "lab.t1") && ownedFleetSshBlocks(host, "lab.t1")
+        for text in ["stale managed data\n", "Host gone\n", host.replace("lab.t1", "other.t1"), "$host\nHost mine\n  User b\n",
+            host.replace("HostName gone", "HostName private"), host.replace("Checking yes", "Checking no"), "# mine\n$host", "\n"] {
+            assert !ownedFleetSshBlocks(text, "lab.t1")
+        }
+        let line = "gone,gone.lab.t1 ssh-ed25519 T0xE\n"
+        assert ownedFleetSshCache("", "lab.t1") && ownedFleetSshCache("$line$line", "lab.t1")
+        for text in ["github.example ssh-ed25519 T0xE\n", "$line# mine\n", line.replace("lab.t1", "other.t1"),
+            ",.lab.t1 ssh-ed25519 T0xE\n", "a,b.lab.t1 ssh-ed25519 T0xE\n"] {
+            assert !ownedFleetSshCache(text, "lab.t1")
+        }
     }
 }
