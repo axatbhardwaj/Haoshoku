@@ -26,7 +26,7 @@ test "parseT3RejectsJunk" {
 
 test "stableFloorOnly" {
     assert T3_VERSION_FLOOR == "0.1.0"
-    for version in ["t3 v0.1.0", "0.1.1+build.2", "v1.0.0", "0.1.0+build-2", "0.10.0"] {
+    for version in ["t3 v0.1.0", "0.1.1+build.2", "v1.0.0", "0.10.0"] {
         assert meetsT3Floor(version)
     }
     for version in [
@@ -37,12 +37,28 @@ test "stableFloorOnly" {
     }
 }
 
-test "largeComponentsMatchBun" {
+test "releaseFloorAcceptsHyphenatedBuildButRejectsPrerelease" {
+    assert meetsT3Floor("0.1.0+build-2")
+    assert !meetsT3Floor("0.1.0-rc+build-2")
+}
+
+test "stableFloorAcceptsU64MaxInEachComponent" {
     assert meetsT3Floor("0.4294967296.0")
     assert meetsT3Floor("18446744073709551615.0.0")
-    assert !meetsT3Floor("18446744073709551616.0.0")
-    assert !meetsT3Floor("0.99999999999999999999.0")
-    assert meetsT3Floor("18446744073709551616.1.0")
-    assert meetsT3Floor("100000000000000000000.0.0")
-    assert !meetsT3Floor("0.0.100000000000000000000")
+    assert meetsT3Floor("0.18446744073709551615.0")
+    assert meetsT3Floor("0.1.18446744073709551615")
+    assert !meetsT3Floor("0.0.18446744073709551615")
+}
+
+test "stableFloorRejectsOverflowInAnyParsedComponent" {
+    for version in [
+        "18446744073709551616.0.0", "18446744073709551616.1.0",
+        "0.18446744073709551616.0", "1.99999999999999999999.0",
+        "0.2.18446744073709551616", "100000000000000000000.0.0",
+        "0.100000000000000000000.0", "0.0.100000000000000000000",
+        "1.2.100000000000000000000+build-2",
+    ] {
+        assert (parseT3Version(version) ?? "") == version
+        assert !meetsT3Floor(version)
+    }
 }
