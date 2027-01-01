@@ -1,0 +1,162 @@
+namespace haoshoku_desktop
+
+pub struct WarpPaths {
+    pub settings: str,
+    pub xdgTerminalPreference: str,
+    pub themePath: str,
+    pub tabConfigDir: str,
+}
+
+pub fn resolveWarpPaths(home: str, xdgConfigHome: str = "", xdgDataHome: str = "") -> WarpPaths {
+    let config = if xdgConfigHome.is_empty() { std.path.join(home, ".config") }
+        else { xdgConfigHome.clone() }
+    let share = if xdgDataHome.is_empty() { std.path.join(home, ".local/share") }
+        else { xdgDataHome.clone() }
+    WarpPaths {
+        settings: std.path.join(config, "warp-terminal/settings.toml"),
+        xdgTerminalPreference: std.path.join(config, "xdg-terminals.list"),
+        themePath: std.path.join(share, "warp-terminal/themes/elysian.yaml"),
+        tabConfigDir: std.path.join(share, "warp-terminal/tab_configs"),
+    }
+}
+
+priv fn warpBackupName(file: str) -> str { "$file.bak" }
+
+priv fn checkWarpCompanion(a: str, b: str)
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    if desktopEntry(desktopParent(a)?)?.is_none() ||
+        desktopEntry(desktopParent(b)?)?.is_none() { return }
+    checkDesktopCompanion(a, b)?
+}
+
+priv fn copyWarpAsset(source: str, dest: str, companions: Vec<str>, info: str -> ())
+    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    for other in companions { checkWarpCompanion(dest, other)? }
+    let _ = copyDesktopAssetWithInfo(source, dest, info)?
+}
+
+priv fn warpSettingsWritable(file: DesktopPath, existing: std.sys.Stat) -> bool
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    if desktopMode(existing) & 0o222 == 0 { return false }
+    let access = std.sys.Fs.open(file.target, .WriteOnly) catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is .Denied || kind is .NotPermitted { return false }
+            fail std.sys.io(kind, file.requested)
+        }
+    }
+    defer std.sys.Fs.close(move access)?
+    if !sameDesktopFile(existing, std.sys.Fs.stat_fd(access)?) {
+        fail std.sys.io(.WouldBlock, file.requested)
+    }
+    true
+}
+
+priv fn saveWarpSettings(file: DesktopPath, before: [u8], after: str,
+    info: str -> (), warn: str -> ()) -> bool
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let linked = file.entry is .Some(entry) && entry.kind is .Symlink
+    let requested = file.requested
+    let backup = inspectDesktopPath(warpBackupName(requested))?
+    if sameDesktopDestination(file, backup) ||
+        (backup.entry.is_some() && file.physical == backup.target) {
+        warn("Leaving $requested unchanged because it aliases its backup.")
+        return false
+    }
+    verifyDesktopPath(file)?
+    let mode: Option<u32> = if file.state is .Live(existing) {
+        if std.bytes.cmp(desktopBytes(file)?, before) != .Equal {
+            fail std.sys.io(.WouldBlock, requested)
+        }
+        if !linked && !warpSettingsWritable(file, existing)? {
+            warn("Leaving read-only Warp settings unchanged at $requested.")
+            return false
+        }
+        let current = desktopMode(existing)
+        if !before.is_empty() && backup.state is .BrokenLink(_) {
+            warn("Leaving $requested unchanged because its backup link has no target.")
+            return false
+        }
+        if !before.is_empty() && backup.state is .Absent {
+            publishDesktopBytes(backup, b"", before, .Some(current))?
+            info(desktopBackupMessage(requested, backup.requested))
+        }
+        if linked { .None } else { .Some(current) }
+    } else { .None }
+    let publication: DesktopPublication = if linked { .ReplaceLink } else { .Target }
+    publishDesktopBytes(file, before, after, mode, publication)?
+    if !linked && desktopHasHardLinks(file) { warn(desktopHardLinkWarning(requested)) }
+    true
+}
+
+priv fn configureWarpSettings(path: str, theme: str, info: str -> (), warn: str -> ())
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(desktopParent(path)?)?
+    let file = inspectDesktopPath(path)?
+    let before = if file.state is .BrokenLink(_) { [] } else { desktopBytes(file)? }
+    let original = std.text.from_utf8(before) catch {
+        std.Malformed { .. } => {
+            warn("Leaving Warp settings unchanged at $path because they are not UTF-8.")
+            return
+        }
+    }
+    let .Some(after) = patchWarpSettings(original, theme) else {
+        warn("Leaving Warp settings unchanged at $path because the managed fields are ambiguous or contain multiline text.")
+        return
+    }
+    if original == after {
+        info("Warp theme already active — no change.")
+        return
+    }
+    let changed = saveWarpSettings(file, before, after, info, warn) catch {
+        std.sys.IoError { kind, path: filePath } => {
+            if kind is .WouldBlock {
+                warn("Leaving Warp settings unchanged at $path because they changed while being read or written.")
+                return
+            }
+            fail std.sys.io(kind, filePath)
+        }
+    }
+    if changed {
+        if before.is_empty() { info("Created Warp settings.toml with Elysian theme.") }
+        else { info("Activated Elysian Warp theme in settings.toml.") }
+    }
+}
+
+pub fn configureWarp(home: str, projectRoot: str, info: str -> (), warn: str -> (),
+    xdgConfigHome: str = "", xdgDataHome: str = "")
+    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let paths = resolveWarpPaths(home, xdgConfigHome, xdgDataHome)
+    let settings = paths.settings
+    let backup = warpBackupName(settings)
+    let pref = paths.xdgTerminalPreference
+    let capture = "$pref.haoshoku-first-capture"
+    let source = std.path.join(projectRoot, "configs/warp")
+    let tabs = std.path.join(source, "tab_configs")
+    if desktopEntry(tabs)?.is_some() {
+        std.sys.Fs.make_dir_all(paths.tabConfigDir)?
+        for entry in std.sys.Fs.list(tabs)? {
+            if entry.kind is .File && entry.name.ends_with(".toml") && entry.name.len() > 5 {
+                let src = std.path.join(tabs, entry.name)
+                let dest = std.path.join(paths.tabConfigDir, entry.name)
+                copyWarpAsset(src, dest,
+                    [settings.clone(), backup.clone(), pref.clone(), capture.clone(), paths.themePath.clone()], info)?
+            }
+        }
+        info("Deployed Warp tab configs.")
+    }
+    checkWarpCompanion(pref, settings)?
+    checkWarpCompanion(pref, backup)?
+    checkWarpCompanion(capture, settings)?
+    checkWarpCompanion(capture, backup)?
+    if configureXdgTerminalPreferenceWithInfo(pref, "dev.warp.Warp.desktop", info)? {
+        info("Set Warp as the XDG terminal default.")
+    }
+    let theme = std.path.join(source, "themes/elysian.yaml")
+    if desktopEntry(theme)?.is_some() {
+        copyWarpAsset(theme, paths.themePath, [settings.clone(), backup, pref, capture], info)?
+        info("Deployed Warp Elysian theme.")
+    } else {
+        warn("Warp Elysian theme source not found at $theme — activating the expected destination anyway.")
+    }
+    configureWarpSettings(settings, paths.themePath, info, warn)?
+}
