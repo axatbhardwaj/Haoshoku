@@ -1,0 +1,74 @@
+namespace haoshoku_omarchy
+
+priv enum ThemeActivation { Activated(Option<str>), Failed(Option<str>) }
+
+priv fn createAppearanceDirectory(path: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.create_dir(path) catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is .Exists { return false }
+            fail std.sys.io(kind, path)
+        },
+    }
+    true
+}
+
+priv fn reserveAppearanceDirectory(prefix: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    for number in 0..10000 {
+        let path = if number == 0 { prefix.clone() } else { "$prefix.$number" }
+        if createAppearanceDirectory(path)? { return path }
+    }
+    fail std.sys.io(.Exists, prefix)
+}
+
+priv fn renameAppearanceDirectory(from: str, to: str) -> bool needs { std.sys.Fs } {
+    let moved = try std.sys.Fs.rename(from, to)
+    moved.is_ok()
+}
+
+/// Reserve the destination so an empty directory or dangling link also wins a collision.
+priv fn moveAppearanceDirectory(from: str, to: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !createAppearanceDirectory(to)? { return false }
+    if renameAppearanceDirectory(from, to) { return true }
+    std.sys.Fs.remove(to)?
+    false
+}
+
+priv fn activateTheme(staging: str, theme: str, stamp: Option<i64>) -> ThemeActivation
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let backup: Option<str> = .None
+    if stamp is .Some(time) {
+        let destination = reserveAppearanceDirectory("$theme.haoshoku-backup-$time")?
+        if !renameAppearanceDirectory(theme, destination) {
+            std.sys.Fs.remove(destination)?
+            return .Failed(.None)
+        }
+        backup = .Some(destination)
+    }
+    if moveAppearanceDirectory(staging, theme) ?? false { return .Activated(backup) }
+    if backup is .Some(destination) {
+        if moveAppearanceDirectory(destination, theme) ?? false { return .Failed(.None) }
+    }
+    .Failed(backup)
+}
+
+priv fn installAppearanceTemplate(theme: str, config: str)
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !appearanceDirectory("$theme/themed") { return }
+    let source = "$theme/themed/hyprland.lua.tpl"
+    let .Some(stat) = appearanceStat(source)? else { return }
+    if !(stat.kind is .File) { return }
+    let directory = "$config/themed"
+    std.sys.Fs.make_dir_all(directory)?
+    if !appearanceDirectory(directory) { return }
+    let dest = "$directory/hyprland.lua.tpl"
+    if appearanceStat(dest)?.is_some() { return }
+
+    let _ = std.sys.Fs.copy_file_with(source, dest, std.sys.CopyOptions {
+        overwrite: .FailIfExists,
+    }) catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is .Exists { return }
+            fail std.sys.io(kind, dest)
+        },
+    }
+}
