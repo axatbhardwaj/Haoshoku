@@ -183,35 +183,40 @@ test "Warp reports skipped assets accurately and still selects the terminal when
     }
 }
 
-test "Warp skips read-only settings and links to read-only settings before backing up" {
+test "Warp skips protected settings before backing up and leaves a matching file quiet" {
     provide { std.sys.Host } {
         let temp = std.r#test.TempDir.new()?
         defer temp.close()?
         let root = temp.path()
         desktopFixture("$root/configs/warp/themes/elysian.yaml", b"name: Elysian\n")?
-        for kind in ["plain", "linked", "root-owned"] {
+        for kind in ["plain", "linked", "root-owned", "unreadable", "matching"] {
             let external = std.sys.Env.var("HAOSHOKU_WARP_ROOT_HOME") ?? ""
             if kind == "root-owned" && external.is_empty() { continue }
             let home = if kind == "root-owned" { external } else { "$root/$kind" }
             let paths = resolveWarpPaths(home)
             let file = paths.settings
-            let target = "$root/linked-original"
-            if kind == "plain" {
-                desktopFixture(file, WARP_OLD, 0o400)?
-            } else if kind == "linked" {
+            let target = if kind == "linked" { "$root/linked-original" } else { file.clone() }
+            let original = if kind == "matching" { patchWarpSettings(WARP_OLD, paths.themePath) ?? "" } else { WARP_OLD }
+            if kind != "root-owned" { desktopFixture(target, original, 0o400)? }
+            if kind == "linked" {
                 std.sys.Fs.make_dir_all(desktopParent(file)?)?
-                desktopFixture(target, WARP_OLD, 0o400)?
                 std.sys.Fs.symlink(target, file)?
             }
-            let identity = std.sys.Fs.lstat(file)?.inode
-            let warns: Vec<str> = []
-            configureWarp(home, root, { _ => () }, { msg => warns.push(msg.clone()) })?
-            assert warns.len() == 1 && warns[0].contains("read-only") && warns[0].contains(file)
-            assert std.sys.Fs.lstat(file)?.inode == identity
-            assert std.sys.Fs.read_text(file)? == WARP_OLD
-            assert !std.sys.Fs.exists("$file.bak")?
-            if kind == "linked" { assert std.sys.Fs.read_link(file)? == target }
-            assert std.sys.Fs.read_text(paths.themePath)? == "name: Elysian\n"
+            let fd = std.sys.Fs.open(target, .Read)?
+            defer std.sys.Fs.close(move fd)?
+            if kind == "unreadable" { std.sys.set_file_mode(fd, 0)? }
+            let entry = std.sys.Fs.lstat(file)?
+            let expected: Vec<str> = if kind == "matching" { [] } else { [desktopReadOnlyMessage(file)] }
+            for _ in 0..2 {
+                let warns: Vec<str> = []
+                configureWarp(home, root, { _ => () }, { msg => warns.push(msg.clone()) })?
+                assert warns == expected
+                assert sameDesktopFile(entry, std.sys.Fs.lstat(file)?)
+                assert std.bytes.cmp(std.sys.Fs.read_exact_at(fd, 0, original.len())?, original) == .Equal
+                assert !std.sys.Fs.exists("$file.bak")? && !std.sys.Fs.exists("$file.haoshoku-first-capture")?
+                if kind == "linked" { assert std.sys.Fs.read_link(file)? == target }
+                assert std.sys.Fs.read_text(paths.themePath)? == "name: Elysian\n"
+            }
         }
     }
 }
