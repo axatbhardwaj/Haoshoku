@@ -120,19 +120,17 @@ priv fn fleetSshPeer(row: std.json.Cursor) -> FleetSshPeer fails { std.json.Bad 
     peer
 }
 
-/// Only a single boolean RunSSH proves the preference either way.
+/// As in JSON.parse, the last RunSSH wins. Only a boolean proves the preference either way.
 priv fn fleetSshPreference(prefs: str) -> Option<bool> {
-    let value: Option<bool> = .None
     try {
         let fields = fleetSshDocument(prefs)?
+        let value: Option<bool> = .None
         while fields.next_field()? is .Some(field) {
-            if !field.key_eq("RunSSH") { continue }
-            if value.is_some() { return .None }
-            value = .Some(field.value.as_bool()?)
+            if field.key_eq("RunSSH") { value = (try field.value.as_bool()).ok() }
         }
+        value
     } catch {
-        std.json.Bad { .. } => return .None,
-        std.Malformed { .. } => return .None,
+        std.json.Bad { .. } => .None,
+        std.Malformed { .. } => .None,
     }
-    value
 }
