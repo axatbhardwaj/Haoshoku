@@ -182,3 +182,69 @@ test "ardiaTrust reports a key that stays untrusted after signing" {
         }
     }
 }
+
+test "ardiaFile refuses a key replaced, linked or edited between commands" {
+    provide { std.sys.Host } {
+        let cases: Vec<(str, str)> = [("curl", "GPGDir list curl"),
+            ("show", "GPGDir list curl show"), ("add", "GPGDir list curl show add")]
+        for (step, expected) in cases {
+            for tamper in ["link", "copy", "gone", "empty", "append", "edit", "stage"] {
+                // Bytes added before the download returns are the download.
+                if step == "curl" && (tamper == "append" || tamper == "edit") { continue }
+                let (result, steps, left) = trustArdia(ArdiaFake {
+                    signed: ardiaListing("f"), shown: ardiaListing("-"),
+                    step: step.clone(), tamper: tamper.clone(),
+                })?
+                assert !result.ok && result.reason == "key-file" && steps == expected
+                assert result.changed == (step == "add")
+                // A replaced scratch directory is left alone, never followed.
+                assert left == (if tamper == "stage" { 2u64 } else { 0u64 })
+            }
+        }
+    }
+}
+
+test "ardiaScratch refuses an unusable base and reports failed cleanup" {
+    provide { std.sys.Host } {
+        for base in ["", "relative", "/nonexistent/haoshoku"] {
+            let fake = ArdiaFake {}
+            let result = ensureArdiaSigningKey(base, ["LANG=C"]) { argv, options =>
+                runArdiaFake(mut fake, argv, options) ?? haoshoku_runtime.Outcome { code: 99 }
+            }
+            assert !result.ok && !result.changed && result.reason == "scratch"
+            assert std.text.join(fake.steps, " ") == "GPGDir list"
+        }
+        let (result, _, left) = trustArdia(ArdiaFake {
+            signed: ardiaListing("f"), shown: ardiaListing("-"), step: "sign", tamper: "stage",
+        })?
+        assert !result.ok && result.changed && result.reason == "cleanup" && left == 2
+    }
+}
+
+// curl writes its effective options to the --libcurl file. The policy refuses the
+// file: URL before any transfer, so this opens no socket.
+test "ardiaPolicy keeps real curl on HTTPS whatever .curlrc says about redirects" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let home = tmp.path()
+        std.sys.write_text(tmp.join(".curlrc")?, "proto-redir = \"=http,file\"\n")?
+        std.sys.write_text(tmp.join("body")?, "offline")?
+        let options = haoshoku_runtime.Options { env: .Some(["HOME=$home"]), ignoreInput: true }
+        let args = ardiaDownloadPolicy("$home/out", "file://$home/body")
+        args.push("--libcurl")
+        args.push("$home/dump")
+        let out = haoshoku_shared.runCurl("/usr/bin/curl", args, options) { argv, opts =>
+            haoshoku_runtime.execute(argv, opts)
+        }
+        let dump = std.sys.Fs.read_text("$home/dump")?
+        assert out.code == 1 && !std.sys.Fs.exists("$home/out")?
+        assert dump.contains("CURLOPT_PROTOCOLS_STR, \"https\"") && !dump.contains("REDIR_PROTOCOLS")
+        assert dump.contains("CURLOPT_TIMEOUT_MS, 60000L") && dump.contains("CURLOPT_FAILONERROR, 1L")
+        // Control: without -q the same file does rewrite the redirect protocols.
+        let control: Vec<str> = ["/usr/bin/curl"]
+        for arg in args { control.push(arg.clone()) }
+        assert haoshoku_runtime.execute(control, options).code == 1
+        assert std.sys.Fs.read_text("$home/dump")?.contains("REDIR_PROTOCOLS_STR, \"file,http\"")
+    }
+}
