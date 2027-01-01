@@ -1,0 +1,176 @@
+namespace haoshoku_shared
+
+priv const SATELLITE: str = r#"{"hostname":"sat","role":"worker","os":"arch","deviceType":"iosatellite","sshUser":"user","transport":"tailscale"}"#
+priv const DEBIAN: str = r#"{"hostname":"server","role":"control","os":"debian","sshUser":"root","transport":"openssh"}"#
+
+priv fn selectionFixture(home: str, host: str) -> DeviceInputs {
+    DeviceInputs {
+        home: home.clone(), hostname: host.clone(), isTTY: true,
+        source: .Fixture("{\"name\":\"lab\",\"tailnet\":\"test.net\",\"hosts\":[$SATELLITE,$DEBIAN]}"),
+    }
+}
+
+priv fn noDetection() -> DeviceDetection { assert false; .Failed }
+priv fn noSelection(_question: DeviceQuestion) -> DeviceAnswer { assert false; .Unavailable }
+
+test "invalidFleetBlocksForcedSave" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let input = selectionFixture(tmp.path(), "sat")
+        let path = tmp.join(".haoshoku.json")?
+        let original = r#"{"deviceType":"pc"}"#
+        std.sys.write_text(path, original)?
+        for forced in ["", "laptop"] {
+            input.forced = forced.clone()
+            for last in ["{}", SATELLITE.replace("sat\"", "SAT\""), "broken", "missing"] {
+                input.source = if last == "missing" { .Root(tmp.path().clone()) }
+                    else { .Fixture("{\"name\":\"lab\",\"tailnet\":\"test.net\",\"hosts\":[$SATELLITE,$last]}") }
+                let refused = false
+                let _ = promptDeviceType(input, noDetection, noSelection) { _ => assert false } catch {
+                    FleetError { .. } => { refused = true; .None }
+                    _ => ?
+                }
+                assert refused && std.sys.Fs.read_text(path)? == original
+            }
+        }
+    }
+}
+
+test "overrideStoredFleetOrder" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let path = tmp.join(".haoshoku.json")?
+        let input = selectionFixture(tmp.path(), "sat")
+        let original = " {\"deviceType\":\"pc\",\"key\":\"private-marker\"} "
+        std.sys.write_text(path, original)?
+        input.forced = "invalid"
+        let warnings: Vec<str> = []
+        assert promptDeviceType(input, noDetection, noSelection) { w => warnings.push(w.clone()) }? == .Some("pc")
+        assert warnings.len() == 1 && warnings[0].contains("--device-type iosatellite")
+        assert !warnings[0].contains("private-marker") && std.sys.Fs.read_text(path)? == original
+        input.forced = "laptop"
+        assert promptDeviceType(input, noDetection, noSelection) { _ => assert false }? == .Some("laptop")
+        assert readConfiguredDeviceType(tmp.path()) { _ => assert false } == .Some("laptop")
+        input.hostname = "unknown"
+        input.forced = "iobox"
+        assert promptDeviceType(input, noDetection, noSelection) { _ => assert false }? == .Some("iobox")
+        assert lookupHost(loadFleet(input.source)?, input.hostname).is_none()
+        input.forced = ""
+        input.hostname = "sat"
+        std.sys.Fs.remove(path)?
+        assert promptDeviceType(input, noDetection, noSelection) { _ => assert false }? == .Some("iosatellite")
+        assert promptDeviceType(input, noDetection, noSelection) { _ => assert false }? == .Some("iosatellite")
+        let root = tmp.path()
+        std.sys.Fs.make_dir_all("$root/class/dmi/id")?
+        std.sys.write_text("$root/class/dmi/id/chassis_type", "9")?
+        for host in ["server", "SAT", "unknown"] {
+            std.sys.Fs.remove(path)?
+            input.hostname = host.clone()
+            let calls: u64 = 0
+            let chosen = promptDeviceType(input, { =>
+                calls += 1
+                .Detected(detectDeviceType(root))
+            }, noSelection) { _ => assert false }?
+            assert chosen == .Some("laptop") && calls == 1
+            assert readConfiguredDeviceType(root) { _ => assert false } == chosen
+        }
+    }
+}
+
+test "selectionPersistsAndMerges" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let input = selectionFixture(tmp.path(), "unknown")
+        let path = tmp.join(".haoshoku.json")?
+        for device in DEVICE_TYPES {
+            std.sys.write_text(path, r#"{"nested":{"keep":[true,null,2]},"deviceType":"bad","end":"ok"}"#)?
+            let calls: u64 = 0
+            let result = promptDeviceType(input, { => .Detected(.Some("unknown")) }, { q =>
+                calls += 1
+                assert q.message == "Which device is this? (routes monitor, workspace, and audio configs)"
+                assert q.initial == 0 && q.choices.len() == 5
+                let titles = ["PC (io)", "Laptop (iobook)", "Agent box (iobox)", "Laptop worker (iosatellite)", "Skip — don't persist"]
+                for i in 0..5 {
+                    assert q.choices[i].title == titles[i]
+                    if i < 4 { assert q.choices[i].value == .Some(DEVICE_TYPES[i]) }
+                    else { assert q.choices[i].value.is_none() }
+                }
+                .Choice(device.clone())
+            }) { _ => assert false }?
+            assert calls == 1 && result == .Some(device.clone())
+            let expected = "{\n  \"nested\": {\n    \"keep\": [\n      true,\n      null,\n      2\n    ]\n  },\n  \"deviceType\": \"$device\",\n  \"end\": \"ok\"\n}\n"
+            assert std.sys.Fs.read_text(path)? == expected
+        }
+        for broken in ["{private-marker", "[]", "false", "null", "{} trailing"] {
+            std.sys.write_text(path, broken)?
+            input.forced = "pc"
+            let warnings: Vec<str> = []
+            assert promptDeviceType(input, noDetection, noSelection) { w => warnings.push(w.clone()) }? == .Some("pc")
+            assert warnings.len() == 1 && !warnings[0].contains("private-marker")
+            assert std.sys.Fs.read_text(path)? == "{\n  \"deviceType\": \"pc\"\n}\n"
+        }
+    }
+}
+
+test "skipAndUnavailableNeverPersist" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let path = tmp.join(".haoshoku.json")?
+        let input = selectionFixture(tmp.path(), "unknown")
+        let warnings: Vec<str> = []
+        input.isTTY = false
+        assert promptDeviceType(input, { => .Detected(.None) }, noSelection) { w => warnings.push(w.clone()) }? == .Some("pc")
+        assert warnings.len() == 1 && !std.sys.Fs.exists(path)?
+        input.isTTY = true
+        let broken = "{private-marker"
+        std.sys.write_text(path, broken)?
+        let answers: Vec<DeviceAnswer> = [.Skip, .Cancel, .Choice("bogus"), .Unavailable]
+        for answer in answers {
+            warnings.clear()
+            let result = promptDeviceType(input, { => .Failed }, { _ => answer.clone() }) { w => warnings.push(w.clone()) }?
+            assert warnings[0].contains("detection")
+            if answer is .Unavailable {
+                assert warnings.len() == 2 && result == .Some("pc")
+            } else { assert warnings.len() == 1 && result.is_none() }
+            assert std.sys.Fs.read_text(path)? == broken
+        }
+        let next = promptDeviceType(input, { => .Detected(.None) }, { _ => .Choice("laptop") }) { _ => () }?
+        assert next == .Some("laptop") && readConfiguredDeviceType(tmp.path()) { _ => assert false } == next
+    }
+}
+
+test "selectionPropagatesReadAndWriteFailures" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let path = tmp.join(".haoshoku.json")?
+        std.sys.Fs.make_dir_all(path)?
+        for home in [tmp.path().clone(), tmp.join("missing")?] {
+            let input = selectionFixture(home, "unknown")
+            input.forced = "pc"
+            let refused = false
+            let _ = promptDeviceType(input, noDetection, noSelection) { _ => assert false } catch {
+                std.sys.IoError { .. } => { refused = true; .None }
+                _ => ?
+            }
+            assert refused
+        }
+        assert std.sys.Fs.list(path)?.is_empty()
+        let other = tmp.join("invalid")?
+        std.sys.Fs.make_dir_all(other)?
+        let invalid = "$other/.haoshoku.json"
+        let bytes: Vec<u8> = [123, 255, 125]
+        std.sys.Fs.write(invalid, bytes)?
+        let input = selectionFixture(other, "sat")
+        let rejected = false
+        let _ = promptDeviceType(input, noDetection, noSelection) { _ => assert false } catch {
+            std.Malformed { .. } => { rejected = true; .None }
+            _ => ?
+        }
+        assert rejected && std.sys.Fs.read(invalid)? == bytes
+    }
+}
