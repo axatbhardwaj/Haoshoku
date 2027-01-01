@@ -6,6 +6,11 @@ priv struct FailedStartManager {
     activity: str,
     block: str,
     starts: Vec<str> = [],
+    stops: Vec<str> = [],
+    stopping: u64 = 0,
+    slow: bool = false,
+    restarting: bool = false,
+    priorFailure: bool = false,
     effects: Vec<str> = [],
 }
 
@@ -28,6 +33,13 @@ priv fn failedStartCommand(home: str, argv: Vec<str>, mut manager: FailedStartMa
     }
     assert argv[0] == "systemctl" && argv[1] == "--user"
     if argv[2] == "show" {
+        if manager.activity == "deactivating" {
+            let bytes = std.sys.Fs.read_text(alias) ?? ""
+            let definition = std.sys.Fs.read_text(unit) ?? ""
+            assert bytes == candidate
+            assert definition == manager.stops[manager.stops.len()-1]
+            if manager.stopping == 0 { manager.activity = "inactive" } else { manager.stopping -= 1 }
+        }
         let load = if manager.loaded { "loaded" } else { "not-found" }
         let file = if manager.loaded { if manager.enabled { "enabled" } else { "disabled" } } else { "" }
         let fragment = if !manager.loaded { "" } else if manager.activity == "failed" && manager.block == "foreign" {
@@ -46,10 +58,19 @@ priv fn failedStartCommand(home: str, argv: Vec<str>, mut manager: FailedStartMa
         } else if action == "disable" {
             manager.enabled = false
         } else if action == "stop" {
+            let definition = std.sys.Fs.read_text(unit) ?? ""
+            manager.stops.push(definition.clone())
+            if definition == "candidate unit" { assert (std.sys.Fs.read_text(alias) ?? "") == candidate }
+            if manager.slow {
+                manager.activity = "deactivating"
+                manager.stopping = 1
+                return haoshoku_runtime.Outcome { code: 0, elapsedMs: 6500 }
+            }
             if manager.activity == "failed" {
                 assert (std.sys.Fs.read_text(alias) ?? "") == candidate
                 if manager.block == "stop-error" { return debianTestOutcome(1) }
-                if manager.block == "unsafe-readback" { manager.activity = "activating" }
+                if manager.block == "stop-timeout" { return haoshoku_runtime.Outcome { code: 124, timedOut: true } }
+                if manager.block == "unsafe-readback" { manager.activity = "deactivating"; manager.stopping = 999 }
             } else {
                 manager.activity = "inactive"
             }
@@ -63,10 +84,15 @@ priv fn failedStartCommand(home: str, argv: Vec<str>, mut manager: FailedStartMa
             manager.starts.push(bytes.clone())
             if bytes == candidate {
                 assert definition == "candidate unit"
+                manager.activity = if manager.restarting { "activating" } else { "failed" }
+                return debianTestOutcome(if manager.restarting { 0 } else { 1 })
+            }
+            assert bytes == "prior executable" && definition == "prior unit"
+            if manager.priorFailure {
+                manager.priorFailure = false
                 manager.activity = "failed"
                 return debianTestOutcome(1)
             }
-            assert bytes == "prior executable" && definition == "prior unit"
             manager.activity = "active"
         } else { assert false }
     }
@@ -87,29 +113,27 @@ priv fn checkFailedStart(home: str, prior: bool, enabled: bool, block: str)
         std.sys.write_text(unit, "prior unit")?
         setCliMode(unit, 0o640)?
     }
-    let manager = FailedStartManager { loaded: prior, enabled,
-        activity: if block == "initial-failed" { "failed" } else if prior { "active" } else { "inactive" },
-        block: block.clone() }
+    let manager = FailedStartManager { loaded: prior, enabled, activity: if prior { "active" } else { "inactive" },
+        block: block.clone(), slow: block == "slow", restarting: block == "restarting" || block == "slow",
+        priorFailure: block == "prior-restart" }
     let env: Vec<str> = ["HOME=$home", "PATH=$prefix/bin:$home/tools", "PRIVATE=SYNTHETIC"]
     let result = prepareT3Service(home, env, "0.1.4", { argv, opts =>
         assert opts.env == .Some(env.clone()) && opts.ignoreInput
         assert opts.stdout is .Quiet && opts.stderr is .Quiet
-        if argv[0] == "systemctl" { assert opts.timeoutMs == 5000 }
+        if argv[0] == "systemctl" && argv[2] == "stop" && manager.slow { assert opts.timeoutMs > 6500 }
         failedStartCommand(home, argv, mut manager)
     }, { _ => .Some([T3ServiceEdit { file: .Unit, content: .Some(std.bytes.of_str("candidate unit")) }]) },
-        { _ => assert false; .Unverified }, { _ => assert false; false })
+        { _ => assert false; .Unverified }, { _ => assert false; false }, { _ => assert false })
     assert result is .Held
-    if block == "initial-failed" {
-        assert manager.effects.is_empty() && manager.starts.is_empty()
-        assert std.sys.Fs.read_text(unit)? == "prior unit"
-        assert std.sys.Fs.read_text(alias)? == "prior executable"
-        assert cliEntry(journal)?.is_none()
-        return
+    if block == "restarting" || block == "slow" { assert manager.stops.contains("candidate unit") }
+    if block == "prior-restart" {
+        assert manager.activity == "failed" && cliEntry("$journal/service/restoring")?.is_some()
+        assert std.sys.Fs.read_text(alias)? == "prior executable" && std.sys.Fs.read_text(unit)? == "prior unit"
     }
-
-    if !block.is_empty() {
+    if block == "stop-error" || block == "stop-timeout" || block == "unsafe-readback" || block == "foreign" {
         assert manager.starts == ["candidate executable"]
         assert !manager.effects.contains("reset-failed")
+        if block == "unsafe-readback" { assert manager.stopping == 995 }
         if block == "foreign" { assert manager.effects == ["stop", "daemon-reload", "enable", "start"] }
         assert cliEntry("$journal/pending")?.is_some()
         assert cliEntry("$journal/service/pending")?.is_some()
@@ -119,16 +143,19 @@ priv fn checkFailedStart(home: str, prior: bool, enabled: bool, block: str)
         assert std.sys.Fs.read_text(alias)? == "candidate executable"
         manager.block = ""
         manager.activity = "failed"
-        // Invalid latest refuses further changes after reconciling the old attempt.
+    }
+    if block == "stop-error" || block == "stop-timeout" || block == "unsafe-readback" || block == "foreign" || block == "prior-restart" {
         let retry = prepareT3Service(home, env, "recovery-only", { argv, _ =>
             assert argv[0] == "systemctl"
             failedStartCommand(home, argv, mut manager)
-        }, { _ => assert false; .None }, { _ => assert false; .Unverified }, { _ => assert false; false })
+        }, { _ => assert false; .None }, { _ => assert false; .Unverified }, { _ => assert false; false }, { _ => assert false })
         assert retry is .Held
     }
 
     if prior {
-        assert manager.starts == ["candidate executable", "prior executable"]
+        let priorStarts: Vec<str> = if block == "prior-restart" { ["candidate executable", "prior executable", "prior executable"] }
+            else { ["candidate executable", "prior executable"] }
+        assert manager.starts == priorStarts
         assert manager.activity == "active" && manager.enabled == enabled
         assert std.sys.Fs.read_text(unit)? == "prior unit"
         assert std.sys.Fs.lstat(unit)?.mode.to_u32() & 0o777 == 0o640
@@ -163,16 +190,41 @@ test "debianRecovery retains both receipts if quiescence cannot be verified and 
     provide { std.sys.Host } {
         let tmp = std.r#test.TempDir.new()?
         defer tmp.close()?
-        for fault in ["stop-error", "unsafe-readback", "foreign"] {
+        for fault in ["stop-error", "stop-timeout", "unsafe-readback", "foreign"] {
             checkFailedStart(tmp.join(fault)?, true, false, fault)?
         }
     }
 }
 
-test "debianRecovery refuses an initial failed service outside a joined rollback" {
+test "debianRecovery restores after a restarting candidate on upgrades" {
     provide { std.sys.Host } {
         let tmp = std.r#test.TempDir.new()?
         defer tmp.close()?
-        checkFailedStart(tmp.join("home")?, true, true, "initial-failed")?
+        checkFailedStart(tmp.join("enabled")?, true, true, "restarting")?
+        checkFailedStart(tmp.join("disabled")?, true, false, "restarting")?
+    }
+}
+
+test "debianRecovery clears a restarting candidate on a fresh install" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        checkFailedStart(tmp.join("fresh")?, false, false, "restarting")?
+    }
+}
+
+test "debianRecovery restores after slow stops of the previous service and candidate" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        checkFailedStart(tmp.join("home")?, true, true, "slow")?
+    }
+}
+
+test "debianRecovery retries a failed prior restart after restoring its CLI and unit" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        checkFailedStart(tmp.join("home")?, true, false, "prior-restart")?
     }
 }
