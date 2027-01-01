@@ -10,10 +10,7 @@ priv struct FleetSshKeys { text: str, warnings: Vec<str> }
 /// Offline and keyless peers keep their cached lines. Unrelated peers are never judged.
 priv fn fleetSshKeys(fleet: haoshoku_shared.Fleet, own: str, report: str, cached: str) -> FleetSshKeys
     fails { FleetSshProblem } {
-    let peers = fleetSshPeers(report) catch {
-        std.json.Bad { .. } => fail FleetSshProblem { message: "Invalid peer report" },
-        std.Malformed { .. } => fail FleetSshProblem { message: "Invalid peer report" },
-    }
+    let .Some(peers) = (try fleetSshPeers(report)).ok() else { fail FleetSshProblem { message: "Invalid peer report" } }
     let previous = cached.split("\n")
     let text = ""
     let warnings: Vec<str> = []
@@ -129,8 +126,5 @@ priv fn fleetSshPreference(prefs: str) -> Option<bool> {
             if field.key_eq("RunSSH") { value = (try field.value.as_bool()).ok() }
         }
         value
-    } catch {
-        std.json.Bad { .. } => .None,
-        std.Malformed { .. } => .None,
-    }
+    } catch { std.json.Bad { .. } | std.Malformed { .. } => .None }
 }

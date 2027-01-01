@@ -110,10 +110,7 @@ priv fn fleetNetworkMismatch(report: Vec<u8>, tailnet: str) -> str {
                 wrong.push("this machine is not on the fleet network $tailnet")
             }
         }
-    } catch {
-        std.json.Bad { .. } => wrong = [],
-        std.Malformed { .. } => wrong = [],
-    }
+    } catch { std.json.Bad { .. } | std.Malformed { .. } => wrong = [] }
     if wrong.is_empty() { "the Tailscale status is malformed, so the network is not confirmed" } else { std.text.join(wrong, " and ") }
 }
 

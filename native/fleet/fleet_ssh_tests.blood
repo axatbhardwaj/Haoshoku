@@ -38,19 +38,17 @@ priv fn runSsh(request: FleetSshRequest, reports: Vec<str>, prefs: Vec<str>, set
 }
 
 priv fn sshPeers() -> str {
-    let book = sshPeer("iobook", "[\"ssh-ed25519 TkVX\"]")
-    let box = sshPeer("iobox", "[\"ssh-ed25519 Qk9Y\"]")
-    sshReport("{$book,$box,${sshPeer("iosatellite", "null", false)}}")
+    let boxes = "${sshPeer("iobox", "[\"ssh-ed25519 Qk9Y\"]")},${sshPeer("iosatellite", "null", false)}"
+    sshReport("{${sshPeer("iobook", "[\"ssh-ed25519 TkVX\"]")},$boxes}")
 }
 
 /// Reports that do not confirm the network, with everything that the message must name.
 priv fn sshLostReports() -> Vec<(str, Vec<str>)> {
     let good = sshPeers()
-    let stopped = "Tailscale is not running"
     let network = "not on the fleet network lab.t1"
     let other = good.replace("\"lab.t1\"", "\"private-marker.t1\"")
     [("", ["Tailscale could not be read"]), ("{", ["malformed"]), (good.replace("MagicDNSSuffix", "Suffix"), ["malformed"]),
-        (good.replace("Running", "NeedsLogin"), [stopped.clone()]), (other.replace("Running", "Stopped"), [stopped, network.clone()]),
+        (good.replace("Running", "NeedsLogin"), ["Tailscale is not running"]), (other.replace("Running", "Stopped"), ["Tailscale is not running", network.clone()]),
         (other, [network])]
 }
 
