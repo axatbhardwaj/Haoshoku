@@ -36,6 +36,40 @@ test "appearance ignores symbolic templates and preserves personal links" {
     }
 }
 
+test "appearance only protects template backups in the resolved template directory" {
+    provide { std.sys.Host, std.os.Libc } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close()?
+        let root = temp.path()
+        let config = "$root/config"
+        let directory = "$root/themed"
+        let dest = "$config/themed/hyprland.lua.tpl"
+        appearanceFixtureWrite("$root/theme/themed/hyprland.lua.tpl", "new pin")?
+        std.sys.Fs.make_dir_all(config)?
+        std.sys.Fs.make_dir_all(directory)?
+        std.sys.Fs.symlink(directory, "$config/themed")?
+        for target in ["$directory/hyprland.lua.tpl.bak.42", "$root/hyprland.lua.tpl.bak.42",
+            "$directory/hyprland.lua.tpl.bak"] {
+            appearanceFixtureWrite(target, "old pin")?
+            std.sys.Fs.symlink(target, dest)?
+            let before = std.sys.Fs.lstat(target)?
+            let warnings: Vec<str> = []
+            installAppearanceTemplate("$root/theme", config, .Some(std.bytes.of_str("old pin")),
+                { message => warnings.push(message.clone()) })?
+            assert std.sys.Fs.read_link(dest)? == target
+            assert sameAppearanceEntry(before, std.sys.Fs.lstat(target)?)
+            if target == "$directory/hyprland.lua.tpl.bak.42" {
+                assert std.sys.Fs.read_text(target)? == "old pin"
+                assert warnings.len() == 1 && warnings[0].contains(dest) && warnings[0].contains(target)
+                assert warnings[0].contains("backup")
+            } else {
+                assert std.sys.Fs.read_text(target)? == "new pin" && warnings.is_empty()
+            }
+            std.sys.Fs.remove(dest)?
+        }
+    }
+}
+
 test "appearance warns once after replacing a hard linked managed template" {
     provide { std.sys.Host, std.os.Libc } {
         let modes: Vec<u32> = [0o600, 0o640]
