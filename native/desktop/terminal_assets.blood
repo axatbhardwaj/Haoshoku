@@ -10,6 +10,7 @@ priv fn independentBackupTarget(assetTarget: str, backup: str) -> Option<str>
         }
     }
     if target == assetTarget { fail std.sys.io(.Invalid, backup) }
+    if desktopEntry(target)?.is_none() { return .None }
     .Some(target)
 }
 
