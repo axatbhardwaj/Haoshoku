@@ -17,6 +17,10 @@ test "Ardia creates just the main-window preference under the chosen root" {
         defer tmp.close()?
         let home = tmp.join("home")?
         let external = tmp.join("external")?
+        let reference = std.path.OsPath.from_str(tmp.join("reference")?)
+        let fd = std.sys.Fs.open_mode_os(reference, .CreateNew, 0o644)?
+        defer std.sys.Fs.close(move fd)?
+        let expected = std.sys.Fs.stat_fd(fd)?.mode & 0o777
         for config in [external, ""] {
             let result = configureArdiaSettings(home, config)
             assert result.ok && result.changed && result.reason == "updated"
@@ -24,7 +28,8 @@ test "Ardia creates just the main-window preference under the chosen root" {
             let root = if config.is_empty() { "$home/.config" } else { config.clone() }
             let path = "$root/ardia/config.json"
             assert std.sys.Fs.list("$root/ardia")?.len() == 1
-            assert (std.sys.Fs.stat(path)?.mode & 0o777) == 0o644
+            assert (std.sys.Fs.stat(path)?.mode & 0o777) == expected
+            assert result.warning.is_empty()
             assert std.json.Value.parse(std.sys.Fs.read_text(path)?)? ==
                 std.json.Value.parse("{\"settings\":{\"openLinksInLittleArdia\":false}}")?
         }
@@ -38,11 +43,12 @@ test "Ardia preserves unrelated values and permissions on atomic replacement" {
         let root = tmp.join("config")?
         let prefix = "{\"theme\":\"é\",\"other\":{\"nested\":[1,null,9007199254740993]},"
         let settings = "\"settings\":{\"sidebar\":\"left\",\"openLinksInLittleArdia\":"
-        for mode in [0o600u32, 0o640u32] {
+        for mode in [0o600u32, 0o640u32, 0o644u32] {
             let value = if mode == 0o600 { "true" } else { "0" }
             let path = ardiaFixture(root, "$prefix$settings $value}}", mode)?
             let old = std.sys.Fs.stat(path)?
-            assert configureArdiaSettings(root, root).changed
+            let result = configureArdiaSettings(root, root)
+            assert result.changed && result.warning.is_empty()
             let current = std.sys.Fs.stat(path)?
             assert (current.mode & 0o777) == mode.to_u16() && current.file_id() != old.file_id()
             assert std.sys.Fs.read_text(path)? == "$prefix$settings false}}"
@@ -213,8 +219,11 @@ test "Ardia discards staged data when the inspected file has changed" {
         let old = std.sys.Fs.stat(path)?
         std.sys.Fs.rename(path, "$root/original")?
         let _ = ardiaFixture(root, "concurrent edit")?
+        let previous = std.sys.Fs.stat(path)?
         let result = publishArdia("$root/ardia", .Some(old), "replacement") ?? false
         assert !result
+        assert std.sys.Fs.stat(path)? == previous
+        assert std.sys.Fs.stat("$root/original")?.mode == old.mode
         assert std.sys.Fs.list("$root/ardia")?.len() == 1
         assert std.sys.Fs.read_text(path)? == "concurrent edit"
         assert std.sys.Fs.read_text("$root/original")? == "{}"
@@ -293,5 +302,123 @@ test "Ardia replaces only the effective escaped preference token" {
         let path = ardiaFixture(root, "$prefix[{},true]$suffix")?
         assert configureArdiaSettings(root, root).changed
         assert std.sys.Fs.read_text(path)? == "${prefix}false$suffix"
+    }
+}
+
+test "Ardia warns once only after swapping a hard-linked file" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let root = tmp.join("config")?
+        let path = ardiaFixture(root, "{}\r\n", 0o600)?
+        let alias = tmp.join("other")?
+        std.sys.Fs.link_os(std.path.OsPath.from_str(path), std.path.OsPath.from_str(alias))?
+        let old = std.sys.Fs.stat(path)?
+        assert old.nlink == 2
+        let result = configureArdiaSettings(root, root)
+        assert result.ok && result.changed
+        assert std.sys.Fs.stat(alias)?.file_id() == old.file_id()
+        assert std.sys.Fs.stat(alias)?.mode == old.mode
+        assert std.sys.Fs.read_text(alias)? == "{}\r\n"
+        assert std.sys.Fs.stat(path)?.file_id() != old.file_id()
+        assert std.sys.Fs.stat(path)?.mode == old.mode
+        assert std.sys.Fs.read_text(path)? == "{\"settings\":{\"openLinksInLittleArdia\":false}}\r\n"
+        assert std.sys.Fs.list("$root/ardia")?.len() == 1
+        assert result.warning == "Ardia config.json was replaced. Other hard links retain the old content and are no longer linked to this file."
+        let second = tmp.join("second")?
+        std.sys.Fs.link_os(std.path.OsPath.from_str(path), std.path.OsPath.from_str(second))?
+        let repeat = configureArdiaSettings(root, root)
+        assert repeat.ok && !repeat.changed && repeat.warning.is_empty()
+        assert std.sys.Fs.stat(second)?.file_id() == std.sys.Fs.stat(path)?.file_id()
+    }
+}
+
+priv fn ardiaChain(link: str, target: str, levels: u64, relative: bool)
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let parent = std.path.parent(link) ?? "/"
+    let current = link.clone()
+    for i in 0..levels {
+        let next = if i + 1 == levels { target.clone() } else { "hop-$i" }
+        let absolute = "$parent/$next"
+        std.sys.Fs.symlink(if relative { next.clone() } else { absolute.clone() }, current)?
+        current = absolute.clone()
+    }
+}
+
+test "Ardia follows ancestor chains but refuses linked directories and files" {
+    provide { std.sys.Host } {
+        for levels in [2u64, 3u64] {
+            for relative in [true, false] {
+                let tmp = std.r#test.TempDir.new()?
+                defer tmp.close()?
+                let home = tmp.join("home")?
+                let root = "$home/actual"
+                let dir = "$root/ardia"
+                let path = ardiaFixture(root, "{}", 0o600)?
+                ardiaChain("$home/.config", "actual", levels, relative)?
+                assert configureArdiaSettings(home, "").changed
+                assert std.sys.Fs.read_text(path)? == "{\"settings\":{\"openLinksInLittleArdia\":false}}"
+                assert std.sys.Fs.lstat("$home/.config")?.kind is .Symlink
+                std.sys.Fs.rename(path, "$dir/other")?
+                std.sys.write_text("$dir/other", "{}")?
+                let before = std.sys.Fs.stat("$dir/other")?
+                ardiaChain(path, "other", levels, relative)?
+                let file = configureArdiaSettings(home, "")
+                assert file.reason == "unsafe-target" && file.warning.is_empty()
+                assert std.sys.Fs.lstat(path)?.kind is .Symlink
+                std.sys.Fs.remove(path)?
+                let _ = ardiaFixture(root, "{}", 0o600)?
+                let linked = std.sys.Fs.stat(path)?
+                std.sys.Fs.rename(dir, "$root/real")?
+                ardiaChain(dir, "real", levels, relative)?
+                let folder = configureArdiaSettings(home, "")
+                assert folder.reason == "unsafe-target" && folder.warning.is_empty()
+                assert std.sys.Fs.lstat(dir)?.kind is .Symlink
+                assert std.sys.Fs.stat("$root/real/config.json")? == linked
+                assert std.sys.Fs.read_text("$root/real/config.json")? == "{}"
+                assert std.sys.Fs.stat("$root/real/other")? == before
+                assert std.sys.Fs.read_text("$root/real/other")? == "{}"
+            }
+        }
+    }
+}
+
+test "Ardia leaves broken and looping config ancestors alone" {
+    provide { std.sys.Host } {
+        for target in ["missing", ".config"] {
+            let tmp = std.r#test.TempDir.new()?
+            defer tmp.close()?
+            let home = tmp.join("home")?
+            std.sys.Fs.make_dir_all(home)?
+            ardiaChain("$home/.config", target, 2, true)?
+            let result = configureArdiaSettings(home, "")
+            assert !result.ok && !result.changed && result.warning.is_empty()
+            assert std.sys.Fs.list(home)?.len() == 2
+            assert std.sys.Fs.lstat("$home/.config")?.kind is .Symlink
+            assert std.sys.Fs.lstat("$home/hop-0")?.kind is .Symlink
+        }
+    }
+}
+
+test "Ardia refuses a concurrent edit through another name before rename" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let root = tmp.join("config")?
+        let path = ardiaFixture(root, "{}", 0o600)?
+        let other = tmp.join("other")?
+        std.sys.Fs.link_os(std.path.OsPath.from_str(path), std.path.OsPath.from_str(other))?
+        let old = std.sys.Fs.stat(path)?
+        let fd = std.sys.Fs.open(other, .Truncate)?
+        defer std.sys.Fs.close(move fd)?
+        std.sys.Fs.write_all(fd, "concurrent edit")?
+        let current = std.sys.Fs.stat(path)?
+        assert current.file_id() == old.file_id() && current.mode == old.mode
+        let result = publishArdia("$root/ardia", .Some(old), "replacement") ?? false
+        assert !result
+        assert std.sys.Fs.stat(path)? == current
+        assert std.sys.Fs.stat(other)? == current
+        assert std.sys.Fs.read_text(path)? == "concurrent edit"
+        assert std.sys.Fs.list("$root/ardia")?.len() == 1
     }
 }
