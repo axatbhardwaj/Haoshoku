@@ -1,0 +1,138 @@
+namespace haoshoku_omarchy
+
+priv const DOCTOR_ENV: Vec<str> = ["PATH=/fixture", "OMARCHY_PATH=/shim", "HOME=/fixture/home",
+    "OMARCHY_PATH=", "HYPRLAND_INSTANCE_SIGNATURE=fixture"]
+
+test "doctor common skips an absent Omarchy before reading or probing" {
+    let calls: Vec<str> = []
+    let result = runOmarchyDoctorCommon("pc", DOCTOR_ENV, { name, path =>
+        assert path == "/fixture"
+        calls.push(name.clone())
+        false
+    }, { _, _ =>
+        assert false
+        haoshoku_runtime.Outcome { code: 127 }
+    }, { => assert false; .None })
+    assert calls == ["omarchy"]
+    assert result.report.scope is .Skipped(.OmarchyAbsent)
+    assert result.capabilities.is_none() && result.report.findings.is_empty()
+    assert formatDoctorReport(result.report) == "Omarchy doctor: Omarchy is not installed; nothing to check."
+    assert doctorExitCode(result.report.findings) == 0
+}
+
+test "doctor common uses fixed read-only argv and the system environment" {
+    let commands: Vec<Vec<str>> = []
+    let reads: u64 = 0
+    let result = runOmarchyDoctorCommon("pc", DOCTOR_ENV, { _, path =>
+        assert path == "/fixture"
+        true
+    }, { argv, opts =>
+        commands.push(argv.clone())
+        assert opts.env == .Some(["PATH=/fixture", "HOME=/fixture/home", "HYPRLAND_INSTANCE_SIGNATURE=fixture",
+            "OMARCHY_PATH=/usr/share/omarchy"])
+        assert opts.ignoreInput && opts.cwd == ""
+        let stdout = if argv == ["omarchy", "version"] {
+            "Omarchy v4.6.1\n"
+        } else if argv == ["omarchy", "icons", "list"] {
+            "  \nPaper Craft\nAnother\n"
+        } else {
+            assert argv == ["omarchy", "icons", "current"]
+            " PAPER-CRAFT\n"
+        }
+        haoshoku_runtime.Outcome { code: 0, stdout }
+    }, { =>
+        reads += 1
+        .Some(r#"{"iconSet":"paper craft"}"#)
+    })
+    let expected: Vec<Vec<str>> = [["omarchy", "version"], ["omarchy", "icons", "list"],
+        ["omarchy", "icons", "current"]]
+    assert commands == expected && reads == 1
+    assert result.report.scope is .Common(.Desktop)
+    assert result.capabilities.is_some() && result.report.findings.is_empty()
+    assert doctorExitCode(result.report.findings) == 0
+    assert formatDoctorReport(result.report) == "Omarchy doctor: no drift found in common checks (partial report)."
+}
+
+test "doctor common reports exact version evidence without retry" {
+    for version in ["4.5.9", "4.6.0", "4.10.1", "5.0.0", "5.0.0 unsuccessful", "undetected"] {
+        let calls: u64 = 0
+        let code: u8 = if version.ends_with("unsuccessful") { 127 } else { 0 }
+        let result = runOmarchyDoctorCommon("pc", DOCTOR_ENV, { _, _ => true }, { argv, _ =>
+            calls += 1
+            assert argv == ["omarchy", "version"]
+            haoshoku_runtime.Outcome { code, stdout: version.clone(), stderr: "private version detail" }
+        }, { => .Some("{}") })
+        assert calls == 1
+        let findings = result.report.findings
+        if version == "4.5.9" {
+            assert findings.len() == 1
+            assert findings[0].class is .Broken && findings[0].area == "version"
+            assert findings[0].message == "Haoshoku needs Omarchy 4.6 or newer."
+            assert findings[0].evidence == "4.5"
+        } else if code != 0 || version == "undetected" {
+            assert findings.len() == 1
+            assert findings[0].class is .Broken && findings[0].area == "version"
+            assert findings[0].message == "Omarchy is installed but `omarchy version` failed."
+            assert findings[0].evidence == "exit $code"
+        } else {
+            assert findings.is_empty()
+        }
+        assert !formatDoctorReport(result.report).contains("private version detail")
+    }
+}
+
+test "doctor common keeps desktop capability order and scopes both worker roles" {
+    for device in ["pc", "iobox", "iosatellite"] {
+        let calls: u64 = 0
+        let result = runOmarchyDoctorCommon(device, DOCTOR_ENV, { name, _ =>
+            name != "omarchy-bar" && name != "omarchy-icons-set" && name != "folio" &&
+                name != "omarchy-hyprland-monitor-layout"
+        }, { argv, _ =>
+            calls += 1
+            assert argv == ["omarchy", "version"]
+            haoshoku_runtime.Outcome { code: 0, stdout: "4.5.0" }
+        }, { => .Some(r#"{"iconSet":"Papercraft"}"#) })
+        assert calls == 1
+        let findings = result.report.findings
+        assert findings.len() == 2 && findings[0].area == "version"
+        assert findings[1].class is .Broken && findings[1].area == "capability"
+        assert findings[1].message == "Required Omarchy binaries are missing."
+        if device == "pc" {
+            assert result.report.scope is .Common(.Desktop)
+            assert findings[1].evidence == "omarchy-bar, omarchy-icons-set, folio, omarchy-hyprland-monitor-layout"
+        } else {
+            assert result.report.scope is .Common(.Worker)
+            assert findings[1].evidence == "omarchy-icons-set"
+        }
+    }
+}
+
+test "doctor common worker with only desktop tools missing remains clear" {
+    let result = runOmarchyDoctorCommon("iobox", ["PATH=/fixture"], { name, _ =>
+        name == "omarchy" || name.starts_with("omarchy-icons-")
+    }, { argv, _ =>
+        assert argv == ["omarchy", "version"]
+        haoshoku_runtime.Outcome { code: 0, stdout: "4.6" }
+    }, { => .None })
+    assert result.report.scope is .Common(.Worker)
+    assert result.report.findings.is_empty()
+    let .Some(capabilities) = result.capabilities else { assert false; return }
+    assert capabilities.icons && !capabilities.bar && !capabilities.launchFiles && !capabilities.hyprlandMonitor
+}
+
+test "doctor closed desktop probes use literal argument vectors" {
+    let calls: Vec<Vec<str>> = []
+    let probes: Vec<DoctorCommand> = [.MonitorService, .ConfigErrors]
+    for probe in probes {
+        let result = runDoctorCommand(probe, ["PATH=/fixture"], { argv, opts =>
+            assert opts.env == .Some(["PATH=/fixture", "OMARCHY_PATH=/usr/share/omarchy"])
+            assert opts.ignoreInput
+            calls.push(argv.clone())
+            haoshoku_runtime.Outcome { code: 3 }
+        })
+        assert result.code == 3
+    }
+    let expected: Vec<Vec<str>> = [["systemctl", "--user", "is-active", "hyprmoncfgd.service"],
+        ["hyprctl", "configerrors"]]
+    assert calls == expected
+}
