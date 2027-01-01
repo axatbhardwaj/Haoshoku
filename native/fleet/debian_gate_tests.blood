@@ -1,0 +1,116 @@
+namespace haoshoku_fleet
+
+priv fn parityHome(home: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let _ = cliFakeNpm(home)?
+    cliNpmFixture("$home/.local", "0.1.4", "bin/t3.mjs", "current CLI")?
+}
+
+priv fn parityServiceRecord(home: str, record: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let runtime = "$home/.t3/runtime"
+    std.sys.Fs.make_dir_all(runtime)?
+    std.sys.write_text("$runtime/service-state.json", record)?
+}
+
+test "debianParity stops at the failing login Node registry desktop or Connect gate" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let cases: Vec<(str, Vec<str>, str)> = [
+            ("logged-out", ["login"], "tailscale status"),
+            ("node-install-fails", ["login", "node", "node-install"], "node --version"),
+            ("registry-fails", ["login", "node", "stable"], "stable T3"),
+            ("desktop-held", ["login", "node", "stable", "desktop"], "desktop"),
+            ("masked", ["login", "node", "stable", "desktop"], "service directory"),
+            ("invalid-connect", ["login", "node", "stable", "desktop", "connect"], "connect status --json"),
+            ("unlink-fails", ["login", "node", "stable", "desktop", "connect", "unlink"], "connect unlink"),
+            ("unlink-lies", ["login", "node", "stable", "desktop", "connect", "unlink", "connect"], "not confirmed disabled"),
+        ]
+        for (mode, expected, guidance) in cases {
+            let home = tmp.join(mode)?
+            parityHome(home)?
+            let events: Vec<str> = []
+            let .Held(report, reason) = paritySetup(home, mode, false, mut events) else { assert false; return }
+            assert reason.contains(guidance) && !reason.contains("SYNTHETIC_PRIVATE")
+            assert events == expected
+            assert report.dropIns.is_empty() && !report.connectUnlinked
+            assert report.commands.len() == if mode == "unlink-lies" { 1 } else { 0 }
+            assert !std.sys.Fs.exists("${debianServiceUnit(home)}.d")?
+        }
+    }
+}
+
+test "debianParity accepts numeric service protocols three and four through the public entry point" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        for protocol in ["3", "4", "4.0"] {
+            let home = tmp.join(protocol)?
+            parityHome(home)?
+            parityServiceRecord(home, "{\"protocol\":$protocol,\"activeVersion\":\"0.1.4\"}")?
+            let events: Vec<str> = []
+            assert paritySetup(home, "normal", true, mut events) is .Ready
+            assert events == ["login", "node", "stable", "desktop", "connect", "unlink", "connect", "install", "is-active", "https"]
+        }
+    }
+}
+
+test "debianParity refuses unknown newer and pending records before effectful calls" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let cases: Vec<(str, str)> = [
+            ("missing", ""),
+            ("invalid", "invalid private record"),
+            ("unknown", r#"{"protocol":5,"activeVersion":"0.1.4"}"#),
+            ("absent-protocol", r#"{"activeVersion":"0.1.4"}"#),
+            ("string", r#"{"protocol":"4","activeVersion":"0.1.4"}"#),
+            ("bad-version", r#"{"protocol":4,"activeVersion":"unknown"}"#),
+            ("newer", r#"{"protocol":4,"activeVersion":"0.1.5-nightly.1"}"#),
+            ("pending", r#"{"protocol":3,"activeVersion":"0.1.4","update":{"status":"pending"}}"#),
+            ("restart-pending", r#"{"protocol":4,"activeVersion":"0.1.4"}"#),
+        ]
+        for (name, body) in cases {
+            let home = tmp.join(name)?
+            parityHome(home)?
+            let unit = debianServiceUnit(home)
+            std.sys.Fs.make_dir_all("$home/.config/systemd/user")?
+            std.sys.write_text(unit, "existing service")?
+            if !body.is_empty() { parityServiceRecord(home, body)? }
+            if name == "restart-pending" { std.sys.write_text("$home/.t3/runtime/.restart-pending", "")? }
+            let events: Vec<str> = []
+            let .Held(report, reason) = paritySetup(home, "normal", false, mut events) else { assert false; return }
+            assert report.cli == .Some("0.1.4") && report.dropIns.is_empty()
+            assert !reason.contains("invalid private record")
+            assert events == ["login", "node", "stable", "desktop"]
+            assert std.sys.Fs.read_text(unit)? == "existing service"
+        }
+    }
+}
+
+test "debianParity checks both version ceilings and the running server's ownership" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let baseDir = tmp.join(".t3")?
+        let desktop = DebianT3Desktop { baseDir: baseDir.clone(), serviceLoaded: false }
+        let cli = PreparedT3Cli { executable: "/synthetic/t3", latest: "0.1.5", version: "0.1.4", env: [] }
+        let path = "$baseDir/userdata/server-runtime.json"
+        std.sys.Fs.make_dir_all("$baseDir/userdata")?
+        for body in [
+            r#"{"serverVersion":"0.1.5","serviceManaged":true}"#,
+            r#"{"serverVersion":"0.1.4","serviceManaged":false}"#,
+            r#"{"serverVersion":"0.1.4","serviceManaged":"true"}"#,
+            r#"{"serviceManaged":true}"#,
+        ] {
+            std.sys.write_text(path, body)?
+            assert inspectDebianT3Record(desktop, cli) is .Held
+        }
+        let lowerRegistry = PreparedT3Cli { executable: "/synthetic/t3", latest: "0.1.4", version: "0.1.5", env: [] }
+        std.sys.write_text(path, r#"{"serverVersion":"0.1.5","serviceManaged":true}"#)?
+        assert inspectDebianT3Record(desktop, lowerRegistry) is .Held
+        std.sys.write_text(path, r#"{"serverVersion":"0.1.3","serviceManaged":true}"#)?
+        assert inspectDebianT3Record(desktop, cli) is .Checked(true)
+        std.sys.write_text(path, r#"{"serverVersion":"0.1.4","serviceManaged":true}"#)?
+        assert inspectDebianT3Record(desktop, cli) is .Checked(false)
+    }
+}
