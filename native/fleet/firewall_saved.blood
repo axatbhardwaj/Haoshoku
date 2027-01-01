@@ -54,9 +54,8 @@ priv fn ufwSavedRule(line: str, mut profiles: FirewallProfiles, lookup: str -> O
     let public = interface != "tailscale0"
     if at == words.len() && !interface.is_empty() { return public }
     let first = ufwWord(words, at)
-    if first.is_empty() { fail UfwRefusal { reason: "missing destination" } }
     if ufwOneOf(first, ["from", "to", "proto"]) { return ufwFullRule(words, at, public, mut profiles, lookup)? }
-    if at + 1 != words.len() { fail UfwRefusal { reason: "unknown words" } }
+    if at + 1 != words.len() { fail UfwRefusal { reason: "missing or unknown words" } }
     ufwOpensSsh(first, true, mut profiles, lookup)? && public
 }
 
