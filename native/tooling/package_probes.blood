@@ -1,0 +1,56 @@
+namespace haoshoku_tooling
+
+pub enum AurHelper { Yay, Paru }
+
+pub fn AurHelper.command(helper: AurHelper) -> str {
+    match helper { .Yay => "yay", .Paru => "paru" }
+}
+
+pub fn resolveAurHelper(commandExists: (str) -> bool) -> Option<AurHelper> {
+    for helper in [AurHelper.Yay, AurHelper.Paru] {
+        if commandExists(helper.command()) { return .Some(helper) }
+    }
+    .None
+}
+
+priv fn archCommandSucceeded(outcome: haoshoku_runtime.Outcome) -> bool {
+    outcome.code == 0 && outcome.signal == 0 && !outcome.timedOut
+}
+
+priv fn archProbeOptions(options: haoshoku_runtime.Options,
+    output: haoshoku_runtime.OutputMode) -> haoshoku_runtime.Options {
+    let opts = options.clone()
+    opts.ignoreInput = true
+    opts.stdout = output
+    opts.stderr = .Quiet
+    opts
+}
+
+/// A failed or truncated snapshot cannot establish that any package is installed.
+pub fn getInstalledPackages(options: haoshoku_runtime.Options,
+    runner: (Vec<str>, haoshoku_runtime.Options) -> haoshoku_runtime.Outcome,
+    warn: (str) -> ()) -> Vec<str> {
+    let outcome = runner(["pacman", "-Qq"], archProbeOptions(options, .Capture))
+    if !archCommandSucceeded(outcome) || outcome.stdoutCapped {
+        warn("pacman -Qq failed; skipping pre-install filter.")
+        return []
+    }
+    let installed: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    for line in outcome.stdout.split("\n") {
+        let name = trimArchPackageText(line)
+        if !name.is_empty() && seen.insert(name.clone()) { installed.push(name) }
+    }
+    installed
+}
+
+priv fn archPackageInRepository(name: str, options: haoshoku_runtime.Options,
+    runner: (Vec<str>, haoshoku_runtime.Options) -> haoshoku_runtime.Outcome) -> bool {
+    archCommandSucceeded(runner(["pacman", "-Si", name.clone()], archProbeOptions(options, .Quiet)))
+}
+
+priv fn archPackageInAur(name: str, helper: AurHelper, options: haoshoku_runtime.Options,
+    runner: (Vec<str>, haoshoku_runtime.Options) -> haoshoku_runtime.Outcome) -> bool {
+    archCommandSucceeded(runner([helper.command(), "-Si", "--aur", name.clone()],
+        archProbeOptions(options, .Quiet)))
+}
