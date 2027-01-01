@@ -1,0 +1,140 @@
+namespace haoshoku_fleet
+
+/// Full setup passes the selected device. Standalone mode refuses what full setup may skip.
+pub struct FleetSshRequest {
+    home: str,
+    hostname: str,
+    os: haoshoku_arguments.Os,
+    deviceType: Option<str> = .None,
+    standalone: bool = false,
+    source: haoshoku_shared.FleetSource = .Packaged,
+}
+/// StopsSetup is true for standalone mode and both workers. Desktops warn and continue.
+pub struct FleetSshFailure { step: str, message: str, stopsSetup: bool }
+pub enum FleetSshOutcome { Configured, Skipped(str), Failed(FleetSshFailure) }
+
+priv const FLEET_SSH_TAILSCALE_STEP: str = "Tailscale SSH"
+
+/// Production runner. Output is captured and never printed.
+pub fn runFleetCommand(argv: Vec<str>) -> std.sys.BytesOutput needs { std.sys.Process } {
+    let command = std.sys.command(argv[0])
+    command.args = argv.slice(1, argv.len())
+    std.sys.run_bytes(command, 0) catch {
+        std.sys.IoError { kind, path } => std.sys.BytesOutput {
+            status: .Unknown, stdout: [], spawn: .Some(std.sys.io(kind, path)),
+        },
+    }
+}
+
+/// Set up SSH to the other fleet hosts. Nothing runs before the exact Arch host is known,
+/// and nothing changes before a fresh Running report for the fleet tailnet.
+/// Warnings are already delivered. The caller reports a failure and decides whether to continue.
+/// Tailscale SSH stays enabled if a later step fails.
+pub fn configureFleetSsh(request: FleetSshRequest, runner: Vec<str> -> std.sys.BytesOutput,
+    warn: str -> ()) -> FleetSshOutcome needs { std.sys.Fs, std.sys.Process } {
+    let device = request.deviceType.clone() ?? ""
+    let stops = request.standalone || haoshoku_shared.isEngineeringWorker(device)
+    let fleet = haoshoku_shared.loadFleet(request.source) catch {
+        haoshoku_shared.FleetError { message } =>
+            return .Failed(FleetSshFailure { step: "Fleet manifest", message, stopsSetup: stops }),
+    }
+    let .Some(host) = haoshoku_shared.getArchFleetHost(fleet, request.hostname, request.os) else {
+        let message = if device == "iosatellite" {
+            "Fleet SSH requires an Arch fleet hostname. Set the hostname before worker setup."
+        } else { "Fleet SSH requires an Arch fleet host." }
+        if !request.standalone && device != "iosatellite" { return .Skipped(message) }
+        return .Failed(FleetSshFailure { step: "Fleet host", message, stopsSetup: true })
+    }
+    if request.deviceType.is_none() {
+        device = host.deviceType.clone() ?? ""
+        stops = request.standalone || haoshoku_shared.isEngineeringWorker(device)
+    }
+    let report = haoshoku_shared.readFleetStatus(fleet, runner) catch {
+        haoshoku_shared.FleetError { message } => {
+            if request.standalone || device == "iosatellite" {
+                return .Failed(FleetSshFailure {
+                    step: FLEET_SSH_TAILSCALE_STEP.clone(), stopsSetup: true,
+                    message: "Tailscale fleet verification failed: $message (${fleet.tailnet}).",
+                })
+            }
+            let skipped = "Skipping fleet SSH: $message (${fleet.tailnet})."
+            warn(skipped)
+            return .Skipped(skipped)
+        },
+    }
+    applyFleetSsh(request.home, fleet, host.hostname, report, runner, warn) catch {
+        FleetSshFailed { step, message } => {
+            let text = "$step failed: $message. Retry haoshoku --fleet-ssh."
+            return .Failed(FleetSshFailure { step, message: text, stopsSetup: stops })
+        },
+    }
+    .Configured
+}
+
+/// Plan once before enabling Tailscale SSH and again from the newest report before writing.
+priv fn applyFleetSsh(home: str, fleet: haoshoku_shared.Fleet, own: str, first: str,
+    runner: Vec<str> -> std.sys.BytesOutput, warn: str -> ()) needs { std.sys.Fs } fails { FleetSshFailed } {
+    let _ = planFleetSsh(home, fleet, own, first)?
+    if !fleetSshEnabled(runner)? {
+        let _ = freshFleetReport(fleet, runner)?
+        if !fleetCommandSucceeded(runner(["tailscale", "set", "--ssh"])) {
+            fail FleetSshFailed {
+                step: FLEET_SSH_TAILSCALE_STEP.clone(),
+                message: "tailscale set --ssh failed. Run it yourself to see why",
+            }
+        }
+        if !fleetSshEnabled(runner)? {
+            fail FleetSshFailed { step: FLEET_SSH_TAILSCALE_STEP.clone(), message: "RunSSH: true was not verified" }
+        }
+    }
+    let plan = planFleetSsh(home, fleet, own, freshFleetReport(fleet, runner)?)?
+    for warning in plan.warnings { warn(warning) }
+    for path in publishFleetSsh(plan)? { warn("Could not remove the temporary file $path.") }
+}
+
+priv fn freshFleetReport(fleet: haoshoku_shared.Fleet, runner: Vec<str> -> std.sys.BytesOutput) -> str
+    fails { FleetSshFailed } {
+    haoshoku_shared.readFleetStatus(fleet, runner) catch {
+        haoshoku_shared.FleetError { message } =>
+            fail FleetSshFailed { step: FLEET_SSH_TAILSCALE_STEP.clone(), message },
+    }
+}
+
+priv fn fleetCommandSucceeded(result: std.sys.BytesOutput) -> bool {
+    result.spawn.is_none() && result.status == .Code(0) && !result.timed_out && !result.truncated
+}
+
+priv fn fleetSshEnabled(runner: Vec<str> -> std.sys.BytesOutput) -> bool fails { FleetSshFailed } {
+    let result = runner(["tailscale", "debug", "prefs"])
+    let text = std.text.from_utf8_slice(result.stdout) ?? ""
+    if fleetCommandSucceeded(result) {
+        if fleetSshPreference(text) is .Some(enabled) { return enabled }
+    }
+    fail FleetSshFailed { step: FLEET_SSH_TAILSCALE_STEP.clone(), message: "Cannot inspect tailscale debug prefs" }
+}
+
+/// Read-only. The Include goes last so that it never names a missing fragment.
+priv fn planFleetSsh(home: str, fleet: haoshoku_shared.Fleet, own: str, report: str) -> FleetSshPlan
+    needs { std.sys.Fs } fails { FleetSshFailed } {
+    let step = FLEET_SSH_CONFIG_STEP.clone()
+    try {
+        let layout = fleetSshLayout(home)?
+        let config = readFleetSshFile(layout.root, "${layout.ssh}/config", step)?
+        config.bytes = withFleetSshInclude(if config.original is .Some(old) { old.bytes.clone() } else { [] })
+        let fragment = readFleetSshFile(layout.root, "${layout.fragments}/haoshoku-fleet", step)?
+        let _ = fleetSshManagedText(fragment, layout) { text => ownedFleetSshBlocks(text, fleet.tailnet) }?
+        fragment.bytes = fleetSshBlocks(fleet, own).into_bytes().into_vec()
+        step = FLEET_SSH_KEYS_STEP.clone()
+        let cache = readFleetSshFile(layout.root, "${layout.ssh}/known_hosts_fleet", step)?
+        if config.target == fragment.target || config.target == cache.target || fragment.target == cache.target {
+            fail FleetSshProblem { message: "Fleet SSH files must not link to the same file" }
+        }
+        let cached = fleetSshManagedText(cache, layout) { text => ownedFleetSshCache(text, fleet.tailnet) }?
+        let keys = fleetSshKeys(fleet, own, report, cached)?
+        cache.bytes = keys.text.into_bytes().into_vec()
+        FleetSshPlan { layout, files: [cache, fragment, config], warnings: keys.warnings }
+    } catch {
+        FleetSshProblem { message } => fail FleetSshFailed { step, message },
+        std.sys.IoError { kind, path } => fail FleetSshFailed { step, message: fleetSshIo(kind, path) },
+    }
+}
