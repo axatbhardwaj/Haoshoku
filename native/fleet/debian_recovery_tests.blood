@@ -26,11 +26,12 @@ priv fn debianTestJoin(home: str, prior: str, fault: str)
     let loaded = prior != "missing"
     let enabled = prior == "active"
     let active = enabled
+    let oldUnit = if fault == "large-unit" { "#".repeat(65537) } else { "old service" }
     std.sys.Fs.make_dir_all(drop)?
     std.sys.write_text("$drop/user.conf", "personal")?
     if loaded {
         cliNpmFixture(prefix, "0.0.99", "bin/t3.js", "old executable")?
-        std.sys.write_text(unit, "old service")?
+        std.sys.write_text(unit, oldUnit)?
         setCliMode(unit, 0o640)?
         std.sys.write_text("$drop/axstack-path.conf", "old PATH")?
         setCliMode("$drop/axstack-path.conf", 0o600)?
@@ -56,7 +57,7 @@ priv fn debianTestJoin(home: str, prior: str, fault: str)
             let bytes = std.sys.Fs.read_text(argv[0]) ?? ""
             return debianTestOutcome(0, if bytes == "old executable" { "0.0.99" } else { "0.1.4" })
         }
-        assert argv[0] == "systemctl" && argv[1] == "--user" && opts.timeoutMs == 5000
+        assert argv[0] == "systemctl" && argv[1] == "--user" && opts.timeoutMs == 60000
         let action = argv[2]
         if action == "show" {
             if fault == "unknown" { return debianTestOutcome(1, "PRIVATE=SYNTHETIC") }
@@ -77,7 +78,7 @@ priv fn debianTestJoin(home: str, prior: str, fault: str)
             let bytes = std.sys.Fs.read_text(alias) ?? ""
             starts.push(bytes.clone())
             let definition = std.sys.Fs.read_text(unit) ?? ""
-            assert (bytes == "old executable" && definition == "old service") ||
+            assert (bytes == "old executable" && definition == oldUnit) ||
                 (bytes == "new executable" && definition == "new service")
             active = true
         } else { assert false }
@@ -95,7 +96,7 @@ priv fn debianTestJoin(home: str, prior: str, fault: str)
         ])
     }, { _ =>
         listener += 1
-        if fault == "listener" { .Missing } else { .Loopback }
+        if fault == "listener" { .Unsafe } else { .Loopback }
     }, { _ =>
         ready += 1
         if fault == "lost-cli-backup" {
@@ -103,7 +104,7 @@ priv fn debianTestJoin(home: str, prior: str, fault: str)
             std.sys.Fs.rename(backup, "$home/displaced-package") ?? assert false
         }
         fault == "none" || fault == "lost-cli-backup"
-    })
+    }, { _ => assert false })
 
     assert installs == 1
     assert std.sys.Fs.read_text("$drop/user.conf")? == "personal"
@@ -138,7 +139,7 @@ priv fn debianTestJoin(home: str, prior: str, fault: str)
             assert cliEntry(unit)?.is_none() && cliEntry(alias)?.is_none()
             assert cliEntry("$drop/axstack-path.conf")?.is_none()
         } else {
-            assert std.sys.Fs.read_text(unit)? == "old service"
+            assert std.sys.Fs.read_text(unit)? == oldUnit
             assert std.sys.Fs.lstat(unit)?.mode.to_u32() & 0o777 == 0o640
             assert std.sys.Fs.read_text("$drop/axstack-path.conf")? == "old PATH"
             assert std.sys.Fs.lstat("$drop/axstack-path.conf")?.mode.to_u32() & 0o777 == 0o600
@@ -201,5 +202,13 @@ test "debianRecovery holds before acceptance if the prior CLI backup disappears"
         let tmp = std.r#test.TempDir.new()?
         defer tmp.close()?
         debianTestJoin(tmp.join("home")?, "active", "lost-cli-backup")?
+    }
+}
+
+test "debianRecovery restores exact bytes and mode of a large unit after rejection" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        debianTestJoin(tmp.join("home")?, "active", "large-unit")?
     }
 }
