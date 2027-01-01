@@ -19,20 +19,30 @@ pub fn configureBashWithInfo(home: str, projectRoot: str, info: str -> ()) -> Ba
     let rc = std.path.join(home, ".bashrc")
     let source = std.path.join(projectRoot, "configs/bash/haoshoku.bash")
     checkDesktopCompanion(fragment, rc)?
-    let copied = copyDesktopAssetWithInfo(source, fragment, info)?
-    if copied is .ReadOnly { return BashResult { changed: false, bashrcChanged: false } }
+    let copied = copyDesktopAsset(source, fragment, info)?
     let changed = copied is .Changed
+    let protectedFragment = copied is .ReadOnly
     let startup = inspectDesktopPath(rc)?
+    let .Some(before) = readDesktopSetting(startup)? else {
+        info(desktopReadOnlyMessage(if protectedFragment { fragment } else { rc }))
+        return BashResult { changed: changed, bashrcChanged: false }
+    }
+    // Match the existing substring rule, including indented and commented uses.
+    let loadsFragment = std.bytes.find(before, 0, before.len(), SOURCE_LINE) < before.len()
+    if protectedFragment {
+        let notice = desktopReadOnlyMessage(fragment)
+        if loadsFragment { info(notice) }
+        else {
+            info("$notice No source line was added to $rc because the fragment could not be verified against the shipped file. After checking the fragment, add this line by hand.\n$SOURCE_LINE")
+        }
+        return BashResult { changed: false, bashrcChanged: false }
+    }
+    if loadsFragment { return BashResult { changed: changed, bashrcChanged: false } }
     if !desktopSettingWritable(startup)? {
         info("${desktopReadOnlyMessage(rc)} To load the fragment manually, run: source \"$$HOME/.config/haoshoku/bashrc\"")
         return BashResult { changed: changed, bashrcChanged: false }
     }
     let broken = startup.state is .BrokenLink(_)
-    let before = if broken { [] } else { desktopBytes(startup)? }
-    // Match the existing substring rule, including indented and commented uses.
-    if std.bytes.find(before, 0, before.len(), SOURCE_LINE) < before.len() {
-        return BashResult { changed: changed, bashrcChanged: false }
-    }
     let after = std.bytes.Bytes.with_capacity(before.len() + SOURCE_LINE.len() + 40)
     after.push_bytes(before)
     if !before.is_empty() && before[before.len() - 1] != 10 { after.push_byte(10) }
