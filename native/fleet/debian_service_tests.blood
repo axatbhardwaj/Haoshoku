@@ -1,0 +1,149 @@
+namespace haoshoku_fleet
+
+priv fn parityReply(code: u8, stdout: str = "") -> haoshoku_runtime.Outcome {
+    haoshoku_runtime.Outcome { code, stdout: stdout.clone(), stderr: if code == 0 { "" } else { "SYNTHETIC_PRIVATE" } }
+}
+
+priv fn parityEvent(home: str, event: str) needs { std.sys.Fs } {
+    try {
+        let fd = std.sys.Fs.open("$home/parity-events", .Append)?
+        defer std.sys.Fs.close(move fd)?
+        std.sys.Fs.write_all(fd, std.bytes.of_str("$event\n"))?
+    } catch { std.sys.IoError { .. } => assert false }
+}
+
+priv fn paritySystem(home: str, mode: str, argv: Vec<str>, options: haoshoku_runtime.Options)
+    -> haoshoku_runtime.Outcome needs { std.sys.Fs } {
+    let alias = "$home/.local/bin/t3"
+    let unit = "$home/.config/systemd/user/t3code.service"
+    if argv == ["tailscale", "status"] { parityEvent(home, "login"); return parityReply(if mode == "logged-out" { 1 } else { 0 }) }
+    if argv == ["node", "--version"] {
+        assert options.timeoutMs == 5000
+        parityEvent(home, "node")
+        return parityReply(if mode == "node-install-fails" { 1 } else { 0 }, "v24.10.0")
+    }
+    if argv[0] == "/fixture/curl" {
+        parityEvent(home, "stable")
+        if mode == "registry-fails" { return parityReply(1) }
+        registryWrite(argv, r#"{"version":"0.1.4"}"#) ?? assert false
+        return parityReply(0, "200")
+    }
+    if argv[0] == "$home/tools/npm" {
+        if argv.len() == 2 { return parityReply(0, "10.0.0") }
+        parityEvent(home, "download")
+        if mode == "download-failed" { return parityReply(1) }
+        cliNpmFixture(argv[3], "0.1.4", "bin/t3.mjs", "current CLI") ?? assert false
+        return parityReply(0)
+    }
+    if argv[1] == "--version" {
+        if (std.sys.Fs.read_text(argv[0]) ?? "") == "current CLI" {
+            return parityReply(0, if mode == "wrong-version" { "0.1.5" } else { "0.1.4" })
+        }
+        return parityReply(0, "0.0.99")
+    }
+    if argv[0] == alias && argv[1] == "connect" {
+        assert !(std.sys.Fs.exists("$home/.local/.haoshoku-t3-install") ?? true)
+        if argv[2] == "unlink" {
+            parityEvent(home, "unlink")
+            if mode == "unlink-fails" { return parityReply(1) }
+            if mode != "unlink-lies" { std.sys.write_text("$home/connect-disabled", "synthetic") ?? assert false }
+            return parityReply(0)
+        }
+        assert argv[2] == "status" && argv[3] == "--json"
+        parityEvent(home, "connect")
+        if mode == "invalid-connect" { return parityReply(0, r#"{"desired":"false"}"#) }
+        if std.sys.Fs.exists("$home/connect-disabled") ?? false { return parityReply(0, r#"{"desired":false}"#) }
+        return parityReply(0, r#"{"desired":true}"#)
+    }
+    assert options.stdout is .Quiet && options.stderr is .Quiet
+    if argv[0] == alias && argv[1] == "service" {
+        assert argv == [alias.clone(), "service", argv[2].clone(), "--base-dir", "$home/.t3"]
+        assert (std.sys.Fs.read_text(alias) ?? "") == "current CLI"
+        assert !(std.sys.Fs.exists("$home/.local/.haoshoku-t3-install") ?? true)
+        parityEvent(home, argv[2].clone())
+        if mode == "install-fails" || (mode == "restart-fails" && argv[2] == "restart") { return parityReply(1) }
+        if argv[2] == "install" { std.sys.write_text(unit, "generated service") ?? assert false }
+        return parityReply(0)
+    }
+    assert argv[0] == "systemctl" && argv[1] == "--user"
+    parityEvent(home, argv[2].clone())
+    if argv[2] == "daemon-reload" { return parityReply(if mode == "reload-fails" { 1 } else { 0 }) }
+    if argv[2] == "enable" {
+        assert argv == ["systemctl", "--user", "enable", "--now", "t3code.service"]
+        return parityReply(if mode == "masked-enable" { 1 } else { 0 })
+    }
+    assert argv.len() == 5 && argv[3] == "--quiet" && argv[4] == "t3code.service"
+    parityReply(if (argv[2] == "is-enabled" && mode == "masked-enable") ||
+        (argv[2] == "is-active" && (mode == "inactive" || mode == "crashing")) { 1 } else { 0 })
+}
+
+priv fn paritySetup(home: str, mode: str, root: bool, mut events: Vec<str>)
+    -> DebianT3Result needs { std.sys.Fs, std.sys.Env } {
+    let env: Vec<str> = ["HOME=$home", "PATH=$home/.local/bin:$home/tools", "TOKEN=SYNTHETIC_PRIVATE"]
+    std.sys.write_text("$home/parity-events", "") ?? assert false
+    let result = configureDebianT3(DebianT3Inputs { home: home.clone(), uid: if root { 0 } else { 1000 },
+        env: env.clone(), curl: "/fixture/curl" }, { argv, opts =>
+        assert opts.env == .Some(env.clone())
+        paritySystem(home, mode, argv, opts)
+    }, { argv, opts =>
+        assert mode == "node-install-fails"
+        assert opts.env == .Some(env.clone()) && opts.stdout is .Quiet && opts.stderr is .Quiet
+        assert argv[0] == "bash" && argv[1] == "-c" && argv.contains("https://deb.nodesource.com/setup_24.x")
+        parityEvent(home, "node-install")
+        parityReply(1)
+    }, { cli =>
+        parityEvent(home, "desktop")
+        assert cli.version == "0.1.4" && cli.env == env
+        assert !(std.sys.Fs.exists("$home/.local/.haoshoku-t3-install") ?? true)
+        if mode == "desktop-held" || mode == "masked" { .None }
+        else { .Some(DebianT3Desktop { baseDir: "$home/.t3", serviceLoaded: debianExists(debianServiceUnit(home)) }) }
+    }, { _ => parityEvent(home, "operator"); false }, { _, _ => parityEvent(home, "https"); mode != "https-fails" },
+        { message => assert !message.contains("SYNTHETIC_PRIVATE") },
+        { message =>
+            assert !message.contains("SYNTHETIC_PRIVATE")
+            if message.contains("operator") { parityEvent(home, "operator-warning") }
+        })
+    let trace = std.sys.Fs.read_text("$home/parity-events") ?? ""
+    for event in trace.trim().split("\n") { events.push(event.clone()) }
+    result
+}
+
+test "debianParity commits the CLI before a failed service install and reuses it on retry" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let home = tmp.join("user")?
+        let _ = cliFakeNpm(home)?
+        cliNpmFixture("$home/.local", "0.0.99", "bin/t3.js", "old CLI")?
+        let first: Vec<str> = []
+        let .Held(report, reason) = paritySetup(home, "install-fails", false, mut first) else { assert false; return }
+        assert first == ["login", "node", "stable", "download", "desktop", "connect", "unlink", "connect", "operator", "operator-warning", "install"]
+        assert report.cli == .Some("0.1.4") && report.dropIns.len() == 3
+        assert report.connectUnlinked && report.commands.len() == 1 && report.commands[0].ends_with(" connect unlink")
+        assert reason.contains("service install --base-dir") && !reason.contains("SYNTHETIC_PRIVATE")
+        assert std.sys.Fs.read_text("$home/.local/bin/t3")? == "current CLI"
+        assert std.sys.Fs.read_link("$home/.local/bin/t3")? == "../lib/node_modules/t3/bin/t3.mjs"
+        let second: Vec<str> = []
+        assert paritySetup(home, "normal", false, mut second) is .Ready
+        assert second == ["login", "node", "stable", "desktop", "connect", "operator", "operator-warning", "install", "is-active", "https"]
+        assert std.sys.Fs.read_text("$home/.local/bin/t3")? == "current CLI"
+    }
+}
+
+test "debianParity retains CLI recovery for bad staged downloads and versions" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        for mode in ["download-failed", "wrong-version"] {
+            let home = tmp.join(mode)?
+            let _ = cliFakeNpm(home)?
+            cliNpmFixture("$home/.local", "0.0.99", "bin/t3.js", "old CLI")?
+            let events: Vec<str> = []
+            let .Held(report, _) = paritySetup(home, mode, false, mut events) else { assert false; return }
+            assert report.cli.is_none() && report.dropIns.is_empty()
+            assert events == ["login", "node", "stable", "download"]
+            assert std.sys.Fs.read_text("$home/.local/bin/t3")? == "old CLI"
+            assert !std.sys.Fs.exists("$home/.local/.haoshoku-t3-install")?
+        }
+    }
+}
