@@ -1,0 +1,107 @@
+namespace haoshoku_fleet
+
+priv fn verifyServiceSlots(stage: str, swaps: Vec<ServiceSwap>)
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let owned: Vec<str> = []
+    for swap in swaps {
+        if swap.old != "-" { owned.push("old-${swap.slot}") }
+        if swap.next != "-" { owned.push("next-${swap.slot}") }
+    }
+    for slot in 0..SERVICE_FILES.len() {
+        for entry in ["old-$slot", "next-$slot"] {
+            if !owned.contains(entry) && cliEntry("$stage/$entry")?.is_some() {
+                fail std.sys.io(.WouldBlock, "")
+            }
+        }
+    }
+}
+
+priv fn finishServiceStage(paths: CliPaths) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let stage = serviceStage(paths)
+    let done = "${paths.state}/service-done"
+    if cliEntry(done)?.is_some() { fail std.sys.io(.WouldBlock, "") }
+    std.sys.Fs.rename(stage, done)?
+    std.sys.Fs.remove_tree(done)?
+}
+
+priv fn verifyJoinedCli(paths: CliPaths, cliPhase: str, journal: ServiceJournal)
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    if cliPhase.is_empty() {
+        verifyServiceCli(paths, journal.before)?
+        verifyServiceCli(paths, journal.candidate)?
+    } else {
+        let j = readCliJournal("${paths.state}/$cliPhase")?
+        let pkg = if j.newPackage == "-" { j.oldPackage.clone() } else { j.newPackage.clone() }
+        if j.oldAlias != journal.before.alias || j.oldPackage != journal.before.package ||
+            j.newAlias != journal.candidate.alias || pkg != journal.candidate.package {
+            fail std.sys.io(.WouldBlock, "")
+        }
+        if cliPhase == "accepted" { verifyServiceCli(paths, journal.candidate)? }
+        if cliPhase == "discard" { verifyServiceCli(paths, journal.before)? }
+    }
+}
+
+// Stop the candidate before its executable can move. A failed stop or a
+// conflicting file leaves both recoverable definitions and the CLI journal.
+priv fn serviceBeforeCliRecovery(paths: CliPaths, cliPhase: str, allowed: bool, env: Vec<str>,
+    runner: (Vec<str>, haoshoku_runtime.Options) -> haoshoku_runtime.Outcome)
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let stage = serviceStage(paths)
+    let done = "${paths.state}/service-done"
+    let staged = checkServiceStage(stage)?
+    if checkServiceStage(done)? {
+        if !allowed || staged { fail std.sys.io(.WouldBlock, "") }
+        std.sys.Fs.remove_tree(done)?
+    }
+    if !staged { return }
+    if !allowed { fail std.sys.io(.WouldBlock, "") }
+    let phase = servicePhase(stage)?
+    if phase.is_empty() {
+        for slot in 0..SERVICE_FILES.len() {
+            if cliEntry("$stage/old-$slot")?.is_some() { fail std.sys.io(.WouldBlock, "") }
+        }
+        finishServiceStage(paths)?
+        return
+    }
+
+    let j = readServiceJournal(stage, phase)?
+    validateServiceParents(paths, j)?
+    verifyServiceSlots(stage, j.swaps)?
+    verifyJoinedCli(paths, cliPhase, j)?
+    let committed = cliPhase == "accepted" || phase == "accepted"
+    if (cliPhase == "accepted" && phase != "pending") ||
+        (phase == "accepted" && !cliPhase.is_empty()) || (phase == "restoring" && cliPhase == "pending") {
+        fail std.sys.io(.Invalid, "")
+    }
+    let unit = serviceUnit(paths)
+    for swap in j.swaps {
+        let state = serviceSwapState(unit, stage, swap)?
+        if (committed && state != .Published) || (phase == "restoring" && state != .Original) {
+            fail std.sys.io(.WouldBlock, "")
+        }
+    }
+    if committed {
+        finishServiceStage(paths)?
+    } else if phase == "pending" {
+        quiesceService(unit, !j.prior.enabled, env, runner)?
+    }
+}
+
+priv fn restorePriorService(paths: CliPaths, env: Vec<str>,
+    runner: (Vec<str>, haoshoku_runtime.Options) -> haoshoku_runtime.Outcome)
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let stage = serviceStage(paths)
+    let phase = servicePhase(stage)?
+    if phase.is_empty() { return }
+    let j = readServiceJournal(stage, phase)?
+    verifyServiceCli(paths, j.before)?
+    validateServiceParents(paths, j)?
+    let unit = serviceUnit(paths)
+    if phase == "pending" {
+        for swap in j.swaps { restoreServiceFile(unit, stage, swap)? }
+        std.sys.Fs.rename("$stage/pending", "$stage/restoring")?
+    } else if phase != "restoring" { fail std.sys.io(.Invalid, "") }
+    changeService("daemon-reload", env, runner)?
+    matchServiceState(unit, j.prior, env, runner)?
+    finishServiceStage(paths)?
+}
