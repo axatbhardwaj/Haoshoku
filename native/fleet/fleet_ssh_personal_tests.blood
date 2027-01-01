@@ -24,6 +24,9 @@ test "fleetSshPersonal content in a managed file stops only that file" {
             caches.push(("cache $text", sshBehind(SSH_CACHE, "", text)))
             caches.push(("linked cache $text", sshBehind(SSH_CACHE, "dotfiles/hosts", text)))
         }
+        // A cache of a former network stays protected once the fragment no longer proves that network.
+        caches.push(("stuck cache", [(".ssh/$SSH_BLOCKS", SSH_OLD_BLOCK.clone(), 0o600),
+            (".ssh/$SSH_CACHE", SSH_OLD_KEYS.replace("lab.t1", "old.t1"), 0o600)]))
         assert otherSshOutcomes(caches, SSH_CACHE)? == ""
         assert sshOutcome(sshBehind("config", "dotfiles/key", "-----BEGIN SYNTHETIC-----\nQUJD\n"))? == "config"
     }
@@ -54,15 +57,15 @@ test "fleetSshShared files are left alone under every managed name" {
 
 test "fleetSshEmptied cache behaves the same on every run" {
     provide { std.sys.Host } {
-        for target in ["", "dotfiles/hosts"] {
+        for target in ["", "dotfiles/hosts", "missing"] {
             let home = sshTemp()?
             sshLayout(home, [(".ssh/", "", 0o700), ("dotfiles/", "", 0o755)])?
-            sshLayout(home, sshBehind(SSH_CACHE, target, SSH_OLD_KEYS))?
+            if target != "missing" { sshLayout(home, sshBehind(SSH_CACHE, target, SSH_OLD_KEYS))? }
             for _ in 0..2 {
                 let run = runSsh(sshRequest(home), [sshReport("null")], [SSH_ON.clone()])
                 // One warning for each of the three missing peers and none for a skipped file.
                 assert run.outcome is .Configured && run.warnings.len() == 3
-                assert std.sys.Fs.read("$home/.ssh/$SSH_CACHE")?.is_empty()
+                assert std.sys.Fs.read("$home/.ssh/$SSH_CACHE")?.is_empty() && sshMode(std.sys.Fs.resolve("$home/.ssh/$SSH_CACHE")?)? == 0o600
             }
         }
     }
