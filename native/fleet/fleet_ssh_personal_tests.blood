@@ -1,0 +1,128 @@
+namespace haoshoku_fleet
+
+priv const SSH_KEY_LINE: str = "ssh-ed25519 AAAAC3NzFIXTURE"
+
+/// Run setup over a prepared home. Empty means it was refused before any effect.
+priv fn sshTouched(label: str, home: str) -> str needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let before = sshTree(home, true)?
+    let run = setUpSsh(home)
+    if run.trace == [SSH_STATUS.clone()] && sshTree(home, true)? == before {
+        if run.outcome is .Failed(failure) {
+            if !failure.message.contains("AAAA") && !failure.message.contains("mine") { return "" }
+        }
+    }
+    "$label "
+}
+
+test "fleetSshPersonal files behind managed names are never rewritten" {
+    provide { std.sys.Host } {
+        let blocks = "config.d/haoshoku-fleet"
+        let keys = "known_hosts_fleet"
+        let port = SSH_OLD_BLOCK.replace("  Strict", "  Port 2222\n  Strict")
+        // Managed name, the file under home it links to (or none) and its content.
+        let cases: Vec<(str, str, str)> = [
+            ("config", ".ssh/known_hosts", "git.example $SSH_KEY_LINE\n"),
+            ("config", ".ssh/known_hosts", "laptop $SSH_KEY_LINE\n"),
+            ("config", ".ssh/authorized_keys", "$SSH_KEY_LINE me\n"),
+            ("config", ".ssh/id_fixture", "-----BEGIN SYNTHETIC-----\nQUJD\n-----END SYNTHETIC-----\n"),
+            ("config", "dotfiles/authorized_keys", "restrict $SSH_KEY_LINE me\n"),
+            ("config", "dotfiles/known_hosts", ""),
+            ("config", "dotfiles/notes", "# only notes\n\n"),
+            ("config", "dotfiles/sshd_config", "Port 22\nPermitRootLogin no\n"),
+            ("config", "dotfiles/gitconfig", "[user]\n\tname = me\n"),
+            ("config", "dotfiles/list", "Host a\n  User b\nbuy milk\n"),
+            ("config", "dotfiles/words", "Host\n"),
+            (blocks.clone(), "", "$SSH_OLD_BLOCK\nHost mine\n  User b\n"),
+            (blocks.clone(), "", "# mine\n$SSH_OLD_BLOCK"),
+            (blocks.clone(), "", port.clone()),
+            (blocks.clone(), "", SSH_OLD_BLOCK.replace("User a", "User a # mine")),
+            (blocks.clone(), "", SSH_OLD_BLOCK.replace("Host gone\n", "Host gone mine\n").replace("HostName gone", "HostName gone mine")),
+            (blocks.clone(), "dotfiles/fragment", port.clone()),
+            (blocks.clone(), "dotfiles/known_hosts", ""),
+            (keys.clone(), "", "${SSH_OLD_KEYS}git.example $SSH_KEY_LINE\n"),
+            (keys.clone(), "", "# mine\n$SSH_OLD_KEYS"),
+            (keys.clone(), "", "iobook,iobook.lab.t1 # mine\n"),
+            (keys.clone(), "dotfiles/authorized_keys", ""),
+        ]
+        let touched = ""
+        for i in 0..cases.len() {
+            let (name, target, text) = cases[i].clone()
+            let tmp = std.r#test.TempDir.new()?
+            defer tmp.close()?
+            let home = tmp.path()
+            for path in ["$home/.ssh", "$home/.ssh/config.d", "$home/dotfiles"] { sshDirectory(path, 0o755)? }
+            if target.is_empty() { sshFile("$home/.ssh/$name", text, 0o640)? }
+            else {
+                sshFile("$home/$target", text, 0o640)?
+                std.sys.Fs.symlink("$home/$target", "$home/.ssh/$name")?
+            }
+            touched.push(sshTouched("$i", home)?)
+        }
+        assert touched == ""
+    }
+}
+
+test "fleetSshAliased directories are refused with the files they hold" {
+    provide { std.sys.Host } {
+        let touched = ""
+        for (name, target) in [(".ssh", "."), (".ssh", "documents"), (".ssh", "documents/nested"),
+            ("config.d", "."), ("config.d", ".."), ("config.d", "../documents")] {
+            for occupied in [true, false] {
+                let tmp = std.r#test.TempDir.new()?
+                defer tmp.close()?
+                // This name alone would pass for a linked SSH directory.
+                let home = tmp.join("ssh")?
+                for path in [home.clone(), "$home/documents", "$home/documents/nested"] { sshDirectory(path, 0o755)? }
+                let parent = if name == ".ssh" { home.clone() } else { "$home/.ssh" }
+                if name != ".ssh" { sshDirectory(parent, 0o700)? }
+                std.sys.Fs.symlink(target, "$parent/$name")?
+                if occupied {
+                    let file = if name == ".ssh" { "config" } else { "haoshoku-fleet" }
+                    sshFile("$parent/$name/$file", if name == ".ssh" { SSH_USER } else { SSH_OLD_BLOCK }, 0o640)?
+                }
+                touched.push(sshTouched("$name>$target${if occupied { "+" } else { "" }}", home)?)
+            }
+        }
+        assert touched == ""
+    }
+}
+
+test "fleetSshIdentified dotfiles keep their links, bytes and modes" {
+    provide { std.sys.Host } {
+        let raw = std.bytes.Bytes.new()
+        raw.push_str("# caf")
+        raw.push_byte(233)
+        raw.push_str("\r\nMatch host=\"a b\"\r\n\tUser=me")
+        raw.push_byte(233)
+        let cases: Vec<(str, Vec<u8>)> = [("dotfiles/config", []), ("dotfiles/config", std.bytes.of_str("# only notes\n")),
+            (".ssh/config.main", std.bytes.of_str("Host a\n  User b")),
+            ("dotfiles/mine", std.bytes.of_str("\n# mine\nhost=a\n\tIdentityFile \"~/.ssh/a b\"\nSERVERALIVEINTERVAL 5\n")),
+            ("dotfiles/raw", raw.into_vec())]
+        for (target, bytes) in cases {
+            let tmp = std.r#test.TempDir.new()?
+            defer tmp.close()?
+            let home = tmp.path()
+            for path in ["$home/.ssh", "$home/dotfiles"] { sshDirectory(path, 0o755)? }
+            sshFile("$home/$target", "", 0o604)?
+            std.sys.Fs.write("$home/$target", bytes.slice(0, bytes.len()))?
+            std.sys.Fs.symlink("$home/$target", "$home/.ssh/config")?
+            let mode = sshMode("$home/$target")?
+            assert setUpSsh(home).outcome is .Configured
+            let include = std.bytes.of_str("Include config.d/haoshoku-fleet\n")
+            let now = std.sys.Fs.read("$home/$target")?
+            assert now.slice(0, include.len()) == include && now.slice(include.len(), now.len()) == bytes
+            assert sshMode("$home/$target")? == mode && std.sys.Fs.read_link("$home/.ssh/config")? == "$home/$target"
+        }
+        for parent in ["dotfiles", "dotfiles/ssh"] {
+            let tmp = std.r#test.TempDir.new()?
+            defer tmp.close()?
+            let home = tmp.path()
+            for path in ["$home/dotfiles", "$home/$parent", "$home/$parent/.ssh", "$home/dotfiles/config.d"] { sshDirectory(path, 0o755)? }
+            std.sys.Fs.symlink("$parent/.ssh", "$home/.ssh")?
+            std.sys.Fs.symlink("$home/dotfiles/config.d", "$home/.ssh/config.d")?
+            assert setUpSsh(home).outcome is .Configured
+            checkSshFiles("$home/.ssh", "")?
+            assert std.sys.Fs.list("$home/dotfiles/config.d")?.len() == 1
+        }
+    }
+}
