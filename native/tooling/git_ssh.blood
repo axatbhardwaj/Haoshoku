@@ -1,0 +1,94 @@
+namespace haoshoku_tooling
+
+pub struct GitAgent {
+    socket: Option<str> = .None,
+    pid: Option<str> = .None,
+}
+
+/// Forward parsed values without mutating the process-wide environment.
+pub fn GitAgent.commandOptions(agent: GitAgent, options: haoshoku_runtime.Options) -> haoshoku_runtime.Options
+    needs { std.sys.Env } {
+    let updated = options.clone()
+    if agent.socket.is_none() && agent.pid.is_none() { return updated }
+    let current = options.env ?? ["$key=$value" for (key, value) in std.sys.Env.vars()]
+    let env: Vec<str> = []
+    for entry in current {
+        if agent.socket.is_some() && entry.starts_with("SSH_AUTH_SOCK=") { continue }
+        if agent.pid.is_some() && entry.starts_with("SSH_AGENT_PID=") { continue }
+        env.push(entry.clone())
+    }
+    if agent.socket is .Some(socket) { env.push("SSH_AUTH_SOCK=$socket") }
+    if agent.pid is .Some(pid) { env.push("SSH_AGENT_PID=$pid") }
+    updated.env = .Some(env)
+    updated
+}
+
+priv fn gitAgentValue(output: str, assignment: str) -> Option<str> {
+    for line in output.split("\n") {
+        if !line.starts_with(assignment) { continue }
+        let end = line.find(";") ?? 0
+        if end <= assignment.len() { return .None }
+        let value = line[assignment.len()..end]
+        if value.contains("\x00") || value.contains("\r") { return .None }
+        return .Some(value.clone())
+    }
+    .None
+}
+
+priv fn gitAgentIsPid(value: str) -> bool {
+    let bytes = value.clone().into_bytes()
+    for byte in bytes.view_of() {
+        if byte < 48 || byte > 57 { return false }
+    }
+    !bytes.view_of().is_empty()
+}
+
+priv fn gitCommandOk(outcome: haoshoku_runtime.Outcome) -> bool {
+    outcome.code == 0 && outcome.signal == 0 && !outcome.timedOut
+}
+
+priv fn startGitAgent(options: haoshoku_runtime.Options,
+    run: (Vec<str>, haoshoku_runtime.Options) -> haoshoku_runtime.Outcome,
+    log: (GitLogLevel, str) -> ()) -> GitAgent {
+    let agentOptions = options.clone()
+    agentOptions.ignoreInput = true
+    agentOptions.stdout = .Capture
+    agentOptions.stderr = .Quiet
+    let outcome = run(["ssh-agent", "-s"], agentOptions)
+    if !gitCommandOk(outcome) || outcome.stdoutCapped {
+        log(.Warning, "Could not start ssh-agent.")
+        return GitAgent {}
+    }
+    let socket = gitAgentValue(outcome.stdout, "SSH_AUTH_SOCK=")
+    let pid = gitAgentValue(outcome.stdout, "SSH_AGENT_PID=")
+    GitAgent {
+        socket: if socket is .Some(path) && path.starts_with("/") { .Some(path) } else { .None },
+        pid: if pid is .Some(value) && gitAgentIsPid(value) { .Some(value) } else { .None },
+    }
+}
+
+priv fn prepareGitKey(key: str, name: str, email: str, options: haoshoku_runtime.Options,
+    run: (Vec<str>, haoshoku_runtime.Options) -> haoshoku_runtime.Outcome,
+    log: (GitLogLevel, str) -> ()) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    if gitEntry(key, .File)?.is_some() {
+        log(.Info, "SSH key $key already exists — skipping generation, reusing it.")
+        return true
+    }
+    let publicKey = "$key.pub"
+    if gitEntry(publicKey, .File)? is .Some(stat) && stat.nlink > 1 { fail std.sys.io(.Invalid, publicKey) }
+    let interactive = options.clone()
+    interactive.ignoreInput = false
+    interactive.stdout = .Forward
+    interactive.stderr = .Forward
+    log(.Info, "Generating SSH key for $name...")
+    let outcome = run(["ssh-keygen", "-t", "ed25519", "-C", email.clone(), "-f", key.clone(), "-N", "", "-q"], interactive)
+    if !gitCommandOk(outcome) {
+        let reason = if outcome.timedOut { "timed out" }
+            else if outcome.signal != 0 { "signal ${outcome.signal}" } else { "exit ${outcome.code}" }
+        log(.Warning, "ssh-keygen failed ($reason) for $name — writing gitconfig WITHOUT SSH signing so future commits aren't blocked by a missing key.")
+        return false
+    }
+    log(.Info, "Adding $name SSH key to agent...")
+    let _ = run(["ssh-add", key.clone()], interactive)
+    true
+}
