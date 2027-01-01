@@ -1,0 +1,158 @@
+namespace haoshoku_verified
+
+pub struct ArdiaSettings {
+    ok: bool
+    changed: bool
+    reason: str
+}
+
+priv fn ardiaFailure(reason: str) -> ArdiaSettings {
+    ArdiaSettings { ok: false, changed: false, reason: reason.clone() }
+}
+
+priv fn safeArdiaPath(path: str) -> bool {
+    path.starts_with("/") && !path.contains("\u{0}") && !path.split("/").contains("..")
+}
+
+// Inspect each component before descending. Only create missing components
+// when preparing the directory, never during the pre-rename check.
+priv fn inspectArdia(dir: str, create: bool) -> Option<std.sys.Stat>
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let parent = "/"
+    for part in dir.split("/") {
+        if part.is_empty() || part == "." { continue }
+        parent = std.path.join(parent, part)
+        let info = std.sys.Fs.lstat(parent) catch {
+            std.sys.IoError { kind, .. } => {
+                if !create || !(kind is .NotFound) { fail std.sys.io(kind, parent) }
+                std.sys.Fs.make_dir_all(parent)?
+                std.sys.Fs.lstat(parent)?
+            }
+        }
+        if !(info.kind is .Dir) { fail std.sys.io(.Invalid, parent) }
+    }
+    let path = "$dir/config.json"
+    let file = std.sys.Fs.lstat(path) catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is .NotFound { return .None }
+            fail std.sys.io(kind, path)
+        }
+    }
+    if !(file.kind is .File) { fail std.sys.io(.Invalid, path) }
+    .Some(file)
+}
+
+priv fn readArdia(path: str, old: std.sys.Stat) -> Vec<u8>
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
+    defer std.sys.Fs.close(move fd)?
+    let current = std.sys.Fs.stat_fd(fd)?
+    if !(current.kind is .File) || current.file_id() != old.file_id() {
+        fail std.sys.io(.Invalid, path)
+    }
+    std.sys.Fs.read_exact_at(fd, 0, current.len)?
+}
+
+priv fn ardiaPut(object: std.json.Value, key: str, value: std.json.Value) -> std.json.Value {
+    let result = std.json.object()
+    if object is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if keys[i] != key { result.push(keys[i].clone(), values[i].clone()) }
+        }
+    }
+    result.push(key.clone(), value.clone())
+    result.finish()
+}
+
+priv fn writeArdia(move fd: std.os.Fd, text: str, mode: u32)
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    defer std.sys.Fs.close(move fd)?
+    std.sys.Fs.write_all(fd, text)?
+    std.sys.set_file_mode(fd, mode)?
+}
+
+priv fn discardArdia(temp: str, owned: std.sys.Stat) needs { std.sys.Fs } {
+    let info = std.sys.Fs.lstat(temp) catch { std.sys.IoError { .. } => return }
+    if info.kind is .File && info.file_id() == owned.file_id() {
+        std.sys.Fs.remove(temp) ?? ()
+    }
+}
+
+priv fn publishArdia(dir: str, old: Option<std.sys.Stat>, text: str) -> bool
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = "$dir/config.json"
+    let mode: u32 = 0o644
+    if old is .Some(info) { mode = info.mode.to_u32() & 0o777 }
+    let stage = std.sys.AtomicFile.create(path, 0o600)?
+    let (name, fd) = stage.into_parts()
+    let owned = std.sys.Fs.stat_fd(fd) catch {
+        std.sys.IoError { kind, .. } => {
+            std.sys.Fs.close_quiet(move fd)
+            fail std.sys.io(kind, path)
+        }
+    }
+    let temp = name.to_str() catch {
+        std.Malformed { .. } => {
+            std.sys.Fs.close_quiet(move fd)
+            fail std.sys.io(.Invalid, path)
+        }
+    }
+    errdefer discardArdia(temp, owned)
+    writeArdia(move fd, text, mode)?
+    let current = inspectArdia(dir, false)?
+    if old is .Some(before) {
+        let .Some(now) = current else { fail std.sys.io(.Invalid, path) }
+        if before.file_id() != now.file_id() || before.mode != now.mode {
+            fail std.sys.io(.Invalid, path)
+        }
+    } else if current is .Some(_) { fail std.sys.io(.Invalid, path) }
+    let pending = std.sys.Fs.lstat(temp)?
+    if !(pending.kind is .File) || pending.file_id() != owned.file_id() ||
+        (pending.mode.to_u32() & 0o777) != mode { fail std.sys.io(.Invalid, path) }
+    std.sys.Fs.rename(temp, path)?
+    true
+}
+
+priv fn updateArdia(dir: str) -> ArdiaSettings needs { std.sys.Fs } fails { std.sys.IoError } {
+    let old = inspectArdia(dir, true)?
+    let root = std.json.object().finish()
+    let settings = std.json.object().finish()
+    let key = "openLinksInLittleArdia"
+    let disabled: std.json.Value = .Bool { value: false }
+    if old is .Some(info) {
+        let bytes = readArdia("$dir/config.json", info)?
+        let text = std.text.from_utf8(bytes) catch {
+            std.Malformed { .. } => return ardiaFailure("invalid-config")
+        }
+        root = std.json.Value.parse(text) catch {
+            std.json.Bad { .. } => return ardiaFailure("invalid-config")
+        }
+        if !root.is_object() || !pairedSurrogates(text) || !uniqueKeys(root) {
+            return ardiaFailure("invalid-config")
+        }
+        if root.get_view("settings") is .Some(existing) {
+            if !existing.is_object() { return ardiaFailure("invalid-config") }
+            if existing.get_view(key) is .Some(value) && value == disabled {
+                return ArdiaSettings { ok: true, changed: false, reason: "unchanged" }
+            }
+            settings = existing.to_owned()
+        }
+    }
+    let updated = ardiaPut(root, "settings", ardiaPut(settings, key, disabled))
+    let json = std.json.encode_pretty(updated)
+    let _ = publishArdia(dir, old, "$json\n")?
+    ArdiaSettings { ok: true, changed: true, reason: "updated" }
+}
+
+/// Supply absolute home and configHome, or "" for home/.config. The caller
+/// resolves absolute XDG_CONFIG_HOME only when home was not explicit.
+pub fn configureArdiaSettings(home: str, configHome: str) -> ArdiaSettings needs { std.sys.Fs } {
+    let root = if configHome.is_empty() { "$home/.config" } else { configHome.clone() }
+    if !safeArdiaPath(home) || !safeArdiaPath(root) { return ardiaFailure("unsafe-target") }
+    updateArdia("$root/ardia") catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is .Invalid { return ardiaFailure("unsafe-target") }
+            ardiaFailure("io-error")
+        }
+    }
+}
