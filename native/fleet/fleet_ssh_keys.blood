@@ -1,0 +1,138 @@
+namespace haoshoku_fleet
+
+/// A refusal found before or during a named setup step. Never carries a raw report.
+priv struct FleetSshProblem { message: str }
+/// Only the matching online peer of a fleet host has its keys checked.
+priv struct FleetSshPeer { name: str = "", online: bool = false, keys: Vec<str> = [], malformed: bool = false }
+priv struct FleetSshKeys { text: str, warnings: Vec<str> }
+
+/// Rebuild the strict host-key cache in manifest order from a verified status report.
+/// Offline and keyless peers keep their cached lines. Unrelated peers are never judged.
+priv fn fleetSshKeys(fleet: haoshoku_shared.Fleet, own: str, report: str, cached: str) -> FleetSshKeys
+    fails { FleetSshProblem } {
+    let peers = fleetSshPeers(report) catch {
+        std.json.Bad { .. } => fail FleetSshProblem { message: "Invalid peer report" },
+        std.Malformed { .. } => fail FleetSshProblem { message: "Invalid peer report" },
+    }
+    let previous = cached.split("\n")
+    let text = ""
+    let warnings: Vec<str> = []
+    for host in fleet.hosts {
+        if host.hostname == own || host.transport != "tailscale" { continue }
+        let name = host.hostname
+        let dns = "$name.${fleet.tailnet}"
+        let matches: Vec<FleetSshPeer> = []
+        for id in peers.keys_view() {
+            if peers.get_view(id) is .Some(peer) {
+                if peer.name == "$dns." { matches.push(peer.to_owned()) }
+            }
+        }
+        if matches.len() != 1 {
+            warnings.push("Skipping fleet keys for $name: ${matches.len()} matching peers.")
+            continue
+        }
+        let peer = matches[0].clone()
+        let prefix = "$name,$dns "
+        if !peer.online || (peer.keys.is_empty() && !peer.malformed) {
+            for line in previous {
+                if line.starts_with(prefix) { text.push("$line\n") }
+            }
+            continue
+        }
+        if peer.malformed { fail FleetSshProblem { message: "Invalid keys for $name" } }
+        for entry in peer.keys {
+            let key = entry.trim()
+            if !validFleetSshKey(key) { fail FleetSshProblem { message: "Invalid host key for $name" } }
+            text.push("$prefix$key\n")
+        }
+    }
+    FleetSshKeys { text, warnings }
+}
+
+/// Type, base64 data and an optional comment on a single line.
+priv fn validFleetSshKey(key: str) -> bool {
+    if key.contains("\n") || key.contains("\r") { return false }
+    let parts = key.split(" ")
+    if parts.len() < 2 { return false }
+    let kind = parts[0].clone()
+    if kind.is_empty() || !std.text.is_ascii_alnum(kind.byte(0)) { return false }
+    for i in 1..kind.len() {
+        let c = kind.byte(i)
+        // @ . _ + -
+        if !std.text.is_ascii_alnum(c) && c != 64 && c != 46 && c != 95 && c != 43 && c != 45 { return false }
+    }
+    let data = parts[1].clone()
+    let end = data.len()
+    while end > 0 && data.len() - end < 2 && data.byte(end - 1) == 61 { end -= 1 }
+    if end == 0 { return false }
+    for i in 0..end {
+        let c = data.byte(i)
+        if !std.text.is_ascii_alnum(c) && c != 43 && c != 47 { return false }
+    }
+    true
+}
+
+priv fn fleetSshDocument(text: str) -> std.json.Cursor from text fails { std.json.Bad, std.Malformed } {
+    let doc = std.json.Cursor.new(text)
+    let rest = doc
+    rest.skip_value()?
+    if !rest.at_end() || doc.kind()? != .Object { fail std.Malformed { at: rest.offset() } }
+    doc
+}
+
+/// As in JSON.parse, the last of several equal names wins.
+priv fn fleetSshPeers(report: str) -> Map<str, FleetSshPeer> fails { std.json.Bad, std.Malformed } {
+    let fields = fleetSshDocument(report)?
+    let peers: Map<str, FleetSshPeer> = Map.new()
+    let valid = true
+    while fields.next_field()? is .Some(field) {
+        if !field.key_eq("Peer") { continue }
+        peers = Map.new()
+        let rows = field.value
+        valid = rows.kind()? == .Object || rows.kind()? == .Null
+        if rows.kind()? != .Object { continue }
+        while rows.next_field()? is .Some(row) {
+            let quoted = "\"${std.text.from_utf8_lossy(row.key_raw)}\""
+            peers.insert(std.json.Cursor.new(quoted).as_str() ?? quoted, fleetSshPeer(row.value)?)
+        }
+    }
+    if !valid { fail std.Malformed { at: fields.offset() } }
+    peers
+}
+
+priv fn fleetSshPeer(row: std.json.Cursor) -> FleetSshPeer fails { std.json.Bad } {
+    let peer = FleetSshPeer {}
+    if row.kind()? != .Object { return peer }
+    let fields = row
+    while fields.next_field()? is .Some(field) {
+        if field.key_eq("DNSName") { peer.name = field.value.as_str() ?? "" }
+        if field.key_eq("Online") { peer.online = field.value.as_bool() ?? false }
+        if field.key_eq("sshHostKeys") {
+            peer.keys = []
+            let rows = field.value
+            peer.malformed = rows.kind()? != .Array && rows.kind()? != .Null && (rows.as_str() ?? "?") != ""
+            if rows.kind()? != .Array { continue }
+            while rows.next_elem()? is .Some(key) {
+                if key.kind()? == .Str { peer.keys.push(key.as_str() ?? "") } else { peer.malformed = true }
+            }
+        }
+    }
+    peer
+}
+
+/// Only a single boolean RunSSH proves the preference either way.
+priv fn fleetSshPreference(prefs: str) -> Option<bool> {
+    let value: Option<bool> = .None
+    try {
+        let fields = fleetSshDocument(prefs)?
+        while fields.next_field()? is .Some(field) {
+            if !field.key_eq("RunSSH") { continue }
+            if value.is_some() { return .None }
+            value = .Some(field.value.as_bool()?)
+        }
+    } catch {
+        std.json.Bad { .. } => return .None,
+        std.Malformed { .. } => return .None,
+    }
+    value
+}
