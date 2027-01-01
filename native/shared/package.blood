@@ -2,6 +2,8 @@ Package {
     name: "haoshoku_shared"
     caps: [.Process, .Clock, .Stdio, .Env, .Fs, .Net, .Tty]
     deps: [
+        Dep { name: "haoshoku_files", caps: [.Fs, .Process, .Clock] },
+        Dep { name: "haoshoku_arguments", caps: [] },
         Dep {
             name: "haoshoku_runtime"
             caps: [.Process, .Clock, .Stdio, .Env, .Fs, .Net, .Tty]
