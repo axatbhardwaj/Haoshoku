@@ -44,9 +44,20 @@ pub fn installCodex(platform: CodexPlatform, home: str, options: haoshoku_runtim
         return .AlreadyInstalled
     }
 
+    // Previous releases installed Codex here. A new copy in .local/bin
+    // would shadow it on the T3 service PATH even when this shell misses it.
+    if commandExists(std.path.join(home, ".bun/bin/codex")) {
+        info("Codex CLI already installed in the Bun prefix.")
+        return .AlreadyInstalled
+    }
+
     if !commandExists("npm") {
         if platform is .Arch {
             error("npm is required to install Codex CLI.")
+            return .NpmUnavailable
+        }
+        if commandExists("node") {
+            error("Install npm for the existing Node.js runtime before installing Codex CLI.")
             return .NpmUnavailable
         }
         let installed = ensureNode24Runtime(.SudoAptGet, options, readNode,
