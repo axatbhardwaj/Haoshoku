@@ -21,7 +21,7 @@ priv const OMAZED_HOOK: str = "haoshoku-zed-glass"
 pub fn configureOmazed(request: OmazedRequest,
     runner: (Vec<str>, haoshoku_runtime.Options) -> haoshoku_runtime.Outcome,
     which: (str, str) -> bool, info: str -> (), warn: str -> ()) -> OmazedResult
-    needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } fails { std.sys.IoError } {
     let path = appearanceEnvValue(request.env, "PATH")
     if !which("omarchy", path) || !which("omazed", path) {
         info("Omazed or Omarchy is unavailable; skipping Zed theme sync.")
@@ -35,6 +35,10 @@ pub fn configureOmazed(request: OmazedRequest,
     let config = std.path.join(home, ".config")
     let zed = "$config/zed"
     let edit = selectOmazedSettings(zed, request.timestamp, { path => info("Backed up Zed settings to $path.") }, warn) catch {
+        OmazedReadOnly { path } => {
+            warn("Preserving read-only Zed settings at $path; skipping Omazed setup.")
+            return OmazedResult {}
+        },
         OmazedJsoncError { message } => {
             warn("$message Skipping Omazed setup.")
             return OmazedResult {}
@@ -69,7 +73,7 @@ pub fn configureOmazed(request: OmazedRequest,
 }
 
 priv fn installOmazedHook(config: str, root: Option<str>, warn: str -> ())
-    needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    needs { std.sys.Fs, std.sys.Process, std.os.Libc } fails { std.sys.IoError } {
     let assetRoot = match root {
         .Some(path) => path.clone(),
         .None => haoshoku_files.projectRoot()?,
@@ -80,10 +84,14 @@ priv fn installOmazedHook(config: str, root: Option<str>, warn: str -> ())
         fail std.sys.io(.NotFound, source)
     }
     let directory = openOmazedDirectory("$config/$OMAZED_HOOK_DIR")?
-    let old = omazedSnapshot(std.path.join(directory.resolved, OMAZED_HOOK))?
-    if old is .Some(entry) && entry.file is .Some(file) &&
-        omazedPermissions(file.stat) == 0o755 && file.bytes == asset.bytes {
-        return
+    let destination = std.path.join(directory.resolved, OMAZED_HOOK)
+    let old = omazedSnapshot(destination)?
+    if old is .Some(entry) && entry.file is .Some(file) {
+        if omazedPermissions(file.stat) == 0o755 && file.bytes == asset.bytes { return }
+        if !settingsFileWritable(destination) {
+            warn("Preserving read-only Zed theme hook at $config/$OMAZED_HOOK_DIR/$OMAZED_HOOK; continuing.")
+            return
+        }
     }
     let _ = publishOmazedFile(directory, OMAZED_HOOK, old, asset.bytes, 0o755, warn)?
 }
