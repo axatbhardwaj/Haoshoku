@@ -1,8 +1,18 @@
 namespace haoshoku_verified
 
+// What gpg 2.4 prints on exit 2 when a readable keyring lacks the key.
+const ARDIA_ABSENT: str = "tru::1:1700000000:0:3:1:5\n[GNUPG:] ERROR keylist.getkey 9\n[GNUPG:] FAILURE gpg-exit 33554433\n"
+
+// pacman-key --init leaves a master key, so a readable keyring is never empty.
+priv fn ardiaRing() -> str {
+    "${ardiaPub("u")}${ardiaFpr("2222222222222222222222222222222222222222")}"
+}
+
 // step names the command to disturb, by the argument that identifies it.
+// ring overrides the full keyring listing, which steps does not record.
 priv struct ArdiaFake {
     local: str = "",
+    ring: Option<haoshoku_runtime.Outcome> = .None,
     signed: str = "",
     shown: str = "",
     step: str = "",
@@ -47,11 +57,17 @@ priv fn runArdiaFake(mut fake: ArdiaFake, argv: Vec<str>, options: haoshoku_runt
     if argv == ["/usr/bin/pacman-conf", "GPGDir"] {
         step = "GPGDir"
         out.stdout = "/fixture/keyring/\n"
-    } else if argv == ["/usr/bin/gpg", "--homedir", "/fixture/keyring/", "--batch",
-        "--no-auto-check-trustdb", "--with-colons", "--list-keys", ARDIA_KEY_PIN] {
+    } else if argv[argv.len() - 1] == "--list-keys" {
+        if fake.ring is .Some(ring) { return ring.clone() }
+        return haoshoku_runtime.Outcome { code: 0, stdout: ardiaRing() }
+    } else if argv[argv.len() - 2] == "--list-keys" {
+        assert argv[2] == "/fixture/keyring/" && argv[argv.len() - 1] == ARDIA_KEY_PIN
         step = "list"
         out.stdout = fake.local.clone()
-        if fake.local.is_empty() { out.code = 2 }
+        if fake.local.is_empty() {
+            out.code = 2
+            out.stdout = ARDIA_ABSENT
+        }
     } else if argv[0] == "/usr/bin/curl" {
         step = "curl"
         fake.file = argv[8].clone()
