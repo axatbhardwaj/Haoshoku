@@ -1,0 +1,141 @@
+namespace haoshoku_tooling
+
+priv const GIT_TEST_PERSONAL: str = "[includeIf \"gitdir:~/dev/\"]\n    path = ~/dev/.gitconfig.dev\n"
+priv const GIT_TEST_WORK: str = "[includeIf \"gitdir:~/Work/\"]\n    path = ~/Work/.gitconfig.work\n"
+priv const GIT_TEST_QUESTIONS: Vec<str> = [
+    "Enter work email", "Enter work username", "Enter GitHub username for work",
+    "Enter personal email", "Enter personal username", "Enter GitHub username for personal",
+]
+
+priv fn gitTestInput(home: str, stage: str) -> GitSetup needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(home)?
+    std.sys.Fs.make_dir_all(stage)?
+    GitSetup {
+        home: home.clone(), stageRoot: stage.clone(),
+        options: haoshoku_runtime.Options {
+            cwd: home.clone(), env: .Some(["HOME=$home", "PATH=/fixture/bin"]), timeoutMs: 2000,
+        },
+    }
+}
+
+priv fn gitTestAnswer(question: str) -> Option<str> {
+    match question {
+        "Enter work email" => .Some("work@example.test"),
+        "Enter work username" => .Some("Fixture Work"),
+        "Enter GitHub username for work" => .Some("fixture-work"),
+        "Enter personal email" => .Some("personal@example.test"),
+        "Enter personal username" => .Some("Fixture Personal"),
+        "Enter GitHub username for personal" => .Some("fixture-personal"),
+        _ => .None,
+    }
+}
+
+priv fn gitTestRunner(_argv: Vec<str>, _options: haoshoku_runtime.Options) -> haoshoku_runtime.Outcome {
+    haoshoku_runtime.Outcome { code: 0 }
+}
+
+priv fn gitTestIgnore(_level: GitLogLevel, _message: str) {}
+
+priv fn gitTestConfigure(input: GitSetup) -> GitSetupResult
+    needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { std.sys.IoError } {
+    configureGit(input, { _, _ => .Declined }, gitTestAnswer, gitTestRunner, gitTestIgnore)?
+}
+
+test "git profiles work confirmation defaults yes and work precedes personal" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let home = tmp.join("home")?
+        let input = gitTestInput(home, tmp.join("stage")?)?
+        let confirmations: u64 = 0
+        let questions: Vec<str> = []
+        let commands: Vec<Vec<str>> = []
+        let warnings: Vec<str> = []
+        let result = configureGit(input,
+            { message, defaultYes =>
+                assert message == "Do you want to create a work Git profile?" && defaultYes
+                confirmations += 1
+                .Accepted
+            },
+            { question => questions.push(question.clone()); gitTestAnswer(question) },
+            { argv, _ => commands.push(argv.clone()); haoshoku_runtime.Outcome { code: 0 } },
+            { level, message => if level is .Warning { warnings.push(message.clone()) } })?
+        assert result is .Configured(_)
+        assert confirmations == 1 && questions == GIT_TEST_QUESTIONS
+        assert commands.len() == 5 && commands[0] == ["ssh-agent", "-s"]
+        assert commands[1][6] == "$home/.ssh/work_key" && commands[2] == ["ssh-add", "$home/.ssh/work_key"]
+        assert commands[3][6] == "$home/.ssh/personal_key" && commands[4] == ["ssh-add", "$home/.ssh/personal_key"]
+        assert std.sys.Fs.read_text("$home/.gitconfig")? == "$GIT_TEST_PERSONAL$GIT_TEST_WORK"
+        let key = "$home/.ssh/work_key"
+        let work = "[user]\n    email = work@example.test\n    name = Fixture Work\n    signingkey = $key\n"
+        assert std.sys.Fs.read_text("$home/Work/.gitconfig.work")? ==
+            "${work}\n[github]\n    user = \"fixture-work\"\n\n[commit]\n    gpgsign = true\n\n[gpg]\n    format = ssh\n\n[core]\n    sshCommand = \"ssh -i $key\"\n"
+        assert std.sys.Fs.read_text("$home/dev/.gitconfig.dev")?.contains("name = Fixture Personal")
+        assert warnings.contains("ACTION REQUIRED: Copy the contents of the .pub files in ~/.ssh and add them to your GitHub accounts.")
+    }
+}
+
+test "git profiles skipped text leaves existing work and still asks personal" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let home = tmp.join("home")?
+        let input = gitTestInput(home, tmp.join("stage")?)?
+        std.sys.Fs.make_dir_all("$home/Work")?
+        std.sys.write_text("$home/Work/.gitconfig.work", "existing work")?
+        let asked: Vec<str> = []
+        let errors: Vec<str> = []
+        let _ = configureGit(input, { _, _ => .Accepted },
+            { question =>
+                asked.push(question.clone())
+                if question == GIT_TEST_QUESTIONS[1] { .None } else { gitTestAnswer(question) }
+            }, gitTestRunner, { level, message => if level is .Error { errors.push(message.clone()) } })?
+        let expected = ["Enter work email", "Enter work username",
+            "Enter personal email", "Enter personal username", "Enter GitHub username for personal"]
+        assert asked == expected
+        assert std.sys.Fs.read_text("$home/Work/.gitconfig.work")? == "existing work"
+        assert std.sys.Fs.read_text("$home/.gitconfig")? == "$GIT_TEST_PERSONAL$GIT_TEST_WORK"
+        assert errors == ["Missing information. Skipping profile creation."]
+    }
+}
+
+test "git profiles empty and partial answers retain include rules" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let home = tmp.join("home")?
+        let input = gitTestInput(home, tmp.join("stage")?)?
+        let asked: Vec<str> = []
+        let commands: Vec<str> = []
+        let _ = configureGit(input, { _, _ => .Accepted },
+            { question =>
+                asked.push(question.clone())
+                if question == GIT_TEST_QUESTIONS[0] { .Some("") }
+                else if question == GIT_TEST_QUESTIONS[5] { .None }
+                else { gitTestAnswer(question) }
+            }, { argv, _ => commands.push(argv[0].clone()); haoshoku_runtime.Outcome { code: 0 } }, gitTestIgnore)?
+        assert asked == GIT_TEST_QUESTIONS
+        assert commands == ["ssh-agent"]
+        assert !std.sys.Fs.exists("$home/Work/.gitconfig.work")? && !std.sys.Fs.exists("$home/dev/.gitconfig.dev")?
+        assert std.sys.Fs.read_text("$home/.gitconfig")? == "$GIT_TEST_PERSONAL$GIT_TEST_WORK"
+    }
+}
+
+test "git profiles cancelled confirmation stops before profile or global writes" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let home = tmp.join("home")?
+        let input = gitTestInput(home, tmp.join("stage")?)?
+        std.sys.write_text("$home/.gitconfig", "keep")?
+        let commands: Vec<str> = []
+        let result = configureGit(input, { _, _ => .Cancelled },
+            { _ => assert false; .None },
+            { argv, _ => commands.push(argv[0].clone()); haoshoku_runtime.Outcome { code: 0 } },
+            gitTestIgnore)?
+        assert result is .Cancelled
+        assert commands == ["ssh-agent"]
+        assert std.sys.Fs.read_text("$home/.gitconfig")? == "keep"
+        assert !std.sys.Fs.exists("$home/dev")? && !std.sys.Fs.exists("$home/.gitconfig.bak")?
+    }
+}
