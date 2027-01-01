@@ -1,0 +1,148 @@
+namespace haoshoku_fleet
+
+priv const CLI_STAGE_OWNER: str = "haoshoku-t3-install-v1"
+priv const CLI_RECOVERY_GUIDANCE: str =
+    "T3 CLI recovery needs inspection. Preserve ~/.local/.haoshoku-t3-install and its owner marker, resolve the conflicting paths, then retry."
+
+priv fn cliId(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let .Some(s) = cliEntry(path)? else { return "-" }
+    "${s.dev}:${s.inode}:${s.inode_hi}"
+}
+
+priv struct CliLive { alias: str, package: str }
+
+priv fn cliLive(paths: CliPaths) -> CliLive needs { std.sys.Fs } fails { std.sys.IoError } {
+    CliLive { alias: cliId(paths.alias)?, package: cliId(paths.package)? }
+}
+
+priv fn cliStageNpm(paths: CliPaths) -> str { "${paths.state}/npm" }
+priv fn cliNextAlias(paths: CliPaths) -> str { "${paths.state}/next-alias" }
+
+priv fn beginCliStage(paths: CliPaths) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let state = paths.state
+    if cliEntry(state)?.is_some() { fail std.sys.io(.Exists, "") }
+    // Reserve the fixed name before making any scratch directories. flock on
+    // canonical home serializes Haoshoku processes including linked homes.
+    std.sys.Fs.symlink(CLI_STAGE_OWNER, "$state-owner")?
+    std.sys.Fs.make_dir_all(state)?
+}
+
+priv fn cliJournalIdValid(id: str) -> bool {
+    if id == "-" { return true }
+    let parts = id.split(":")
+    if parts.len() != 3 { return false }
+    for part in parts {
+        if part.is_empty() || (part.parse_u64() ?? 0) == 0 && part != "0" { return false }
+    }
+    true
+}
+
+priv struct CliJournal {
+    oldAlias: str,
+    newAlias: str,
+    oldPackage: str,
+    newPackage: str,
+}
+
+priv fn readCliJournal(path: str) -> CliJournal needs { std.sys.Fs } fails { std.sys.IoError } {
+    let parts = std.sys.Fs.read_link(path)?.split(",")
+    if parts.len() != 4 { fail std.sys.io(.Invalid, "") }
+    for part in parts {
+        if !cliJournalIdValid(part) { fail std.sys.io(.Invalid, "") }
+    }
+    if parts[1] == "-" || parts[0] == parts[1] || (parts[3] != "-" && parts[2] == parts[3]) {
+        fail std.sys.io(.Invalid, "")
+    }
+    CliJournal { oldAlias: parts[0].clone(), newAlias: parts[1].clone(),
+        oldPackage: parts[2].clone(), newPackage: parts[3].clone() }
+}
+
+priv fn startCliPublish(paths: CliPaths, before: CliLive, npm: bool)
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    checkCliLayout(paths)?
+    let live = cliLive(paths)?
+    if live.alias != before.alias || live.package != before.package { fail std.sys.io(.WouldBlock, "") }
+    let prefix = paths.prefix
+    let state = paths.state
+    if !checkCliStage(paths)? { fail std.sys.io(.Invalid, "") }
+    let nextPkg = "${cliStageNpm(paths)}/lib/node_modules/t3"
+    let staged = if npm { cliId(nextPkg)? } else { "-" }
+    let stagedAlias = cliId(cliNextAlias(paths))?
+    if stagedAlias == "-" || (npm && staged == "-") { fail std.sys.io(.Invalid, "") }
+    let dev = std.sys.Fs.lstat(state)?.dev
+    if dev != std.sys.Fs.lstat("$prefix/bin")?.dev ||
+        (npm && (dev != std.sys.Fs.lstat("$prefix/lib/node_modules")?.dev ||
+                 dev != std.sys.Fs.lstat(nextPkg)?.dev)) {
+        fail std.sys.io(.Invalid, "")
+    }
+    let record = "${before.alias},$stagedAlias,${before.package},$staged"
+    // A symlink stores all four IDs in one filesystem operation. It is never followed.
+    std.sys.Fs.symlink(record, "$state/pending")?
+    if npm {
+        replaceCliEntry(paths.package, nextPkg, "$state/old-package", before.package, staged)?
+    }
+}
+
+priv fn replaceCliEntry(path: str, staged: str, backup: str, old: str, next: str)
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    if cliId(path)? != old || cliId(staged)? != next || cliId(backup)? != "-" {
+        fail std.sys.io(.WouldBlock, "")
+    }
+    if old != "-" { std.sys.Fs.rename(path, backup)? }
+    std.sys.Fs.rename(staged, path)?
+}
+
+priv fn publishCliAlias(paths: CliPaths) needs { std.sys.Fs } fails { std.sys.IoError } {
+    checkCliLayout(paths)?
+    let state = paths.state
+    let j = readCliJournal("$state/pending")?
+    replaceCliEntry(paths.alias, cliNextAlias(paths), "$state/old-alias", j.oldAlias, j.newAlias)?
+}
+
+priv fn markCliAccepted(paths: CliPaths) needs { std.sys.Fs } fails { std.sys.IoError } {
+    checkCliLayout(paths)?
+    let state = paths.state
+    let j = readCliJournal("$state/pending")?
+    let live = cliLive(paths)?
+    let pkg = if j.newPackage == "-" { j.oldPackage.clone() } else { j.newPackage.clone() }
+    if live.alias != j.newAlias || live.package != pkg { fail std.sys.io(.WouldBlock, "") }
+    if cliEntry("$state/accepted")?.is_some() { fail std.sys.io(.Exists, "") }
+    std.sys.Fs.rename("$state/pending", "$state/accepted")?
+}
+
+priv fn restoreCliEntry(path: str, staged: str, backup: str, old: str, next: str)
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let live = cliId(path)?
+    let waiting = cliId(staged)?
+    let saved = cliId(backup)?
+    if live == old && waiting == next && saved == "-" { return }
+    if saved != old { fail std.sys.io(.WouldBlock, "") }
+    if live == next && waiting == "-" {
+        std.sys.Fs.rename(path, staged)?
+    } else if live != "-" || waiting != next {
+        fail std.sys.io(.WouldBlock, "")
+    }
+    if old != "-" { std.sys.Fs.rename(backup, path)? }
+}
+
+priv fn checkCliStage(paths: CliPaths) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let state = paths.state
+    if cliEntry("$state-owner")?.is_none() {
+        if cliEntry(state)?.is_some() { fail std.sys.io(.Exists, "") }
+        return false
+    }
+    if std.sys.Fs.read_link("$state-owner")? != CLI_STAGE_OWNER { fail std.sys.io(.Invalid, "") }
+    let .Some(stat) = cliEntry(state)? else { return true }
+    let parent = std.sys.Fs.lstat(paths.prefix)?
+    if !(stat.kind is .Dir) || stat.dev != parent.dev ||
+        stat.mode.to_u32() & 0o022 != 0 { fail std.sys.io(.Invalid, "") }
+    let entries = std.sys.Fs.list_lossless(state)?
+    if !entries.invalid.is_empty() { fail std.sys.io(.Invalid, "") }
+    let known: Vec<str> = ["npm", "next-alias", "old-alias", "old-package", "pending", "accepted", "discard"]
+    for entry in entries.entries {
+        if !known.contains(entry.name) {
+            fail std.sys.io(.Invalid, "")
+        }
+    }
+    true
+}
