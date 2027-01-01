@@ -1,0 +1,17 @@
+namespace native_ci_import
+
+pub fn main() -> u8 {
+    if !(haoshoku_arguments.detectOS("ID=arch") is .Arch) { return 11 }
+    if haoshoku_files.portabilizeHome("/home/synthetic/file", "/home/synthetic") != "~/file" {
+        return 12
+    }
+    provide { std.sys.SystemStdio, std.sys.Tty.Live, std.sys.Poll.Live,
+        std.sys.Clock.Live, std.os.Libc } {
+        if !(haoshoku_runtime.promptUser("Native library caller", true) is .Declined) {
+            return 13
+        }
+        let version = haoshoku_versioning.currentVersion()
+        std.sys.Stdio.write_out_no_sigpipe("$version\n") ?? { return 14 }
+    }
+    0
+}
