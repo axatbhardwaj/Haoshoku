@@ -45,7 +45,7 @@ priv fn ufwSuffix(word: str) -> (str, Option<str>) {
     (word[0..at].clone(), .Some(last))
 }
 
-/// The SSH access one active row gives, or none for a row that gives no incoming SSH.
+/// The SSH access one active row without its comment gives, or none for a row that gives no incoming SSH.
 priv fn ufwStatusRule(line: str, mut profiles: FirewallProfiles, lookup: str -> Option<str>) -> Option<UfwSshRule> fails { UfwRefusal } {
     let .Some(row) = ufwRow(line) else { fail UfwRefusal { reason: "unknown line" } }
     if !row.incoming { return .None }
@@ -57,7 +57,7 @@ priv fn ufwStatusRule(line: str, mut profiles: FirewallProfiles, lookup: str -> 
     let ipv6 = bits == 128 || line.contains("(v6)")
 
     // With a source port the protocol is shown under From only.
-    let source = row.from[0..row.from.find(" #") ?? row.from.len()].clone()
+    let source = row.from.clone()
     for mark in [" (v6)", " (log)", " (log-all)"] { source = source.replace(mark, "") }
     let (from, _) = ufwInterface(source)
     let protocol = "any"
