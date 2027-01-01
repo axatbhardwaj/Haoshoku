@@ -1,0 +1,75 @@
+namespace haoshoku_verified
+
+test "ardiaRepo skips before validation and refuses unsafe inputs or unreadable files" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let f = repoFixture(tmp.path(), "")?
+        f.input.arch = "arm64"
+        f.input.home = "../home"
+        let skip = runRepo(mut f, "")
+        assert skip.ok && skip.skipped && skip.reason == "unsupported-arch"
+        f.input.arch = "x64"
+        assert runRepo(mut f, "").reason == "invalid-path"
+        f.input.home = tmp.path()
+        f.input.binary = "${f.input.pacmanConf}/child"
+        assert runRepo(mut f, "").reason == "ownership-check"
+        f.input.binary = tmp.join("ardia")?
+        std.sys.Fs.remove(f.input.pacmanConf)?
+        assert runRepo(mut f, "").reason == "pacman-conf"
+    }
+}
+
+test "ardiaRepo checks dangling binary ownership before key or database work" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let f = repoFixture(tmp.path(), "[ardia]")?
+        std.sys.Fs.symlink("missing", f.input.binary)?
+        f.fault = "owner"
+        let refused = runRepo(mut f, "owner")
+        assert !refused.ok && refused.reason == "unowned-binary"
+        f.fault = ""
+        f.steps = []
+        let result = runRepo(mut f, "owner sync key key -S")
+        assert result.ok && !result.skipped && result.installed && !result.keyChanged
+        assert !std.sys.Fs.exists(tmp.join(".config")?)?
+    }
+}
+
+test "ardiaRepo requires refresh consent unless an exact section is synced" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        for text in ["#[ardia]", "[ardia-dev]", "[ardia] trailing", "", "[ardia-nightly]"] {
+            let f = repoFixture(tmp.path(), text)?
+            f.fault = "sync"
+            let steps = if text == "[ardia-nightly]" { "sync" } else { "" }
+            let result = runRepo(mut f, steps)
+            assert !result.ok && result.reason == "db-refresh-required"
+            assert result.warning.contains("--allow-db-refresh")
+            assert std.sys.Fs.read_text(f.input.pacmanConf)? == text
+        }
+        let nightly = repoFixture(tmp.path(), "other\n  [ardia-nightly]\t\r\n")?
+        assert runRepo(mut nightly, "sync key key -S").ok
+        nightly.steps = []
+        nightly.fault = "sync"
+        nightly.input.allowDbRefresh = true
+        assert runRepo(mut nightly, "sync key key -Syu").ok
+    }
+}
+
+test "ardiaRepo propagates failed key signing without retry or repository mutation" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let f = repoFixture(tmp.path(), "old")?
+        f.input.allowDbRefresh = true
+        f.key = ArdiaFake { local: ardiaListing("-"), shown: ardiaListing("f"),
+            step: "sign", failure: .Some(haoshoku_runtime.Outcome { code: 1 }) }
+        let result = runRepo(mut f, "key key key key key key")
+        assert !result.ok && result.reason == "signing-key" && result.keyChanged
+        assert result.keyReason == "sign" && !result.installed
+        assert std.sys.Fs.read_text(f.input.pacmanConf)? == "old"
+    }
+}
