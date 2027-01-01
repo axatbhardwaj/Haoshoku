@@ -56,11 +56,9 @@ test "doctor overlay reads fixed paths and accepts comments and gaming startup" 
     assert legacyPaths == OVERLAY_TEST_LEGACY && findings.is_empty()
 }
 
-test "doctor overlay ignores inert loaders and finds missing overlays in order" {
+test "doctor overlay ignores comments and qualified loaders" {
     let main = r#"-- require("hypr.haoshoku.bindings")
 --[==[ require("hypr.haoshoku.workspaces") ]=] still a comment ]==]
-local note = 'require("hypr.haoshoku.bindings") -- inert'
-local text = [=[require("hypr.haoshoku.workspaces")]=]
 mod.require("hypr.haoshoku.bindings")
 a:require("hypr.haoshoku.workspaces")
 other_require("hypr.haoshoku.bindings")
@@ -69,6 +67,26 @@ other_require("hypr.haoshoku.bindings")
     assert found.len() == 2 && doctorExitCode(found) == 1
     assertOverlayFinding(found[0], .Broken, "hyprland.lua", "hyprland.lua does not load the Haoshoku overlays.",
         r#"require("hypr.haoshoku.bindings"), require("hypr.haoshoku.workspaces")"#)
+}
+
+test "doctor overlay matches loader literals inside examples" {
+    let main = r#"local note = 'require("hypr.haoshoku.bindings") -- example'
+local text = [=[require("hypr.haoshoku.workspaces")]=]
+"#
+    assert overlayFixture(main, OVERLAY_TEST_REPO).len() == 1
+}
+
+test "doctor overlay accepts an opening parenthesis without a closing one" {
+    let main = "require(\u{a0}'\u{feff}hypr.haoshoku.bindings '\nrequire 'hypr.haoshoku.workspaces'"
+    assert overlayFixture(main, OVERLAY_TEST_REPO).len() == 1
+}
+
+test "doctor overlay removes an extra loader with only a closing parenthesis" {
+    let extra = "require 'hypr.haoshoku.my_tweaks' \t) -- example\n"
+    let found = overlayFixture(OVERLAY_TEST_MAIN, "$OVERLAY_TEST_REPO$extra")
+    assert found.len() == 2 && doctorExitCode(found) == 0
+    assertOverlayFinding(found[0], .Personal, "bindings.lua", "Local extra overlay module.",
+        r#"require("hypr.haoshoku.my_tweaks")"#)
 }
 
 test "doctor overlay classifies active Lua require spellings and legacy files in order" {
