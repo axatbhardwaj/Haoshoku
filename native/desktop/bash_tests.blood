@@ -133,7 +133,7 @@ test "Bash upgrades linked settings and keeps legacy and collision backups besid
         assert std.sys.Fs.lstat(fragment)?.mode.to_u32() & 0o777 == 0o640
         assert std.sys.Fs.read_text("${link}.orig")? == "legacy personal fragment\n"
         assert std.sys.Fs.read_text(capture)? == "legacy personal fragment\n"
-        assert std.sys.Fs.lstat(capture)?.mode.to_u32() & 0o777 == 0o640
+        assert std.sys.Fs.lstat(capture)?.mode.to_u32() & 0o777 == 0o600
         assert std.sys.Fs.read_text("${link}.bak")? == "old fragment\n"
         assert std.sys.Fs.read_text(backup)? == "first collision\n"
         assert std.sys.Fs.read_link("${backup}.1")? == "absent"
@@ -222,30 +222,41 @@ test "Bash leaves startup alone when the fragment source or destination fails" {
 
         desktopFixture("$root/configs/bash/haoshoku.bash", BASH_FIXTURE)?
         std.sys.Fs.make_dir_all("$home/.config/haoshoku")?
-        std.sys.Fs.symlink("missing-target", fragment)?
+        std.sys.Fs.symlink("missing-dir/target", fragment)?
         let dangling = try configureBash(home, root)
         assert dangling.is_err()
-        assert std.sys.Fs.read_link(fragment)? == "missing-target"
-        assert !std.sys.Fs.exists("$home/.config/haoshoku/missing-target")?
+        assert std.sys.Fs.read_link(fragment)? == "missing-dir/target"
+        assert !std.sys.Fs.exists("$home/.config/haoshoku/missing-dir")?
         assert std.sys.Fs.read_text(rc)? == "personal\n"
         assert std.sys.Fs.lstat(rc)?.inode == before.inode
     }
 }
 
-test "Bash does not replace a dangling startup link" {
+test "Bash creates a missing fragment target beside an existing startup file" {
     provide { std.sys.Host } {
         let temp = std.r#test.TempDir.new()?
         defer temp.close()?
         let root = temp.path()
         let home = "$root/home"
         desktopFixture("$root/configs/bash/haoshoku.bash", BASH_FIXTURE)?
-        std.sys.Fs.make_dir_all(home)?
-        std.sys.Fs.symlink("missing-startup", "$home/.bashrc")?
-        let refused = try configureBash(home, root)
-        assert refused.is_err()
-        assert std.sys.Fs.read_link("$home/.bashrc")? == "missing-startup"
-        assert !std.sys.Fs.exists("$home/missing-startup")?
-        assert !std.sys.Fs.exists("$home/.config")?
+        desktopFixture("$home/.bashrc", "personal\n", 0o640)?
+        let fragment = "$root/linked-config/haoshoku/bashrc"
+        let target = "$root/dots/fragment"
+        std.sys.Fs.make_dir_all("$root/linked-config/haoshoku")?
+        std.sys.Fs.make_dir_all("$root/dots")?
+        std.sys.Fs.symlink("../linked-config", "$home/.config")?
+        std.sys.Fs.symlink("../../dots/fragment", fragment)?
+        let first = configureBash(home, root)?
+        assert first.changed && first.bashrcChanged
+        let repeat = configureBash(home, root)?
+        assert !repeat.changed && !repeat.bashrcChanged
+        assert std.sys.Fs.read_link("$home/.config")? == "../linked-config"
+        assert std.sys.Fs.read_link(fragment)? == "../../dots/fragment"
+        assert std.sys.Fs.read_text(target)? == BASH_FIXTURE
+        assert std.sys.Fs.lstat(target)?.mode.to_u32() & 0o777 == 0o644
+        assert std.sys.Fs.read_text("$home/.bashrc")? == "personal\n$BASH_STARTUP"
+        assert std.sys.Fs.lstat("$home/.bashrc")?.mode.to_u32() & 0o777 == 0o640
+        assert std.sys.Fs.list("$root/linked-config/haoshoku")?.len() == 1
     }
 }
 
@@ -265,5 +276,26 @@ test "Bash refuses a fragment link that aliases the user's startup file" {
         assert std.sys.Fs.read_link(fragment)? == "../../.bashrc"
         assert std.sys.Fs.read_text("$home/.bashrc")? == "personal\n"
         assert !std.sys.Fs.exists("$home/.bashrc.haoshoku-first-capture")?
+    }
+}
+
+test "Bash never widens a linked legacy original capture beyond a narrower destination" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close()?
+        let root = temp.path()
+        let home = "$root/home"
+        let fragment = "$home/$PARITY_FRAGMENT"
+        let target = "$root/fragment"
+        desktopFixture("$root/configs/bash/haoshoku.bash", BASH_FIXTURE)?
+        desktopFixture(target, "previous fragment\n", 0o600)?
+        desktopFixture("${fragment}.orig", "legacy personal fragment\n", 0o640)?
+        std.sys.Fs.symlink(target, fragment)?
+        let result = configureBash(home, root)?
+        assert result.changed && result.bashrcChanged
+        let capture = "${fragment}.haoshoku-first-capture"
+        assert std.sys.Fs.read_text(capture)? == "legacy personal fragment\n"
+        assert std.sys.Fs.lstat(capture)?.mode.to_u32() & 0o777 == 0o600
+        assert std.sys.Fs.lstat(target)?.mode.to_u32() & 0o777 == 0o600
     }
 }
