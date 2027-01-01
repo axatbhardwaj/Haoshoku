@@ -174,3 +174,24 @@ priv fn assertDoctorIconType(scenario: str) {
         assert !formatDoctorReport(result.report).contains("private")
     }
 }
+
+test "doctor appearance compares icon names with simple Unicode lowercase" {
+    for name in ["İ", "ΑΣ"] {
+        let offered = if name == "İ" { "i\u{307}" } else { "ας" }
+        let result = runOmarchyDoctorCommon("pc", [], { _, _ => true }, { argv, _ =>
+            if argv == ["omarchy", "version"] {
+                haoshoku_runtime.Outcome { code: 0, stdout: "4.6" }
+            } else if argv == ["omarchy", "icons", "list"] {
+                haoshoku_runtime.Outcome { code: 0, stdout: offered.clone() }
+            } else {
+                assert argv == ["omarchy", "icons", "current"]
+                haoshoku_runtime.Outcome { code: 0, stdout: name.clone() }
+            }
+        }, { => .Some("{\"iconSet\":\"$name\"}") })
+        // JavaScript expands dotted I and uses final sigma, so both names match and exit 0.
+        let found = result.report.findings
+        assert doctorExitCode(found) == 1
+        assert found.len() == 1 && found[0].class == .Broken && found[0].area == "appearance"
+        assert found[0].message == "The manifest icon set is not offered by `omarchy icons list`."
+    }
+}
