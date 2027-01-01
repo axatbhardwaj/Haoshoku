@@ -1,0 +1,108 @@
+namespace haoshoku_omarchy
+
+test "plugin reconciliation links a local source before rescan and enables it after rescan" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close()?
+        let home = temp.path()
+        let source = temp.join("package")?
+        let link = temp.join(".config/omarchy/plugins/local")?
+        std.sys.Fs.make_dir_all(source)?
+        let catalog = "[{\"id\":\"local\",\"localPath\":\"$source\"}]"
+        let calls: Vec<Vec<str>> = []
+        let summary = configureOmarchyPlugins(fixtureRequest(home, catalog), { argv, _ =>
+            calls.push(argv.clone())
+            if argv == LIST_ARGV { return haoshoku_runtime.Outcome { code: 0, stdout: STOCK } }
+            assert (std.sys.Fs.read_link(link) ?? "") == source
+            haoshoku_runtime.Outcome { code: 0 }
+        }, { _ => () }, { _ => () }, { _ => assert false })
+        assert summary.installed == ["local"] && summary.failed.is_empty()
+        assert calls == [LIST_ARGV, ["omarchy-shell", "shell", "rescanPlugins"],
+            ["omarchy", "plugin", "enable", "local"]]
+    }
+}
+
+test "plugin reconciliation keeps going after a missing local package and a failed local enable" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close()?
+        let home = temp.path()
+        let source = temp.join("package")?
+        std.sys.Fs.make_dir_all(source)?
+        let missing = "$home/private-marker"
+        let catalog = "[{\"id\":\"missing\",\"localPath\":\"$missing\"},{\"id\":\"local\",\"localPath\":\"$source\"},{\"id\":\"remote\",\"url\":\"https://example.invalid/remote\"}]"
+        let seen = reconcileFixture(fixtureRequest(home, catalog), [haoshoku_runtime.Outcome { code: 0, stdout: STOCK },
+            haoshoku_runtime.Outcome { code: 1 }, haoshoku_runtime.Outcome { code: 1 }, haoshoku_runtime.Outcome { code: 0 }])
+        assert seen.calls == [LIST_ARGV, ["omarchy-shell", "shell", "rescanPlugins"],
+            ["omarchy", "plugin", "enable", "local"],
+            ["omarchy", "plugin", "add", "https://example.invalid/remote", "--enable", "--yes"]]
+        assert seen.summary.failed == ["missing", "local"] && seen.summary.installed == ["remote"]
+        assert seen.warnings.len() == 3 && !seen.warnings[0].contains("private-marker")
+        assert seen.warnings[1].contains("rescan failed")
+        assert !std.sys.Fs.exists("$home/.config/omarchy/plugins/missing")?
+    }
+}
+
+test "plugin reconciliation configures ready Meeting Recorder and surfaces a settings failure" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close()?
+        let home = temp.path()
+        let config = temp.join(RECORDER_TOML)?
+        let personal = temp.join("personal.toml")?
+        let catalog = r#"[{"id":"jankeesvw.meeting-recorder","localPath":"/unused-package"},
+            {"id":"auth","url":"https://example.invalid/auth","manualAuth":"Sign in"}]"#
+        let listed = r#"[{"id":"omarchy.audio"},{"id":"jankeesvw.meeting-recorder","enabled":true},
+            {"id":"auth","enabled":true}]"#
+        let request = fixtureRequest(home, catalog)
+        let outcomes: Vec<haoshoku_runtime.Outcome> = [haoshoku_runtime.Outcome { code: 0, stdout: listed }]
+        std.sys.Fs.make_dir_all("$home/.config/omarchy-meeting-recorder")?
+        fixtureCommand(config, "personal = true")?
+        let first = reconcileFixture(request, outcomes)
+        assert first.calls == [LIST_ARGV] && first.summary.status is .Completed
+        assert first.summary.alreadyReady == ["jankeesvw.meeting-recorder", "auth"]
+        assert std.sys.Fs.read_text(config)? == "personal = true\n\n$RECORDER_ACTION"
+        let again = reconcileFixture(request, outcomes)
+        assert again.summary.status is .Completed
+        assert std.sys.Fs.read_text(config)? == "personal = true\n\n$RECORDER_ACTION"
+
+        std.sys.Fs.remove(config)?
+        fixtureCommand(personal, "private-marker")?
+        std.sys.Fs.symlink(personal, config)?
+        let refused = reconcileFixture(request, outcomes)
+        assert refused.calls == [LIST_ARGV] && refused.summary.status is .Failed
+        assert refused.summary.message == .Some("Cannot configure the Meeting Recorder Superwhisper action.")
+        assert refused.summary.manualAuthChecklist.len() == 1
+        assert refused.info == ["Omarchy plugins needing manual auth:", "  - auth: Sign in"]
+        assert refused.warnings.len() == 1 && !refused.warnings[0].contains("private-marker")
+        assert std.sys.Fs.read_link(config)? == personal && std.sys.Fs.read_text(personal)? == "private-marker"
+    }
+}
+
+test "plugin reconciliation runs the fake executable through the injected PATH" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close()?
+        let home = temp.path()
+        fixtureCommand("$home/omarchy", r#"#!/bin/sh
+[ "$OMARCHY_PATH" = /usr/share/omarchy ] && [ "$KEEP" = yes ] || exit 91
+case "$*" in
+    version) printf 'Omarchy 4.1.0\n' ;;
+    'plugin list --json')
+        [ "$PWD" = "$HOME" ] || exit 92
+        printf '[{"id":"omarchy.audio","enabled":true}]\n' ;;
+    'plugin add https://example.invalid/plain --enable --yes')
+        printf 'added\n' > "$HOME/trace" ;;
+    *) exit 93 ;;
+esac
+"#)?
+        let catalog = r#"[{"id":"plain","url":"https://example.invalid/plain"}]"#
+        let summary = configureOmarchyPlugins(PluginRequest {
+            home: home.clone(), env: ["PATH=$home", "HOME=$home", "OMARCHY_PATH=/shim", "KEEP=yes"],
+            catalog: .Fixture(catalog),
+        }, { argv, opts => haoshoku_runtime.execute(argv, opts) },
+            { _ => () }, { _ => () }, { _ => assert false })
+        assert summary.status is .Completed && summary.installed == ["plain"]
+        assert std.sys.Fs.read_text("$home/trace")? == "added\n"
+    }
+}
