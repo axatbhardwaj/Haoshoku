@@ -13,7 +13,7 @@ priv const PARITY_OLD_CONFIG: str = "# user config\n"
 priv enum ParityLinkCase { Startup, Fragment, Config, Preference, CaptureEmpty, CaptureExisting, CaptureLive, PreferenceLive }
 
 @derive(Copy, Eq)
-priv enum ParityResult { BashChanged, BashUnchanged, GhosttyDone, NotFound, Exists, Unexpected }
+priv enum ParityResult { BashChanged, BashAssetChanged, BashUnchanged, GhosttyDone, NotFound, Exists, Unexpected }
 
 priv fn parityFile(name: str, mode: u32, contents: str) -> str {
     "$name file $mode:\n$contents"
@@ -90,6 +90,7 @@ priv fn runParityCall(home: str, root: str, bash: bool) -> ParityResult
             std.sys.IoError { kind, .. } => return readParityFailure(kind)
         }
         if result.changed && result.bashrcChanged { return .BashChanged }
+        if result.changed && !result.bashrcChanged { return .BashAssetChanged }
         if !result.changed && !result.bashrcChanged { return .BashUnchanged }
         return .Unexpected
     }
@@ -165,10 +166,13 @@ priv fn checkParityLink(scenario: ParityLinkCase, missingParent: bool)
                     expected.push(parityFile(PARITY_RC, freshMode, BASH_STARTUP))
                 }
             }
-            if missingParent { .NotFound } else { .BashChanged }
+            if !missingParent { .BashChanged }
+            else if scenario is .Startup { .BashAssetChanged } else { .BashUnchanged }
         } else if scenario is .Config && missingParent {
             expected.push(parityLink(subject, link))
-            .NotFound
+            expected.push(parityFile(PARITY_PREFERENCE, freshMode, GHOSTTY_PREFERENCE))
+            expected.push(parityFile(PARITY_CAPTURE, freshMode, ""))
+            .GhosttyDone
         } else {
             if scenario is .Config {
                 expected.push(parityLink(subject, link))
@@ -211,7 +215,7 @@ priv fn checkParityLink(scenario: ParityLinkCase, missingParent: bool)
         }
 
         assert first == expectedResult
-        let repeated: ParityResult = if expectedResult is .BashChanged { .BashUnchanged } else { expectedResult }
+        let repeated: ParityResult = if expectedResult is .BashChanged || expectedResult is .BashAssetChanged { .BashUnchanged } else { expectedResult }
         assert second == repeated
         expected.sort()
         assert afterFirst.files == expected
