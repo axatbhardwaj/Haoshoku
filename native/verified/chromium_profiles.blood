@@ -1,0 +1,140 @@
+namespace haoshoku_verified
+
+const FLUX_PROFILE: str = "{\"id\":\"flux\",\"class\":\"chromium-flux\",\"monitor\":\"DP-1\",\"default\":true}"
+const OLD_DEFI_PROFILE: str = "{\"id\":\"defi\",\"class\":\"chromium-defi\",\"monitor\":\"DP-1\"}"
+
+priv fn profileToken(token: str, dot: bool) -> bool {
+    if token.is_empty() || !std.text.is_ascii_alnum(token.byte(0)) { return false }
+    for i in 1..token.len() {
+        let c = token.byte(i)
+        if !(std.text.is_ascii_alnum(c) || c == 95 || c == 45 || (dot && c == 46)) { return false }
+    }
+    true
+}
+
+priv fn profileField(row: std.json.Value, key: str) -> str {
+    let .Some(field) = row.get_view(key) else { return "" }
+    field.as_str() ?? ""
+}
+
+priv fn validRegistry(registry: std.json.Value) -> bool {
+    let .List { items } = registry else { return false }
+    if items.len() == 0 { return false }
+    let ids: Map<str, bool> = Map.new()
+    let classes: Map<str, bool> = Map.new()
+    let selected = false
+    for i in 0..items.len() {
+        let row = items[i]
+        let id = profileField(row, "id")
+        let className = profileField(row, "class")
+        if !profileToken(id, false) || !profileToken(className, true) ||
+            !profileToken(profileField(row, "monitor"), true) { return false }
+        if (ids.get(id) ?? false) || (classes.get(className) ?? false) { return false }
+        ids.insert(id, true)
+        classes.insert(className, true)
+        if row.get_view("default") is .Some(field) {
+            let .Some(active) = field.as_bool() else { return false }
+            if active && selected { return false }
+            selected = selected || active
+        }
+    }
+    true
+}
+
+priv fn profileNumber(raw: str, session: bool) -> str {
+    let n = std.num.parse_f64(raw) catch { std.Malformed { .. } => return raw.clone() }
+    if !n.is_finite() {
+        if !session { return "null" }
+        return if raw.starts_with("-") { "-Infinity" } else { "Infinity" }
+    }
+    if n == 0.0 { return "0" }
+    let shortest = std.json.encode(n)
+    if shortest.ends_with(".0") { return shortest[0..shortest.len() - 2].clone() }
+    let parts = shortest.split("e")
+    if parts.len() != 2 { return shortest }
+    let negative = parts[1].starts_with("-")
+    let exponent = parts[1].replace("-", "").replace("+", "").parse_u64() ?? 999
+    if (negative && exponent > 6) || exponent >= 21 { return shortest }
+    let sign = if n < 0.0 { "-" } else { "" }
+    let digits = parts[0].replace("-", "").replace(".", "")
+    if negative {
+        let zeros = "0".repeat(exponent - 1)
+        return "${sign}0.$zeros$digits"
+    }
+    let point = exponent + 1
+    if point >= digits.len() {
+        let zeros = "0".repeat(point - digits.len())
+        return "$sign$digits$zeros"
+    }
+    let left = digits[0..point]
+    let right = digits[point..digits.len()]
+    "$sign$left.$right"
+}
+
+// Compact JSON is only for the order-sensitive legacy comparison and
+// rejected session warnings. Never serialize the whole config for a write.
+priv fn profileJson(value: std.json.Value) -> str {
+    let parts: Vec<str> = []
+    if value.is_object() {
+        for key in browserKeys(value) {
+            let .Some(field) = value.get_view(key) else { continue }
+            let name = std.json.encode(key)
+            let content = profileJson(field)
+            parts.push("$name:$content")
+        }
+    } else if value is .List { items } {
+        for i in 0..items.len() { parts.push(profileJson(items[i])) }
+    } else if value is .Number { value: number } {
+        return profileNumber(number.text, false)
+    } else { return std.json.encode(value) }
+    let open = if value.is_object() { "{" } else { "[" }
+    let close = if value.is_object() { "}" } else { "]" }
+    let body = std.text.join(parts, ",")
+    "$open$body$close"
+}
+
+priv enum ProfileDecision { Keep(BrowserPlan), Seed }
+
+priv fn profileDecision(input: BrowserConfig) -> ProfileDecision {
+    let read = browserRead(input)
+    if read is .Invalid(reason) {
+        let warning = if reason == "~/.haoshoku.json must contain an object" { "~/.haoshoku.json must be an object; leaving it unchanged." }
+            else if reason.starts_with("Unreadable") { "Malformed ~/.haoshoku.json; leaving it unchanged." }
+            else { "$reason; leaving it unchanged." }
+        return .Keep(BrowserPlan { skipped: true, warning })
+    }
+    let .Valid(root) = read else { return .Keep(BrowserPlan { skipped: true }) }
+    if root.get_view("claudeSessionName") is .Some(field) {
+        if !field.is_null() && !profileToken(field.as_str() ?? "", false) {
+            let rejected = if field is .Number { value } { profileNumber(value.text, true) }
+                else {
+                    let (escaped, marker) = preserveSurrogates(input, root)
+                    if escaped.get_view("claudeSessionName") is .Some(session) {
+                        profileJson(session).replace(marker, "\\u")
+                    } else { profileJson(field) }
+                }
+            let warning = "Refusing to update ~/.haoshoku.json because claudeSessionName has rejected value $rejected; leaving the file unchanged. Set claudeSessionName to one name using letters, digits, underscores, or hyphens, or set it to null."
+            return .Keep(BrowserPlan { skipped: true, warning })
+        }
+    }
+    if root.get_view("chromiumProfiles") is .Some(rows) {
+        if validRegistry(rows) && profileJson(rows) != "[$FLUX_PROFILE,$OLD_DEFI_PROFILE]" {
+            return .Keep(BrowserPlan {})
+        }
+    }
+    .Seed
+}
+
+/// Check eligibility twice. Never write the stale pre-prompt copy.
+pub fn planChromiumProfiles(original: BrowserConfig, current: BrowserConfig) -> BrowserPlan {
+    if profileDecision(original) is .Keep(plan) { return plan.clone() }
+    if profileDecision(current) is .Keep(plan) { return plan.clone() }
+    if current is .Text(text) {
+        let bytes = editJsonField(text, "chromiumProfiles", "[$FLUX_PROFILE]") catch {
+            std.json.Bad { .. } => return BrowserPlan { skipped: true, warning: "Malformed ~/.haoshoku.json; leaving it unchanged." }
+        }
+        return BrowserPlan { bytes: .Some(bytes) }
+    }
+    let seed = "{\n\t\"chromiumProfiles\": [\n\t\t{\n\t\t\t\"id\": \"flux\",\n\t\t\t\"class\": \"chromium-flux\",\n\t\t\t\"monitor\": \"DP-1\",\n\t\t\t\"default\": true\n\t\t}\n\t]\n}\n"
+    BrowserPlan { bytes: .Some(seed) }
+}

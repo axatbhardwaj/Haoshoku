@@ -1,0 +1,416 @@
+namespace haoshoku_tooling
+
+priv fn gitFixtureMode(path: str) -> u32 needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?.mode.to_u32() & 0o777
+}
+
+priv fn writeGitModeFixture(path: str, content: str, mode: u32)
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 0o600)?
+    defer std.sys.Fs.close(move fd)?
+    std.sys.Fs.write_all(fd, content)?
+    std.sys.set_file_mode(fd, mode)?
+}
+
+test "git profiles migrates legacy work and keeps the case-sensitive include" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let home = tmp.join("home")?
+        let input = gitTestInput(home, tmp.join("stage")?)?
+        std.sys.Fs.make_dir_all("$home/work")?
+        std.sys.Fs.make_dir_all("$home/personal")?
+        let legacy = "$home/work/.gitconfig.work"
+        let target = "$home/Work/.gitconfig.work"
+        writeGitModeFixture(legacy, "[user]\n    email = fixture@example.test\n", 0o640)?
+        let inode = std.sys.Fs.stat(legacy)?.inode
+        std.sys.write_text("$home/personal/.gitconfig.personal", "legacy personal")?
+        let messages: Vec<(GitLogLevel, str)> = []
+        let _ = configureGit(input, { _, _ => .Declined }, gitTestAnswer, gitTestRunner,
+            { level, message => messages.push((level, message.clone())) })?
+        assert !std.sys.Fs.exists(legacy)?
+        assert gitFixtureMode(target)? == 0o640 && std.sys.Fs.stat(target)?.inode == inode
+        assert !std.sys.Fs.exists("${target}.bak")?
+        assert std.sys.Fs.read_text(target)? == "[user]\n    email = fixture@example.test\n"
+        assert std.sys.Fs.read_text("$home/personal/.gitconfig.personal")? == "legacy personal"
+        assert messages.contains((.Info, "Moved legacy Git profile $legacy to $target."))
+        assert !messages.contains((.Warning, "Legacy Git profile found at $legacy; move it to $target."))
+        assert messages.contains((.Warning,
+            "Legacy Git profile found at $home/personal/.gitconfig.personal; move it to $home/dev/.gitconfig.dev."))
+        assert std.sys.Fs.read_text("$home/.gitconfig")? == "$GIT_TEST_PERSONAL$GIT_TEST_WORK"
+    }
+}
+
+test "git profiles preserves both work files on a migration collision" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let home = tmp.join("home")?
+        let input = gitTestInput(home, tmp.join("stage")?)?
+        std.sys.Fs.make_dir_all("$home/work")?
+        std.sys.Fs.make_dir_all("$home/Work")?
+        let legacy = "$home/work/.gitconfig.work"
+        let target = "$home/Work/.gitconfig.work"
+        std.sys.write_text(legacy, "legacy work")?
+        std.sys.write_text(target, "new work")?
+        let warnings: Vec<str> = []
+        let _ = configureGit(input, { _, _ => .Declined }, gitTestAnswer, gitTestRunner,
+            { level, message => if level is .Warning { warnings.push(message.clone()) } })?
+        assert std.sys.Fs.read_text(legacy)? == "legacy work" && std.sys.Fs.read_text(target)? == "new work"
+        assert warnings.contains("Legacy Git profile found at $legacy; move it to $target.")
+        assert std.sys.Fs.read_text("$home/.gitconfig")? == "$GIT_TEST_PERSONAL$GIT_TEST_WORK"
+    }
+}
+
+test "git profiles creates private ssh directory and fresh global without backups" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let home = tmp.join("home")?
+        let stage = tmp.join("stage")?
+        let _ = gitTestConfigure(gitTestInput(home, stage)?)?
+        let global = "$home/.gitconfig"
+        let control = tmp.join("mode-control")?
+        {
+            let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(control), .CreateNew, 0o666)?
+            defer std.sys.Fs.close(move fd)?
+        }
+        let freshMode = gitFixtureMode(control)?
+        std.sys.Stdio.write_out_no_sigpipe("Fresh 0666 control mode: $freshMode\n")?
+        assert gitFixtureMode("$home/dev/.gitconfig.dev")? == freshMode
+        assert gitFixtureMode(global)? == freshMode
+        assert std.sys.Fs.read_text(global)? == GIT_TEST_PERSONAL
+        assert !std.sys.Fs.exists("${global}.bak")? && !std.sys.Fs.exists("${global}.haoshoku-first-capture")?
+        assert !std.sys.Fs.exists("$home/Work")?
+        assert std.sys.Fs.stat("$home/.ssh")?.mode & 0o777 == 0o700
+        assert std.sys.Fs.list("$home/.ssh")?.is_empty() && std.sys.Fs.list(stage)?.is_empty()
+    }
+}
+
+test "git profiles backs up changes and leaves matching global file untouched" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let home = tmp.join("home")?
+        let stage = tmp.join("stage")?
+        let input = gitTestInput(home, stage)?
+        let global = "$home/.gitconfig"
+        std.sys.write_text(global, "original")?
+        std.sys.Fs.create_dir_mode("$home/.ssh", 0o755)?
+        // CI creates directories under umask 077. Seed a distinct existing mode.
+        let sshDir = std.sys.Fs.open("$home/.ssh", .ReadNonBlockNoFollow)?
+        defer std.sys.Fs.close_quiet(move sshDir)
+        std.sys.set_file_mode(sshDir, 0o755)?
+        let _ = gitTestConfigure(input)?
+        assert std.sys.Fs.exists("${global}.bak")?
+        assert std.sys.Fs.read_text("${global}.bak")? == "original"
+        assert std.sys.Fs.read_text("${global}.haoshoku-first-capture")? == "original"
+        assert std.sys.Fs.stat("$home/.ssh")?.mode & 0o777 == 0o755
+        let live = std.sys.Fs.stat(global)?
+        let entries = std.sys.Fs.list(home)?.len()
+        let _ = gitTestConfigure(input)?
+        assert std.sys.Fs.stat(global)?.inode == live.inode && std.sys.Fs.stat(global)?.modified == live.modified
+        assert std.sys.Fs.list(home)?.len() == entries && std.sys.Fs.list(stage)?.is_empty()
+        std.sys.write_text(global, "later edit")?
+        let _ = gitTestConfigure(input)?
+        assert std.sys.Fs.read_text(global)? == GIT_TEST_PERSONAL
+        assert std.sys.Fs.read_text("${global}.bak")? == "original"
+        let versions: Vec<str> = []
+        for entry in std.sys.Fs.list(home)? {
+            if entry.name.starts_with(".gitconfig.bak.") {
+                versions.push(std.sys.Fs.read_text("$home/${entry.name}")?)
+            }
+        }
+        assert versions.len() == 2 && versions.contains("original") && versions.contains("later edit")
+    }
+}
+
+test "git profiles rejects a staging root inside home and cleans up after failed backup" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let home = tmp.join("home")?
+        let stage = tmp.join("stage")?
+        let global = "$home/.gitconfig"
+        let inside = "$home/inside"
+        let input = gitTestInput(home, inside)?
+        writeGitModeFixture(global, "old config", 0o640)?
+        let denied = try {
+            let _ = gitTestConfigure(input)?
+            ""
+        } catch { std.sys.IoError { path, .. } => path }
+        assert denied == inside && std.sys.Fs.list(inside)?.is_empty()
+        assert std.sys.Fs.read_text(global)? == "old config"
+        std.sys.Fs.make_dir_all("${global}.orig")?
+        let messages: Vec<str> = []
+        let backupFailed = try {
+            let _ = configureGit(gitTestInput(home, stage)?, { _, _ => .Declined }, gitTestAnswer, gitTestRunner,
+                { _, message => messages.push(message.clone()) })?
+            false
+        } catch { std.sys.IoError { path, .. } => path == "${global}.orig" }
+        assert backupFailed && std.sys.Fs.list(stage)?.is_empty()
+        assert std.sys.Fs.read_text(global)? == "old config" && gitFixtureMode(global)? == 0o640
+        assert !std.sys.Fs.exists("${global}.bak")?
+        for message in messages {
+            assert !message.starts_with("Backed up existing .gitconfig")
+            assert !message.starts_with("Created global git config")
+        }
+    }
+}
+
+test "git profiles follows linked directories and keeps legacy aliases" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let home = tmp.join("home")?
+        let input = gitTestInput(home, tmp.join("stage")?)?
+        let warnings: Vec<str> = []
+        for dir in ["dev", "Work", ".ssh"] {
+            let target = tmp.join(dir)?
+            std.sys.Fs.create_dir(target)?
+            std.sys.Fs.symlink(target, "$home/$dir")?
+        }
+        std.sys.Fs.symlink("Work", "$home/work")?
+        std.sys.write_text("$home/Work/.gitconfig.work", "work")?
+        let _ = configureGit(input, { _, _ => .Accepted }, gitTestAnswer, gitTestRunner,
+            { level, message => if level is .Warning { warnings.push(message.clone()) } })?
+        assert warnings.contains("Legacy Git profile found at $home/work/.gitconfig.work; move it to $home/Work/.gitconfig.work.")
+        assert std.sys.Fs.read_link("$home/work")? == "Work"
+        for dir in ["dev", "Work", ".ssh"] {
+            assert std.sys.Fs.read_link("$home/$dir")? == tmp.join(dir)?
+        }
+        assert std.sys.Fs.read_text(tmp.join("dev/.gitconfig.dev")?)?.contains("personal@example.test")
+        assert std.sys.Fs.read_text(tmp.join("Work/.gitconfig.work")?)?.contains("work@example.test")
+        assert std.sys.Fs.read_text("$home/.gitconfig")? == "$GIT_TEST_PERSONAL$GIT_TEST_WORK"
+    }
+}
+
+test "git profiles ignores unusable legacy paths" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let home = tmp.join("home")?
+        let input = gitTestInput(home, tmp.join("stage")?)?
+        std.sys.write_text("$home/personal", "keep")?
+        std.sys.Fs.symlink("absent", "$home/work")?
+        let _ = gitTestConfigure(input)?
+        assert std.sys.Fs.read_text("$home/personal")? == "keep"
+        assert std.sys.Fs.read_link("$home/work")? == "absent"
+        assert std.sys.Fs.read_text("$home/.gitconfig")? == GIT_TEST_PERSONAL
+    }
+}
+
+test "git profiles updates linked profile targets in place" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let home = tmp.join("home")?
+        let input = gitTestInput(home, tmp.join("stage")?)?
+        let target = tmp.join("personal-config")?
+        let path = "$home/dev/.gitconfig.dev"
+        std.sys.Fs.create_dir("$home/dev")?
+        std.sys.write_text(target, "previous")?
+        let inode = std.sys.Fs.stat(target)?.inode
+        std.sys.Fs.symlink(target, path)?
+        let _ = gitTestConfigure(input)?
+        assert std.sys.Fs.read_link(path)? == target && std.sys.Fs.stat(target)?.inode == inode
+        assert std.sys.Fs.read_text(target)?.contains("personal@example.test")
+    }
+}
+
+test "git profiles backs up linked global content and preserves a matching rerun" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let home = tmp.join("home")?
+        let input = gitTestInput(home, tmp.join("stage")?)?
+        let target = tmp.join("dotfiles-config")?
+        let path = "$home/.gitconfig"
+        std.sys.write_text(target, "prior")?
+        std.sys.Fs.symlink(target, path)?
+        let _ = gitTestConfigure(input)?
+        assert std.sys.Fs.read_link(path)? == target && std.sys.Fs.read_text(target)? == GIT_TEST_PERSONAL
+        assert std.sys.Fs.read_text("${path}.bak")? == "prior"
+        assert std.sys.Fs.read_text("${path}.haoshoku-first-capture")? == "prior"
+        let modified = std.sys.Fs.stat(target)?.modified
+        let count = std.sys.Fs.list(home)?.len()
+        let _ = gitTestConfigure(input)?
+        assert std.sys.Fs.stat(target)?.modified == modified && std.sys.Fs.list(home)?.len() == count
+    }
+}
+
+test "git profiles personal setup ignores an unused Work file" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let home = tmp.join("home")?
+        let input = gitTestInput(home, tmp.join("stage")?)?
+        std.sys.write_text("$home/Work", "untouched")?
+        let _ = gitTestConfigure(input)?
+        assert std.sys.Fs.read_text("$home/Work")? == "untouched"
+        assert std.sys.Fs.read_text("$home/.gitconfig")? == GIT_TEST_PERSONAL
+        assert std.sys.Fs.read_text("$home/dev/.gitconfig.dev")?.contains("personal@example.test")
+    }
+}
+
+test "git profiles personal setup ignores an unused Work link loop" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let home = tmp.join("home")?
+        let input = gitTestInput(home, tmp.join("stage")?)?
+        std.sys.Fs.symlink("Work", "$home/Work")?
+        let _ = gitTestConfigure(input)?
+        assert std.sys.Fs.read_link("$home/Work")? == "Work"
+        assert std.sys.Fs.read_text("$home/.gitconfig")? == GIT_TEST_PERSONAL
+    }
+}
+
+test "git profiles moves legacy work over a dangling link when work is declined" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let home = tmp.join("home")?
+        let input = gitTestInput(home, tmp.join("stage")?)?
+        std.sys.Fs.create_dir("$home/work")?
+        std.sys.Fs.create_dir("$home/Work")?
+        let legacy = "$home/work/.gitconfig.work"
+        let target = "$home/Work/.gitconfig.work"
+        std.sys.write_text(legacy, "existing work identity")?
+        let original = std.sys.Fs.stat(legacy)?
+        std.sys.Fs.symlink("missing", target)?
+        let _ = gitTestConfigure(input)?
+        assert !std.sys.Fs.exists(legacy)? && !std.sys.Fs.exists("$home/Work/missing")?
+        assert std.sys.Fs.stat(target)?.inode == original.inode
+        assert std.sys.Fs.read_text(target)? == "existing work identity"
+        assert std.sys.Fs.read_text("$home/.gitconfig")? == "$GIT_TEST_PERSONAL$GIT_TEST_WORK"
+    }
+}
+
+test "git profiles backs up changed regular and linked profiles with their modes" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let cases: Vec<(str, u32, bool, bool)> = [
+            ("regular-personal", 0o600, false, false),
+            ("linked-personal", 0o640, true, false),
+            ("linked-work", 0o644, true, true),
+        ]
+        for (fixture, mode, linked, work) in cases {
+            let home = tmp.join(fixture)?
+            let stage = "$home-stage"
+            let input = gitTestInput(home, stage)?
+            let dir = if work { "$home/Work" } else { "$home/dev" }
+            let filename = if work { ".gitconfig.work" } else { ".gitconfig.dev" }
+            std.sys.Fs.create_dir(dir)?
+            let path = "$dir/$filename"
+            let target = if linked { "$home/profile-target" } else { path.clone() }
+            writeGitModeFixture(target, "previous profile", mode)?
+            if linked { std.sys.Fs.symlink(target, path)? }
+            let messages: Vec<str> = []
+            let _ = configureGit(input,
+                { _, _ => if work { .Accepted } else { .Declined } }, gitTestAnswer, gitTestRunner,
+                { level, message => if level is .Info { messages.push(message.clone()) } })?
+            assert std.sys.Fs.exists("${path}.bak")?
+            let backups: Vec<str> = []
+            for entry in std.sys.Fs.list(dir)? {
+                if entry.name.starts_with("$filename.bak.") { backups.push("$dir/${entry.name}") }
+            }
+            assert backups.len() == 1 && messages.contains("Backed up existing $path to ${backups[0]}")
+            for backup in ["${path}.bak", "${path}.haoshoku-first-capture", backups[0].clone()] {
+                assert std.sys.Fs.read_text(backup)? == "previous profile"
+                assert std.sys.Fs.stat(backup)?.mode.to_u32() & 0o777 == mode
+            }
+            if linked { assert std.sys.Fs.read_link(path)? == target }
+            assert std.sys.Fs.read_text(target)?.contains(if work { "work@example.test" } else { "personal@example.test" })
+            let live = std.sys.Fs.stat(target)?
+            assert live.mode.to_u32() & 0o777 == mode
+            let count = std.sys.Fs.list(dir)?.len()
+            let _ = configureGit(input,
+                { _, _ => if work { .Accepted } else { .Declined } }, gitTestAnswer, gitTestRunner, gitTestIgnore)?
+            assert std.sys.Fs.stat(target)?.modified == live.modified && std.sys.Fs.list(dir)?.len() == count
+            assert std.sys.Fs.list(stage)?.is_empty()
+        }
+    }
+}
+
+test "git profiles leaves a profile alone after a failed backup and keeps both includes" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let home = tmp.join("home")?
+        let stage = tmp.join("stage")?
+        let input = gitTestInput(home, stage)?
+        let work = "$home/Work/.gitconfig.work"
+        let personal = "$home/dev/.gitconfig.dev"
+        std.sys.Fs.make_dir_all("${work}.orig")?
+        std.sys.write_text(work, "keep work")?
+        let warnings: Vec<str> = []
+        let _ = configureGit(input, { _, _ => .Accepted }, gitTestAnswer, gitTestRunner,
+            { level, message => if level is .Warning { warnings.push(message.clone()) } })?
+        assert std.sys.Fs.read_text(work)? == "keep work" && !std.sys.Fs.exists("${work}.bak")?
+        assert warnings[0].contains("Could not back up Git profile") && warnings[0].contains(work)
+        assert std.sys.Fs.read_text(personal)?.contains("personal@example.test")
+        assert std.sys.Fs.read_text("$home/.gitconfig")? == "$GIT_TEST_PERSONAL$GIT_TEST_WORK"
+        assert std.sys.Fs.list(stage)?.is_empty()
+    }
+}
+
+test "git profiles keeps existing global modes for regular and linked files" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        for mode in [0o640u32, 0o644u32, 0o600u32] {
+            for linked in [false, true] {
+                let name = if linked { "linked" } else { "regular" }
+                let home = tmp.join("$name-$mode")?
+                let stage = "$home-stage"
+                let input = gitTestInput(home, stage)?
+                let path = "$home/.gitconfig"
+                let target = if linked { "$home/global-target" } else { path.clone() }
+                writeGitModeFixture(target, "old global", mode)?
+                if linked { std.sys.Fs.symlink(target, path)? }
+                let _ = gitTestConfigure(input)?
+                assert gitFixtureMode(target)? == mode
+                if linked { assert std.sys.Fs.read_link(path)? == target }
+                assert std.sys.Fs.read_text(target)? == GIT_TEST_PERSONAL
+                for backup in ["${path}.bak", "${path}.haoshoku-first-capture"] {
+                    assert std.sys.Fs.read_text(backup)? == "old global" && gitFixtureMode(backup)? == mode
+                }
+                assert std.sys.Fs.list(stage)?.is_empty()
+            }
+        }
+    }
+}
+
+test "git profiles reports the real global backup and omits notice on a matching rerun" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let home = tmp.join("home")?
+        let stage = tmp.join("stage")?
+        let input = gitTestInput(home, stage)?
+        let path = "$home/.gitconfig"
+        writeGitModeFixture(path, "old global", 0o644)?
+        writeGitModeFixture("${path}.orig", "private legacy capture", 0o600)?
+        let messages: Vec<str> = []
+        let _ = configureGit(input, { _, _ => .Declined }, gitTestAnswer, gitTestRunner,
+            { level, message => if level is .Info { messages.push(message.clone()) } })?
+        let backups: Vec<str> = []
+        for entry in std.sys.Fs.list(home)? {
+            if entry.name.starts_with(".gitconfig.bak.") { backups.push("$home/${entry.name}") }
+        }
+        assert backups.len() == 1 && messages.contains("Backed up existing .gitconfig to ${backups[0]}")
+        assert std.sys.Fs.read_text(backups[0])? == "old global" && gitFixtureMode(backups[0])? == 0o644
+        assert std.sys.Fs.read_text("${path}.haoshoku-first-capture")? == "private legacy capture"
+        assert gitFixtureMode("${path}.haoshoku-first-capture")? == 0o600
+        let live = std.sys.Fs.stat(path)?
+        let count = std.sys.Fs.list(home)?.len()
+        let rerun: Vec<str> = []
+        let _ = configureGit(input, { _, _ => .Declined }, gitTestAnswer, gitTestRunner,
+            { level, message => if level is .Info { rerun.push(message.clone()) } })?
+        for message in rerun { assert !message.starts_with("Backed up existing .gitconfig") }
+        assert std.sys.Fs.stat(path)?.modified == live.modified && std.sys.Fs.list(home)?.len() == count
+        assert std.sys.Fs.list(stage)?.is_empty()
+    }
+}

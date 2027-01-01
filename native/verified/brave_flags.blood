@@ -1,0 +1,92 @@
+namespace haoshoku_verified
+
+priv fn builtinBraveFlags() -> Vec<str> {
+    [
+        "--ozone-platform=wayland",
+        "--ozone-platform-hint=wayland",
+        "--password-store=gnome-libsecret",
+        "--enable-features=TouchpadOverscrollHistoryNavigation,OverlayScrollbar,AcceleratedVideoDecodeLinuxGL,AcceleratedVideoDecodeLinuxZeroCopyGL,AcceleratedVideoEncoder",
+        "--load-extension=/usr/share/omarchy/default/chromium/extensions/copy-url,/usr/share/omarchy/default/chromium/extensions/yt-dlp,/usr/share/omarchy/default/chromium/extensions/whatsapp-slim",
+        "--no-default-browser-check",
+        "--no-first-run",
+    ]
+}
+
+// ECMAScript trim includes BOM but excludes NEXT LINE.
+priv fn trimBraveFlag(text: str) -> str {
+    let start = text.len()
+    let end: u64 = 0
+    let i: u64 = 0
+    while i < text.len() {
+        let ch = std.text.decode_char(text, i)
+        if ch.c != 0xfeff && (ch.c == 0x85 || !std.text.is_whitespace(ch.c)) {
+            if start == text.len() { start = i }
+            end = i + ch.len
+        }
+        i += ch.len
+    }
+    if end == 0 { "" } else { text[start..end].clone() }
+}
+
+priv fn braveStock(system: Option<str>, user: Option<str>) -> Vec<str> {
+    if system.is_none() && user.is_none() { return builtinBraveFlags() }
+    let text = system ?? (user ?? "")
+    let flags: Vec<str> = []
+    for line in text.split("\n") {
+        let flag = trimBraveFlag(line)
+        if !flag.is_empty() && !flag.starts_with("#") && !flags.contains(flag) { flags.push(flag) }
+    }
+    flags
+}
+
+priv struct BraveOverrides { extra: Vec<str> = [], disable: Vec<str> = [] }
+
+priv fn braveOverrides(root: std.json.Value) -> Option<BraveOverrides> {
+    let overrides = BraveOverrides {}
+    let .Some(fields) = root.get_view("braveOriginFlags") else { return .Some(overrides) }
+    if !fields.is_object() { return .None }
+    for key in browserKeys(fields) {
+        if key != "extra" && key != "disable" { return .None }
+        let .Some(list) = fields.get_view(key) else { return .None }
+        let .List { items } = list else { return .None }
+        for i in 0..items.len() {
+            let .Some(raw) = items[i].as_str() else { return .None }
+            if raw.contains("\r") || raw.contains("\n") { return .None }
+            let flag = trimBraveFlag(raw)
+            if flag.is_empty() { return .None }
+            if key == "extra" { overrides.extra.push(flag) }
+            else { overrides.disable.push(flag) }
+        }
+    }
+    .Some(overrides)
+}
+
+priv fn skipBraveFlags(reason: str) -> BrowserPlan {
+    BrowserPlan { skipped: true, warning: "$reason; leaving brave-origin-flags.conf unchanged." }
+}
+
+/// Pass only the pre-repair snapshot. None means stock is absent, never
+/// unreadable. The caller checks availability before reads and compares the
+/// proposed bytes with the destination before writing.
+pub fn planBraveOriginFlags(installed: bool, original: BrowserConfig, system: Option<str>,
+    user: Option<str>) -> BrowserPlan {
+    if !installed { return BrowserPlan { skipped: true } }
+    let overrides = match browserRead(original) {
+        .Invalid(reason) => return skipBraveFlags(reason),
+        .Valid(root) => braveOverrides(root),
+    }
+    let .Some(options) = overrides else {
+        return skipBraveFlags("Invalid braveOriginFlags in ~/.haoshoku.json (expected { extra?: string[], disable?: string[] })")
+    }
+    let result: Vec<str> = []
+    for flag in braveStock(system, user) {
+        let parts = flag.split("=")
+        if options.disable.contains(flag) || options.disable.contains(parts[0]) { continue }
+        result.push(flag.clone())
+    }
+    for flag in options.extra {
+        if !result.contains(flag) { result.push(flag.clone()) }
+    }
+    let lines = std.text.join(result, "\n")
+    BrowserPlan { bytes: .Some("$lines\n") }
+}

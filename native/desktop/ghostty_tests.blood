@@ -1,0 +1,315 @@
+namespace haoshoku_desktop
+
+priv const GHOSTTY_FIXTURE: str = "background-opacity = 0.70\nasync-backend = epoll\n"
+priv const GHOSTTY_PREFERENCE: str = "# Terminal emulator preference order for xdg-terminal-exec\n# The first found and valid terminal will be used\ncom.mitchellh.ghostty.desktop\n"
+
+test "Ghostty resolves explicit XDG roots and falls back to the supplied home" {
+    let custom = resolveGhosttyPaths("/fixture/home", "/fixture/xdg")
+    assert custom.configDir == "/fixture/xdg/ghostty"
+    assert custom.xdgTerminalPreference == "/fixture/xdg/xdg-terminals.list"
+    let fallback = resolveGhosttyPaths("/fixture/home")
+    assert fallback.configDir == "/fixture/home/.config/ghostty"
+    assert fallback.xdgTerminalPreference == "/fixture/home/.config/xdg-terminals.list"
+}
+
+test "Ghostty deploys config and an absent preference marker without touching a legacy temp name" {
+    provide { std.sys.Host } {
+        withDesktopFixture(.Ghostty) { fixture =>
+            desktopFixture("${fixture.preference}.tmp", "unrelated\n", 0o640)?
+            let unrelated = std.sys.Fs.lstat("${fixture.preference}.tmp")?
+
+            configureGhostty(fixture.home, fixture.root)?
+            assert std.sys.Fs.read_text(fixture.config)? == GHOSTTY_FIXTURE
+            assert std.sys.Fs.read_text(fixture.preference)? == GHOSTTY_PREFERENCE
+            assert std.sys.Fs.read(fixture.capture)?.is_empty()
+            assert std.sys.Fs.list("${fixture.home}/.config")?.len() == 4
+            let captureId = std.sys.Fs.lstat(fixture.capture)?.inode
+            assertStableGhosttyRerun(fixture)?
+
+            std.sys.Fs.write(fixture.preference, b"dev.example.Personal.desktop\n")?
+            configureGhostty(fixture.home, fixture.root)?
+            assert std.sys.Fs.read_text(fixture.preference)? == GHOSTTY_PREFERENCE
+            assert std.sys.Fs.read(fixture.capture)?.is_empty()
+            assert std.sys.Fs.lstat(fixture.capture)?.inode == captureId
+            assert std.sys.Fs.read_text("${fixture.preference}.tmp")? == "unrelated\n"
+            assert std.sys.Fs.lstat("${fixture.preference}.tmp")?.inode == unrelated.inode
+            assert std.sys.Fs.read_text("${fixture.preference}.bak")? == "dev.example.Personal.desktop\n"
+            assert std.sys.Fs.list("${fixture.home}/.config")?.len() == 6
+        }?
+    }
+}
+
+test "Ghostty upgrades linked settings and keeps the original capture beside the config link" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed } {
+        withDesktopFixture(.Empty) { fixture =>
+            let xdg = "${fixture.home}/config"
+            let config = "${fixture.root}/personal/ghostty"
+            let preference = "${fixture.root}/personal/preference"
+            let capture = "${fixture.root}/xdg/xdg-terminals.list.haoshoku-first-capture"
+            let link = "${fixture.root}/ghostty-home/config"
+            let first = "${link}.haoshoku-first-capture"
+            let stamp = std.sys.Clock.wall().ns / 1000000
+            let backup = "${link}.bak.$stamp"
+            let original: Vec<u8> = [255, 13, 10, 128]
+            desktopFixture("${fixture.root}/configs/ghostty/config", GHOSTTY_FIXTURE, 0o644)?
+            desktopFixture(config, "previous managed Ghostty\n", 0o640)?
+            desktopFixture(preference, original, 0o610)?
+            std.sys.Fs.make_dir_all("${fixture.root}/ghostty-home")?
+            std.sys.Fs.make_dir_all("${fixture.root}/xdg")?
+            std.sys.Fs.make_dir_all(fixture.home)?
+            std.sys.Fs.symlink("../xdg", xdg)?
+            std.sys.Fs.symlink("../ghostty-home", "${fixture.root}/xdg/ghostty")?
+            std.sys.Fs.symlink("../personal/ghostty", link)?
+            std.sys.Fs.symlink("../personal/preference", "${fixture.root}/xdg/xdg-terminals.list")?
+            desktopFixture(first, "true original Ghostty\n", 0o600)?
+            desktopFixture("${link}.orig", "legacy original Ghostty\n")?
+            desktopFixture("${link}.bak", "earlier backup\n")?
+            desktopFixture(backup, "timestamp already used\n")?
+            let firstId = std.sys.Fs.lstat(first)?.inode
+
+            configureGhostty(fixture.home, fixture.root, xdg)?
+            assertDesktopFile(config, GHOSTTY_FIXTURE, 0o640)?
+            assert std.sys.Fs.read_text(first)? == "true original Ghostty\n"
+            assert std.sys.Fs.lstat(first)?.inode == firstId
+            assert std.sys.Fs.read_text("${link}.orig")? == "legacy original Ghostty\n"
+            assert std.sys.Fs.read_text("${link}.bak")? == "earlier backup\n"
+            assert std.sys.Fs.read_text(backup)? == "timestamp already used\n"
+            assert std.sys.Fs.read_text("${backup}.1")? == "previous managed Ghostty\n"
+            assert std.sys.Fs.list("${fixture.root}/personal")?.len() == 2
+            let selection = "$xdg/xdg-terminals.list"
+            assert std.sys.Fs.read(preference)? == original
+            assert std.sys.Fs.read_text(selection)? == GHOSTTY_PREFERENCE
+            assert std.sys.Fs.lstat(selection)?.kind is .File
+            assert std.sys.Fs.lstat(preference)?.mode.to_u32() & 0o777 == 0o610
+            assertDesktopFile(capture, original, 0o610)?
+            assert std.sys.Fs.read_link(xdg)? == "../xdg"
+            assert std.sys.Fs.read_link("$xdg/ghostty")? == "../ghostty-home"
+            assert std.sys.Fs.read_link("$xdg/ghostty/config")? == "../personal/ghostty"
+            assert !std.sys.Fs.exists("${fixture.home}/.config")?
+
+            let captureId = std.sys.Fs.lstat(capture)?.inode
+            let configId = std.sys.Fs.lstat(config)?.inode
+            std.sys.Fs.write(selection, b"dev.example.UserEdit.desktop\n")?
+            configureGhostty(fixture.home, fixture.root, xdg)?
+            assert std.sys.Fs.read_text(selection)? == GHOSTTY_PREFERENCE
+            assert std.sys.Fs.read(preference)? == original
+            assert std.sys.Fs.read(capture)? == original
+            assert std.sys.Fs.lstat(capture)?.inode == captureId
+            assert std.sys.Fs.lstat(config)?.inode == configId
+            assert std.sys.Fs.list("${fixture.root}/ghostty-home")?.len() == 6
+        }?
+    }
+}
+
+@derive(Copy)
+priv enum LinkedGhosttyHistory { None, StaleBackup, DanglingOriginal }
+
+priv fn checkGhosttyFirstLinkedConfig(absolute: bool, history: LinkedGhosttyHistory)
+    needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { std.sys.IoError, std.Malformed } {
+    withDesktopFixture(.Ghostty) { fixture =>
+        let target = "${fixture.root}/dots/ghostty"
+        let configDirectory = "${fixture.root}/settings/ghostty"
+        let config = "$configDirectory/config"
+        let link = if absolute { target.clone() } else { "../../dots/ghostty" }
+        let original: Vec<u8> = [255, 13, 10, 128]
+        desktopFixture(target, original, 0o641)?
+        std.sys.Fs.make_dir_all(configDirectory)?
+        std.sys.Fs.make_dir_all(fixture.home)?
+        std.sys.Fs.symlink("../settings", "${fixture.home}/.config")?
+        std.sys.Fs.symlink(link, config)?
+        if history is .StaleBackup { desktopFixture("${config}.bak", "earlier backup\n")? }
+        if history is .DanglingOriginal { std.sys.Fs.symlink("missing", "${config}.orig")? }
+
+        configureGhostty(fixture.home, fixture.root)?
+        let capture = "${config}.haoshoku-first-capture"
+        let stamp = std.sys.Clock.wall().ns / 1000000
+        assert std.sys.Fs.read(capture)? == original
+        assert std.sys.Fs.read("${config}.bak.$stamp")? == original
+        assert std.sys.Fs.lstat(capture)?.mode.to_u32() & 0o777 == 0o640
+        if history is .StaleBackup {
+            assert std.sys.Fs.read_text("${config}.bak")? == "earlier backup\n"
+        } else {
+            assert std.sys.Fs.read("${config}.bak")? == original
+        }
+        if history is .DanglingOriginal {
+            assert std.sys.Fs.read_link("${config}.orig")? == "missing"
+            assert !std.sys.Fs.exists("$configDirectory/missing")?
+        }
+        assertDesktopFile(target, GHOSTTY_FIXTURE, 0o641)?
+        assert std.sys.Fs.read_link(config)? == link
+        assert std.sys.Fs.read_link("${fixture.home}/.config")? == "../settings"
+        assert std.sys.Fs.read_text("${fixture.home}/.config/xdg-terminals.list")? == GHOSTTY_PREFERENCE
+        let targetId = std.sys.Fs.lstat(target)?.inode
+        let captureId = std.sys.Fs.lstat(capture)?.inode
+        configureGhostty(fixture.home, fixture.root)?
+        assert std.sys.Fs.lstat(target)?.inode == targetId
+        assert std.sys.Fs.lstat(capture)?.inode == captureId
+        assert std.sys.Fs.list(configDirectory)?.len() == (if history is .DanglingOriginal { 5 } else { 4 })
+        assert std.sys.Fs.list("${fixture.root}/dots")?.len() == 1
+    }?
+}
+
+test "Ghostty captures a relatively linked config with no older backup" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed } {
+        checkGhosttyFirstLinkedConfig(false, .None)?
+    }
+}
+
+test "Ghostty captures an absolutely linked config with no older backup" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed } {
+        checkGhosttyFirstLinkedConfig(true, .None)?
+    }
+}
+
+test "Ghostty captures live linked config bytes in the presence of only a stale backup" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed } {
+        checkGhosttyFirstLinkedConfig(false, .StaleBackup)?
+    }
+}
+
+test "Ghostty captures live linked config bytes when a legacy original is dangling" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed } {
+        checkGhosttyFirstLinkedConfig(false, .DanglingOriginal)?
+    }
+}
+
+test "Ghostty selects the terminal while preserving an independent linked first capture" {
+    provide { std.sys.Host } {
+        withDesktopFixture(.Ghostty) { fixture =>
+            let saved = "${fixture.root}/capture"
+            let original: Vec<u8> = [255, 13, 10, 128]
+            desktopFixture(fixture.preference, "dev.example.Original.desktop\n")?
+            desktopFixture(saved, original, 0o640)?
+            std.sys.Fs.symlink(saved, fixture.capture)?
+            let savedId = std.sys.Fs.lstat(saved)?.inode
+
+            configureGhostty(fixture.home, fixture.root)?
+            assert std.sys.Fs.read_text(fixture.preference)? == GHOSTTY_PREFERENCE
+            let preferenceId = std.sys.Fs.lstat(fixture.preference)?.inode
+            configureGhostty(fixture.home, fixture.root)?
+            assert std.sys.Fs.lstat(fixture.preference)?.inode == preferenceId
+            assert std.sys.Fs.read_link(fixture.capture)? == saved
+            assert std.sys.Fs.read(saved)? == original
+            assert std.sys.Fs.lstat(saved)?.inode == savedId
+            assert std.sys.Fs.lstat(saved)?.mode.to_u32() & 0o777 == 0o640
+        }?
+    }
+}
+
+priv fn checkGhosttyConfigAlias(captureAlias: bool)
+    needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { std.sys.IoError, std.Malformed } {
+    withDesktopFixture(.Ghostty) { fixture =>
+        let original = "dev.example.Original.desktop\n"
+        let mode = if captureAlias { 0o644 } else { 0o640 }
+        desktopFixture(fixture.preference, original, mode)?
+        std.sys.Fs.make_dir_all("${fixture.home}/.config/ghostty")?
+        let target = if captureAlias { "${fixture.root}/capture" } else { "../xdg-terminals.list" }
+        if captureAlias {
+            desktopFixture(target, "true original preference\n", 0o640)?
+            std.sys.Fs.symlink(target, fixture.capture)?
+        }
+        std.sys.Fs.symlink(target, fixture.config)?
+        assertRefusalWithoutWrites(fixture.root) { (try configureGhostty(fixture.home, fixture.root)).is_err() }?
+    }?
+}
+
+test "Ghostty refuses to overwrite a preference capture through a linked config" {
+    provide { std.sys.Host } { checkGhosttyConfigAlias(true)? }
+}
+
+@derive(Copy)
+priv enum InvalidGhosttyCompanion { SymlinkAlias, HardlinkAlias }
+
+priv fn checkGhosttyCompanionRefusal(scenario: InvalidGhosttyCompanion)
+    needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { std.sys.IoError, std.Malformed } {
+    withDesktopFixture(.Ghostty) { fixture =>
+        let original = "dev.example.Original.desktop\n"
+        desktopFixture(fixture.config, "personal config\n", 0o640)?
+        desktopFixture(fixture.preference, original)?
+        match scenario {
+            .SymlinkAlias => std.sys.Fs.symlink("xdg-terminals.list", fixture.capture)?,
+            .HardlinkAlias => std.sys.Fs.link_os(std.path.OsPath.from_str(fixture.preference), std.path.OsPath.from_str(fixture.capture))?,
+        }
+        assertRefusalWithoutWrites(fixture.root) { (try configureGhostty(fixture.home, fixture.root)).is_err() }?
+    }?
+}
+
+test "Ghostty refuses a symlink between the live preference and its capture before replacing config" {
+    provide { std.sys.Host } { checkGhosttyCompanionRefusal(.SymlinkAlias)? }
+}
+
+test "Ghostty refuses a hard link between the live preference and its capture before replacing config" {
+    provide { std.sys.Host } { checkGhosttyCompanionRefusal(.HardlinkAlias)? }
+}
+
+test "Ghostty leaves an already selected preference inode alone and still captures it" {
+    provide { std.sys.Host } {
+        withDesktopFixture(.Ghostty) { fixture =>
+            desktopFixture(fixture.preference, GHOSTTY_PREFERENCE, 0o640)?
+            let before = std.sys.Fs.lstat(fixture.preference)?
+            configureGhostty(fixture.home, fixture.root)?
+            assert std.sys.Fs.lstat(fixture.preference)?.inode == before.inode
+            assertDesktopFile(fixture.capture, GHOSTTY_PREFERENCE, 0o640)?
+        }?
+    }
+}
+
+test "Ghostty refuses missing or special config inputs before changing the preference" {
+    provide { std.sys.Host } {
+        withDesktopFixture(.Empty) { fixture =>
+            let source = "${fixture.root}/configs/ghostty/config"
+            desktopFixture(fixture.preference, "dev.example.Original.desktop\n", 0o640)?
+            assertRefusalWithoutWrites(fixture.home) { (try configureGhostty(fixture.home, fixture.root)).is_err() }?
+
+            desktopFixture(source, GHOSTTY_FIXTURE)?
+            std.sys.Fs.make_dir_all("${fixture.home}/.config/ghostty")?
+            let _ = std.sys.Process.run(std.sys.argv_command(["mkfifo", fixture.config.clone()]))?
+            assert std.sys.Fs.lstat(fixture.config)?.kind is .Other
+            assertRefusalWithoutWrites(fixture.home) { (try configureGhostty(fixture.home, fixture.root)).is_err() }?
+        }?
+    }
+}
+
+test "terminal preference refuses looping and capture-alias links" {
+    provide { std.sys.Host } {
+        withDesktopFixture(.Empty) { fixture =>
+            let preference = "${fixture.root}/xdg-terminals.list"
+            let capture = "${preference}.haoshoku-first-capture"
+            for target in ["xdg-terminals.list", "xdg-terminals.list.haoshoku-first-capture"] {
+                std.sys.Fs.symlink(target, preference)?
+                if target.ends_with(".haoshoku-first-capture") { desktopFixture(capture, "original\n")? }
+                let refused = try configureXdgTerminalPreference(preference, "dev.example.Test.desktop")
+                assert refused.is_err()
+                assert std.sys.Fs.read_link(preference)? == target
+                std.sys.Fs.remove(preference)?
+            }
+            assert std.sys.Fs.read_text(capture)? == "original\n"
+        }?
+    }
+}
+
+test "atomic terminal publication rejects a same-size personal edit and clears its stage" {
+    provide { std.sys.Host } {
+        withDesktopFixture(.Empty) { fixture =>
+            let preference = "${fixture.root}/xdg-terminals.list"
+            desktopFixture(preference, "first\n", 0o640)?
+            let path = inspectDesktopPath(preference)?
+            let before = desktopBytes(path)?
+            {
+                let fd = std.sys.Fs.open(preference, .WriteOnly)?
+                defer std.sys.Fs.close(move fd)?
+                std.sys.Fs.write_all(fd, b"fresh\n")?
+            }
+            let current = std.sys.Fs.lstat(preference)?
+            assert path.state is .Live(original) && sameDesktopFile(original, current)
+            let refused = try publishDesktopBytes(path, before, "managed\n", .Some(0o640))
+            assert refused.is_err()
+            assertDesktopFile(preference, "fresh\n", 0o640)?
+            assert std.sys.Fs.list(fixture.root)?.len() == 1
+        }?
+    }
+}
+
+test "Ghostty refuses a config link that aliases the user's terminal preference" {
+    provide { std.sys.Host } { checkGhosttyConfigAlias(false)? }
+}
