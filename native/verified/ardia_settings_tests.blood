@@ -143,11 +143,11 @@ test "Ardia retains lone surrogate escapes in JSON keys and strings" {
         let tmp = std.r#test.TempDir.new()?
         defer tmp.close()?
         let root = tmp.join("config")?
-        let original = "{\"\\uD800\":\"\\uDC00x\\udbff\",\"literal\":\"\\\\ud800\",\"pair\":\"\\ud83d\\ude00\"}"
+        let original = "{\"\\uD800\":\"\\uDC00x\\udbff\",\"literal\":\"\\\\ud800 %ud800 \\u0025p\",\"pair\":\"\\ud83d\\ude00\"}"
         let path = ardiaFixture(root, original)?
         assert configureArdiaSettings(root, root).changed
         assert std.sys.Fs.read_text(path)? ==
-            "{\n  \"\\ud800\": \"\\udc00x\\udbff\",\n  \"literal\": \"\\\\ud800\",\n  \"pair\": \"😀\",\n  \"settings\": {\n    \"openLinksInLittleArdia\": false\n  }\n}\n"
+            "{\n  \"\\ud800\": \"\\udc00x\\udbff\",\n  \"literal\": \"\\\\ud800 %ud800 %p\",\n  \"pair\": \"😀\",\n  \"settings\": {\n    \"openLinksInLittleArdia\": false\n  }\n}\n"
         assert configureArdiaSettings(root, root).reason == "unchanged"
     }
 }
