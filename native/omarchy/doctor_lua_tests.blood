@@ -1,0 +1,21 @@
+namespace haoshoku_omarchy
+
+test "doctor overlay Lua comment scanner preserves strings and line breaks" {
+    let source = r#"local quoted = "a \"-- b" -- dropped
+local single = 'a -- b'
+local long = [==[a --[[b]]
+-- c]==] -- dropped
+--[=[ first
+]] still a comment
+]=]
+omarchy_monitor_panel_settings = false -- dropped"#
+    let expected = std.text.join([
+        r#"local quoted = "a \"-- b" "#,
+        "local single = 'a -- b'",
+        "local long = [==[a --[[b]]",
+        "-- c]==] ", "", "", "",
+        "omarchy_monitor_panel_settings = false ",
+    ], "\n")
+    assert doctorLuaCode(source) == expected
+    assert doctorLuaCode("--[==[a\nb") == "\n"
+}
