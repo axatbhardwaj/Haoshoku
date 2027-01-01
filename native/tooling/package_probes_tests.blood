@@ -1,0 +1,46 @@
+namespace haoshoku_tooling
+
+test "arch packages select yay then paru and only consider known helpers" {
+    let probes: Vec<str> = []
+    let yay = resolveAurHelper({ name => probes.push(name.clone()); true })
+    assert yay is .Some(.Yay)
+    assert probes == ["yay"]
+    probes.clear()
+    let paru = resolveAurHelper({ name => probes.push(name.clone()); name == "paru" })
+    assert paru is .Some(.Paru)
+    assert probes == ["yay", "paru"]
+    probes.clear()
+    let missing = resolveAurHelper({ name => probes.push(name.clone()); false })
+    assert missing.is_none()
+    assert probes == ["yay", "paru"]
+}
+
+test "arch packages discard unusable snapshots and preserve usable name order" {
+    let warnings: Vec<str> = []
+    let opts = haoshoku_runtime.Options {
+        cwd: "/synthetic", env: .Some(["PATH=/synthetic"]), timeoutMs: 456,
+        stdout: .Forward, stderr: .Forward,
+    }
+    let outcomes: Vec<haoshoku_runtime.Outcome> = [
+        haoshoku_runtime.Outcome { code: 1, stdout: "partial\n" },
+        haoshoku_runtime.Outcome { code: 127 },
+        haoshoku_runtime.Outcome { code: 0, signal: 15, stdout: "partial\n" },
+        haoshoku_runtime.Outcome { code: 0, timedOut: true, stdout: "partial\n" },
+        haoshoku_runtime.Outcome { code: 0, stdoutCapped: true, stdout: "partial\n" },
+    ]
+    for rejected in outcomes {
+        let installed = getInstalledPackages(opts, { argv, options =>
+            assert argv == ["pacman", "-Qq"]
+            assert options.cwd == "/synthetic" && options.env == .Some(["PATH=/synthetic"])
+            assert options.timeoutMs == 456 && options.ignoreInput
+            assert options.stdout is .Capture && options.stderr is .Quiet
+            rejected.clone()
+        }, { message => warnings.push(message.clone()) })
+        assert installed.is_empty()
+    }
+    assert warnings.len() == 5 && warnings[0].contains("skipping pre-install filter")
+    let installed = getInstalledPackages(opts, { _, _ =>
+        haoshoku_runtime.Outcome { code: 0, stdout: " zed\r\n\nchromium\nzed\n" }
+    }, { _ => assert false })
+    assert installed == ["zed", "chromium"]
+}
