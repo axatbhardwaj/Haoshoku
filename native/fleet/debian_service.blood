@@ -130,15 +130,18 @@ priv fn matchServiceState(unit: str, want: ServiceState, env: Vec<str>,
     if settledService(unit, env, runner)? != want { fail std.sys.io(.WouldBlock, "") }
 }
 
+@derive(Copy)
+priv enum QuiesceTarget { Observed, Prior, Candidate }
+
 priv fn quiesceService(unit: str, disable: bool, env: Vec<str>,
-    runner: (Vec<str>, haoshoku_runtime.Options) -> haoshoku_runtime.Outcome, candidate: bool = false)
+    runner: (Vec<str>, haoshoku_runtime.Options) -> haoshoku_runtime.Outcome, target: QuiesceTarget)
     fails { std.sys.IoError } {
-    let current = if candidate { serviceState(unit, env, runner)? } else { settledService(unit, env, runner)? }
+    let current = if target is .Candidate { serviceState(unit, env, runner)? } else { settledService(unit, env, runner)? }
     if current.active || current.transitional || current.failed {
         changeService("stop", env, runner)?
         let stopped = settledService(unit, env, runner)?
         if stopped.active { fail std.sys.io(.WouldBlock, "") }
-        if stopped.failed && candidate { changeService("reset-failed", env, runner)? }
+        if stopped.failed && !(target is .Observed) { changeService("reset-failed", env, runner)? }
     }
     let quiescent = settledService(unit, env, runner)?
     if quiescent.active || quiescent.failed { fail std.sys.io(.WouldBlock, "") }
@@ -164,7 +167,8 @@ priv fn applyLocalService(paths: CliPaths, before: CliLive, cli: PreparedT3Cli,
     if staged {
         let journal = readServiceJournal(serviceStage(paths), "pending")?
         if changedCli || !journal.swaps.is_empty() {
-            quiesceService(unit, false, cli.env, runner)?
+            let target: QuiesceTarget = if prior.failed { .Prior } else { .Observed }
+            quiesceService(unit, false, cli.env, runner, target)?
             publishServiceEdits(paths)?
             changeService("daemon-reload", cli.env, runner)?
             matchServiceState(unit, READY_SERVICE, cli.env, runner)?
