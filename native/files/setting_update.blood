@@ -113,8 +113,10 @@ priv fn matchesSettingBackup(path: str, file: std.sys.Stat) -> bool
     sameSettingEntry(file, backup)
 }
 
-/// IoError leaves the setting and existing backups unchanged. WriteFailed
-/// carries any saved backup and can mean an in-place write changed the file.
+/// IoError means the setting itself is unchanged. Backups completed earlier
+/// may remain. WriteFailed carries any saved backup and can mean an in-place
+/// write changed the file. The last comparison and the write are separate
+/// filesystem operations, so another writer can still intervene between them.
 pub fn updateSetting(path: str, options: SettingOptions,
     edit: SettingInput -> Option<Vec<u8>> fails E) -> SettingResult
     needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, E } {
@@ -179,7 +181,7 @@ priv fn backupSettingSnapshot(path: SettingPath, before: Vec<u8>, policy: Settin
     }
     if policy is .FirstCapture {
         let capture = "${path.requested}.haoshoku-first-capture"
-        if reserve(capture, before, settingMode(file) & 0o666)?.is_some() { return .Some(capture) }
+        if reserve(capture, before, settingMode(file) & 0o666)? { return .Some(capture) }
     }
     .None
 }
