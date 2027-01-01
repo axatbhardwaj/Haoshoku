@@ -132,7 +132,7 @@ pub fn configureGit(input: GitSetup, confirmWork: (str, bool) -> haoshoku_runtim
     let personal = gitInclude(GIT_PERSONAL)
     let global = if includeWork { "$personal${gitInclude(GIT_WORK)}" } else { personal }
     let path = std.path.join(home, ".gitconfig")
-    if deployGitGlobal(path, stage, global)? {
+    if deployGitGlobal(path, stage, global, log)? {
         log(.Info, "Created global git config at $path")
     } else {
         log(.Info, "Global git config at $path already up to date — left untouched.")
