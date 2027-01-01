@@ -56,10 +56,9 @@ priv struct AppearanceTemplate {
     bytes: Vec<u8>,
 }
 
-priv fn readAppearanceTemplate(path: str, expected: std.sys.Stat, follow: bool = false) -> Vec<u8>
+priv fn readAppearanceTemplate(path: str, expected: std.sys.Stat) -> Vec<u8>
     needs { std.sys.Fs } fails { std.sys.IoError } {
-    let how: std.sys.OpenHow = if follow { .ReadNonBlock } else { .ReadNonBlockNoFollow }
-    let fd = std.sys.Fs.open(path, how)?
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
     defer std.sys.Fs.close(move fd)?
     let current = std.sys.Fs.stat_fd(fd)?
     if !(current.kind is .File) || !sameAppearanceEntry(expected, current) ||
@@ -120,12 +119,17 @@ priv fn settingsFileWritable(path: str) -> bool needs { std.os.Libc } {
     writable
 }
 
+priv struct AppearanceTemplateLink {
+    target: str,
+    entry: std.sys.Stat,
+}
+
 priv fn publishAppearanceTemplate(directory: str, parent: std.sys.Stat, dest: str, bytes: [u8],
-    mode: u32, original: Option<AppearanceTemplate>, warn: str -> ())
+    mode: u32, original: Option<AppearanceTemplate>, warn: str -> (), linked: Option<AppearanceTemplateLink> = .None)
     needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
     let resolved = std.sys.Fs.resolve(directory)?
     if !sameAppearanceEntry(parent, appearanceFollowStat(resolved)?) { fail std.sys.io(.WouldBlock, dest) }
-    let target = "$resolved/hyprland.lua.tpl"
+    let target = if linked is .Some(link) { link.target.clone() } else { "$resolved/hyprland.lua.tpl" }
     let stage = std.sys.AtomicFile.create(target, 0o600)?
     let (name, fd) = stage.into_parts()
     let owned = std.sys.Fs.stat_fd(fd) catch {
@@ -153,27 +157,64 @@ priv fn publishAppearanceTemplate(directory: str, parent: std.sys.Stat, dest: st
             fail std.sys.io(.WouldBlock, dest)
         }
         if !settingsFileWritable(target) {
-            warn("Preserving read-only Hyprland template at $dest.")
+            if linked.is_some() {
+                warn("Preserving Hyprland template link at $dest because its target $target is read-only.")
+            } else { warn("Preserving read-only Hyprland template at $dest.") }
             return
         }
         if entry.mode != old.stat.mode { fail std.sys.io(.WouldBlock, dest) }
+        if linked is .Some(link) &&
+            (!sameAppearanceEntry(link.entry, std.sys.Fs.lstat(dest)?) || std.sys.Fs.resolve(dest)? != target) {
+            fail std.sys.io(.WouldBlock, dest)
+        }
         std.sys.Fs.rename(temp, target)?
-        warnHardLinkReplacement(dest, entry, warn)
+        warnHardLinkReplacement(if linked.is_some() { target } else { dest }, entry, warn)
     } else {
         // Publish a complete new file without replacing a competing entry.
         std.sys.Fs.link_os(name, std.path.OsPath.from_str(target))?
     }
 }
 
-priv fn appearanceTemplateLinkCurrent(dest: str, bytes: Vec<u8>) -> bool
-    needs { std.sys.Fs } fails { std.sys.IoError } {
-    let stat = appearanceFollowStat(dest)?
-    if !(stat.kind is .File) { return false }
-    readAppearanceTemplate(dest, stat, true)? == bytes
+priv fn updateLinkedAppearanceTemplate(dest: str, entry: std.sys.Stat, template: AppearanceTemplate,
+    previous: Option<Vec<u8>>, warn: str -> ())
+    needs { std.sys.Fs, std.sys.Clock, std.os.Libc } fails { std.sys.IoError } {
+    let target = std.sys.Fs.resolve(dest) catch {
+        std.sys.IoError { .. } => {
+            warn("Preserving personal Hyprland template link at $dest; could not resolve its target.")
+            return
+        },
+    }
+    let stat = std.sys.Fs.lstat(target)?
+    if !(stat.kind is .File) {
+        warn("Preserving personal Hyprland template link at $dest; its target $target is not a regular file.")
+        return
+    }
+    if !settingsFileWritable(target) {
+        let current = try readAppearanceTemplate(target, stat)
+        if current is .Ok(bytes) && bytes == template.bytes { return }
+        warn("Preserving Hyprland template link at $dest because its target $target is read-only.")
+        return
+    }
+    let bytes = readAppearanceTemplate(target, stat)?
+    if bytes == template.bytes { return }
+    if previous != .Some(bytes.clone()) {
+        warn("Preserving personal Hyprland template link at $dest; its target $target does not match the current checkout.")
+        return
+    }
+    let parent = std.path.parent(target) catch { _ => fail std.sys.io(.Invalid, target) }
+    let name = std.path.file_name(target) ?? target.clone()
+    let directory = openOmazedDirectory(parent)?
+    let stamp = std.sys.Clock.wall().ns / 1000000
+    let backup = backupOmazedFile(directory, name, OmazedFile { stat: stat, bytes: bytes.clone() }, stamp)?
+    warn("Backed up Hyprland template at $target (linked from $dest) to $backup.")
+    let old = AppearanceTemplate { stat: stat, bytes: bytes }
+    let link = AppearanceTemplateLink { target: target, entry: entry }
+    publishAppearanceTemplate(parent, directory.stat, dest, template.bytes, omazedPermissions(stat),
+        .Some(old), warn, .Some(link))?
 }
 
 priv fn installAppearanceTemplate(theme: str, config: str, previous: Option<Vec<u8>>,
-    warn: str -> ()) needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
+    warn: str -> ()) needs { std.sys.Fs, std.sys.Clock, std.os.Libc } fails { std.sys.IoError } {
     let directory = "$config/themed"
     let dest = "$directory/hyprland.lua.tpl"
     let .Some(template) = readCheckoutTemplate(theme)? else {
@@ -190,14 +231,7 @@ priv fn installAppearanceTemplate(theme: str, config: str, previous: Option<Vec<
     let mode = template.stat.mode.to_u32() & 0o777
     if existing is .Some(stat) {
         if stat.kind is .Symlink {
-            if !(appearanceTemplateLinkCurrent(dest, template.bytes) ?? false) {
-                let target = try appearanceFollowStat(dest)
-                if target is .Ok(file) && file.kind is .File && !settingsFileWritable(dest) {
-                    warn("Preserving personal Hyprland template link at $dest; its target is read-only.")
-                } else {
-                    warn("Preserving personal Hyprland template link at $dest; it does not match the current checkout.")
-                }
-            }
+            updateLinkedAppearanceTemplate(dest, stat, template, previous, warn)?
             return
         }
         if !(stat.kind is .File) { fail std.sys.io(.Invalid, dest) }
