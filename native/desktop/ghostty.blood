@@ -1,0 +1,37 @@
+namespace haoshoku_desktop
+
+pub struct GhosttyPaths {
+    pub configDir: str,
+    pub xdgTerminalPreference: str,
+}
+
+pub fn resolveGhosttyPaths(home: str, xdgConfigHome: str = "") -> GhosttyPaths {
+    let root = if xdgConfigHome.is_empty() { std.path.join(home, ".config") }
+        else { xdgConfigHome.clone() }
+    GhosttyPaths {
+        configDir: std.path.join(root, "ghostty"),
+        xdgTerminalPreference: std.path.join(root, "xdg-terminals.list"),
+    }
+}
+
+pub fn configureGhostty(home: str, projectRoot: str, xdgConfigHome: str = "")
+    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    configureGhosttyWithInfo(home, projectRoot, xdgConfigHome, { _ => () })?
+}
+
+pub fn configureGhosttyWithInfo(home: str, projectRoot: str, xdgConfigHome: str, info: str -> ())
+    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let paths = resolveGhosttyPaths(home, xdgConfigHome)
+    let source = std.path.join(projectRoot, "configs/ghostty/config")
+    let config = std.path.join(paths.configDir, "config")
+    let preference = paths.xdgTerminalPreference
+    let capture = "${preference}.haoshoku-first-capture"
+    checkDesktopCompanion(config, preference)?
+    checkDesktopCompanion(config, capture)?
+    checkDesktopCompanion(preference, capture)?
+    let copied = copyDesktopAssetWithInfo(source, config, info)?
+    if configureXdgTerminalPreferenceWithInfo(preference, "com.mitchellh.ghostty.desktop", info)? {
+        info("Set Ghostty as the XDG terminal default.")
+    }
+    if !(copied is .ReadOnly) { info("Configured Ghostty.") }
+}

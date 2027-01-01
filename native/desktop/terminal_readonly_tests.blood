@@ -1,0 +1,103 @@
+namespace haoshoku_desktop
+
+priv fn checkReadOnlyDesktopSetting(role: ParityLinkCase)
+    needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { std.sys.IoError, std.Malformed } {
+    withDesktopFixture(.Both) { fixture =>
+        let freshMode = modeUnderUmask("${fixture.root}/mode-reference")?
+        let relative = desktopLinkCasePath(role)
+        let bash = role is .Startup || role is .Fragment
+        for linked in [false, true] {
+            if linked && role is .Preference { continue }
+            let home = "${fixture.home}/case-$linked"
+            let path = "$home/$relative"
+            let target = if linked { "$home/dots/target" } else { path.clone() }
+            desktopFixture(target, PARITY_PERSONAL, 0o444)?
+            if linked {
+                std.sys.Fs.make_dir_all(desktopParent(path)?)?
+                std.sys.Fs.symlink(target, path)?
+            }
+            let original = std.sys.Fs.lstat(target)?
+            let before = parityTree(home)?
+            let expected = before.files.clone()
+            match role {
+                .Startup => expected.push(parityFile(PARITY_FRAGMENT, 0o644, BASH_FIXTURE)),
+                .Config => {
+                    expected.push(parityFile(PARITY_PREFERENCE, freshMode, GHOSTTY_PREFERENCE))
+                    expected.push(parityFile(PARITY_CAPTURE, freshMode, ""))
+                },
+                .Preference => expected.push(parityFile(PARITY_CONFIG, 0o644, GHOSTTY_FIXTURE)),
+                _ => (),
+            }
+            expected.sort()
+            for attempt in 0..2 {
+                let prior = parityTree(home)?
+                let messages: Vec<str> = []
+                if bash {
+                    let result = configureBashWithInfo(home, fixture.root, { msg => messages.push(msg.clone()) })?
+                    assert !result.bashrcChanged
+                    assert result.changed == (role is .Startup && attempt == 0)
+                } else {
+                    configureGhosttyWithInfo(home, fixture.root, "", { msg => messages.push(msg.clone()) })?
+                }
+                assertDesktopFile(target, PARITY_PERSONAL, 0o444)?
+                assert std.sys.Fs.lstat(target)?.inode == original.inode
+                if linked { assert std.sys.Fs.read_link(path)? == target }
+                assert parityTree(home)?.files == expected
+                let skips = messages.filter({ msg => msg.starts_with("Skipped read-only ") })
+                assert skips.len() == 1
+                assert skips[0].starts_with("Skipped read-only $path; left it unchanged.")
+                if role is .Startup { assert skips[0].contains("source \"$$HOME/.config/haoshoku/bashrc\"") }
+                if attempt == 1 { assertSameParityTree(home, prior)? }
+            }
+            if role is .Fragment {
+                configureGhostty(home, fixture.root)?
+                assertDesktopFile("$home/$PARITY_PREFERENCE", GHOSTTY_PREFERENCE, freshMode)?
+            }
+        }
+    }?
+}
+
+test "read-only Bash startup and its linked target stay unchanged while the fragment installs" {
+    provide { std.sys.Host } { checkReadOnlyDesktopSetting(.Startup)? }
+}
+
+test "a read-only foreign Bash fragment is left alone and is not activated" {
+    provide { std.sys.Host } { checkReadOnlyDesktopSetting(.Fragment)? }
+}
+
+test "read-only Ghostty config and its linked target stay unchanged while terminal choice succeeds" {
+    provide { std.sys.Host } { checkReadOnlyDesktopSetting(.Config)? }
+}
+
+test "read-only terminal choice stays unchanged without a capture while Ghostty config installs" {
+    provide { std.sys.Host } { checkReadOnlyDesktopSetting(.Preference)? }
+}
+
+test "terminal choice preserves a link to a read-only target while Ghostty config installs" {
+    provide { std.sys.Host } {
+        withDesktopFixture(.Ghostty) { fixture =>
+            let target = "${fixture.home}/target"
+            desktopFixture(target, PARITY_PERSONAL, 0o444)?
+            let old = std.sys.Fs.lstat(target)?
+            std.sys.Fs.make_dir_all(desktopParent(fixture.preference)?)?
+            std.sys.Fs.symlink("../target", fixture.preference)?
+            let link = std.sys.Fs.lstat(fixture.preference)?
+            let expected = [parityFile(PARITY_CONFIG, 0o644, GHOSTTY_FIXTURE),
+                parityLink(PARITY_PREFERENCE, "../target"), parityFile("target", 0o444, PARITY_PERSONAL)]
+            for attempt in 0..2 {
+                let prior = parityTree(fixture.home)?
+                let messages: Vec<str> = []
+                configureGhosttyWithInfo(fixture.home, fixture.root, "", { msg => messages.push(msg.clone()) })?
+                assert sameDesktopFile(link, std.sys.Fs.lstat(fixture.preference)?)
+                assert std.sys.Fs.read_link(fixture.preference)? == "../target"
+                assertDesktopFile(target, PARITY_PERSONAL, 0o444)?
+                assert std.sys.Fs.lstat(target)?.inode == old.inode
+                assert parityTree(fixture.home)?.files == expected
+                assert messages.contains("Configured Ghostty.")
+                assert messages.filter({ msg => msg.starts_with("Skipped read-only ") }) ==
+                    ["Skipped read-only ${fixture.preference}; left it unchanged."]
+                if attempt == 1 { assertSameParityTree(fixture.home, prior)? }
+            }
+        }?
+    }
+}
