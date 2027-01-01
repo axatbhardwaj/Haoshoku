@@ -263,7 +263,7 @@ test "Ardia refuses to read a replacement descriptor" {
         let path = ardiaFixture(root, "{}")?
         let old = std.sys.Fs.lstat(path)?
         std.sys.Fs.rename(path, "$root/original")?
-        let _ = ardiaFixture(root, "replacement")?
+        let _ = ardiaFixture(root, "replacement", 0o400)?
         let _ = readArdia(path, old) catch {
             std.sys.IoError { kind, .. } => {
                 assert kind is .Invalid
@@ -519,5 +519,76 @@ test "Ardia keeps a config created after inspection and removes the stage" {
         assert std.sys.Fs.stat(path)? == current
         assert std.sys.Fs.read_text(path)? == "new config"
         assert std.sys.Fs.list(dir)?.len() == 1
+    }
+}
+
+test "Ardia silently accepts an already correct read-only config" {
+    provide { std.sys.Host } {
+        for mode in [0o400u32, 0o444u32] {
+            let tmp = std.r#test.TempDir.new()?
+            defer tmp.close()?
+            let root = tmp.join("config")?
+            let original = " {\"settings\":{\"openLinksInLittleArdia\":false}}\r\n"
+            let path = ardiaFixture(root, original, mode)?
+            let old = std.sys.Fs.stat(path)?
+            let result = configureArdiaSettings(root, root)
+            assert result.reason == "unchanged"
+            assert result.ok && !result.changed && result.message.is_empty() && result.warning.is_empty()
+            assert std.sys.Fs.stat(path)? == old
+            assert std.sys.Fs.read_text(path)? == original
+            assert std.sys.Fs.list("$root/ardia")?.len() == 1
+        }
+    }
+}
+
+test "Ardia reports a read failure for a write-only config" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let root = tmp.join("config")?
+        let path = ardiaFixture(root, "{}", 0o200)?
+        let old = std.sys.Fs.stat(path)?
+        let result = configureArdiaSettings(root, root)
+        assert result.reason == "io-error"
+        assert !result.ok && !result.changed && result.warning.is_empty()
+        assert std.sys.Fs.stat(path)? == old
+        assert std.sys.Fs.list("$root/ardia")?.len() == 1
+    }
+}
+
+test "Ardia leaves a config removed after inspection absent" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let root = tmp.join("config")?
+        let path = ardiaFixture(root, "{}")?
+        let old = std.sys.Fs.stat(path)?
+        std.sys.Fs.remove(path)?
+        let result = finishArdia("$root/ardia", .Some(old), "replacement")
+        assert result.reason == "concurrent-edit" && result.message.contains("run setup again")
+        assert !result.ok && !result.changed && result.warning.is_empty()
+        assert std.sys.Fs.list("$root/ardia")?.is_empty()
+    }
+}
+
+priv layer ArdiaReadOnlyMount: std.sys.Fs needs { std.sys.Fs } {
+    fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } {
+        if how is .ReadWriteNoFollow { fail std.sys.io(.Other { code: 30 }, path) }
+        std.sys.Fs.open(path, how)?
+    }
+    ..
+}
+
+test "Ardia skips a needed edit on a read-only mount" {
+    provide { std.sys.Host, ArdiaReadOnlyMount } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let root = tmp.join("config")?
+        let path = ardiaFixture(root, "{}")?
+        let old = std.sys.Fs.stat(path)?
+        let result = configureArdiaSettings(root, root)
+        assert result.reason == "read-only" && result.message.contains("write")
+        assert std.sys.Fs.stat(path)? == old && std.sys.Fs.read_text(path)? == "{}"
+        assert std.sys.Fs.list("$root/ardia")?.len() == 1
     }
 }
