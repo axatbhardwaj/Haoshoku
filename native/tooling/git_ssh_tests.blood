@@ -264,3 +264,40 @@ test "git profiles skips generation when a lookup fails for another reason" {
         assert warnings[0].contains("skipping generation")
     }
 }
+
+test "git profiles continues after keygen cannot enter the SSH folder" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let home = tmp.join("home")?
+        let stage = tmp.join("stage")?
+        let input = gitTestInput(home, stage)?
+        let ssh = "$home/.ssh"
+        std.sys.Fs.create_dir(ssh)?
+        let folder = std.sys.Fs.open(ssh, .Read)?
+        defer std.sys.Fs.close(move folder)?
+        std.sys.set_file_mode(folder, 0o000)?
+        defer std.sys.set_file_mode(folder, 0o700)?
+        let denied = try {
+            let _ = std.sys.Fs.lstat("$ssh/personal_key")?
+            false
+        } catch { std.sys.IoError { kind, .. } => kind is .Denied }
+        // Root can search this fixture. The separate unprivileged probe
+        // covers the root-owned directory used in setup.
+        if !denied { return }
+        let commands: Vec<str> = []
+        let warnings: Vec<str> = []
+        let result = configureGit(input, { _, _ => .Declined }, gitTestAnswer,
+            { argv, _ =>
+                commands.push(argv[0].clone())
+                haoshoku_runtime.Outcome { code: if argv[0] == "ssh-keygen" { 1 } else { 0 } }
+            }, { level, message => if level is .Warning { warnings.push(message.clone()) } }) catch {
+            std.sys.IoError { .. } => { assert false; return },
+        }
+        assert result is .Configured(_) && commands == ["ssh-agent", "ssh-keygen"]
+        assert warnings[0].starts_with("ssh-keygen failed (exit 1) for personal")
+        assert !std.sys.Fs.read_text("$home/dev/.gitconfig.dev")?.contains("signingkey")
+        assert std.sys.Fs.read_text("$home/.gitconfig")? == GIT_TEST_PERSONAL
+        assert std.sys.Fs.list(stage)?.is_empty()
+    }
+}
