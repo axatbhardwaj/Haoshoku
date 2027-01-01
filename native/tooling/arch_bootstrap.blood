@@ -1,0 +1,74 @@
+namespace haoshoku_tooling
+
+priv fn omarchyPackageOptions(env: Vec<str>, options: haoshoku_runtime.Options) -> haoshoku_runtime.Options {
+    let opts = options.clone()
+    opts.env = .Some(haoshoku_shared.omarchyEnv(env))
+    opts
+}
+
+/// Refresh and upgrade the system before installing the required build tools.
+pub fn prepareArchPackageManager(isOmarchy: bool, env: Vec<str>, options: haoshoku_runtime.Options,
+    runner: (Vec<str>, haoshoku_runtime.Options) -> haoshoku_runtime.Outcome,
+    info: (str) -> (), warn: (str) -> ()) -> bool {
+    info("Refreshing package databases and performing a full system upgrade...")
+    let update = if isOmarchy {
+        runner(["omarchy", "update", "-y"], omarchyPackageOptions(env, options))
+    } else {
+        runner(["sudo", "-n", "pacman", "-Syu", "--noconfirm"], options)
+    }
+    if !archCommandSucceeded(update) {
+        warn("System refresh and full upgrade failed. Aborting Arch setup before package installation.")
+        return false
+    }
+
+    info("Installing base-devel and git (required for makepkg / AUR builds)...")
+    let base = runner(["sudo", "-n", "pacman", "-S", "--needed", "--noconfirm", "base-devel", "git"], options)
+    if !archCommandSucceeded(base) {
+        warn("base-devel/git installation failed. Aborting Arch setup before AUR package installation.")
+        return false
+    }
+    true
+}
+
+pub fn ensureRustToolchain(curl: str, options: haoshoku_runtime.Options, commandExists: (str) -> bool,
+    runner: (Vec<str>, haoshoku_runtime.Options) -> haoshoku_runtime.Outcome, info: (str) -> ()) -> bool {
+    if commandExists("rustc") && commandExists("cargo") {
+        info("Rust is already installed.")
+        return true
+    }
+    info("Installing Rust via rustup...")
+    archCommandSucceeded(runInstaller(curl, ["https://sh.rustup.rs", "-sSf"], .RustupSh, options, runner))
+}
+
+@derive(Copy)
+pub struct DevToolsResult {
+    uv: bool,
+    foundry: bool,
+}
+
+/// Both tools are optional. A failure installing one leaves the other eligible.
+pub fn installDevTools(curl: str, options: haoshoku_runtime.Options, commandExists: (str) -> bool,
+    runner: (Vec<str>, haoshoku_runtime.Options) -> haoshoku_runtime.Outcome,
+    info: (str) -> (), warn: (str) -> ()) -> DevToolsResult {
+    let uv = if commandExists("uv") {
+        info("uv already installed.")
+        true
+    } else {
+        info("Installing uv...")
+        let ok = archCommandSucceeded(runInstaller(curl, ["-LsSf", "https://astral.sh/uv/install.sh"],
+            .Sh, options, runner))
+        if !ok { warn("uv installation failed; continuing.") }
+        ok
+    }
+    let foundry = if commandExists("foundryup") {
+        info("Foundry (foundryup) already installed.")
+        true
+    } else {
+        info("Installing Foundry...")
+        let ok = archCommandSucceeded(runInstaller(curl, ["-L", "https://foundry.paradigm.xyz"],
+            .Bash, options, runner))
+        if !ok { warn("Foundry installation failed; continuing.") }
+        ok
+    }
+    DevToolsResult { uv, foundry }
+}

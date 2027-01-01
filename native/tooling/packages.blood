@@ -2,6 +2,7 @@ namespace haoshoku_tooling
 
 pub struct ArchPackageBatchResult {
     installed: Vec<str> = [],
+    // Includes both installed packages and excluded direct requests.
     skipped: Vec<str> = [],
     failed: Vec<str> = [],
     held: Vec<str> = [],

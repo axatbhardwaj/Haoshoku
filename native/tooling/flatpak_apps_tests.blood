@@ -1,0 +1,87 @@
+namespace haoshoku_tooling
+
+priv fn flatpakRemoteArgs() -> Vec<str> {
+    ["flatpak", "remote-add", "--user", "--if-not-exists", "flathub",
+        "https://dl.flathub.org/repo/flathub.flatpakrepo"]
+}
+
+priv fn flatpakInstallArgs(app: str) -> Vec<str> {
+    ["flatpak", "install", "--user", "-y", "flathub", app.clone()]
+}
+
+test "package operations Flatpak retries detection then continues after step failures" {
+    let calls: Vec<Vec<str>> = []
+    let warnings: Vec<str> = []
+    let probes: Vec<str> = []
+    installFlatpakApps("/assets with spaces", packageOperationOptions(),
+        { name => probes.push(name.clone()); probes.len() > 1 },
+        { path =>
+            assert path == "/assets with spaces/common/flatpacks_arch.txt"
+            .Some(" # comment\r\n\n  io.ente.auth\r\norg.gnome.Calendar\nio.ente.auth\n")
+        }, { argv, opts =>
+            assertPackageOperationOptions(opts)
+            calls.push(argv.clone())
+            haoshoku_runtime.Outcome { code: if calls.len() == 1 || calls.len() == 2 ||
+                calls.len() == 3 || calls.len() == 4 { 1 } else { 0 } }
+        }, { _ => () }, { message => warnings.push(message.clone()) })
+    assert probes == ["flatpak", "flatpak"]
+    assert calls == [["sudo", "-n", "pacman", "-S", "flatpak", "--noconfirm"],
+        flatpakRemoteArgs(), ["flatpak", "update", "--user", "-y"], flatpakInstallArgs("io.ente.auth"),
+        flatpakInstallArgs("org.gnome.Calendar"), flatpakInstallArgs("io.ente.auth")]
+    assert warnings.len() == 5 && warnings[0].contains("install Flatpak") &&
+        warnings[1].contains("Flathub remote") && warnings[2].contains("update Flatpak") &&
+        warnings[3].contains("io.ente.auth") && warnings[4].contains("1 package")
+}
+
+test "package operations Flatpak without executable skips remote but still attempts apps" {
+    let calls: Vec<Vec<str>> = []
+    let warnings: Vec<str> = []
+    installFlatpakApps("/assets", packageOperationOptions(), { _ => false },
+        { _ => .Some("org.gnome.Calendar\n") },
+        { argv, _ => calls.push(argv.clone()); haoshoku_runtime.Outcome { code: 0 } },
+        { _ => () }, { message => warnings.push(message.clone()) })
+    assert calls == [["sudo", "-n", "pacman", "-S", "flatpak", "--noconfirm"],
+        flatpakInstallArgs("org.gnome.Calendar")]
+    assert warnings.len() == 1 && warnings[0].contains("Skipping remote setup")
+}
+
+test "package operations Flatpak rerun preserves remote policy and skips invalid lines" {
+    let calls: Vec<Vec<str>> = []
+    let probes: Vec<str> = []
+    let warnings: Vec<str> = []
+    installFlatpakApps("/assets", packageOperationOptions(),
+        { name => probes.push(name.clone()); true },
+        { _ => .Some("  \u{feff}org.example.App-Name\u{00a0}\n--system\norg.example.App; id\norg.ex.App/../Dir\n") },
+        { argv, _ => calls.push(argv.clone()); haoshoku_runtime.Outcome { code: 0 } },
+        { _ => () }, { message => warnings.push(message.clone()) })
+    assert probes == ["flatpak", "flatpak"]
+    assert calls == [flatpakRemoteArgs(), ["flatpak", "update", "--user", "-y"],
+        flatpakInstallArgs("org.example.App-Name")]
+    assert warnings == ["Invalid Flatpak app ID; skipping.", "Invalid Flatpak app ID; skipping.",
+        "Invalid Flatpak app ID; skipping."]
+}
+
+test "package operations Flatpak missing list warns after remote update" {
+    let calls: Vec<Vec<str>> = []
+    let warnings: Vec<str> = []
+    installFlatpakApps("/assets", packageOperationOptions(), { _ => true }, { _ => .None },
+        { argv, _ => calls.push(argv.clone()); haoshoku_runtime.Outcome { code: 0 } },
+        { _ => () }, { message => warnings.push(message.clone()) })
+    assert calls == [flatpakRemoteArgs(), ["flatpak", "update", "--user", "-y"]]
+    assert warnings == ["Package file not found at /assets/common/flatpacks_arch.txt"]
+}
+
+test "package operations Flatpak propagates an unreadable list after remote update" {
+    let calls: Vec<Vec<str>> = []
+    let denied = try {
+        installFlatpakApps("/assets", packageOperationOptions(), { _ => true },
+            { path => fail std.sys.io(.Denied, path) },
+            { argv, _ => calls.push(argv.clone()); haoshoku_runtime.Outcome { code: 0 } },
+            { _ => () }, { _ => assert false })?
+        false
+    } catch {
+        std.sys.IoError { kind, path } => kind is .Denied && path == "/assets/common/flatpacks_arch.txt",
+    }
+    assert denied
+    assert calls == [flatpakRemoteArgs(), ["flatpak", "update", "--user", "-y"]]
+}

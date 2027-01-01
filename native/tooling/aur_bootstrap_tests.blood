@@ -1,0 +1,124 @@
+namespace haoshoku_tooling
+
+test "package operations AUR prefers yay then paru with no build" {
+    provide { std.sys.Host } {
+        for hasYay in [true, false] {
+            let probes: Vec<str> = []
+            let helper = ensureAurHelper("/unused temp", packageOperationOptions(),
+                { name => probes.push(name.clone()); name == "paru" || hasYay },
+                { _, _ => assert false; haoshoku_runtime.Outcome { code: 1 } },
+                { _ => () }, { _ => assert false })
+            assert if hasYay { helper is .Some(.Yay) } else { helper is .Some(.Paru) }
+            assert probes == (if hasYay { ["yay"] } else { ["yay", "paru"] })
+        }
+    }
+}
+
+test "package operations AUR notices paru already appeared before cloning" {
+    provide { std.sys.Host } {
+        let probes: Vec<str> = []
+        let helper = ensureAurHelper("/unused temp", packageOperationOptions(),
+            { name => probes.push(name.clone()); name == "paru" && probes.len() >= 3 },
+            { _, _ => assert false; haoshoku_runtime.Outcome { code: 1 } },
+            { _ => () }, { _ => assert false })
+        assert helper is .Some(.Paru)
+        assert probes == ["yay", "paru", "paru", "yay", "paru"]
+    }
+}
+
+priv fn writeAurFixtureExecutable(path: str, script: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Truncate)?
+    defer std.sys.Fs.close(move fd)?
+    std.sys.Fs.write_all(fd, script)?
+    std.sys.set_file_mode(fd, 0o700)?
+}
+
+priv fn runAurFixture(temp: str, opts: haoshoku_runtime.Options, path: str,
+    mut builds: Vec<str>, mut warnings: Vec<str>) -> Option<AurHelper>
+    needs { std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Net,
+        std.sys.Poll, std.sys.Signals } {
+    ensureAurHelper(temp, opts,
+        { name => haoshoku_runtime.commandExists(std.path.join(path, name)) },
+        { argv, commandOpts =>
+            if argv[0] == "git" { builds.push(commandOpts.cwd.clone()) }
+            assert commandOpts.env == opts.env
+            assert commandOpts.timeoutMs == 4000 && commandOpts.ignoreInput
+            haoshoku_runtime.execute(argv, commandOpts)
+        }, { _ => () }, { message => warnings.push(message.clone()) })
+}
+
+test "package operations AUR fake clone and makepkg use private cwd and clean every attempt" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let home = tmp.join("user home")?
+        let bin = tmp.join("bin")?
+        let temp = tmp.join("temporary builds")?
+        std.sys.Fs.create_dir(home)?
+        std.sys.Fs.create_dir(bin)?
+        std.sys.Fs.create_dir(temp)?
+        let existing = std.path.join(temp, "paru")
+        std.sys.Fs.create_dir(existing)?
+        let marker = std.path.join(existing, "old-work")
+        std.sys.write_text(marker, "keep user data")?
+        let homeMarker = std.path.join(home, ".profile")
+        std.sys.write_text(homeMarker, "synthetic settings")?
+        writeAurFixtureExecutable(std.path.join(bin, "git"), r#"#!/bin/sh
+[ "$#" = 3 ] && [ "$1" = clone ] && [ "$2" = https://aur.archlinux.org/paru.git ] && [ "$3" = . ] || exit 81
+[ -d "$BUILD_ROOT" ] && [ "${PWD%/*}" = "$BUILD_ROOT" ] || exit 82
+[ "$HOME" != "$PWD" ] && [ "$(/usr/bin/stat -c '%a' .)" = 700 ] || exit 83
+printf 'git\n' >> "$TRACE"
+if [ "$FAIL_STAGE" = git ]; then exit 31; fi
+printf 'fake repository\n' > cloned
+"#)?
+        writeAurFixtureExecutable(std.path.join(bin, "makepkg"), r#"#!/bin/sh
+[ "$#" = 2 ] && [ "$1" = -si ] && [ "$2" = --noconfirm ] || exit 84
+[ -f cloned ] && [ "${PWD%/*}" = "$BUILD_ROOT" ] || exit 85
+printf 'makepkg\n' >> "$TRACE"
+if [ "$FAIL_STAGE" = makepkg ]; then exit 32; fi
+if [ "$FAIL_STAGE" = readback ]; then exit 0; fi
+printf '#!/bin/sh\nexit 0\n' > "$PATH/paru"
+/usr/bin/chmod 700 "$PATH/paru"
+"#)?
+        let trace = tmp.join("calls")?
+        let builds: Vec<str> = []
+        let warnings: Vec<str> = []
+        for stage in ["git", "makepkg", "readback", "success", "rerun"] {
+            let opts = haoshoku_runtime.Options { cwd: home.clone(), ignoreInput: true, timeoutMs: 4000,
+                env: .Some(["PATH=$bin", "HOME=$home", "BUILD_ROOT=$temp", "FAIL_STAGE=$stage",
+                    "TRACE=$trace"]) }
+            let helper = runAurFixture(temp, opts, bin, mut builds, mut warnings)
+            assert if stage == "success" || stage == "rerun" { helper is .Some(.Paru) } else { helper is .None }
+            let entries = std.sys.Fs.list(temp)?
+            assert entries.len() == 1 && entries[0].name == "paru"
+            assert std.sys.Fs.list(home)?.len() == 1 && std.sys.Fs.list(existing)?.len() == 1
+            assert std.sys.Fs.read_text(marker)? == "keep user data"
+            assert std.sys.Fs.read_text(homeMarker)? == "synthetic settings"
+        }
+        assert builds.len() == 4
+        for i in 0..builds.len() {
+            for j in 0..i { assert builds[i] != builds[j] }
+        }
+        assert std.sys.Fs.read_text(trace)? == "git\ngit\nmakepkg\ngit\nmakepkg\ngit\nmakepkg\n"
+        assert warnings.len() == 3 && warnings[0].contains("installation failed") &&
+            warnings[1].contains("installation failed") && warnings[2].contains("not on PATH")
+    }
+}
+
+test "package operations AUR refuses an unusable temporary root without running commands" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let file = tmp.join("not a directory")?
+        std.sys.write_text(file, "keep")?
+        for root in [file.clone(), "relative"] {
+            let warnings: Vec<str> = []
+            let helper = ensureAurHelper(root, packageOperationOptions(), { _ => false },
+                { _, _ => assert false; haoshoku_runtime.Outcome { code: 0 } }, { _ => () },
+                { message => warnings.push(message.clone()) })
+            assert helper is .None
+            assert warnings.len() == 1 && warnings[0].contains("temporary build directory")
+            assert std.sys.Fs.read_text(file)? == "keep"
+        }
+    }
+}
