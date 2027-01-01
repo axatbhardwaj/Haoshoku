@@ -89,9 +89,12 @@ test "ardiaLookup needs a complete fingerprint for every key in the full listing
     }
 }
 
+// gpg reports KEYEXPIRED for any expired key it reads, even on success.
+const ARDIA_NOTICES: str = "[GNUPG:] KEY_CONSIDERED 3333333333333333333333333333333333333333 0\n[GNUPG:] KEYEXPIRED 1577923200\n"
+
 test "ardiaLookup accepts a full listing of many keys in any state" {
     provide { std.sys.Host } {
-        let listing = "tru::1:1700000000:0:3:1:5\n${ardiaRing()}$ARDIA_UID"
+        let listing = "tru::1:1700000000:0:3:1:5\n${ardiaRing()}$ARDIA_UID$ARDIA_NOTICES"
         let count: u64 = 3
         for validity in ["r", "e", "i", "n", "-", "f"] {
             let digits = "$count".repeat(40)
@@ -117,8 +120,7 @@ test "ardiaLookup stops on an ambiguous or contradictory local report" {
             "$good[GNUPG:] ERROR keydb_search 33554445\n", "$good[GNUPG:] NODATA 1\n"] {
             refusesArdiaLookup(ArdiaFake { local: local.clone() })?
         }
-        let considered = "[GNUPG:] KEY_CONSIDERED $ARDIA_KEY_PIN 0\n$good"
-        let (result, steps, _) = trustArdia(ArdiaFake { local: considered })?
+        let (result, steps, _) = trustArdia(ArdiaFake { local: "$ARDIA_NOTICES$good" })?
         assert result.ok && !result.changed && steps == "GPGDir list"
     }
 }
