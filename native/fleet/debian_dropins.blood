@@ -1,0 +1,119 @@
+namespace haoshoku_fleet
+
+priv fn debianServiceUnit(home: str) -> str { "$home/.config/systemd/user/t3code.service" }
+
+priv fn debianExists(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        let _ = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?
+        true
+    } catch { std.sys.IoError { .. } => false }
+}
+
+priv struct DebianDropIn {
+    name: str,
+    bytes: Option<Vec<u8>>,
+    before: Option<Vec<u8>>,
+    entry: Option<std.sys.Stat>,
+}
+
+priv fn publishDebianDropIn(path: str, bytes: Vec<u8>, mode: Option<u32>)
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let stage = std.sys.AtomicFile.create(path, mode ?? 0o666)?
+    let (temp, fd) = stage.into_parts()
+    errdefer { std.sys.Fs.remove_os(temp) ?? () }
+    {
+        defer std.sys.Fs.close(move fd)?
+        std.sys.Fs.write_all(fd, bytes)?
+        if mode is .Some(previous) { std.sys.set_file_mode(fd, previous)? }
+    }
+    let source = temp.to_str() catch { std.Malformed { .. } => fail std.sys.io(.Invalid, path) }
+    // Replace the managed name so T3 reachability cannot depend on another file.
+    std.sys.Fs.rename(source, path)?
+}
+
+priv fn configureDebianDropIns(home: str, uid: u64, info: str -> (), warn: str -> (),
+    mut changed: Vec<str>) -> Option<str> needs { std.sys.Fs, std.sys.Clock } {
+    let action = "prepare T3 service drop-ins"
+    try {
+        let dir = "${debianServiceUnit(home)}.d"
+        let files: Vec<(str, str)> = [
+            ("axstack-path.conf", "[Service]\nEnvironment=\"PATH=%h/.local/bin:%h/.bun/bin:%h/.grok/bin:/usr/local/bin:/usr/bin:/bin\"\n"),
+            ("axstack-tailscale.conf", "[Service]\nEnvironment=T3CODE_TAILSCALE_SERVE=true\n"),
+            ("axstack-loopback.conf", "[Service]\nEnvironment=\"T3CODE_HOST=127.0.0.1\"\n"),
+            ("axstack-sandbox.conf", if uid == 0 { "[Service]\nEnvironment=IS_SANDBOX=1\n" } else { "" }),
+            ("browser-sandbox.conf", if uid == 0 { "[Service]\nEnvironment=T3CODE_SERVER_BROWSER_SANDBOX=0\n" } else { "" }),
+        ]
+        let edits: Vec<DebianDropIn> = []
+        for (name, content) in files {
+            let path = "$dir/$name"
+            action = "inspect T3 drop-in $name"
+            let entry = cliEntry(path)?
+            if entry is .Some(stat) && stat.kind is .Dir {
+                return .Some("Cannot read T3 drop-in $name: a folder occupies the name. Check the service directory before retrying.")
+            }
+            action = "read T3 drop-in $name"
+            let before = readDebianFile(path)?
+            let link = if entry is .Some(stat) { stat.kind is .Symlink } else { false }
+            if link && before.is_none() {
+                action = "resolve the link for T3 drop-in $name"
+                let target = std.sys.Fs.read_link(path)?
+                let next = if target.starts_with("/") { target.clone() } else { "$dir/$target" }
+                if cliEntry(next)?.is_some() {
+                    return .Some("Cannot resolve the link for T3 drop-in $name: broken link chain. Check the service directory before retrying.")
+                }
+            }
+            let bytes: Option<Vec<u8>> = if content.is_empty() { .None } else { .Some(std.bytes.of_str(content)) }
+            if before == bytes && !(link && bytes.is_some()) { continue }
+            if bytes.is_some() && entry is .Some(stat) && stat.kind is .File {
+                action = "write T3 drop-in $name"
+                let fd = std.sys.Fs.open(path, .ReadWriteNoFollow)?
+                std.sys.Fs.close(move fd)?
+            }
+            edits.push(DebianDropIn { name: name.clone(), bytes, before, entry })
+        }
+        for edit in edits {
+            if edit.before.is_none() { continue }
+            let saved = haoshoku_files.backupFile("$dir/${edit.name}") catch {
+                std.sys.IoError { kind, .. } => return .Some("Cannot back up T3 drop-in ${edit.name}: ${kind.message()}. Check the service directory before retrying.")
+            }
+            let .Some(path) = saved else {
+                return .Some("No backup was saved for T3 drop-in ${edit.name}. Inspect the service directory before retrying.")
+            }
+            info("Backed up T3 service drop-in to ${std.path.OsPath.from_str(path).display_safe()}")
+        }
+        for edit in edits {
+            let path = "$dir/${edit.name}"
+            action = "recheck T3 drop-in ${edit.name}"
+            if readDebianFile(path)? != edit.before {
+                return .Some("T3 drop-in ${edit.name} changed before writing. Inspect the service directory before retrying.")
+            }
+        }
+        if !edits.is_empty() {
+            action = "prepare the service directory for T3 drop-in ${edits[0].name}"
+            std.sys.Fs.make_dir_all(dir)?
+        }
+        for edit in edits {
+            let path = "$dir/${edit.name}"
+            if edit.bytes is .Some(bytes) {
+                action = "write T3 drop-in ${edit.name}"
+                let regular: Option<std.sys.Stat> = if edit.entry is .Some(entry) && entry.kind is .File { .Some(entry) } else { .None }
+                let mode: Option<u32> = if regular is .Some(entry) { .Some(entry.mode.to_u32() & 0o777) } else { .None }
+                publishDebianDropIn(path, bytes, mode)?
+                changed.push(edit.name.clone())
+                if regular is .Some(entry) && entry.nlink > 1 {
+                    warn("Replaced ${edit.name}. Other names still hold the old content and no longer link to this file.")
+                }
+            } else {
+                action = "remove T3 drop-in ${edit.name}"
+                std.sys.Fs.remove(path)?
+                changed.push("removed ${edit.name}")
+            }
+        }
+        .None
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            let reason = if kind is .Other(code) && code == std.os.ELOOP { "symbolic link loop" } else { kind.message() }
+            .Some("Cannot $action: $reason. Check the service directory before retrying.")
+        },
+    }
+}

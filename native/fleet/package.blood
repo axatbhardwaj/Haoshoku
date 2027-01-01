@@ -13,6 +13,7 @@ Package {
             name: "haoshoku_tooling"
             caps: [.Process, .Clock, .Stdio, .Env, .Fs, .Net, .Tty]
             allow_ffi: true
-        }
+        },
+        Dep { name: "haoshoku_files", caps: [.Fs, .Process, .Clock] }
     ]
 }

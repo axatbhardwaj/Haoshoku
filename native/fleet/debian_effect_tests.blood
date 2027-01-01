@@ -1,0 +1,244 @@
+namespace haoshoku_fleet
+
+test "debianParity retains completed effects and names the exact failed service step" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let active = "systemctl --user is-active --quiet t3code.service"
+        let cases: Vec<(str, Vec<str>, str)> = [
+            ("inactive", ["install", "is-active"], active.clone()),
+            ("crashing", ["daemon-reload", "is-enabled", "is-active", "enable", "is-active"], active),
+            ("masked-enable", ["daemon-reload", "is-enabled", "is-active", "enable"], "systemctl --user enable --now t3code.service"),
+            ("reload-fails", ["daemon-reload"], "systemctl --user daemon-reload"),
+            ("restart-fails", ["daemon-reload", "is-enabled", "is-active", "restart"], "service restart --base-dir"),
+            ("https-fails", ["daemon-reload", "is-enabled", "is-active", "restart", "is-active", "https"], "tailscale serve status --json"),
+        ]
+        for (mode, commands, guidance) in cases {
+            let home = tmp.join(mode)?
+            parityHome(home)?
+            let unit = debianServiceUnit(home)
+            if mode != "inactive" {
+                std.sys.Fs.make_dir_all("$home/.config/systemd/user")?
+                std.sys.write_text(unit, "existing service")?
+                parityServiceRecord(home, r#"{"protocol":4,"activeVersion":"0.1.4"}"#)?
+            }
+            let events: Vec<str> = []
+            let .Held(report, reason) = paritySetup(home, mode, true, mut events) else { assert false; return }
+            let expected: Vec<str> = ["login", "node", "stable", "desktop", "connect", "unlink", "connect"]
+            for command in commands { expected.push(command.clone()) }
+            assert events == expected
+            assert reason.contains(guidance) && !reason.contains("SYNTHETIC_PRIVATE")
+            assert report.cli == .Some("0.1.4") && report.dropIns.len() == 5 && report.connectUnlinked
+            assert report.commands.len() == if mode == "crashing" || mode == "https-fails" { 3 }
+                else if mode == "reload-fails" { 1 } else { 2 }
+            assert std.sys.Fs.read_text(unit)? == if mode == "inactive" { "generated service" } else { "existing service" }
+            assert std.sys.Fs.list("$unit.d")?.len() == 5
+            assert std.sys.Fs.read_text("$unit.d/axstack-sandbox.conf")? == "[Service]\nEnvironment=IS_SANDBOX=1\n"
+            assert std.sys.Fs.read_text("$unit.d/browser-sandbox.conf")? == "[Service]\nEnvironment=T3CODE_SERVER_BROWSER_SANDBOX=0\n"
+            assert !std.sys.Fs.exists("$home/.local/.haoshoku-t3-install")?
+        }
+    }
+}
+
+test "debianParity updates an already installed service with an older record" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let home = tmp.join("user")?
+        parityHome(home)?
+        let unit = debianServiceUnit(home)
+        std.sys.Fs.make_dir_all("$home/.config/systemd/user")?
+        std.sys.write_text(unit, "existing service")?
+        parityServiceRecord(home, r#"{"protocol":3,"activeVersion":"0.1.3"}"#)?
+        std.sys.write_text("$home/connect-disabled", "synthetic")?
+        let events: Vec<str> = []
+        let .Ready(report) = paritySetup(home, "normal", true, mut events) else { assert false; return }
+        assert events == ["login", "node", "stable", "desktop", "connect", "install", "is-active", "https"]
+        assert report.commands == ["'$home/.local/bin/t3' service install --base-dir '$home/.t3'"]
+        assert std.sys.Fs.read_text(unit)? == "generated service"
+    }
+}
+
+test "debianDropIn replaces managed links and preserves the user's files and permissions" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let home = tmp.join("user")?
+        parityHome(home)?
+        let unit = debianServiceUnit(home)
+        let actual = tmp.join("actual")?
+        std.sys.Fs.make_dir_all(actual)?
+        std.sys.Fs.make_dir_all("$home/.config/systemd/user")?
+        std.sys.Fs.symlink(actual, "$unit.d")?
+        std.sys.write_text(unit, "existing service")?
+        parityServiceRecord(home, r#"{"protocol":4,"activeVersion":"0.1.4"}"#)?
+
+        let path = "$actual/axstack-path.conf"
+        let target = "$actual/loopback-target"
+        std.sys.write_text(path, "old path")?
+        setCliMode(path, 0o640)?
+        std.sys.Fs.link_os(std.path.OsPath.from_str(path), std.path.OsPath.from_str("$actual/personal.conf"))?
+        std.sys.write_text(target, "old bind")?
+        setCliMode(target, 0o600)?
+        std.sys.Fs.symlink("loopback-target", "$actual/axstack-loopback.conf")?
+        std.sys.Fs.symlink("new-serve-target", "$actual/axstack-tailscale.conf")?
+        std.sys.Fs.symlink("loopback-target", "$actual/axstack-sandbox.conf")?
+        std.sys.Fs.symlink("missing-sandbox", "$actual/browser-sandbox.conf")?
+        let op = "$home/.config/systemd/user/op.service"
+        std.sys.write_text(op, "private op")?
+        setCliMode(op, 0o600)?
+        std.sys.Fs.make_dir_all("$home/.t3/userdata")?
+        let settings = "$home/.t3/userdata/desktop-settings.json"
+        let token = "$home/.t3/userdata/token"
+        std.sys.write_text(settings, "private settings")?
+        std.sys.write_text(token, "SYNTHETIC_PRIVATE")?
+        setCliMode(settings, 0o600)?
+        setCliMode(token, 0o600)?
+
+        let freshMode = std.sys.Fs.lstat(op)?.mode.to_u32() & 0o777
+        let reference = tmp.join("mode-reference")?
+        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(reference), .CreateNew, 0o666)?
+        std.sys.Fs.close(move fd)?
+        let newMode = std.sys.Fs.lstat(reference)?.mode.to_u32() & 0o777
+        let expected = std.sys.Env.var("HAOSHOKU_DEBIAN_TEST_UMASK") ?? ""
+        if expected == "022" { assert newMode == 0o644 }
+        if expected == "027" { assert newMode == 0o640 }
+        if expected == "077" { assert newMode == 0o600 }
+        let events: Vec<str> = []
+        let .Ready(report) = paritySetup(home, "normal", false, mut events) else { assert false; return }
+        assert report.dropIns == ["axstack-path.conf", "axstack-tailscale.conf", "axstack-loopback.conf", "removed axstack-sandbox.conf"]
+        assert std.sys.Fs.read_link("$unit.d")? == actual
+        assert std.sys.Fs.read_text("$actual/personal.conf")? == "old path"
+        assert std.sys.Fs.lstat(path)?.file_id() != std.sys.Fs.lstat("$actual/personal.conf")?.file_id()
+        assert std.sys.Fs.read_text(target)? == "old bind"
+        assert std.sys.Fs.lstat("$actual/axstack-loopback.conf")?.kind is .File
+        assert std.sys.Fs.lstat("$actual/axstack-tailscale.conf")?.kind is .File
+        assert std.sys.Fs.read_link("$actual/browser-sandbox.conf")? == "missing-sandbox"
+        assert !std.sys.Fs.exists("$actual/axstack-sandbox.conf")?
+        assert std.sys.Fs.read_text(path)? == "[Service]\nEnvironment=\"PATH=%h/.local/bin:%h/.bun/bin:%h/.grok/bin:/usr/local/bin:/usr/bin:/bin\"\n"
+        assert std.sys.Fs.read_text("$actual/axstack-loopback.conf")? == "[Service]\nEnvironment=\"T3CODE_HOST=127.0.0.1\"\n"
+        assert std.sys.Fs.read_text("$actual/axstack-tailscale.conf")? == "[Service]\nEnvironment=T3CODE_TAILSCALE_SERVE=true\n"
+        assert !std.sys.Fs.exists("$actual/new-serve-target")?
+        assert std.sys.Fs.lstat(path)?.mode.to_u32() & 0o777 == 0o640
+        assert std.sys.Fs.lstat(target)?.mode.to_u32() & 0o777 == 0o600
+        assert std.sys.Fs.lstat("$actual/axstack-loopback.conf")?.mode.to_u32() & 0o777 == newMode
+        assert std.sys.Fs.lstat("$actual/axstack-tailscale.conf")?.mode.to_u32() & 0o777 == newMode
+        let backups: Vec<(str, str, u32)> = [
+            ("axstack-path.conf", "old path", 0o640),
+            ("axstack-loopback.conf", "old bind", 0o600),
+            ("axstack-sandbox.conf", "old bind", 0o600),
+        ]
+        for i in 0..backups.len() {
+            let (name, bytes, mode) = backups[i]
+            let original = "$unit.d/$name"
+            assert std.sys.Fs.read_text("$original.bak")? == bytes
+            let prefix = "Backed up T3 service drop-in to "
+            let message = events[9 + i]
+            assert message.starts_with("$prefix$original.bak.")
+            let saved = message[prefix.len()..message.len()].clone()
+            for path in [saved, "$original.bak", "$original.haoshoku-first-capture"] {
+                assert !path.ends_with(".conf") && std.sys.Fs.read_text(path)? == bytes
+                assert std.sys.Fs.lstat(path)?.mode.to_u32() & 0o777 == mode
+            }
+        }
+        assert events[12] == "hard-link-warning" && events[13] == "daemon-reload"
+        let backedUp = std.sys.Fs.list(actual)?
+        assert backedUp.len() == 15
+        assert std.sys.Fs.read_text(unit)? == "existing service"
+        for (file, bytes) in [(op, "private op"), (settings, "private settings"), (token, "SYNTHETIC_PRIVATE")] {
+            assert std.sys.Fs.read_text(file)? == bytes
+            assert std.sys.Fs.lstat(file)?.mode.to_u32() & 0o777 == freshMode
+        }
+        assert freshMode == 0o600
+        let rerun: Vec<str> = []
+        let .Ready(again) = paritySetup(home, "normal", false, mut rerun) else { assert false; return }
+        assert again.dropIns.is_empty() && again.commands.is_empty()
+        assert std.sys.Fs.list(actual)?.len() == backedUp.len()
+        assert rerun == ["login", "node", "stable", "desktop", "connect", "operator", "operator-warning", "is-enabled", "is-active", "is-active", "https"]
+
+        let root = tmp.join("root")?
+        parityHome(root)?
+        let trace: Vec<str> = []
+        let .Ready(fresh) = paritySetup(root, "normal", true, mut trace) else { assert false; return }
+        let freshDir = "${debianServiceUnit(root)}.d"
+        assert fresh.dropIns.len() == 5 && std.sys.Fs.list(freshDir)?.len() == 5
+        for name in fresh.dropIns {
+            assert std.sys.Fs.lstat("$freshDir/$name")?.mode.to_u32() & 0o777 == newMode
+        }
+        parityServiceRecord(root, r#"{"protocol":4,"activeVersion":"0.1.4"}"#)?
+        std.sys.write_text("$freshDir/axstack-path.conf", "")?
+        setCliMode("$freshDir/axstack-path.conf", 0o600)?
+        setCliMode("$freshDir/axstack-sandbox.conf", 0o400)?
+        let replacement: Vec<str> = []
+        assert paritySetup(root, "normal", true, mut replacement) is .Ready
+        assert std.sys.Fs.lstat("$freshDir/axstack-path.conf")?.mode.to_u32() & 0o777 == 0o600
+        assert std.sys.Fs.lstat("$freshDir/axstack-sandbox.conf")?.mode.to_u32() & 0o777 == 0o400
+        assert !std.sys.Fs.exists("$freshDir/axstack-sandbox.conf.bak")?
+        assert std.sys.Fs.read_text("$freshDir/axstack-path.conf.bak")? == ""
+    }
+}
+
+test "debianDropIn preserves every drop-in when any required backup fails" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        for mode in ["backup-first-fails", "backup-later-fails"] {
+            let home = tmp.join(mode)?
+            parityHome(home)?
+            let unit = debianServiceUnit(home)
+            let dir = "$unit.d"
+            std.sys.Fs.make_dir_all(dir)?
+            std.sys.write_text(unit, "existing service")?
+            parityServiceRecord(home, r#"{"protocol":4,"activeVersion":"0.1.4"}"#)?
+            std.sys.write_text("$dir/axstack-path.conf", "prior path")?
+            std.sys.write_text("$dir/axstack-loopback.conf", "prior bind")?
+            std.sys.write_text("$dir/axstack-sandbox.conf", "prior sandbox")?
+            let fault = if mode == "backup-later-fails" { "$dir/axstack-loopback.conf" } else { "$dir/axstack-path.conf" }
+            std.sys.Fs.make_dir_all("$fault.orig")?
+            std.sys.write_text("$fault.bak", "older backup")?
+            let events: Vec<str> = []
+            let .Held(report, reason) = paritySetup(home, "normal", false, mut events) else { assert false; return }
+            assert report.dropIns.is_empty() && report.commands.len() == 1
+            assert reason.contains("back up") && !reason.contains("SYNTHETIC_PRIVATE")
+            assert std.sys.Fs.read_text("$dir/axstack-path.conf")? == "prior path"
+            assert std.sys.Fs.read_text("$dir/axstack-loopback.conf")? == "prior bind"
+            assert std.sys.Fs.read_text("$dir/axstack-sandbox.conf")? == "prior sandbox"
+            assert !std.sys.Fs.exists("$dir/axstack-tailscale.conf")?
+            assert std.sys.Fs.read_text(unit)? == "existing service"
+            assert std.sys.Fs.read_text("$fault.bak")? == "older backup"
+            assert !std.sys.Fs.exists("$fault.haoshoku-first-capture")?
+            let saved = "$dir/axstack-path.conf.bak"
+            if mode == "backup-later-fails" {
+                assert reason.contains("axstack-loopback.conf")
+                let prefix = "Backed up T3 service drop-in to "
+                assert events.len() == 10 && events[9].starts_with("$prefix$saved.")
+                assert std.sys.Fs.read_text(events[9][prefix.len()..events[9].len()].clone())? == "prior path"
+            } else {
+                assert events.len() == 9
+            }
+        }
+    }
+}
+
+test "debianPermissions names broken link chains and loops without changing them" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        for target in ["missing", "hop"] {
+            let home = tmp.join(target)?
+            parityHome(home)?
+            let dir = "${debianServiceUnit(home)}.d"
+            std.sys.Fs.make_dir_all(dir)?
+            std.sys.Fs.symlink("hop", "$dir/axstack-loopback.conf")?
+            std.sys.Fs.symlink(target, "$dir/hop")?
+            let events: Vec<str> = []
+            let .Held(report, reason) = paritySetup(home, "normal", true, mut events) else { assert false; return }
+            assert reason.contains("axstack-loopback.conf") && !reason.contains(home)
+            assert reason.contains(if target == "hop" { "link loop" } else { "broken link chain" })
+            assert report.dropIns.is_empty() && !events.contains("install")
+            assert std.sys.Fs.list(dir)?.len() == 2
+            assert std.sys.Fs.read_link("$dir/axstack-loopback.conf")? == "hop"
+            assert std.sys.Fs.read_link("$dir/hop")? == target
+        }
+    }
+}
