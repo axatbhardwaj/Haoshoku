@@ -126,7 +126,10 @@ priv fn parseFleet(text: str) -> Fleet fails { FleetError, std.json.Bad } {
     while rows.next_elem()? is .Some(row) {
         let host = parseHost(row)?
         let key = std.text.ascii_lower_str(host.hostname)
-        if names.get(key) ?? false { fail invalidFleet("duplicate hostname") }
+        if names.get(key) ?? false {
+            let hostname = host.hostname
+            fail invalidFleet("duplicate hostname $hostname")
+        }
         names.insert(key, true)
         hosts.push(host)
     }
