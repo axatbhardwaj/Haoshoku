@@ -75,7 +75,7 @@ test "Ardia refuses malformed JSON and invalid shapes without replacement" {
         defer tmp.close()?
         let root = tmp.join("config")?
         for text in ["", "{bad", "{}{}", "[]", "null", "42", "{\"settings\":[]}",
-            "{\"settings\":null}", "{\"settings\":false}", "{\"x\":\"\\ud800\"}",
+            "{\"settings\":null}", "{\"settings\":false}",
             "{\"settings\":{},\"settings\":null}"] {
             let path = ardiaFixture(root, text)?
             let old = std.sys.Fs.stat(path)?
@@ -87,7 +87,7 @@ test "Ardia refuses malformed JSON and invalid shapes without replacement" {
     }
 }
 
-test "Ardia refuses invalid UTF-8 even within a JSON string" {
+test "Ardia replaces invalid UTF-8 before parsing JSON" {
     provide { std.sys.Host } {
         let tmp = std.r#test.TempDir.new()?
         defer tmp.close()?
@@ -95,8 +95,60 @@ test "Ardia refuses invalid UTF-8 even within a JSON string" {
         let path = ardiaFixture(root, "")?
         let bytes: Vec<u8> = [123, 34, 120, 34, 58, 34, 255, 34, 125]
         std.sys.Fs.write(path, bytes)?
+        assert configureArdiaSettings(root, root).changed
+        assert std.sys.Fs.read_text(path)? ==
+            "{\n  \"x\": \"�\",\n  \"settings\": {\n    \"openLinksInLittleArdia\": false\n  }\n}\n"
+        let invalid: Vec<u8> = [123, 255, 125]
+        std.sys.Fs.write(path, invalid)?
         assert configureArdiaSettings(root, root).reason == "invalid-config"
-        assert std.sys.Fs.read(path)? == bytes
+        assert std.sys.Fs.read(path)? == invalid
+    }
+}
+
+test "Ardia follows linked config ancestors" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let home = tmp.join("home")?
+        let real = tmp.join("real")?
+        std.sys.Fs.make_dir_all(home)?
+        std.sys.Fs.make_dir_all(real)?
+        std.sys.Fs.symlink(real, "$home/.config")?
+        assert configureArdiaSettings(home, "").changed
+        assert std.sys.Fs.read_text("$real/ardia/config.json")? ==
+            "{\n  \"settings\": {\n    \"openLinksInLittleArdia\": false\n  }\n}\n"
+        assert configureArdiaSettings(home, "").reason == "unchanged"
+    }
+}
+
+test "Ardia takes the last duplicate value throughout the document" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let root = tmp.join("config")?
+        let original = "{\"settings\":null,\"other\":[{\"x\":1,\"\\u0078\":2}],\"settings\":{\"openLinksInLittleArdia\":false,\"openLinksInLittleArdia\":true,\"a\":1,\"a\":2}}"
+        let path = ardiaFixture(root, original)?
+        assert configureArdiaSettings(root, root).changed
+        assert std.sys.Fs.read_text(path)? ==
+            "{\n  \"settings\": {\n    \"openLinksInLittleArdia\": false,\n    \"a\": 2\n  },\n  \"other\": [\n    {\n      \"x\": 2\n    }\n  ]\n}\n"
+        let noop = "{\"settings\":null,\"settings\":{\"openLinksInLittleArdia\":true,\"openLinksInLittleArdia\":false}}"
+        let _ = ardiaFixture(root, noop)?
+        assert configureArdiaSettings(root, root).reason == "unchanged"
+        assert std.sys.Fs.read_text(path)? == noop
+    }
+}
+
+test "Ardia retains lone surrogate escapes in JSON keys and strings" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let root = tmp.join("config")?
+        let original = "{\"\\uD800\":\"\\uDC00x\\udbff\",\"literal\":\"\\\\ud800\",\"pair\":\"\\ud83d\\ude00\"}"
+        let path = ardiaFixture(root, original)?
+        assert configureArdiaSettings(root, root).changed
+        assert std.sys.Fs.read_text(path)? ==
+            "{\n  \"\\ud800\": \"\\udc00x\\udbff\",\n  \"literal\": \"\\\\ud800\",\n  \"pair\": \"😀\",\n  \"settings\": {\n    \"openLinksInLittleArdia\": false\n  }\n}\n"
+        assert configureArdiaSettings(root, root).reason == "unchanged"
     }
 }
 
@@ -111,9 +163,6 @@ test "Ardia rejects unsafe paths, linked parents and non-directory parents" {
         assert configureArdiaSettings("relative", root).reason == "unsafe-target"
         assert configureArdiaSettings(home, "relative").reason == "unsafe-target"
         assert configureArdiaSettings(home, "$home/../escape").reason == "unsafe-target"
-        std.sys.Fs.symlink(other, root)?
-        assert configureArdiaSettings(home, "").reason == "unsafe-target"
-        std.sys.Fs.remove(root)?
         std.sys.Fs.make_dir_all(root)?
         let dir = "$root/ardia"
         std.sys.Fs.symlink(other, dir)?
