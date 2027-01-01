@@ -1,0 +1,167 @@
+namespace haoshoku_omarchy
+
+priv const OVERLAY_TEST_MAIN: str = "require('hypr.haoshoku.bindings') -- bindings\nrequire \"hypr.haoshoku.workspaces\"\n"
+priv const OVERLAY_TEST_REPO: str = "local title = \"Files -- fixture\"\nrequire('hypr.haoshoku.shipped')\n"
+priv const OVERLAY_TEST_LEGACY: Vec<str> = [
+    ".config/hypr/haoshoku/dictation.lua",
+    ".config/hypr/haoshoku/voa_desk.lua",
+    ".config/hypr/haoshoku/workspace_targets.lua",
+    ".config/hypr/haoshoku/primary_app.lua",
+    ".config/haoshoku/workspace-monitors",
+    ".local/bin/haoshoku-special-workspace",
+    ".local/bin/haoshoku-workspace-target",
+    ".local/bin/haoshoku-primary-app",
+]
+
+priv fn overlayFixture(main: str, bindings: str) -> Vec<DoctorFinding> {
+    runOmarchyDoctorOverlays(.Common(.Desktop), "/fixture/bin",
+        { _ => .Some(OVERLAY_TEST_REPO) },
+        { path =>
+            match path {
+                ".config/hypr/hyprland.lua" => .Some(main.clone()),
+                ".config/hypr/haoshoku/bindings.lua" => .Some(bindings.clone()),
+                _ => .Some(OVERLAY_TEST_REPO),
+            }
+        },
+        { path => path == ".config/hypr/haoshoku/voa_desk.lua" },
+        { _, _ => assert false; false })
+}
+
+priv fn assertOverlayFinding(finding: DoctorFinding, class: DoctorClass,
+    area: str, message: str, evidence: str) {
+    assert finding.class == class && finding.area == area
+    assert finding.message == message && finding.evidence == evidence
+}
+
+test "doctor overlay reads fixed paths and accepts comments and gaming startup" {
+    let repoPaths: Vec<str> = []
+    let homePaths: Vec<str> = []
+    let legacyPaths: Vec<str> = []
+    let workspaces = "  ${haoshoku_shared.STEAM_AUTOSTART_LINE}  \r\n${haoshoku_shared.OMAKADE_AUTOSTART_LINE}\n"
+    let findings = runOmarchyDoctorOverlays(.Common(.Desktop), "/fixture/bin",
+        { path => repoPaths.push(path.clone()); .Some(OVERLAY_TEST_REPO) },
+        { path =>
+            homePaths.push(path.clone())
+            match path {
+                ".config/hypr/hyprland.lua" => .Some(OVERLAY_TEST_MAIN),
+                ".config/hypr/haoshoku/bindings.lua" => .Some("-- nautilus\n$OVERLAY_TEST_REPO"),
+                _ => .Some("$OVERLAY_TEST_REPO$workspaces"),
+            }
+        },
+        { path => legacyPaths.push(path.clone()); false },
+        { _, _ => assert false; false })
+    assert repoPaths == ["configs/omarchy/haoshoku/bindings.lua", "configs/omarchy/haoshoku/workspaces.lua"]
+    assert homePaths == [".config/hypr/hyprland.lua", ".config/hypr/haoshoku/bindings.lua",
+        ".config/hypr/haoshoku/workspaces.lua"]
+    assert legacyPaths == OVERLAY_TEST_LEGACY && findings.is_empty()
+}
+
+test "doctor overlay ignores inert loaders and finds missing overlays in order" {
+    let main = r#"-- require("hypr.haoshoku.bindings")
+--[==[ require("hypr.haoshoku.workspaces") ]=] still a comment ]==]
+local note = 'require("hypr.haoshoku.bindings") -- inert'
+local text = [=[require("hypr.haoshoku.workspaces")]=]
+mod.require("hypr.haoshoku.bindings")
+a:require("hypr.haoshoku.workspaces")
+other_require("hypr.haoshoku.bindings")
+"#
+    let found = overlayFixture(main, OVERLAY_TEST_REPO)
+    assert found.len() == 2 && doctorExitCode(found) == 1
+    assertOverlayFinding(found[0], .Broken, "hyprland.lua", "hyprland.lua does not load the Haoshoku overlays.",
+        r#"require("hypr.haoshoku.bindings"), require("hypr.haoshoku.workspaces")"#)
+}
+
+test "doctor overlay classifies active Lua require spellings and legacy files in order" {
+    let main = r#"require [=[
+hypr.haoshoku.bindings]=]
+require([==[ hypr.haoshoku.workspaces ]==])
+require('hypr.haoshoku.dictation') -- retired
+require "hypr.haoshoku.workspace_targets"
+require "hypr.haoshoku.primary_app"
+require 'hypr.haoshoku.my_main'
+"#
+    let extras = r#"require("hypr.haoshoku.voa_desk") -- retired
+require('hypr.haoshoku.my_tweaks')
+require [[hypr.haoshoku.other_tweaks]]
+-- require("hypr.haoshoku.commented_out")
+"#
+    let found = overlayFixture(main, "$OVERLAY_TEST_REPO$extras")
+    assert found.len() == 8 && doctorExitCode(found) == 0
+    for i in 0..3 {
+        let retired = ["dictation", "workspace_targets", "primary_app"]
+        assertOverlayFinding(found[i], .SchemaDrift, "hyprland.lua", "Retired overlay module is still required.",
+            "require(\"hypr.haoshoku.${retired[i]}\")")
+    }
+    assertOverlayFinding(found[3], .Personal, "hyprland.lua", "Local extra overlay module.",
+        r#"require("hypr.haoshoku.my_main")"#)
+    assertOverlayFinding(found[4], .SchemaDrift, "bindings.lua", "Retired overlay module is still required.",
+        r#"require("hypr.haoshoku.voa_desk")"#)
+    assertOverlayFinding(found[5], .Personal, "bindings.lua", "Local extra overlay module.",
+        r#"require("hypr.haoshoku.my_tweaks")"#)
+    assertOverlayFinding(found[6], .Personal, "bindings.lua", "Local extra overlay module.",
+        r#"require("hypr.haoshoku.other_tweaks")"#)
+    assertOverlayFinding(found[7], .SchemaDrift, "workspaces", "Retired Haoshoku file is still deployed.",
+        "~/.config/hypr/haoshoku/voa_desk.lua")
+}
+
+test "doctor overlay keeps shipped requires and checks missing nautilus with supplied PATH" {
+    let bindings = r#"local title = "Files -- fixture"
+require "hypr.haoshoku.shipped"
+o.bind("SUPER + E", "Files", { launch = "nautilus" })
+"#
+    for available in [false, true] {
+        let lookups: u64 = 0
+        let found = runOmarchyDoctorOverlays(.Common(.Desktop), "/fixture/bin:/another/fixture",
+            { _ => .Some(OVERLAY_TEST_REPO) },
+            { path =>
+                match path {
+                    ".config/hypr/hyprland.lua" => .Some(OVERLAY_TEST_MAIN),
+                    ".config/hypr/haoshoku/bindings.lua" => .Some(bindings.clone()),
+                    _ => .Some("$OVERLAY_TEST_REPO\nlocal x = 'nautilus_extra'"),
+                }
+            },
+            { _ => false },
+            { name, path =>
+                assert name == "nautilus" && path == "/fixture/bin:/another/fixture"
+                lookups += 1
+                available
+            })
+        assert lookups == 1 && found.len() == (if available { 2 } else { 3 })
+        assertOverlayFinding(found[0], .Broken, "bindings.lua",
+            "Deployed bindings.lua differs from the repo; rerun haoshoku --workspaces.", "content differs")
+        if !available {
+            assertOverlayFinding(found[1], .Broken, "bindings.lua",
+                "bindings.lua launches a missing binary.", "nautilus")
+        }
+        let last = found[found.len() - 1]
+        assert last.class is .Broken && last.area == "workspaces.lua"
+    }
+}
+
+test "doctor overlay continues legacy checks after unreadable inputs" {
+    let found = runOmarchyDoctorOverlays(.Common(.Desktop), "",
+        { _ => .None },
+        { path => if path.ends_with("workspaces.lua") { .Some("") } else { .None } },
+        { path => path.ends_with("workspace_targets.lua") || path.starts_with(".local/bin/") },
+        { _, _ => assert false; false })
+    assert found.len() == 6
+    assertOverlayFinding(found[1], .Broken, "bindings.lua", "bindings.lua is not deployed.",
+        "~/.config/hypr/haoshoku/bindings.lua")
+    assertOverlayFinding(found[2], .SchemaDrift, "workspaces", "Retired Haoshoku file is still deployed.",
+        "~/.config/hypr/haoshoku/workspace_targets.lua")
+    assert found[3].evidence == "~/.local/bin/haoshoku-special-workspace"
+    assert found[4].evidence == "~/.local/bin/haoshoku-workspace-target"
+    assert found[5].evidence == "~/.local/bin/haoshoku-primary-app"
+}
+
+test "doctor overlay skips every callback on workers and absent hosts" {
+    let scopes: Vec<DoctorScope> = [.Common(.Worker), .Skipped(.OmarchyAbsent)]
+    for scope in scopes {
+        let found = runOmarchyDoctorOverlays(scope, "/fixture/bin",
+            { _ => assert false; .None },
+            { _ => assert false; .None },
+            { _ => assert false; false },
+            { _, _ => assert false; false })
+        assert found.is_empty()
+    }
+}
