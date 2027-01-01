@@ -160,7 +160,7 @@ test "updateSetting preserves users' files across seven common cases" {
 }
 
 priv fn checkSettingFolder(mode: u32) needs { std.sys.Fs, std.sys.Clock, std.sys.Env }
-    fails { std.sys.IoError, std.Malformed } {
+    fails { std.sys.IoError } {
     let tmp = std.r#test.TempDir.new()?
     defer tmp.close()?
     let root = tmp.path()
