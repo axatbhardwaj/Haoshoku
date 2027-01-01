@@ -88,6 +88,9 @@ priv fn copyLinkedDesktopAsset(source: str, asset: DesktopPath, info: str -> ())
     let saved = linkedAssetBackups(asset, before, mode & 0o666, stamp)?
     info(desktopBackupMessage(asset.requested, saved))
     publishDesktopBytes(asset, before, after, .Some(mode))?
+    let requested = asset.requested
+    let target = asset.target
+    info("Updated linked setting $requested at $target.")
     if existing.nlink > 1 { info(desktopHardLinkWarning(asset.requested)) }
     true
 }
