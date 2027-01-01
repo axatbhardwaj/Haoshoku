@@ -23,12 +23,7 @@ pub fn configureDebianT3(inputs: DebianT3Inputs,
     if !debianCommand(["tailscale", "status"], env, runner, true) {
         return .Held(report, "Tailscale must be installed and logged in. Inspect with tailscale status and retry haoshoku --server-t3-code.")
     }
-    if !ensureT3NodeRuntime(.Some(env.clone()), { argv, opts => runner(argv, opts) }, { argv, opts =>
-        let quiet = opts.clone()
-        quiet.stdout = .Quiet
-        quiet.stderr = .Quiet
-        installer(argv, quiet)
-    }, info, warn) {
+    if !ensureT3NodeRuntime(.Some(env.clone()), runner, installer, info, warn) {
         return .Held(report, "A compatible Node.js runtime could not be prepared. Inspect with node --version.")
     }
 
@@ -85,18 +80,20 @@ priv fn debianQuote(value: str) -> str {
     "'${std.text.join(safe.split("'"), "'\\''")}'"
 }
 
-priv fn debianOptions(env: Vec<str>, quietInput: bool) -> haoshoku_runtime.Options {
-    haoshoku_runtime.Options { env: .Some(env.clone()), ignoreInput: quietInput, stdout: .Quiet, stderr: .Quiet }
+priv fn debianOptions(env: Vec<str>, quietInput: bool, stdout: haoshoku_runtime.OutputMode = .Quiet)
+    -> haoshoku_runtime.Options {
+    haoshoku_runtime.Options { env: .Some(env.clone()), ignoreInput: quietInput, stdout, stderr: .Quiet }
 }
 
 priv fn debianCommand(argv: Vec<str>, env: Vec<str>,
     runner: (Vec<str>, haoshoku_runtime.Options) -> haoshoku_runtime.Outcome, probe: bool) -> bool {
-    fleetProbeSucceeded(runner(argv, debianOptions(env, probe)))
+    let out = runner(argv, debianOptions(env, probe))
+    out.code == 0 && out.signal == 0 && !out.timedOut
 }
 
 priv fn debianConnect(argv: Vec<str>, env: Vec<str>,
     runner: (Vec<str>, haoshoku_runtime.Options) -> haoshoku_runtime.Outcome) -> Option<bool> {
-    let out = runner(argv, debianOptions(env, true))
+    let out = runner(argv, debianOptions(env, true, .Capture))
     if !fleetProbeSucceeded(out) { return .None }
     let doc = std.json.Value.parse(out.stdout) catch { std.json.Bad { .. } => return .None }
     t3Field(doc, "desired").as_bool()
