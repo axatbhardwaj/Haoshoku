@@ -59,6 +59,20 @@ priv fn sshFailure(run: SshRun) -> FleetSshFailure {
     failure
 }
 
+/// The right network, but a host key that carries a second line.
+priv fn sshBadReport() -> str {
+    sshReport("{${sshPeer("iobook", "[\"ssh-ed25519 TkVX\\nHost private-marker\"]")},${sshPeer("io", "[\"bad\"]")}}")
+}
+
+/// What a failure says about Tailscale SSH: "on" when this run turned it on, "unclear" when that could
+/// not be read back, and otherwise nothing at all.
+priv fn sshAdvice(failure: FleetSshFailure) -> str {
+    let off = "turn it off, run tailscale set --ssh=false. Retry haoshoku --fleet-ssh."
+    if !failure.message.contains("--ssh=false") { return "" }
+    if failure.message.ends_with(". Tailscale SSH is now on, because this run turned it on. To $off") { return "on" }
+    if failure.message.ends_with(". Tailscale SSH may now be on. If it is and you want to $off") { "unclear" } else { "wrong" }
+}
+
 /// Build entries in order. A trailing slash makes a directory, "-> " a link and "=> " a hard link.
 /// In a link "~/" is home. An entry that exists only gets its mode.
 priv fn sshLayout(home: str, entries: Vec<(str, str, u32)>) needs { std.sys.Fs } fails { std.sys.IoError } {
@@ -163,6 +177,7 @@ test "fleetSshIdentity is checked again before enabling, only when needed, and b
                     let failure = sshFailure(run)
                     assert failure.step == "Tailscale SSH" && !failure.stopsSetup && sshEmpty(home)
                     for reason in reasons { assert failure.message.contains(reason) }
+                    assert sshAdvice(failure) == (if enabled || valid == 1 { "" } else { "on" })
                 }
             }
         }
@@ -171,20 +186,27 @@ test "fleetSshIdentity is checked again before enabling, only when needed, and b
 
 test "fleetSshFailures name the step and stop both workers but not desktops" {
     provide { std.sys.Host } {
-        let bad = sshReport("{${sshPeer("iobook", "[\"ssh-ed25519 TkVX\\nHost private-marker\"]")},${sshPeer("io", "[\"bad\"]")}}")
-        let cases: Vec<(str, Vec<str>, u8, str)> = [("Tailscale SSH", ["{}"], 0, sshPeers()),
-            ("Tailscale SSH", [SSH_OFF.clone()], 0, sshPeers()), ("Tailscale SSH", [SSH_OFF.clone(), SSH_ON.clone()], 1, sshPeers()),
-            ("Fleet SSH key refresh", [SSH_OFF.clone(), SSH_ON.clone()], 0, bad)]
-        for (step, prefs, code, report) in cases {
+        let bad = sshBadReport()
+        let good = sshPeers()
+        let keys = "Fleet SSH key refresh"
+        let on: Vec<str> = [SSH_OFF.clone(), SSH_ON.clone()]
+        // The last report can turn bad after the first ones passed.
+        let cases: Vec<(str, Vec<str>, u8, Vec<str>, str)> = [("Tailscale SSH", ["{}"], 0, [good.clone()], ""),
+            ("Tailscale SSH", [SSH_OFF.clone()], 0, [good.clone()], ""), ("Tailscale SSH", on.clone(), 1, [good.clone()], ""),
+            ("Tailscale SSH", [SSH_OFF.clone(), "{}"], 0, [good.clone()], "unclear"), (keys.clone(), on.clone(), 0, [bad.clone()], ""),
+            (keys.clone(), [SSH_ON.clone()], 0, [good.clone(), bad.clone()], ""), (keys, on, 0, [good.clone(), good, bad], "on")]
+        for (step, prefs, code, reports, advice) in cases {
             for (hostname, stops) in [("io", false), ("iobook", false), ("iobox", true), ("iosatellite", true)] {
                 let home = sshTemp()?
                 if hostname == "iobook" && step == "Fleet SSH key refresh" { continue }
-                let run = runSsh(sshRequest(home, hostname), [report.clone()], prefs, code)
+                let run = runSsh(sshRequest(home, hostname), reports, prefs, code)
                 let failure = sshFailure(run)
-                assert failure.step == step && failure.stopsSetup == stops && sshEmpty(home)
-                assert failure.message.contains("$step failed") && failure.message.contains("haoshoku --fleet-ssh")
-                if step != "Tailscale SSH" || prefs[0] == "{}" { assert !run.trace.contains("set") }
-                assert sshFailure(runSsh(sshRequest(home, hostname, true), [report.clone()], prefs, code)).stopsSetup
+                assert failure.step == step && failure.stopsSetup == stops && sshAdvice(failure) == advice
+                assert failure.message.contains("$step failed") && failure.message.ends_with("Retry haoshoku --fleet-ssh.")
+                // Everything is checked before Tailscale SSH is turned on, and without it nothing is written.
+                if step != "Tailscale SSH" || prefs[0] == "{}" { assert run.trace.contains("set") == (advice == "on") }
+                assert !std.sys.Fs.exists("$home/.ssh/config")? && (reports.len() > 1 || sshEmpty(home))
+                assert sshFailure(runSsh(sshRequest(home, hostname, true), reports, prefs, code)).stopsSetup
             }
         }
         let request = sshRequest(sshTemp()?)
