@@ -130,13 +130,17 @@ test "Desktop refuses a dangling link chain and a non-file target with their rea
             std.sys.Fs.symlink("../../second-link", fixture.fragment)?
             std.sys.Fs.symlink("../../dots/directory", fixture.config)?
             let before = parityTree(fixture.home)?
-            let chain = try configureBash(fixture.home, fixture.root)
-            let nonFile = try configureGhostty(fixture.home, fixture.root)
-            assert chain is .Err(std.sys.IoError { kind: .Invalid, path }) &&
-                path.contains(fixture.fragment) && path.contains("link chain")
-            assert nonFile is .Err(std.sys.IoError { kind: .Invalid, path }) &&
-                path.contains(fixture.config) && path.contains("regular file")
+            let notes: Vec<str> = []
+            let bash = configureBashWithInfo(fixture.home, fixture.root, { msg => notes.push(msg.clone()) })?
+            assert !bash.changed && !bash.bashrcChanged
+            assert notes.len() == 1 && notes[0].contains(fixture.fragment) && notes[0].contains("link chain")
             assertSameParityTree(fixture.home, before)?
+            notes.clear()
+            configureGhosttyWithInfo(fixture.home, fixture.root, "", { msg => notes.push(msg.clone()) })?
+            assert notes.filter({ msg => msg.contains(fixture.config) && msg.contains("regular file") }).len() == 1
+            assert std.sys.Fs.read_link(fixture.config)? == "../../dots/directory"
+            assert std.sys.Fs.list(haoshoku_files.settingParent(fixture.config)?)?.len() == 1
+            assert std.sys.Fs.read_text(fixture.preference)? == GHOSTTY_PREFERENCE
         }?
     }
 }
