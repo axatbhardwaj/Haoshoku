@@ -1,0 +1,138 @@
+namespace haoshoku_tooling
+
+// Keep profile paths under the resolved home. Refuse linked profile
+// directories and nonregular config files before invoking a writer.
+priv fn gitEntry(path: str, kind: std.sys.FileKind) -> Option<std.sys.Stat>
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let stat = std.sys.Fs.lstat(path) catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is .NotFound { return .None }
+            fail std.sys.io(kind, path)
+        }
+    }
+    let valid = match kind {
+        .Dir => stat.kind is .Dir,
+        .File => stat.kind is .File,
+        _ => false,
+    }
+    if !valid { fail std.sys.io(.Invalid, path) }
+    .Some(stat)
+}
+
+priv fn requireGitDir(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if gitEntry(path, .Dir)?.is_none() { fail std.sys.io(.NotFound, path) }
+}
+
+priv fn resolveGitDir(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !path.starts_with("/") || path.contains("\x00") || path.contains("\n") || path.contains("\r") {
+        fail std.sys.io(.Invalid, path)
+    }
+    let resolved = std.sys.Fs.resolve(path)?
+    requireGitDir(resolved)?
+    resolved
+}
+
+priv fn ensureGitDir(path: str, mode: u32) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if gitEntry(path, .Dir)?.is_some() { return }
+    std.sys.Fs.create_dir_mode(path, mode) catch {
+        std.sys.IoError { kind, .. } => {
+            if !(kind is .Exists) { fail std.sys.io(kind, path) }
+            requireGitDir(path)?
+        }
+    }
+}
+
+priv fn gitLegacyPath(home: str, profile: GitProfile) -> Option<str>
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let directory = std.path.join(home, profile.legacyDirectory)
+    if gitEntry(directory, .Dir)?.is_none() { return .None }
+    let path = std.path.join(directory, profile.legacyFilename)
+    if gitEntry(path, .File)?.is_some() { .Some(path) } else { .None }
+}
+
+priv fn warnLegacyGitProfile(home: str, profile: GitProfile, log: (GitLogLevel, str) -> ())
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    if gitLegacyPath(home, profile)? is .Some(legacy) {
+        let target = std.path.join(std.path.join(home, profile.directory), profile.filename)
+        log(.Warning, "Legacy Git profile found at $legacy; move it to $target.")
+    }
+}
+
+priv fn migrateGitWork(home: str, log: (GitLogLevel, str) -> ()) -> bool
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let dir = std.path.join(home, GIT_WORK.directory)
+    let target = std.path.join(dir, GIT_WORK.filename)
+    if gitEntry(dir, .Dir)?.is_some() && gitEntry(target, .File)?.is_some() { return true }
+    let .Some(legacy) = gitLegacyPath(home, GIT_WORK)? else { return false }
+    ensureGitDir(dir, 0o777)?
+    // link fails if another writer creates the target after inspection.
+    let moved = try {
+        std.sys.Fs.link_os(std.path.OsPath.from_str(legacy), std.path.OsPath.from_str(target))?
+        true
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if !(kind is .Exists) { fail std.sys.io(kind, target) }
+            false
+        }
+    }
+    if moved {
+        std.sys.Fs.remove(legacy)?
+        log(.Info, "Moved legacy Git profile $legacy to $target.")
+    }
+    gitEntry(target, .File)?.is_some()
+}
+
+priv fn writeGitProfile(path: str, content: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let existing = gitEntry(path, .File)?
+    let mode = if existing is .Some(stat) { stat.mode.to_u32() & 0o777 } else { 0o644 }
+    let stage = std.sys.AtomicFile.create(path, mode)?
+    stage.write_all(content) catch {
+        std.sys.IoError { kind, path } => {
+            stage.abort()
+            fail std.sys.io(kind, path)
+        }
+    }
+    stage.commit()?
+}
+
+priv fn inGitHome(path: str, home: str) -> bool {
+    path == home || home == "/" || path.starts_with("$home/")
+}
+
+priv fn gitStageRoot(requested: str, home: str) -> str
+    needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    let temp = resolveGitDir(if requested.is_empty() { std.sys.temp_dir() } else { requested })?
+    let root = if requested.is_empty() && inGitHome(temp, home) { resolveGitDir("/tmp")? } else { temp }
+    if inGitHome(root, home) { fail std.sys.io(.Invalid, root) }
+    root
+}
+
+priv fn createGitStage(root: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    for attempt in 0..32 {
+        let (pid, seed) = std.sys.Fs.temp_seed("haoshoku-gitcfg")
+        let path = std.os.temp_name(root, "haoshoku-gitcfg", pid, seed + attempt)
+        let created = try {
+            std.sys.Fs.create_dir_mode(path, 0o700)?
+            true
+        } catch {
+            std.sys.IoError { kind, .. } => {
+                if !(kind is .Exists) { fail std.sys.io(kind, path) }
+                false
+            }
+        }
+        if created { return path }
+    }
+    fail std.sys.io(.Exists, root)
+}
+
+priv fn deployGitGlobal(dest: str, root: str, content: str) -> bool
+    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let _ = gitEntry(dest, .File)?
+    let stage = createGitStage(root)?
+    defer std.sys.Fs.remove_tree(stage)?
+    let src = std.path.join(stage, "gitconfig")
+    std.sys.write_text(src, content)?
+    // Files can reuse a legacy capture. Keep that read within the same home.
+    let _ = gitEntry("${dest}.orig", .File)?
+    haoshoku_files.safeCopyFile(src, dest, haoshoku_files.CopyOptions { atomic: true })?
+}
