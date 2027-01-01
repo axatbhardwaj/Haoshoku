@@ -1,0 +1,74 @@
+namespace haoshoku_verified
+
+const FLUX_JSON: str = "{\"id\":\"flux\",\"class\":\"chromium-flux\",\"monitor\":\"DP-1\",\"default\":true}"
+const DEFI_JSON: str = "{\"id\":\"defi\",\"class\":\"chromium-defi\",\"monitor\":\"DP-1\"}"
+const FLUX_FIELD: str = "\t\"chromiumProfiles\": [\n\t\t{\n\t\t\t\"id\": \"flux\",\n\t\t\t\"class\": \"chromium-flux\",\n\t\t\t\"monitor\": \"DP-1\",\n\t\t\t\"default\": true\n\t\t}\n\t]\n"
+
+priv fn registryText(rows: str) -> BrowserConfig {
+    .Text("{\"chromiumProfiles\":[$rows]}")
+}
+
+test "profile plan refuses broken input even after device repair" {
+    for bad in [BrowserConfig.Unreadable, .Text("{"), .Text("null"), .Text("[]"), .Text("true")] {
+        let prior = planChromiumProfiles(bad, .Text("{\"deviceType\":\"pc\"}"))
+        assert prior.skipped && prior.bytes.is_none() && prior.warning.contains(".haoshoku.json")
+        let fresh = planChromiumProfiles(.Missing, bad)
+        assert fresh.skipped && fresh.bytes.is_none() && fresh.warning.contains(".haoshoku.json")
+    }
+}
+
+test "profile plan seeds only Flux and merges into fresh config with tabs and LF" {
+    let seed = planChromiumProfiles(.Missing, .Missing)
+    assert seed.bytes == .Some("{\n$FLUX_FIELD}\n") && !seed.skipped && seed.warning.is_empty()
+    let fresh = BrowserConfig.Text("{\"deviceType\":\"pc\",\"braveOriginFlags\":{\"extra\":[\"--x\"]},\"other\":null}")
+    let prefix = "{\n\t\"deviceType\": \"pc\",\n\t\"braveOriginFlags\": {\n\t\t\"extra\": [\n\t\t\t\"--x\"\n\t\t]\n\t},\n\t\"other\": null,\n"
+    assert planChromiumProfiles(.Missing, fresh).bytes == .Some("$prefix$FLUX_FIELD}\n")
+    assert planChromiumProfiles(.Text("{\"old\":1}"), fresh).bytes == .Some("$prefix$FLUX_FIELD}\n")
+}
+
+test "profile plan uses last decoded keys and JavaScript object order" {
+    let json = "{\"z\":1,\"2\":false,\"1\":true,\"z\":{\"x\":0,\"\\u0078\":1.0},\"claudeSessionName\":3,\"claudeSessionName\":null}"
+    let fields = "\t\"1\": true,\n\t\"2\": false,\n\t\"z\": {\n\t\t\"x\": 1\n\t},\n\t\"claudeSessionName\": null,\n"
+    assert planChromiumProfiles(.Text(json.clone()), .Text(json)).bytes == .Some("{\n$fields$FLUX_FIELD}\n")
+    let duplicate = BrowserConfig.Text("{\"chromiumProfiles\":[],\"chromiumProfiles\":[$FLUX_JSON]}")
+    assert planChromiumProfiles(duplicate, .Missing).bytes.is_none()
+}
+
+test "profile plan returns rejected session key and JSON value from either read" {
+    for value in ["\"bad.name\"", "\"-x\"", "\"a\\nb\"", "\"é\"", "\"\"", "42", "false", "[1]", "{\"k\":true}", "1e400", "-1e400"] {
+        let input = BrowserConfig.Text("{\"claudeSessionName\":$value}")
+        let display = value.replace("1e400", "Infinity")
+        for plan in [planChromiumProfiles(input, .Missing), planChromiumProfiles(.Missing, input)] {
+            assert plan.skipped && plan.bytes.is_none()
+            assert plan.warning.contains("claudeSessionName has rejected value $display;")
+        }
+    }
+    for value in ["null", "\"A1_b-2\""] {
+        let input = BrowserConfig.Text("{\"claudeSessionName\":$value}")
+        assert planChromiumProfiles(input, input).bytes == .Some("{\n\t\"claudeSessionName\": $value,\n$FLUX_FIELD}\n")
+    }
+}
+
+test "profile plan keeps custom registries on either read and is idempotent" {
+    let custom = "{\"monitor\":\"DP-1\",\"id\":\"A_b-2\",\"class\":\"x.y\",\"extra\":42}"
+    let extended = DEFI_JSON.replace("}", ",\"extra\":true}")
+    let reordered = "{\"class\":\"chromium-defi\",\"id\":\"defi\",\"monitor\":\"DP-1\"}"
+    for rows in [custom, FLUX_JSON, "$custom,$FLUX_JSON", "$DEFI_JSON,$FLUX_JSON",
+        "$FLUX_JSON,$extended", "$FLUX_JSON,$reordered"] {
+        let config = registryText(rows)
+        for plan in [planChromiumProfiles(config, .Missing), planChromiumProfiles(.Missing, config)] {
+            assert !plan.skipped && plan.bytes.is_none() && plan.warning.is_empty()
+        }
+    }
+}
+
+test "profile plan migrates exact ordered legacy and repairs invalid registries" {
+    let legacy = "$FLUX_JSON,$DEFI_JSON"
+    for rows in [legacy, "", "null", "{}", "$DEFI_JSON,$DEFI_JSON", legacy.replace("\"defi\"", "\"flux\""),
+        legacy.replace("chromium-defi", "chromium-flux"), legacy.replace("\"DP-1\"}", "\"DP-1\",\"default\":true}"),
+        FLUX_JSON.replace("true", "1"), FLUX_JSON.replace("flux", "f.x"), DEFI_JSON.replace("DP-1", ".DP"),
+        DEFI_JSON.replace("chromium-defi", "bad class"), DEFI_JSON.replace("DP-1", "é")] {
+        let input = registryText(rows)
+        assert planChromiumProfiles(input, input).bytes == .Some("{\n$FLUX_FIELD}\n")
+    }
+}
