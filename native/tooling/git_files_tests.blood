@@ -76,6 +76,7 @@ test "git profiles creates private ssh directory and fresh global without backup
             defer std.sys.Fs.close(move fd)?
         }
         let freshMode = gitFixtureMode(control)?
+        std.sys.Stdio.write_out_no_sigpipe("Fresh 0666 control mode: $freshMode\n")?
         assert gitFixtureMode("$home/dev/.gitconfig.dev")? == freshMode
         assert gitFixtureMode(global)? == freshMode
         assert std.sys.Fs.read_text(global)? == GIT_TEST_PERSONAL
@@ -301,14 +302,14 @@ test "git profiles backs up changed regular and linked profiles with their modes
             let input = gitTestInput(home, stage)?
             let dir = if work { "$home/Work" } else { "$home/dev" }
             let filename = if work { ".gitconfig.work" } else { ".gitconfig.dev" }
-            let confirm = { _message: str, _initial: bool => if work { haoshoku_runtime.Confirmation.Accepted } else { haoshoku_runtime.Confirmation.Declined } }
             std.sys.Fs.create_dir(dir)?
             let path = "$dir/$filename"
             let target = if linked { "$home/profile-target" } else { path.clone() }
             writeGitModeFixture(target, "previous profile", mode)?
             if linked { std.sys.Fs.symlink(target, path)? }
             let messages: Vec<str> = []
-            let _ = configureGit(input, confirm, gitTestAnswer, gitTestRunner,
+            let _ = configureGit(input,
+                { _, _ => if work { .Accepted } else { .Declined } }, gitTestAnswer, gitTestRunner,
                 { level, message => if level is .Info { messages.push(message.clone()) } })?
             assert std.sys.Fs.exists("${path}.bak")?
             let backups: Vec<str> = []
@@ -325,7 +326,8 @@ test "git profiles backs up changed regular and linked profiles with their modes
             let live = std.sys.Fs.stat(target)?
             assert live.mode.to_u32() & 0o777 == mode
             let count = std.sys.Fs.list(dir)?.len()
-            let _ = configureGit(input, confirm, gitTestAnswer, gitTestRunner, gitTestIgnore)?
+            let _ = configureGit(input,
+                { _, _ => if work { .Accepted } else { .Declined } }, gitTestAnswer, gitTestRunner, gitTestIgnore)?
             assert std.sys.Fs.stat(target)?.modified == live.modified && std.sys.Fs.list(dir)?.len() == count
             assert std.sys.Fs.list(stage)?.is_empty()
         }
