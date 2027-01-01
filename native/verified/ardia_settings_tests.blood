@@ -202,6 +202,7 @@ test "Ardia refuses linked and non-regular config files" {
         std.sys.Fs.symlink(other, path)?
         let result = configureArdiaSettings(home, "")
         assert !result.ok && !result.changed && result.reason == "unsafe-target"
+        assert result.message.contains("link")
         assert std.sys.Fs.read_text(other)? == "{}"
         std.sys.Fs.remove(path)?
         std.sys.Fs.make_dir_all(path)?
@@ -222,6 +223,7 @@ test "Ardia discards staged data when the inspected file has changed" {
         let previous = std.sys.Fs.stat(path)?
         let result = finishArdia("$root/ardia", .Some(old), "replacement")
         assert !result.ok && !result.changed && result.warning.is_empty()
+        assert result.message.contains("run setup again")
         assert result.reason == "concurrent-edit"
         assert std.sys.Fs.stat(path)? == previous
         assert std.sys.Fs.stat("$root/original")?.mode == old.mode
@@ -420,6 +422,7 @@ test "Ardia refuses a concurrent edit through another name before rename" {
         assert current.file_id() == old.file_id() && current.mode == old.mode
         let result = finishArdia("$root/ardia", .Some(old), "replacement")
         assert !result.ok && !result.changed && result.warning.is_empty()
+        assert result.message.contains("run setup again")
         assert result.reason == "concurrent-edit"
         assert std.sys.Fs.stat(path)? == current
         assert std.sys.Fs.stat(other)? == current
@@ -465,6 +468,7 @@ test "Ardia skips a read-only config even in a writable directory" {
                 std.sys.Fs.link_os(std.path.OsPath.from_str(path), std.path.OsPath.from_str(alias))?
                 let old = std.sys.Fs.stat(path)?
                 let result = configureArdiaSettings(home, "")
+                assert result.message.contains("config.json") && result.message.contains("write")
                 assert result.reason == "read-only"
                 assert !result.ok && !result.changed && result.warning.is_empty()
                 assert std.sys.Fs.stat(path)? == old && std.sys.Fs.stat(alias)? == old
@@ -487,6 +491,7 @@ test "Ardia keeps a config created after inspection and removes the stage" {
         let path = ardiaFixture(root, "new config")?
         let current = std.sys.Fs.stat(path)?
         let result = finishArdia(dir, old, "replacement")
+        assert result.message.contains("run setup again")
         assert result.reason == "concurrent-edit"
         assert !result.ok && !result.changed && result.warning.is_empty()
         assert std.sys.Fs.stat(path)? == current
