@@ -83,7 +83,7 @@ test "arch packages check the stable floor both before skipping and after each i
                 }, { message => warnings.push(message.clone()) })
             let expected: Vec<Vec<str>> = [["pacman", "-Qq"]]
             if mode != "existing" {
-                expected.push(aurProbe.clone())
+                expected.push(aurProbe)
                 expected.push(aurBatch.clone())
                 if mode != "fresh" { expected.push(["pacman", "-Qq"]) }
                 if mode == "retry" { expected.push(aurSingle) }
