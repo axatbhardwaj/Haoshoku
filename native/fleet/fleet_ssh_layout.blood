@@ -1,0 +1,115 @@
+namespace haoshoku_fleet
+
+priv const FLEET_SSH_CONFIG_STEP: str = "Fleet SSH config"
+priv const FLEET_SSH_KEYS_STEP: str = "Fleet SSH key refresh"
+// Names in ~/.ssh that hold the user's own keys. Manifest identities are added to them.
+priv const SSH_USER_FILES: [str; 10] = ["known_hosts", "known_hosts2", "authorized_keys", "authorized_keys2",
+    "id_rsa", "id_dsa", "id_ecdsa", "id_ecdsa_sk", "id_ed25519", "id_ed25519_sk"]
+
+priv struct FleetSshContent { id: std.sys.FileId, bytes: Vec<u8> }
+/// Path is the managed name. Target is the real file behind it, which may not exist yet.
+priv struct FleetSshFile {
+    path: str,
+    target: str,
+    original: Option<FleetSshContent>,
+    bytes: Vec<u8> = [],
+    step: str,
+    /// Only the config holds user text, so it is compared again right before it is written.
+    userOwned: bool = false,
+}
+/// Files in the order of writing. The Include comes last, so it never names a missing fragment.
+priv struct FleetSshPlan { files: Vec<FleetSshFile>, warnings: Vec<str> }
+
+priv fn fleetSshEntry(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let stat = std.sys.Fs.lstat(path) catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is .NotFound { return .None }
+            fail std.sys.io(kind, path)
+        },
+    }
+    .Some(stat)
+}
+
+priv fn fleetSshId(stat: std.sys.Stat, path: str) -> std.sys.FileId fails { std.sys.IoError } {
+    let .Some(id) = stat.file_id() else { fail std.sys.io(.Invalid, path) }
+    id
+}
+
+priv fn brokenFleetSshLink(path: str) -> FleetSshProblem {
+    FleetSshProblem { message: "Cannot resolve managed symlink $path. Fix or remove the link" }
+}
+
+/// The mode behind an existing directory or link to one, or nothing when it is missing.
+priv fn fleetSshDirectoryMode(path: str) -> Option<u32>
+    needs { std.sys.Fs } fails { FleetSshProblem, std.sys.IoError } {
+    if fleetSshEntry(path)?.is_none() { return .None }
+    let stat = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) catch {
+        std.sys.IoError { .. } => fail brokenFleetSshLink(path),
+    }
+    if !(stat.kind is .Dir) { fail FleetSshProblem { message: "$path is not a directory" } }
+    .Some(stat.mode.to_u32() & 0o7777)
+}
+
+/// Read a managed name without changing it.
+priv fn readFleetSshFile(path: str, step: str) -> FleetSshFile
+    needs { std.sys.Fs } fails { FleetSshProblem, std.sys.IoError } {
+    let entry = fleetSshEntry(path)?
+    let target = std.sys.Fs.resolve(path) catch { std.sys.IoError { .. } => fail brokenFleetSshLink(path) }
+    let file = FleetSshFile { path: path.clone(), target, original: .None, step: step.clone() }
+    if entry.is_none() { return file }
+    if fleetSshEntry(file.target)?.is_none() { fail brokenFleetSshLink(path) }
+    file.original = .Some(readFleetSshContent(file.target)?)
+    file
+}
+
+priv fn readFleetSshContent(path: str) -> FleetSshContent
+    needs { std.sys.Fs } fails { FleetSshProblem, std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
+    defer std.sys.Fs.close(move fd)?
+    let stat = std.sys.Fs.stat_fd(fd)?
+    if !(stat.kind is .File) { fail FleetSshProblem { message: "$path is not a regular file" } }
+    FleetSshContent { id: fleetSshId(stat, path)?, bytes: std.sys.Fs.read_exact_at(fd, 0, stat.len)? }
+}
+
+priv fn fleetSshBytes(file: FleetSshFile) -> Option<Vec<u8>> {
+    if file.original is .Some(original) { .Some(original.bytes.clone()) } else { .None }
+}
+
+/// The text of a file that may be replaced whole, or nothing when it is not text.
+priv fn fleetSshText(file: FleetSshFile) -> Option<str> {
+    let text = std.text.from_utf8(fleetSshBytes(file) ?? []) catch { std.Malformed { .. } => return .None }
+    .Some(text)
+}
+
+priv fn fleetSshNames(ssh: str, fleet: haoshoku_shared.Fleet) -> Vec<str> {
+    let names = ["$ssh/config", "$ssh/$FLEET_SSH_FRAGMENT", "$ssh/known_hosts_fleet"]
+    for name in SSH_USER_FILES { names.push("$ssh/$name") }
+    for host in fleet.hosts {
+        if host.identityFile is .Some(name) { names.push("$ssh/$name") }
+    }
+    names
+}
+
+/// The only place where setup leaves a file alone that the JavaScript command would rewrite.
+/// The reason becomes a warning and all other steps continue.
+priv fn holdFleetSsh(file: FleetSshFile, names: Vec<str>, ours: bool, mut plan: FleetSshPlan) -> bool needs { std.sys.Fs } {
+    let reason = if ours { "" } else { "it has content that fleet SSH did not write. Move it to another file" }
+    for other in names {
+        if other != file.path && sameFleetSshFile(other, file) {
+            reason = "$other is the same file. Give each name its own file"
+        }
+    }
+    if reason.is_empty() { return false }
+    plan.warnings.push("Skipped ${file.path}: $reason, then retry haoshoku --fleet-ssh.")
+    true
+}
+
+/// Links and hard links both count. A dangling link still names the file it would share.
+priv fn sameFleetSshFile(other: str, file: FleetSshFile) -> bool needs { std.sys.Fs } {
+    try {
+        let target = std.sys.Fs.resolve(other)?
+        if target == file.target { return true }
+        let .Some(original) = file.original else { return false }
+        fleetSshId(std.sys.Fs.lstat(target)?, target)? == original.id
+    } catch { std.sys.IoError { .. } => false }
+}
