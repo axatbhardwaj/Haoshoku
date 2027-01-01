@@ -73,25 +73,29 @@ test "read-only terminal choice stays unchanged without a capture while Ghostty 
     provide { std.sys.Host } { checkReadOnlyDesktopSetting(.Preference)? }
 }
 
-test "terminal choice replaces a link to a read-only target without changing it" {
+test "terminal choice preserves a link to a read-only target while Ghostty config installs" {
     provide { std.sys.Host } {
         withDesktopFixture(.Ghostty) { fixture =>
-            let freshMode = modeUnderUmask("${fixture.root}/mode-reference")?
             let target = "${fixture.home}/target"
             desktopFixture(target, PARITY_PERSONAL, 0o444)?
             let old = std.sys.Fs.lstat(target)?
             std.sys.Fs.make_dir_all(desktopParent(fixture.preference)?)?
             std.sys.Fs.symlink("../target", fixture.preference)?
+            let link = std.sys.Fs.lstat(fixture.preference)?
+            let expected = [parityFile(PARITY_CONFIG, 0o644, GHOSTTY_FIXTURE),
+                parityLink(PARITY_PREFERENCE, "../target"), parityFile("target", 0o444, PARITY_PERSONAL)]
             for attempt in 0..2 {
                 let prior = parityTree(fixture.home)?
                 let messages: Vec<str> = []
                 configureGhosttyWithInfo(fixture.home, fixture.root, "", { msg => messages.push(msg.clone()) })?
+                assert sameDesktopFile(link, std.sys.Fs.lstat(fixture.preference)?)
+                assert std.sys.Fs.read_link(fixture.preference)? == "../target"
                 assertDesktopFile(target, PARITY_PERSONAL, 0o444)?
                 assert std.sys.Fs.lstat(target)?.inode == old.inode
-                assertDesktopFile(fixture.preference, GHOSTTY_PREFERENCE, freshMode)?
-                assertDesktopFile(fixture.capture, PARITY_PERSONAL, 0o444)?
-                assert parityTree(fixture.home)?.files.len() == 4
-                assert messages.filter({ msg => msg.starts_with("Skipped read-only ") }).is_empty()
+                assert parityTree(fixture.home)?.files == expected
+                assert messages.contains("Configured Ghostty.")
+                assert messages.filter({ msg => msg.starts_with("Skipped read-only ") }) ==
+                    ["Skipped read-only ${fixture.preference}; left it unchanged."]
                 if attempt == 1 { assertSameParityTree(fixture.home, prior)? }
             }
         }?
