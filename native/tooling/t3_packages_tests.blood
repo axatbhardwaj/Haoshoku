@@ -1,0 +1,121 @@
+namespace haoshoku_tooling
+
+test "arch packages parse pacman T3 epoch and final release before the shared floor" {
+    for (row, version) in [
+        ("t3code-bin 0.1.0-1\n", "0.1.0"),
+        ("t3code-bin 3:0.1.0-12.4.3\r\n", "0.1.0"),
+        ("t3code-bin 0:0.1.0+build-2.7-5.0", "0.1.0+build-2.7"),
+        ("t3code-bin 1:0.2.0-nightly.1+build-2-1.6", "0.2.0-nightly.1+build-2"),
+        ("t3code-bin 0.0.45-1", "0.0.45"),
+    ] {
+        assert parsePacmanT3Version(row) == .Some(version.clone())
+    }
+    for row in [
+        "", "t3code-nightly-bin 0.2.0-1", "t3code-bin unknown", "t3code-bin 0.1.0",
+        "t3code-bin :0.1.0-1", "t3code-bin x:0.1.0-1", "t3code-bin 1:2:0.1.0-1",
+        "t3code-bin 0.1.0-1..2", "t3code-bin 0.1.0-1.", "t3code-bin 0.1.0-.1",
+        "t3code-bin 0.1.0-1x", "t3code-bin  0.1.0-1", "t3code-bin\t0.1.0-1",
+        "t3code-bin 0.1.0-1\nother 4.0.0-1", "t3code-bin 0.1.0 -1",
+        "t3code-bin 01.1.0-1", "t3code-bin t3 v0.1.0-1",
+    ] {
+        assert parsePacmanT3Version(row).is_none()
+    }
+}
+
+test "arch packages hold nightly and every unmanaged T3 executable" {
+    for (nightly, unmanaged) in [(true, ""), (false, "t3"), (false, "t3code"),
+        (false, "t3code-nightly")] {
+        let commands: Vec<Vec<str>> = []
+        let warnings: Vec<str> = []
+        let batch = installArchPackageBatch(["t3code-bin", "zed"], .Some(.Yay),
+            haoshoku_runtime.Options {}, { name => name == unmanaged }, { argv, _ =>
+                commands.push(argv.clone())
+                if argv == ["pacman", "-Qq"] && nightly {
+                    haoshoku_runtime.Outcome { code: 0, stdout: "t3code-nightly-bin\n" }
+                } else { haoshoku_runtime.Outcome { code: 0 } }
+            }, { message => warnings.push(message.clone()) })
+        assert batch.held == ["t3code-bin"] && batch.installed == ["zed"]
+        assert commands == [["pacman", "-Qq"], ["pacman", "-Si", "zed"],
+            ["sudo", "-n", "pacman", "-S", "--needed", "--noconfirm", "zed"]]
+        assert warnings.len() == 1 && warnings[0].contains("unmanaged T3 installation")
+    }
+}
+
+test "arch packages check the stable floor both before skipping and after each install path" {
+    let supported = "t3code-bin 12:0.1.0+build-2-1.6\n"
+    let outcomes: Vec<(bool, haoshoku_runtime.Outcome)> = [
+        (true, haoshoku_runtime.Outcome { code: 0, stdout: supported.clone() }),
+        (false, haoshoku_runtime.Outcome { code: 0, stdout: "t3code-bin 8:0.0.45-1.6" }),
+        (false, haoshoku_runtime.Outcome { code: 0, stdout: "t3code-bin 0.4.0-rc.3-1" }),
+        (false, haoshoku_runtime.Outcome { code: 0, stdout: "wrong-name 0.4.0-1" }),
+        (false, haoshoku_runtime.Outcome { code: 0, stdout: "" }),
+        (false, haoshoku_runtime.Outcome { code: 1, stdout: supported.clone() }),
+        (false, haoshoku_runtime.Outcome { code: 127 }),
+        (false, haoshoku_runtime.Outcome { code: 0, timedOut: true, stdout: supported.clone() }),
+        (false, haoshoku_runtime.Outcome { code: 0, signal: 15, stdout: supported.clone() }),
+        (false, haoshoku_runtime.Outcome { code: 0, stdoutCapped: true, stdout: supported.clone() }),
+    ]
+    for (usable, version) in outcomes {
+        for mode in ["existing", "fresh", "partial", "retry"] {
+            let commands: Vec<Vec<str>> = []
+            let warnings: Vec<str> = []
+            let snapshots: u64 = 0
+            let versionQuery: Vec<str> = ["pacman", "-Q", "t3code-bin"]
+            let aurProbe: Vec<str> = ["paru", "-Si", "--aur", "t3code-bin"]
+            let aurBatch: Vec<str> = ["paru", "-S", "--needed", "--noconfirm",
+                "--batchinstall", "aur/t3code-bin"]
+            let aurSingle: Vec<str> = ["paru", "-S", "--needed", "--noconfirm", "aur/t3code-bin"]
+            let result = installArchPackageBatch(["t3code-bin"], .Some(.Paru),
+                haoshoku_runtime.Options {}, { _ => false }, { argv, opts =>
+                    commands.push(argv.clone())
+                    if argv == versionQuery {
+                        assert opts.ignoreInput && opts.stdout is .Capture
+                        return version.clone()
+                    }
+                    if argv == ["pacman", "-Qq"] {
+                        snapshots += 1
+                        let listed = mode == "existing" || (mode == "partial" && snapshots == 2)
+                        return haoshoku_runtime.Outcome { code: 0,
+                            stdout: if listed { "t3code-bin\n" } else { "" } }
+                    }
+                    let failed = argv == aurBatch && (mode == "partial" || mode == "retry")
+                    haoshoku_runtime.Outcome { code: if failed { 1 } else { 0 } }
+                }, { message => warnings.push(message.clone()) })
+            let expected: Vec<Vec<str>> = [["pacman", "-Qq"]]
+            if mode != "existing" {
+                expected.push(aurProbe)
+                expected.push(aurBatch.clone())
+                if mode != "fresh" { expected.push(["pacman", "-Qq"]) }
+                if mode == "retry" { expected.push(aurSingle) }
+            }
+            expected.push(versionQuery)
+            assert commands == expected
+            assert result.installed == (if usable && mode != "existing" { ["t3code-bin"] } else { [] })
+            assert result.skipped == (if usable && mode == "existing" { ["t3code-bin"] } else { [] })
+            assert result.held == (if usable { [] } else { ["t3code-bin"] })
+            assert result.failed.is_empty() && result.missing.is_empty()
+            if usable { assert warnings.is_empty() }
+            else { assert warnings.len() == 1 && warnings[0].contains("paru -S aur/t3code-bin") }
+        }
+    }
+}
+
+test "arch packages never substitute repository T3 when the stable AUR is unavailable" {
+    let helpers: Vec<Option<AurHelper>> = [.None, .Some(.Yay)]
+    for helper in helpers {
+        let commands: Vec<Vec<str>> = []
+        let result = installArchPackageBatch(["t3code-bin", "zed"], helper,
+            haoshoku_runtime.Options {}, { _ => false }, { argv, _ =>
+                commands.push(argv.clone())
+                if argv == ["yay", "-Si", "--aur", "t3code-bin"] {
+                    haoshoku_runtime.Outcome { code: 127 }
+                } else { haoshoku_runtime.Outcome { code: 0 } }
+            }, { _ => assert false })
+        let expected: Vec<Vec<str>> = [["pacman", "-Qq"]]
+        if helper.is_some() { expected.push(["yay", "-Si", "--aur", "t3code-bin"]) }
+        expected.push(["pacman", "-Si", "zed"])
+        expected.push(["sudo", "-n", "pacman", "-S", "--needed", "--noconfirm", "zed"])
+        assert commands == expected
+        assert result.missing == ["t3code-bin"] && result.installed == ["zed"]
+    }
+}
