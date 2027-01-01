@@ -220,8 +220,8 @@ test "Ardia discards staged data when the inspected file has changed" {
         std.sys.Fs.rename(path, "$root/original")?
         let _ = ardiaFixture(root, "concurrent edit")?
         let previous = std.sys.Fs.stat(path)?
-        let result = publishArdia("$root/ardia", .Some(old), "replacement") ?? false
-        assert !result
+        let result = finishArdia("$root/ardia", .Some(old), "replacement")
+        assert !result.ok && !result.changed && result.warning.is_empty()
         assert std.sys.Fs.stat(path)? == previous
         assert std.sys.Fs.stat("$root/original")?.mode == old.mode
         assert std.sys.Fs.list("$root/ardia")?.len() == 1
@@ -414,11 +414,30 @@ test "Ardia refuses a concurrent edit through another name before rename" {
         std.sys.Fs.write_all(fd, "concurrent edit")?
         let current = std.sys.Fs.stat(path)?
         assert current.file_id() == old.file_id() && current.mode == old.mode
-        let result = publishArdia("$root/ardia", .Some(old), "replacement") ?? false
-        assert !result
+        let result = finishArdia("$root/ardia", .Some(old), "replacement")
+        assert !result.ok && !result.changed && result.warning.is_empty()
         assert std.sys.Fs.stat(path)? == current
         assert std.sys.Fs.stat(other)? == current
         assert std.sys.Fs.read_text(path)? == "concurrent edit"
         assert std.sys.Fs.list("$root/ardia")?.len() == 1
+    }
+}
+
+test "Ardia prepares exact permissions before publishing the replacement" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let root = tmp.join("config")?
+        for mode in [0o600u32, 0o640u32, 0o644u32] {
+            let path = ardiaFixture(root, "{}", mode)?
+            let old = std.sys.Fs.stat(path)?
+            let stage = std.sys.AtomicFile.create(path, 0o600)?
+            let (name, fd) = stage.into_parts()
+            defer std.sys.Fs.remove_os(name)?
+            writeArdia(move fd, "pending", mode)?
+            assert (std.sys.Fs.stat_os(name)?.mode & 0o777) == mode.to_u16()
+            assert std.sys.Fs.stat(path)? == old
+            assert std.sys.Fs.read_text(path)? == "{}"
+        }
     }
 }
