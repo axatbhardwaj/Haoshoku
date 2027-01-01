@@ -60,7 +60,7 @@ priv fn ardiaPut(object: std.json.Value, key: str, value: std.json.Value) -> std
             if keys[i] != key { result.push(keys[i].clone(), values[i].clone()) }
         }
     }
-    result.push(key.clone(), value.clone())
+    result.push(key, value)
     result.finish()
 }
 
