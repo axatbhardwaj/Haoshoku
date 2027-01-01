@@ -1,0 +1,69 @@
+namespace haoshoku_verified
+
+priv struct ReleasePaths { sums: str, signature: str }
+
+priv fn uniqueKeys(value: std.json.Value) -> bool {
+    if value is .Object { keys, values } {
+        let seen: Map<str, bool> = Map.new()
+        for i in 0..keys.len() {
+            if seen.get(keys[i]) ?? false { return false }
+            seen.insert(keys[i].clone(), true)
+            if !uniqueKeys(values[i]) { return false }
+        }
+    }
+    let index: u64 = 0
+    while value.at_view(index) is .Some(item) {
+        if !uniqueKeys(item) { return false }
+        index += 1
+    }
+    true
+}
+
+priv fn checksumPath(targets: std.json.Value, key: str, filename: str) -> Option<str> {
+    let .Some(target) = targets.get_view(key) else { return .None }
+    let .Some(field) = target.get_view("url") else { return .None }
+    let .Some(url) = field.as_str() else { return .None }
+    let parts = url.split("/")
+    if parts.len() != 6 || !url.starts_with("/release/darkline/files/") ||
+        !validDigest(parts[4]) || std.text.ascii_lower_str(parts[4]) != parts[4] ||
+        parts[5] != filename { return .None }
+    .Some(url.clone())
+}
+
+// Value.parse accepts lone UTF-16 surrogates. Check the original escapes
+// after JSON syntax validation, skipping escaped backslashes.
+priv fn pairedSurrogates(text: str) -> bool {
+    let i: u64 = 0
+    let pending = false
+    while i < text.len() {
+        if i + 6 <= text.len() && text.byte(i) == 92 && text.byte(i + 1) == 117 &&
+            std.text.ascii_lower(text.byte(i + 2)) == 100 {
+            let nibble = std.text.ascii_lower(text.byte(i + 3))
+            // DC00–DFFF must immediately follow D800–DBFF.
+            if nibble >= 99 && nibble <= 102 {
+                if !pending { return false }
+                pending = false
+                i += 6
+                continue
+            }
+            if !pending && ((nibble >= 56 && nibble <= 57) || nibble == 97 || nibble == 98) {
+                pending = true
+                i += 6
+                continue
+            }
+        }
+        if pending { return false }
+        i += if text.byte(i) == 92 { 2 } else { 1 }
+    }
+    !pending
+}
+
+priv fn releasePaths(text: str) -> Option<ReleasePaths> {
+    let root = std.json.Value.parse(text) catch { std.json.Bad { .. } => return .None }
+    if !pairedSurrogates(text) || !uniqueKeys(root) { return .None }
+    let .Some(release) = root.get_view("release") else { return .None }
+    let .Some(targets) = release.get_view("targets") else { return .None }
+    let .Some(sums) = checksumPath(targets, "sha256sums", "SHA256SUMS") else { return .None }
+    let .Some(signature) = checksumPath(targets, "sha256sums-sig", "SHA256SUMS.sig") else { return .None }
+    .Some(ReleasePaths { sums, signature })
+}
