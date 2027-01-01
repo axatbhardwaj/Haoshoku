@@ -5,10 +5,17 @@ pub struct ArdiaSettings {
     changed: bool
     reason: str
     warning: str = ""
+    message: str = ""
 }
 
 priv fn ardiaFailure(reason: str) -> ArdiaSettings {
-    ArdiaSettings { ok: false, changed: false, reason: reason.clone() }
+    let message = match reason {
+        "read-only" => "Skipped Ardia config.json because setup cannot write to it. Check file permissions and run setup again.",
+        "concurrent-edit" => "Ardia config.json changed during setup. Review the file and run setup again.",
+        "unsafe-target" => "Check the Ardia path. The ardia directory and config.json must be a real directory and regular file, not links.",
+        _ => "",
+    }
+    ArdiaSettings { ok: false, changed: false, reason: reason.clone(), message }
 }
 
 priv fn safeArdiaPath(path: str) -> bool {
@@ -43,10 +50,19 @@ priv fn readArdia(path: str, old: std.sys.Stat) -> Vec<u8>
     let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
     defer std.sys.Fs.close(move fd)?
     let current = std.sys.Fs.stat_fd(fd)?
-    if !(current.kind is .File) || current.file_id() != old.file_id() {
+    if !(current.kind is .File) || current != old {
         fail std.sys.io(.Invalid, path)
     }
     std.sys.Fs.read_exact_at(fd, 0, current.len)?
+}
+
+// Opening without creation or truncation checks effective write access.
+// Verify the descriptor still refers to the version we parsed.
+priv fn checkArdiaWrite(path: str, old: std.sys.Stat)
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .ReadWriteNoFollow)?
+    defer std.sys.Fs.close(move fd)?
+    if std.sys.Fs.stat_fd(fd)? != old { fail std.sys.io(.Invalid, path) }
 }
 
 priv fn writeArdia(move fd: std.os.Fd, text: [u8], mode: u32)
@@ -63,7 +79,7 @@ priv fn discardArdia(temp: str, owned: std.sys.Stat) needs { std.sys.Fs } {
     }
 }
 
-priv fn publishArdia(dir: str, old: Option<std.sys.Stat>, text: [u8])
+priv fn publishArdia(dir: str, old: Option<std.sys.Stat>, text: [u8]) -> bool
     needs { std.sys.Fs } fails { std.sys.IoError } {
     let path = "$dir/config.json"
     // Creation applies the process umask. Keep replacements private
@@ -83,31 +99,28 @@ priv fn publishArdia(dir: str, old: Option<std.sys.Stat>, text: [u8])
             fail std.sys.io(.Invalid, path)
         }
     }
-    errdefer discardArdia(temp, owned)
+    defer discardArdia(temp, owned)
     let mode = owned.mode.to_u32() & 0o777
     if old is .Some(info) { mode = info.mode.to_u32() & 0o777 }
     writeArdia(move fd, text, mode)?
-    let current = inspectArdia(dir, false)?
-    if old is .Some(before) {
-        let .Some(now) = current else { fail std.sys.io(.Invalid, path) }
-        if before != now {
-            fail std.sys.io(.Invalid, path)
-        }
-    } else if current is .Some(_) { fail std.sys.io(.Invalid, path) }
     let pending = std.sys.Fs.lstat(temp)?
     if !(pending.kind is .File) || pending.file_id() != owned.file_id() ||
         (pending.mode.to_u32() & 0o777) != mode { fail std.sys.io(.Invalid, path) }
+    // A concurrent writer can still race the final check and rename.
+    if inspectArdia(dir, false)? != old { return false }
     std.sys.Fs.rename(temp, path)?
+    true
 }
 
 priv fn finishArdia(dir: str, old: Option<std.sys.Stat>, text: [u8]) -> ArdiaSettings
     needs { std.sys.Fs } {
-    publishArdia(dir, old, text) catch {
+    let published = publishArdia(dir, old, text) catch {
         std.sys.IoError { kind, .. } => {
             if kind is .Invalid { return ardiaFailure("unsafe-target") }
             return ardiaFailure("io-error")
         }
     }
+    if !published { return ardiaFailure("concurrent-edit") }
     let warning = ""
     if old is .Some(info) && info.nlink > 1 {
         warning = "Ardia config.json was replaced. Other hard links retain the old content and are no longer linked to this file."
@@ -160,7 +173,12 @@ priv fn updateArdia(dir: str) -> ArdiaSettings needs { std.sys.Fs } fails { std.
     let initial = "{\n  \"settings\": {\n    \"openLinksInLittleArdia\": false\n  }\n}\n"
     let output = initial.into_bytes().into_vec()
     if old is .Some(info) {
-        let bytes = readArdia("$dir/config.json", info)?
+        let bytes = readArdia("$dir/config.json", info) catch {
+            std.sys.IoError { kind, .. } => {
+                if kind is .Invalid || kind is .NotFound { return ardiaFailure("concurrent-edit") }
+                return ardiaFailure("io-error")
+            }
+        }
         let data = bytes.view_of()
         let text = std.text.from_utf8_lossy(data).into_bytes()
         let limit = std.json.MAX_VALUE_DEPTH
@@ -198,10 +216,21 @@ priv fn updateArdia(dir: str) -> ArdiaSettings needs { std.sys.Fs } fails { std.
                 output = spliceArdia(data, field, "false")
             }
         }
+        checkArdiaWrite("$dir/config.json", info) catch {
+            std.sys.IoError { kind, .. } => {
+                if kind is .Invalid || kind is .NotFound { return ardiaFailure("concurrent-edit") }
+                // Linux EROFS is reported as an unclassified errno.
+                if kind is .Denied || kind is .NotPermitted || kind is .Other { code: 30 } {
+                    return ardiaFailure("read-only")
+                }
+                return ardiaFailure("io-error")
+            }
+        }
     }
     finishArdia(dir, old, output.view_of())
 }
 
+/// Show a nonempty message on a skipped step and continue setup.
 /// Display a nonempty warning once after a successful hard-link swap.
 /// Supply absolute home and configHome, or "" for home/.config. The caller
 /// resolves absolute XDG_CONFIG_HOME only when home was not explicit.

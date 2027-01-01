@@ -88,7 +88,11 @@ priv fn repoCause(label: str, out: haoshoku_runtime.Outcome) -> str {
     if out.stderrCapped || out.stderr.len() > 65536 { return "" }
     let safe = haoshoku_runtime.redactLog(out.stderr).trim().clone()
     if safe.is_empty() { return "" }
-    if safe.len() > 512 { return " $label: ${safe[0..safe.floor_char_boundary(512)]}…" }
+    if safe.len() > 512 {
+        let start = safe.len() - 512
+        while safe.floor_char_boundary(start) != start { start += 1 }
+        return " $label: …${safe[start..safe.len()]}"
+    }
     " $label: $safe"
 }
 
@@ -174,7 +178,7 @@ pub fn configureArdiaRepo(input: ArdiaRepoInputs,
             result.rollbackFailed = !repoExited(undo)
             result.warning = if result.rollbackFailed {
                 "pacman.conf changed and rollback failed. Check it before retrying.${repoCause("Rollback", undo)}"
-            } else { "pacman.conf changed. The Ardia append was rolled back." }
+            } else { "pacman.conf changed. The Ardia append was rolled back. Run setup again." }
             return result
         }
         offset = bytes.clone()
