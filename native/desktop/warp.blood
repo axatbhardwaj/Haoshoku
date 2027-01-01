@@ -76,12 +76,11 @@ priv fn configureWarpSettings(path: str, theme: str, info: str -> (), warn: str 
     needs { std.sys.Fs } fails { std.sys.IoError } {
     std.sys.Fs.make_dir_all(desktopParent(path)?)?
     let file = inspectDesktopPath(path)?
-    let before = if file.state is .BrokenLink(_) { [] } else { desktopBytes(file)? }
+    let .Some(before) = readDesktopSetting(file)? else {
+        return warn(desktopReadOnlyMessage(path))
+    }
     let original = std.text.from_utf8(before) catch {
-        std.Malformed { .. } => {
-            warn("Leaving Warp settings unchanged at $path because they are not UTF-8.")
-            return
-        }
+        std.Malformed { .. } => return warn("Leaving Warp settings unchanged at $path because they are not UTF-8.")
     }
     let .Some(after) = patchWarpSettings(original, theme) else {
         warn("Leaving Warp settings unchanged at $path because the managed fields are ambiguous or contain multiline text.")
