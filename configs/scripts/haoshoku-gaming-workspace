@@ -314,16 +314,34 @@ set_split_lock_mitigate() {
   "$SUDO" -n /usr/bin/sysctl -q -w "kernel.split_lock_mitigate=$1" >/dev/null 2>&1
 }
 
-# Lifts the penalty and prints the value to restore at exit; prints nothing when there
-# is nothing to undo -- already lifted by someone else, unreadable, or sudo refused.
+# Success means this launch changed the setting and must restore it.
 lift_split_lock_penalty() {
   local current
-  current="$(cat "$SPLIT_LOCK_FILE" 2>/dev/null)" || return 0
-  [ "$current" = 1 ] || return 0
-  if set_split_lock_mitigate 0; then
-    printf '1\n'
+  current="$(cat "$SPLIT_LOCK_FILE" 2>/dev/null)" || return 1
+  [ "$current" = 1 ] || return 1
+  set_split_lock_mitigate 0
+}
+
+handle_place_signal() {
+  if [ -n "$game" ]; then
+    interrupted=1
+    forward_signal "$1" "$game"
+  else
+    pending_signal="${pending_signal:-$1}"
   fi
-  return 0
+}
+
+cleanup_place() {
+  if [ -n "$place_split_lock_restore" ]; then
+    set_split_lock_mitigate "$place_split_lock_restore" || true
+  fi
+  if [ -n "$place_watcher" ]; then
+    forward_signal TERM "$place_watcher"
+    wait "$place_watcher" 2>/dev/null || true
+  fi
+  if [ -n "$place_clients" ]; then
+    rm -f -- "$place_clients" || true
+  fi
 }
 
 cmd_place() {
@@ -331,10 +349,13 @@ cmd_place() {
   shift
   [ "$#" -gt 0 ] || { echo "usage: haoshoku-gaming-workspace place -- <command...>" >&2; return 2; }
 
-  local clients
-  clients="$(mktemp 2>/dev/null)" || clients=""
-  # shellcheck disable=SC2064  # expand $clients now, not at trap time
-  [ -n "$clients" ] && trap "rm -f '$clients'" EXIT
+  local game="" pending_signal="" interrupted=0
+  # EXIT can run after cmd_place's local variables are out of scope.
+  place_clients="" place_watcher="" place_split_lock_restore=""
+  trap cleanup_place EXIT
+  trap 'handle_place_signal TERM' TERM
+  trap 'handle_place_signal INT' INT
+  place_clients="$(mktemp 2>/dev/null)" || place_clients=""
 
   # The game runs in the background only so its pid is knowable; this script still
   # blocks on it, so Steam sees the wrapper live exactly as long as the game does.
@@ -348,26 +369,37 @@ cmd_place() {
   # eaten this game four times, to buy transparency for a signal Steam never sends.
   # Steam's stop button is SIGTERM, which is unaffected and is covered by the tests.
   #
-  # Restored after the wait below, so a stop from Steam restores it too. Only a SIGKILL
-  # of this wrapper skips the restore, and a reboot resets the kernel default anyway.
   # Two overlapping launches share one setting: the first to exit re-arms it.
-  local split_lock_restore
-  split_lock_restore="$(lift_split_lock_penalty)"
-
-  "$@" &
-  local game=$!
-
-  local watcher=""
-  if [ -n "$clients" ] && WORKSPACE_ID="$(resolve_workspace)"; then
-    watch_and_place "$game" "$clients" >/dev/null 2>&1 &
-    watcher=$!
+  if lift_split_lock_penalty; then
+    place_split_lock_restore=1
   fi
 
-  # Steam's stop button signals the wrapper; the game tree is what should receive it.
-  # The flag is what makes the wait loop below correct -- see the comment there.
-  local interrupted=0
-  trap 'interrupted=1; forward_signal TERM "$game"' TERM
-  trap 'interrupted=1; forward_signal INT "$game"' INT
+  # A stop during startup can cancel before a game exists.
+  if [ -n "$pending_signal" ]; then
+    cleanup_place
+    trap - EXIT TERM INT
+    case "$pending_signal" in
+      INT) return 130 ;;
+      TERM) return 143 ;;
+    esac
+  fi
+
+  "$@" &
+  game=$!
+  if [ -n "$pending_signal" ]; then
+    handle_place_signal "$pending_signal"
+  fi
+
+  # Bash defers traps during a blocked command substitution.
+  # Look up the workspace in the watcher so wait can handle stops.
+  if [ -n "$place_clients" ]; then
+    (
+      if WORKSPACE_ID="$(resolve_workspace)"; then
+        watch_and_place "$game" "$place_clients" >/dev/null 2>&1
+      fi
+    ) &
+    place_watcher=$!
+  fi
 
   local status=0
   # Save and restore rather than asserting: this function is reachable from a shell that
@@ -391,15 +423,9 @@ cmd_place() {
   done
   [ "$had_errexit" -eq 1 ] && set -e
 
-  if [ -n "$watcher" ]; then
-    kill "$watcher" 2>/dev/null || true
-    wait "$watcher" 2>/dev/null || true
-  fi
-
-  if [ -n "$split_lock_restore" ]; then
-    set_split_lock_mitigate "$split_lock_restore" || true
-  fi
-
+  game=""
+  cleanup_place
+  trap - EXIT TERM INT
   return "$status"
 }
 
