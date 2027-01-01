@@ -35,7 +35,8 @@ test "appearance installs staged pinned theme and applies in order" {
             if argv[0] == "git" && argv[1] == "checkout" { assert opts.cwd == staged }
             if argv[0] == "omarchy" {
                 assert opts.cwd == ""
-                assert (std.sys.Fs.read_text(tpl) catch { _ => "" }) == "size = 24\n"
+                let template: Option<str> = try std.sys.Fs.read_text(tpl)
+                assert template is .Some("size = 24\n")
             }
             haoshoku_runtime.Outcome { code: 0 }
         }, { _, _ => false }, { _ => () }, { _ => () })
