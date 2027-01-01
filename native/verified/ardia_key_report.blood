@@ -1,14 +1,16 @@
 namespace haoshoku_verified
 
-priv struct ArdiaPrimary { fingerprint: str, validity: str }
+priv struct ArdiaPrimary { fingerprint: str, validity: str, usable: bool }
 
 /// Reads `gpg --with-colons` output. Field 1 is validity, 9 the fingerprint and
-/// 11 the capabilities. Returns None unless the report holds exactly one usable
-/// primary key, so a subkey fingerprint can never stand in for the pin.
-priv fn soleArdiaPrimary(report: str) -> Option<ArdiaPrimary> {
+/// 11 the capabilities. Returns None unless the report holds exactly one primary
+/// key, so a subkey fingerprint can never stand in for the pin. usable is false
+/// for a well-formed key that is revoked, expired, disabled or unable to sign.
+priv fn readArdiaPrimary(report: str) -> Option<ArdiaPrimary> {
     let primaries: u64 = 0
     let fingerprint = ""
     let validity = ""
+    let usable = false
     let inPrimary = false
     for line in report.split("\n") {
         if line.is_empty() { continue }
@@ -17,13 +19,15 @@ priv fn soleArdiaPrimary(report: str) -> Option<ArdiaPrimary> {
             "pub" => {
                 primaries += 1
                 if primaries > 1 || fields.len() < 12 { return .None }
-                // Revoked, expired, disabled, invalid and never-trusted keys have
-                // other letters. GnuPG 2.x reports disabled as "D" in field 11.
+                // Uppercase S means the key or a subkey can sign now. GnuPG 2.x
+                // marks a disabled key with "D" there, not in the validity.
                 match fields[1] {
-                    "-" | "o" | "q" | "m" | "f" | "u" => validity = fields[1].clone(),
+                    "-" | "o" | "q" | "m" | "f" | "u" =>
+                        usable = fields[11].contains("S") && !fields[11].contains("D"),
+                    "r" | "e" | "d" | "i" | "n" => usable = false,
                     _ => return .None,
                 }
-                if fields[11].contains("D") { return .None }
+                validity = fields[1].clone()
                 inPrimary = true
             },
             "sub" => {
@@ -44,5 +48,10 @@ priv fn soleArdiaPrimary(report: str) -> Option<ArdiaPrimary> {
         }
     }
     if fingerprint.is_empty() { return .None }
-    .Some(ArdiaPrimary { fingerprint, validity })
+    .Some(ArdiaPrimary { fingerprint, validity, usable })
+}
+
+priv fn soleArdiaPrimary(report: str) -> Option<ArdiaPrimary> {
+    let .Some(key) = readArdiaPrimary(report) else { return .None }
+    if key.usable { .Some(key) } else { .None }
 }
