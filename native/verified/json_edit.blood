@@ -1,0 +1,44 @@
+namespace haoshoku_verified
+
+/// Caller supplies a validated JSON object and an encoded replacement value.
+/// Use the standard lexer for byte offsets. Cursor.next_field would impose
+/// its own 128-level limit on documents already validated up to 256.
+priv fn editJsonField(source: str, key: str, replacement: str) -> str fails { std.json.Bad } {
+    let owned = source.clone().into_bytes()
+    let data = owned.view_of()
+    let at = std.json.skip_ws(data, 0) + 1
+    let insert = at
+    let separator = ""
+    let start: u64 = 0
+    let end: u64 = 0
+    while at < source.len() {
+        let name = std.json.skip_ws(data, at)
+        if std.json.lex(data, mut at) is .Close { break }
+        let decoded = std.json.decode<str>(source[name..at])?
+        let _ = std.json.lex(data, mut at) // colon
+        let value = std.json.skip_ws(data, at)
+        let depth: u64 = 0
+        loop {
+            let token = std.json.lex(data, mut at)
+            if token is .Open || token is .OpenList { depth += 1 }
+            if token is .Close || token is .CloseList { depth -= 1 }
+            if depth == 0 { break }
+        }
+        if decoded == key {
+            start = value
+            end = at
+        }
+        insert = at
+        separator = ","
+        if std.json.lex(data, mut at) is .Close { break }
+    }
+    if end > 0 {
+        let before = source[0..start]
+        let after = source[end..source.len()]
+        return "$before$replacement$after"
+    }
+    let before = source[0..insert]
+    let after = source[insert..source.len()]
+    let encoded = std.json.encode(key)
+    "$before$separator$encoded:$replacement$after"
+}

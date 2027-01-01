@@ -1,0 +1,51 @@
+namespace haoshoku_verified
+
+test "brave flags skip before validating when Brave is absent" {
+    let absent = planBraveOriginFlags(false, .Unreadable, .None, .None)
+    assert absent.skipped && absent.bytes.is_none() && absent.warning.is_empty()
+}
+
+test "brave flags refuse invalid original snapshots with caller warnings" {
+    for input in [BrowserConfig.Unreadable, .Text(""), .Text("{"), .Text("[]"), .Text("null"), .Text("42"), .Text("\"x\"")] {
+        let plan = planBraveOriginFlags(true, input, .Some("--stock"), .None)
+        assert plan.skipped && plan.bytes.is_none()
+        assert plan.warning.contains("~/.haoshoku.json") && plan.warning.ends_with("leaving brave-origin-flags.conf unchanged.")
+    }
+    let failure = planBraveOriginFlags(true, .Unreadable, .None, .None)
+    assert failure.warning.starts_with("Unreadable")
+}
+
+test "brave flags reject malformed override lists before stock selection" {
+    for value in ["null", "[]", "{\"extras\":[]}", "{\"extra\":false}", "{\"extra\":[2]}",
+        "{\"disable\":[\" \\uFEFF\"]}", "{\"extra\":[\"--x\\r\"]}", "{\"disable\":[\"--a\\n--b\"]}",
+        "{\"extra\":[],\"disable\":null}", "{\"extra\":[],\"extra\":42}"] {
+        let input = BrowserConfig.Text("{\"braveOriginFlags\":$value}")
+        let plan = planBraveOriginFlags(true, input, .None, .None)
+        assert plan.skipped && plan.bytes.is_none() && plan.warning.starts_with("Invalid braveOriginFlags")
+    }
+}
+
+test "brave flags prefer even empty system stock then user then exact builtins" {
+    let user = Option.Some("--user")
+    for stock in ["", " # comment\r\n\t"] {
+        assert planBraveOriginFlags(true, .Missing, .Some(stock.clone()), user).bytes == .Some("\n")
+    }
+    let empty = BrowserConfig.Text("{\"other\":1}")
+    assert planBraveOriginFlags(true, empty, .None, user).bytes == .Some("--user\n")
+    let builtin = planBraveOriginFlags(true, .Missing, .None, .None)
+    assert !builtin.skipped && builtin.warning.is_empty()
+    assert builtin.bytes == .Some("--ozone-platform=wayland\n--ozone-platform-hint=wayland\n--password-store=gnome-libsecret\n--enable-features=TouchpadOverscrollHistoryNavigation,OverlayScrollbar,AcceleratedVideoDecodeLinuxGL,AcceleratedVideoDecodeLinuxZeroCopyGL,AcceleratedVideoEncoder\n--load-extension=/usr/share/omarchy/default/chromium/extensions/copy-url,/usr/share/omarchy/default/chromium/extensions/yt-dlp,/usr/share/omarchy/default/chromium/extensions/whatsapp-slim\n--no-default-browser-check\n--no-first-run\n")
+}
+
+test "brave flags trim comments and deduplicate only complete lines in order" {
+    let stock = "\u{feff} # head\n--b  \r\n --a # inline\n\u{a0}--b\n--b=2\n\n\u{85}--c\t"
+    let plan = planBraveOriginFlags(true, .Missing, .Some(stock), .Some("--ignore"))
+    assert plan.bytes == .Some("--b\n--a # inline\n--b=2\n\u{85}--c\n")
+}
+
+test "brave flags disable names or exact values before adding unique extras" {
+    let original = BrowserConfig.Text("{\"braveOriginFlags\":null,\"braveOriginFlags\":{\"extra\":1,\"\\u0065xtra\":[\" --a=x \",\"--b=2\",\"--a=x\",\"#extra\"],\"disable\":[\" --a \",\"--b=1\",\"--c=x=y\"]}}")
+    let stock = "--a=x\n--abc\n--a=y\n--a\n--b=1\n--b=2\n--b=1=x\n--c=x=y\n--c=x\n"
+    let plan = planBraveOriginFlags(true, original, .Some(stock), .None)
+    assert plan.bytes == .Some("--abc\n--b=2\n--b=1=x\n--c=x\n--a=x\n#extra\n")
+}

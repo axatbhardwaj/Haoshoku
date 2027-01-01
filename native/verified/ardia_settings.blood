@@ -1,0 +1,219 @@
+namespace haoshoku_verified
+
+pub struct ArdiaSettings {
+    ok: bool
+    changed: bool
+    reason: str
+    warning: str = ""
+}
+
+priv fn ardiaFailure(reason: str) -> ArdiaSettings {
+    ArdiaSettings { ok: false, changed: false, reason: reason.clone() }
+}
+
+priv fn safeArdiaPath(path: str) -> bool {
+    path.starts_with("/") && !path.contains("\u{0}") && !path.split("/").contains("..")
+}
+
+// Ancestors (including ~/.config) may be links. Inspect the Ardia
+// directory itself and its config without following their final links.
+priv fn inspectArdia(dir: str, create: bool) -> Option<std.sys.Stat>
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let info = std.sys.Fs.lstat(dir) catch {
+        std.sys.IoError { kind, .. } => {
+            if !create || !(kind is .NotFound) { fail std.sys.io(kind, dir) }
+            std.sys.Fs.make_dir_all(dir)?
+            std.sys.Fs.lstat(dir)?
+        }
+    }
+    if !(info.kind is .Dir) { fail std.sys.io(.Invalid, dir) }
+    let path = "$dir/config.json"
+    let file = std.sys.Fs.lstat(path) catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is .NotFound { return .None }
+            fail std.sys.io(kind, path)
+        }
+    }
+    if !(file.kind is .File) { fail std.sys.io(.Invalid, path) }
+    .Some(file)
+}
+
+priv fn readArdia(path: str, old: std.sys.Stat) -> Vec<u8>
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
+    defer std.sys.Fs.close(move fd)?
+    let current = std.sys.Fs.stat_fd(fd)?
+    if !(current.kind is .File) || current.file_id() != old.file_id() {
+        fail std.sys.io(.Invalid, path)
+    }
+    std.sys.Fs.read_exact_at(fd, 0, current.len)?
+}
+
+priv fn writeArdia(move fd: std.os.Fd, text: [u8], mode: u32)
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    defer std.sys.Fs.close(move fd)?
+    std.sys.Fs.write_all(fd, text)?
+    std.sys.set_file_mode(fd, mode)?
+}
+
+priv fn discardArdia(temp: str, owned: std.sys.Stat) needs { std.sys.Fs } {
+    let info = std.sys.Fs.lstat(temp) catch { std.sys.IoError { .. } => return }
+    if info.kind is .File && info.file_id() == owned.file_id() {
+        std.sys.Fs.remove(temp) ?? ()
+    }
+}
+
+priv fn publishArdia(dir: str, old: Option<std.sys.Stat>, text: [u8])
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = "$dir/config.json"
+    // Creation applies the process umask. Keep replacements private
+    // until the original permissions are restored on the staged file.
+    let requested: u32 = if old.is_none() { 0o644 } else { 0o600 }
+    let stage = std.sys.AtomicFile.create(path, requested)?
+    let (name, fd) = stage.into_parts()
+    let owned = std.sys.Fs.stat_fd(fd) catch {
+        std.sys.IoError { kind, .. } => {
+            std.sys.Fs.close_quiet(move fd)
+            fail std.sys.io(kind, path)
+        }
+    }
+    let temp = name.to_str() catch {
+        std.Malformed { .. } => {
+            std.sys.Fs.close_quiet(move fd)
+            fail std.sys.io(.Invalid, path)
+        }
+    }
+    errdefer discardArdia(temp, owned)
+    let mode = owned.mode.to_u32() & 0o777
+    if old is .Some(info) { mode = info.mode.to_u32() & 0o777 }
+    writeArdia(move fd, text, mode)?
+    let current = inspectArdia(dir, false)?
+    if old is .Some(before) {
+        let .Some(now) = current else { fail std.sys.io(.Invalid, path) }
+        if before != now {
+            fail std.sys.io(.Invalid, path)
+        }
+    } else if current is .Some(_) { fail std.sys.io(.Invalid, path) }
+    let pending = std.sys.Fs.lstat(temp)?
+    if !(pending.kind is .File) || pending.file_id() != owned.file_id() ||
+        (pending.mode.to_u32() & 0o777) != mode { fail std.sys.io(.Invalid, path) }
+    std.sys.Fs.rename(temp, path)?
+}
+
+priv fn finishArdia(dir: str, old: Option<std.sys.Stat>, text: [u8]) -> ArdiaSettings
+    needs { std.sys.Fs } {
+    publishArdia(dir, old, text) catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is .Invalid { return ardiaFailure("unsafe-target") }
+            return ardiaFailure("io-error")
+        }
+    }
+    let warning = ""
+    if old is .Some(info) && info.nlink > 1 {
+        warning = "Ardia config.json was replaced. Other hard links retain the old content and are no longer linked to this file."
+    }
+    ArdiaSettings { ok: true, changed: true, reason: "updated", warning }
+}
+
+// Offsets must refer to the original bytes, including malformed UTF-8.
+// Like editJsonField, use the standard lexer on validated JSON and keep
+// the last matching member. Missing members go after the last value.
+priv struct ArdiaField { start: u64, end: u64, comma: str }
+
+priv fn ardiaField(data: [u8], object: u64, key: str) -> ArdiaField fails { std.json.Bad } {
+    let at = object + 1
+    let insert = at
+    let comma = ""
+    let found: Option<ArdiaField> = .None
+    while at < data.len() {
+        let name = std.json.skip_ws(data, at)
+        if std.json.lex(data, mut at) is .Close { break }
+        let decoded = std.json.decode<str>(std.text.from_utf8_lossy(data[name..at]))?
+        let _ = std.json.lex(data, mut at)
+        let start = std.json.skip_ws(data, at)
+        let depth: u64 = 0
+        loop {
+            let token = std.json.lex(data, mut at)
+            if token is .Open || token is .OpenList { depth += 1 }
+            if token is .Close || token is .CloseList { depth -= 1 }
+            if depth == 0 { break }
+        }
+        if decoded == key { found = .Some(ArdiaField { start, end: at, comma: "" }) }
+        insert = at
+        comma = ","
+        if std.json.lex(data, mut at) is .Close { break }
+    }
+    found ?? ArdiaField { start: insert, end: insert, comma }
+}
+
+priv fn spliceArdia(data: [u8], field: ArdiaField, value: str) -> Vec<u8> {
+    let output = std.bytes.Bytes.new()
+    output.push_bytes(data[0..field.start])
+    output.push_str(field.comma)
+    output.push_str(value)
+    output.push_bytes(data[field.end..data.len()])
+    output.into_vec()
+}
+
+priv fn updateArdia(dir: str) -> ArdiaSettings needs { std.sys.Fs } fails { std.sys.IoError } {
+    let old = inspectArdia(dir, true)?
+    let initial = "{\n  \"settings\": {\n    \"openLinksInLittleArdia\": false\n  }\n}\n"
+    let output = initial.into_bytes().into_vec()
+    if old is .Some(info) {
+        let bytes = readArdia("$dir/config.json", info)?
+        let data = bytes.view_of()
+        let text = std.text.from_utf8_lossy(data).into_bytes()
+        let limit = std.json.MAX_VALUE_DEPTH
+        let root = std.json.decode_value_bytes(text.view_of(), limit) catch {
+            std.json.Bad { expected, .. } => {
+                if expected == "at most $limit levels of nesting" { return ardiaFailure("nesting-limit") }
+                return ardiaFailure("invalid-config")
+            }
+        }
+        if !root.is_object() { return ardiaFailure("invalid-config") }
+        // The lexer requires UTF-8. Both searched keys are ASCII, so a
+        // one-byte placeholder per non-ASCII byte keeps raw offsets exact
+        // without ever turning an unrelated key into a match.
+        let scan = bytes.clone()
+        for i in 0..scan.len() {
+            if scan[i] >= 128 { scan[i] = 63 }
+        }
+        let tokens = scan.view_of()
+        let settings = ardiaField(tokens, std.json.skip_ws(tokens, 0), "settings") catch {
+            std.json.Bad { .. } => return ardiaFailure("invalid-config")
+        }
+        if settings.start == settings.end {
+            output = spliceArdia(data, settings, "\"settings\":{\"openLinksInLittleArdia\":false}")
+        } else {
+            if data[settings.start] != 123 { return ardiaFailure("invalid-config") }
+            let field = ardiaField(tokens, settings.start, "openLinksInLittleArdia") catch {
+                std.json.Bad { .. } => return ardiaFailure("invalid-config")
+            }
+            if field.start == field.end {
+                output = spliceArdia(data, field, "\"openLinksInLittleArdia\":false")
+            } else {
+                if data[field.start] == 102 { // false is the only JSON token starting with f
+                    return ArdiaSettings { ok: true, changed: false, reason: "unchanged" }
+                }
+                output = spliceArdia(data, field, "false")
+            }
+        }
+    }
+    finishArdia(dir, old, output.view_of())
+}
+
+/// Display a nonempty warning once after a successful hard-link swap.
+/// Supply absolute home and configHome, or "" for home/.config. The caller
+/// resolves absolute XDG_CONFIG_HOME only when home was not explicit.
+/// A nesting-limit result leaves the file untouched when the standard
+/// JSON decoder cannot represent its depth.
+pub fn configureArdiaSettings(home: str, configHome: str) -> ArdiaSettings needs { std.sys.Fs } {
+    let root = if configHome.is_empty() { "$home/.config" } else { configHome.clone() }
+    if !safeArdiaPath(home) || !safeArdiaPath(root) { return ardiaFailure("unsafe-target") }
+    updateArdia("$root/ardia") catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is .Invalid { return ardiaFailure("unsafe-target") }
+            ardiaFailure("io-error")
+        }
+    }
+}
