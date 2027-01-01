@@ -7,6 +7,120 @@ priv fn fixture(path: str, data: str, mode: u32) needs { std.sys.Fs } fails { st
     std.sys.set_file_mode(fd, mode)?
 }
 
+test "backupFile saves regular bytes and returns a fresh collision suffix on rerun" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let path = tmp.join("settings")?
+        let orig = "${path}.orig"
+        let capture = "${path}.haoshoku-first-capture"
+        let stamp = std.sys.Clock.wall().ns / 1000000
+        let slot = "${path}.bak.$stamp"
+        let bytes: Vec<u8> = [0, 255, 10]
+        fixture(path, "", 0o600)?
+        std.sys.Fs.write(path, bytes)?
+        fixture(orig, "legacy settings", 0o640)?
+        let liveId = entryId(path)?
+        let origId = entryId(orig)?
+
+        assert backupFile(path)? == .Some(slot.clone())
+        fixture("${slot}.1", "occupied", 0o640)?
+        assert backupFile(path)? == .Some("${slot}.2")
+        for saved in ["${path}.bak", slot.clone(), "${slot}.2"] {
+            assert std.sys.Fs.read(saved)? == bytes
+            assert permissions(saved)? == 0o600
+        }
+        assert std.sys.Fs.read_text("${slot}.1")? == "occupied"
+        assert permissions("${slot}.1")? == 0o640
+        assert std.sys.Fs.read_text(capture)? == "legacy settings"
+        assert permissions(capture)? == 0o600
+        assert entryId(orig)? == origId && permissions(orig)? == 0o640
+        assert std.sys.Fs.read_text(orig)? == "legacy settings"
+        assert entryId(path)? == liveId && permissions(path)? == 0o600
+        assert std.sys.Fs.read(path)? == bytes
+    }
+}
+
+test "backupFile saves target bytes beside a link in a linked folder" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let root = tmp.path()
+        let path = "$root/prefs/settings"
+        let target = "$root/target"
+        std.sys.Fs.make_dir_all("$root/storage")?
+        std.sys.Fs.symlink("storage", "$root/prefs")?
+        std.sys.Fs.symlink("../bridge", path)?
+        std.sys.Fs.symlink("target", "$root/bridge")?
+        fixture(target, "linked settings", 0o640)?
+        let linkId = entryId(path)?
+        let targetId = entryId(target)?
+        let stamp = std.sys.Clock.wall().ns / 1000000
+
+        assert backupFile(path)? == .Some("${path}.bak.$stamp")
+        for suffix in [".bak.$stamp", ".bak", ".haoshoku-first-capture"] {
+            let saved = "$root/storage/settings$suffix"
+            assert std.sys.Fs.read_text(saved)? == "linked settings"
+            assert permissions(saved)? == 0o640
+        }
+        assert !std.sys.Fs.exists("${target}.bak")?
+        assert entryId(path)? == linkId && entryId(target)? == targetId
+        assert std.sys.Fs.read_link(path)? == "../bridge"
+        assert std.sys.Fs.read_link("$root/bridge")? == "target"
+        assert std.sys.Fs.read_link("$root/prefs")? == "storage"
+        assert std.sys.Fs.read_text(target)? == "linked settings"
+        assert permissions(target)? == 0o640
+    }
+}
+
+test "backupFile skips absent targets and rejects non-files without writing" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let root = tmp.path()
+        std.sys.Fs.symlink("missing", "$root/dangling")?
+        std.sys.Fs.symlink("loop", "$root/loop")?
+        std.sys.Fs.make_dir_all("$root/dir")?
+        std.sys.Fs.symlink("dir", "$root/dir-link")?
+        for name in ["missing", "dangling", "loop"] {
+            assert backupFile("$root/$name")? == .None
+        }
+        for path in ["$root/dir", "$root/dir-link"] {
+            let result = try backupFile(path)
+            assert result is .Err(std.sys.IoError { kind: .Invalid, path: label }) && label == path
+        }
+        assert std.sys.Fs.read_link("$root/dangling")? == "missing"
+        assert std.sys.Fs.read_link("$root/loop")? == "loop"
+        assert std.sys.Fs.read_link("$root/dir-link")? == "dir"
+        assert std.sys.Fs.list("$root/dir")?.is_empty()
+        assert std.sys.Fs.list(root)?.len() == 4
+    }
+}
+
+test "backupFile leaves the source and existing backups alone when first capture fails" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let path = tmp.join("settings")?
+        let orig = "${path}.orig"
+        let stamp = std.sys.Clock.wall().ns / 1000000
+        let occupied = "${path}.bak.$stamp"
+        fixture(path, "personal", 0o640)?
+        fixture("${path}.bak", "older", 0o600)?
+        fixture(occupied, "occupied", 0o600)?
+        std.sys.Fs.make_dir_all(orig)?
+        let originalId = entryId(path)?
+        let result = try backupFile(path)
+        assert result is .Err(std.sys.IoError { kind: .Invalid, path: label }) && label == orig
+        assert entryId(path)? == originalId && permissions(path)? == 0o640
+        assert std.sys.Fs.read_text(path)? == "personal"
+        assert std.sys.Fs.read_text("${path}.bak")? == "older"
+        assert std.sys.Fs.read_text(occupied)? == "occupied"
+        assert std.sys.Fs.list(orig)?.is_empty()
+        assert std.sys.Fs.list(tmp.path())?.len() == 4
+    }
+}
+
 priv fn checkLegacyCaptureMode(atomic: bool)
     needs { std.sys.Fs, std.sys.Clock, std.sys.Env } fails { std.sys.IoError, std.Malformed } {
     let tmp = std.r#test.TempDir.new()?

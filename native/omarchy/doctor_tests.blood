@@ -90,6 +90,7 @@ test "doctor common rejects a capped version without retry" {
     assert calls == [["omarchy", "version"]]
     let findings = result.report.findings
     assert findings.len() == 1 && findings[0].area == "version" && doctorExitCode(findings) == 1
+    assert findings[0].message == "Omarchy version output was too long to read fully."
     assert findings[0].evidence == "exit 0" && !formatDoctorReport(result.report).contains("private")
 }
 

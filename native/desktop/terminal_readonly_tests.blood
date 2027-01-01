@@ -47,6 +47,11 @@ priv fn checkReadOnlyDesktopSetting(role: ParityLinkCase)
                 assert skips.len() == 1
                 assert skips[0].starts_with("Skipped read-only $path; left it unchanged.")
                 if role is .Startup { assert skips[0].contains("source \"$$HOME/.config/haoshoku/bashrc\"") }
+                if role is .Fragment {
+                    assert skips[0].contains("No source line was added")
+                    assert skips[0].contains("After checking the fragment")
+                    assert skips[0].contains(SOURCE_LINE)
+                }
                 if attempt == 1 { assertSameParityTree(home, prior)? }
             }
             if role is .Fragment {
@@ -100,4 +105,81 @@ test "terminal choice preserves a link to a read-only target while Ghostty confi
             }
         }?
     }
+}
+
+priv fn checkUnreadableSetting(role: ParityLinkCase, hasLine: bool = false)
+    needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { std.sys.IoError, std.Malformed } {
+    withDesktopFixture(.Both) { fixture =>
+        let home = fixture.home
+        let path = "$home/${desktopLinkCasePath(role)}"
+        let linked = role is .Config || role is .Preference
+        let target = if linked { "$home/target" } else { path.clone() }
+        std.sys.Fs.make_dir_all(desktopParent(target)?)?
+        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(target), .ReadWriteCreateNew, 0o600)?
+        defer std.sys.Fs.close(move fd)?
+        std.sys.Fs.write_all(fd, PARITY_PERSONAL)?
+        if linked {
+            std.sys.Fs.make_dir_all(desktopParent(path)?)?
+            std.sys.Fs.symlink(target, path)?
+        }
+        let bash = role is .Startup || role is .Fragment
+        if role is .Startup { desktopFixture(fixture.fragment, BASH_FIXTURE)? }
+        if role is .Fragment {
+            desktopFixture(fixture.rc, if hasLine { BASH_STARTUP } else { PARITY_PERSONAL }, 0o640)?
+        }
+        let freshMode = modeUnderUmask("${fixture.root}/mode-reference")?
+        let initial = parityTree(home)?
+        let expected = initial.files.clone()
+        if role is .Config {
+            expected.push(parityFile(PARITY_PREFERENCE, freshMode, GHOSTTY_PREFERENCE))
+            expected.push(parityFile(PARITY_CAPTURE, freshMode, ""))
+        }
+        if role is .Preference { expected.push(parityFile(PARITY_CONFIG, 0o644, GHOSTTY_FIXTURE)) }
+        expected.sort()
+        for attempt in 0..2 {
+            let prior = parityTree(home)?
+            std.sys.set_file_mode(fd, 0o000)?
+            let locked = std.sys.Fs.lstat(target)?
+            assert (try std.sys.Fs.read(target)) is .Err(std.sys.IoError { kind: .Denied, .. })
+            let messages: Vec<str> = []
+            if bash {
+                let result = configureBashWithInfo(home, fixture.root, { msg => messages.push(msg.clone()) })?
+                assert !result.changed && !result.bashrcChanged
+            } else {
+                configureGhosttyWithInfo(home, fixture.root, "", { msg => messages.push(msg.clone()) })?
+            }
+            assert sameDesktopFile(locked, std.sys.Fs.lstat(target)?)
+            std.sys.set_file_mode(fd, 0o600)?
+            assert parityTree(home)?.files == expected
+            if attempt == 1 { assertSameParityTree(home, prior)? }
+            let skips = messages.filter({ msg => msg.starts_with("Skipped read-only ") })
+            assert skips.len() == 1
+            let warning = "Skipped read-only $path; left it unchanged."
+            if role is .Fragment && !hasLine {
+                assert skips[0].starts_with(warning)
+                assert skips[0].contains("No source line was added")
+                assert skips[0].contains("After checking the fragment")
+                assert skips[0].contains(SOURCE_LINE)
+            } else { assert skips[0] == warning }
+        }
+    }?
+}
+
+test "unreadable Bash startup is skipped without advice to load an existing line" {
+    provide { std.sys.Host } { checkUnreadableSetting(.Startup)? }
+}
+
+test "an unreadable Bash fragment is skipped with guidance only when its startup line is absent" {
+    provide { std.sys.Host } {
+        checkUnreadableSetting(.Fragment)?
+        checkUnreadableSetting(.Fragment, true)?
+    }
+}
+
+test "an unreadable linked Ghostty config is skipped while terminal choice succeeds" {
+    provide { std.sys.Host } { checkUnreadableSetting(.Config)? }
+}
+
+test "an unreadable linked terminal choice is skipped while Ghostty config installs" {
+    provide { std.sys.Host } { checkUnreadableSetting(.Preference)? }
 }

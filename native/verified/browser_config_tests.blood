@@ -1,0 +1,38 @@
+namespace haoshoku_verified
+
+// The root object counts as the first level.
+priv fn nestedBrowserConfig(arrays: u64) -> BrowserConfig {
+    let open = "[".repeat(arrays)
+    let close = "]".repeat(arrays)
+    .Text("{\"other\":$open null $close}")
+}
+
+priv fn assertBrowserDepthSkip(plan: BrowserPlan) {
+    assert plan.skipped && plan.bytes.is_none()
+    assert plan.warning.contains("~/.haoshoku.json")
+    assert plan.warning.contains("at most 256 levels of nesting")
+    assert !plan.warning.contains("Malformed")
+}
+
+test "browser depth preserves a deep original even after repair" {
+    let repaired = BrowserConfig.Text("{\"deviceType\":\"pc\"}")
+    assertBrowserDepthSkip(planChromiumProfiles(nestedBrowserConfig(256), repaired))
+    let malformed = planChromiumProfiles(.Text("{"), repaired)
+    assert malformed.warning == "Malformed ~/.haoshoku.json; leaving it unchanged."
+}
+
+test "browser depth preserves a deep current config during profile merge" {
+    assertBrowserDepthSkip(planChromiumProfiles(.Missing, nestedBrowserConfig(256)))
+    let boundary = planChromiumProfiles(.Missing, nestedBrowserConfig(255))
+    assert !boundary.skipped && boundary.bytes.is_some() && boundary.warning.is_empty()
+}
+
+test "browser depth blocks Brave flags with a distinct warning" {
+    let deep = planBraveOriginFlags(true, nestedBrowserConfig(256), .None, .None)
+    assertBrowserDepthSkip(deep)
+    assert deep.warning.ends_with("leaving brave-origin-flags.conf unchanged.")
+    let boundary = planBraveOriginFlags(true, nestedBrowserConfig(255), .Some("--stock"), .None)
+    assert boundary.bytes == .Some("--stock\n")
+    let malformed = planBraveOriginFlags(true, .Text("{"), .None, .None)
+    assert malformed.warning == "Malformed ~/.haoshoku.json; leaving brave-origin-flags.conf unchanged."
+}

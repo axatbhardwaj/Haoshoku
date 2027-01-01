@@ -72,7 +72,7 @@ priv fn checkDoctorAppearance(text: Option<str>, icons: bool, env: Vec<str>,
 
     let listed = runDoctorCommand(.IconsList, env, runner)
     if listed.stdoutCapped {
-        return doctorCappedOutput("appearance", "Omarchy icon list output was truncated.", listed.code)
+        return doctorCappedOutput("appearance", "Omarchy icon list", listed.code)
     }
     if !appearanceCommandOk(listed) {
         return doctorAppearanceFailure("`omarchy icons list` failed.", listed.code)
@@ -96,7 +96,7 @@ priv fn checkDoctorAppearance(text: Option<str>, icons: bool, env: Vec<str>,
 
     let current = runDoctorCommand(.IconsCurrent, env, runner)
     if current.stdoutCapped {
-        return doctorCappedOutput("appearance", "Omarchy current icon output was truncated.", current.code)
+        return doctorCappedOutput("appearance", "Omarchy current icon", current.code)
     }
     if !appearanceCommandOk(current) {
         return doctorAppearanceFailure("`omarchy icons current` failed.", current.code)
