@@ -73,9 +73,9 @@ priv fn gitProfileText(identity: GitIdentity, key: str, signing: bool) -> str {
     "$user$signingKey$githubSection\n[commit]\n    gpgsign = true\n\n[gpg]\n    format = ssh\n\n[core]\n    sshCommand = $command\n"
 }
 
-priv fn createGitProfile(profile: GitProfile, home: str, sshDir: str, options: haoshoku_runtime.Options,
+priv fn createGitProfile(profile: GitProfile, home: str, sshDir: str, stage: str, options: haoshoku_runtime.Options,
     ask: str -> Option<str>, run: (Vec<str>, haoshoku_runtime.Options) -> haoshoku_runtime.Outcome,
-    log: (GitLogLevel, str) -> ()) needs { std.sys.Fs } fails { std.sys.IoError } {
+    log: (GitLogLevel, str) -> ()) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
     let name = profile.name
     let dir = std.path.join(home, profile.directory)
     let path = std.path.join(dir, profile.filename)
@@ -92,8 +92,9 @@ priv fn createGitProfile(profile: GitProfile, home: str, sshDir: str, options: h
     let key = "$sshDir/${name}_key"
     let signing = prepareGitKey(key, name, identity.email, options, run, log)?
     requireGitDir(dir)?
-    writeGitProfile(path, gitProfileText(identity, key, signing))?
-    log(.Info, "Created $path")
+    if writeGitProfile(path, stage, gitProfileText(identity, key, signing), log)? {
+        log(.Info, "Created $path")
+    }
 }
 
 priv fn gitInclude(profile: GitProfile) -> str {
@@ -120,13 +121,13 @@ pub fn configureGit(input: GitSetup, confirmWork: (str, bool) -> haoshoku_runtim
     let options = agent.commandOptions(input.options)
     let includeWork = match confirmWork("Do you want to create a work Git profile?", true) {
         .Accepted => {
-            createGitProfile(GIT_WORK, home, sshDir, options, ask, run, log)?
+            createGitProfile(GIT_WORK, home, sshDir, stage, options, ask, run, log)?
             true
         },
         .Declined => workExists,
         .Cancelled => return .Cancelled,
     }
-    createGitProfile(GIT_PERSONAL, home, sshDir, options, ask, run, log)?
+    createGitProfile(GIT_PERSONAL, home, sshDir, stage, options, ask, run, log)?
 
     let personal = gitInclude(GIT_PERSONAL)
     let global = if includeWork { "$personal${gitInclude(GIT_WORK)}" } else { personal }
