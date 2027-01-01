@@ -1,0 +1,11 @@
+namespace haoshoku_fleet
+
+test "archServicePath replaces ambient PATH and keeps the supplied environment" {
+    let home = "/synthetic/home with spaces"
+    let path = "PATH=$home/.local/bin:$home/.bun/bin:$home/.local/share/mise/shims:/usr/local/bin:/usr/bin:/bin"
+    let entries: Vec<str> = ["HOME=$home", "PATH=/ambient", "TERM=synthetic",
+        "TOKEN=SYNTHETIC=VALUE", "PATH=/shadow", "PATH_EXTRA=/keep"]
+    assert archT3Environment(home, entries) ==
+        ["HOME=$home", "TERM=synthetic", "TOKEN=SYNTHETIC=VALUE", "PATH_EXTRA=/keep", path.clone()]
+    assert archT3Environment(home, []) == [path]
+}

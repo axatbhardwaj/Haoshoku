@@ -1,0 +1,68 @@
+namespace haoshoku_fleet
+
+pub struct NpmT3Entry { binPath: str, version: str }
+pub enum NpmT3Origin { Absent, Unmanaged, Managed(NpmT3Entry), NewerThanStable, InvalidStable }
+
+pub struct NpmT3Inspection {
+    localCli: str,
+    packageDir: str,
+    packageOccupied: bool,
+    origin: NpmT3Origin,
+}
+
+priv const NPM_T3_METADATA_LIMIT: u64 = 65536
+
+/// Inspect the alias and package without following an escaping prefix or reading foreign metadata.
+/// Absent reports the alias only. A caller must also check packageOccupied before replacing data.
+pub fn inspectNpmT3(prefix: str, latest: str) -> NpmT3Inspection needs { std.sys.Fs } {
+    let binDir = std.path.join(prefix, "bin")
+    let localCli = std.path.join(binDir, "t3")
+    let packageDir = std.path.join(prefix, "lib/node_modules/t3")
+    let (origin, packageOccupied) = if !canonicalStableT3(latest) {
+        (NpmT3Origin.InvalidStable, true)
+    } else {
+        inspectNpmPaths(prefix, binDir, localCli, packageDir, latest) catch {
+            std.sys.IoError { .. } => (NpmT3Origin.Unmanaged, true),
+            std.Malformed { .. } => (NpmT3Origin.Unmanaged, true),
+            std.json.Bad { .. } => (NpmT3Origin.Unmanaged, true),
+        }
+    }
+    NpmT3Inspection { localCli, packageDir, packageOccupied, origin }
+}
+
+priv fn inspectNpmPaths(prefix: str, binDir: str, localCli: str, packageDir: str, latest: str)
+    -> (NpmT3Origin, bool) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    if !prefix.starts_with("/") || std.path.normalize(prefix) != prefix ||
+        std.sys.Fs.resolve(binDir)? != binDir || std.sys.Fs.resolve(packageDir)? != packageDir {
+        return (.Unmanaged, true)
+    }
+    let occupied = std.sys.Fs.exists(packageDir)?
+    if !std.sys.Fs.exists(localCli)? { return (.Absent, occupied) }
+    if !(std.sys.Fs.lstat(localCli)?.kind is .Symlink) { return (.Unmanaged, occupied) }
+    let target = std.sys.Fs.resolve(localCli)?
+    let binPath = if target == "$packageDir/bin/t3.js" { "bin/t3.js" }
+        else if target == "$packageDir/bin/t3.mjs" { "bin/t3.mjs" }
+        else { return (.Unmanaged, occupied) }
+    if !(std.sys.Fs.lstat(target)?.kind is .File) { return (.Unmanaged, occupied) }
+
+    let .Some(text) = readFleetText("$packageDir/package.json", NPM_T3_METADATA_LIMIT)? else { return (.Unmanaged, occupied) }
+    let .Some(version) = npmMetadataVersion(text, binPath)? else { return (.Unmanaged, occupied) }
+    if t3VersionAtMost(version, latest).is_none() { return (.NewerThanStable, occupied) }
+    (.Managed(NpmT3Entry { binPath, version }), occupied)
+}
+
+priv fn npmMetadataVersion(text: str, binPath: str) -> Option<str> fails { std.json.Bad } {
+    let docs = std.json.Cursor.new(text)
+    let .Some(doc) = docs.next_doc()? else { return .None }
+    if !docs.at_end() || doc.kind()? != .Object { return .None }
+    if fleetJsonString(doc, "name")? != .Some("t3") { return .None }
+    let .Some(version) = fleetJsonString(doc, "version")? else { return .None }
+    if haoshoku_shared.parseT3Version(version) != .Some(version.clone()) || t3Core(version).is_none() { return .None }
+    let .Some(declared) = fleetJsonString(doc, "bin", .Some("t3"))? else { return .None }
+    if declared == binPath || declared == "./$binPath" { .Some(version) } else { .None }
+}
+
+/// Compare the declared version against the version parsed from the executable's readback.
+pub fn validMetadata(entry: NpmT3Entry, cliVersion: str) -> bool {
+    entry.version == cliVersion
+}
