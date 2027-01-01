@@ -111,8 +111,8 @@ pub fn configureGit(input: GitSetup, confirmWork: (str, bool) -> haoshoku_runtim
     let home = resolveGitDir(input.home)?
     let stage = gitStageRoot(input.stageRoot, home)?
     let workExists = migrateGitWork(home, log)?
-    warnLegacyGitProfile(home, GIT_PERSONAL, log)?
-    warnLegacyGitProfile(home, GIT_WORK, log)?
+    warnLegacyGitProfile(home, GIT_PERSONAL, log)
+    warnLegacyGitProfile(home, GIT_WORK, log)
     let sshDir = std.path.join(home, ".ssh")
     ensureGitDir(sshDir, 0o700)?
 
