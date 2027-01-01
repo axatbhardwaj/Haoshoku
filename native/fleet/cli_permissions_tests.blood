@@ -1,0 +1,116 @@
+namespace haoshoku_fleet
+
+test "cliModeUpgrade stages privately and accepts an upgrade with existing 0755 directories" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let home = tmp.join("upgrade")?
+        let npm = cliFakeNpm(home)?
+        let prefix = "$home/.local"
+        let alias = "$prefix/bin/t3"
+        let state = "$prefix/.haoshoku-t3-install"
+        cliNpmFixture(prefix, "0.0.99", "bin/t3.js", "old executable")?
+        for dir in [home.clone(), prefix.clone(), "$prefix/bin", "$prefix/lib", "$prefix/lib/node_modules"] {
+            setCliMode(dir, 0o755)?
+        }
+
+        let installs: u64 = 0
+        let accepts: u64 = 0
+        for _ in 0..2 {
+            let result = prepareT3Cli(home, ["PATH=$prefix/bin:$home/tools"], "0.1.4", { argv, _ =>
+                if argv[0] == npm && argv.len() > 2 {
+                    installs += 1
+                    assert argv[3] == "$state/npm"
+                    assert cliTestPermissions(state) == 0o700
+                    assert cliTestPermissions(argv[3]) == 0o700
+                    cliNpmFixture(argv[3], "0.1.4", "bin/t3.mjs", "new executable") ?? assert false
+                    haoshoku_runtime.Outcome { code: 0 }
+                } else {
+                    let v = if argv[0] == npm { "10.0.0" }
+                        else if (std.sys.Fs.read_text(argv[0]) ?? "") == "old executable" { "0.0.99" }
+                        else { "0.1.4" }
+                    haoshoku_runtime.Outcome { code: 0, stdout: v }
+                }
+            }, { cli =>
+                accepts += 1
+                assert cli.executable == alias && cli.version == "0.1.4"
+                assert (std.sys.Fs.read_text(alias) ?? "") == "new executable"
+                true
+            })
+            assert result is .Accepted
+            assert cliTestPermissions(prefix) == 0o755
+            assert cliEntry(state)?.is_none() && cliEntry("$state-owner")?.is_none()
+        }
+        assert installs == 1 && accepts == 2
+    }
+}
+
+test "cliModeFresh creates safe prefix directories before npm and keeps them on reuse" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let home = tmp.join("fresh")?
+        let npm = cliFakeNpm(home)?
+        setCliMode(home, 0o755)?
+        let prefix = "$home/.local"
+        let state = "$prefix/.haoshoku-t3-install"
+        let dirs: Vec<str> = [prefix.clone(), "$prefix/bin", "$prefix/lib", "$prefix/lib/node_modules"]
+        assert cliEntry(prefix)?.is_none()
+        let installs: u64 = 0
+        for _ in 0..2 {
+            let result = prepareT3Cli(home, ["PATH=$prefix/bin:$home/tools"], "0.1.4", { argv, _ =>
+                if argv[0] == npm && argv.len() > 2 {
+                    installs += 1
+                    for dir in dirs { assert (cliTestPermissions(dir) & 0o022) == 0 }
+                    assert cliTestPermissions(state) == 0o700
+                    assert cliTestPermissions(argv[3]) == 0o700
+                    cliNpmFixture(argv[3], "0.1.4", "bin/t3.js", "first install") ?? assert false
+                    haoshoku_runtime.Outcome { code: 0 }
+                } else {
+                    let v = if argv[0] == npm { "10.0.0" } else { "0.1.4" }
+                    haoshoku_runtime.Outcome { code: 0, stdout: v }
+                }
+            }, { cli => cli.executable == "$prefix/bin/t3" })
+            assert result is .Accepted
+            assert std.sys.Fs.read_text("$prefix/bin/t3")? == "first install"
+            for dir in dirs { assert (cliTestPermissions(dir) & 0o022) == 0 }
+            assert cliEntry(state)?.is_none() && cliEntry("$state-owner")?.is_none()
+        }
+        assert installs == 1
+    }
+}
+
+test "cliModeUnsafe holds writable homes and prefix directories with guidance and no effects" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let home = tmp.join("user")?
+        let prefix = "$home/.local"
+        let npm = cliFakeNpm(home)?
+        std.sys.Fs.make_dir_all("$prefix/bin")?
+        for dir in [home.clone(), prefix.clone(), "$prefix/bin"] { setCliMode(dir, 0o755)? }
+        let unsafeModes: Vec<u32> = [0o775, 0o757]
+        for dir in [home.clone(), prefix.clone(), "$prefix/bin"] {
+            for mode in unsafeModes {
+                setCliMode(dir, mode)?
+                let result = prepareT3Cli(home, ["PATH=$home/tools"], "0.1.4", { _, _ =>
+                    assert false
+                    haoshoku_runtime.Outcome { code: 127 }
+                }, { _ => assert false; false })
+                let .Held(reason) = result else { assert false; return }
+                assert reason.contains("home directory") && reason.contains("owner-only write access")
+                assert cliTestPermissions(dir) == mode
+                assert std.sys.Fs.read_text(npm)? == "synthetic npm"
+                assert cliEntry("$prefix/.haoshoku-t3-install-owner")?.is_none()
+                setCliMode(dir, 0o755)?
+            }
+        }
+    }
+}
+
+priv fn cliTestPermissions(path: str) -> u32 needs { std.sys.Fs } {
+    let stat = cliEntry(path) ?? .None
+    let .Some(dir) = stat else { assert false; return 0 }
+    assert dir.kind is .Dir
+    dir.mode.to_u32() & 0o777
+}

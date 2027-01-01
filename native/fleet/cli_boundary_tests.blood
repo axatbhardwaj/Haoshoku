@@ -1,0 +1,81 @@
+namespace haoshoku_fleet
+
+test "cliArchFreshGuard checks the runtime, rechecks identity before publication and preserves linked homes" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        for outcome in ["unsupported-node", "identity-lost"] {
+            let home = tmp.join(outcome)?
+            let real = "${home}.real"
+            let tools = "$real/.bun/bin"
+            let system = "$real/system"
+            std.sys.Fs.make_dir_all(tools)?
+            fakeCliFile("$tools/node", "node fixture")?
+            fakeCliFile("$tools/npm", "npm fixture")?
+            std.sys.Fs.symlink(real, home)?
+            let lost = "$real/identity-lost"
+            let installs: u64 = 0
+            let result = prepareCli(home, ["PATH=$home/.bun/bin"], "0.1.4",
+                .Some(ArchCliPaths { stable: "$system/t3", nightly: "$system/t3-nightly", pacman: "$system/pacman" }),
+                { => !(std.sys.Fs.exists(lost) ?? true) }, { argv, _ =>
+                    if argv[0] == "$home/.bun/bin/node" {
+                        assert argv == ["$home/.bun/bin/node", "--version"]
+                        let v = if outcome == "unsupported-node" { "v22.15.0" } else { "v24.10.0" }
+                        haoshoku_runtime.Outcome { code: 0, stdout: v }
+                    } else if argv[0] == "$home/.bun/bin/npm" {
+                        assert outcome == "identity-lost"
+                        if argv.len() == 2 { haoshoku_runtime.Outcome { code: 0, stdout: "10.0.0" } }
+                        else {
+                            installs += 1
+                            cliNpmFixture(argv[3], "0.1.4", "bin/t3.mjs", "installed") ?? assert false
+                            std.sys.write_text(lost, "synthetic identity changed") ?? assert false
+                            haoshoku_runtime.Outcome { code: 0 }
+                        }
+                    } else {
+                        assert argv[0].starts_with("$real/.local/.haoshoku-t3-install/npm/") && argv[1] == "--version"
+                        haoshoku_runtime.Outcome { code: 0, stdout: "0.1.4" }
+                    }
+                }, { _ => assert false; false })
+            let .Held(reason) = result else { assert false; return }
+            if outcome == "identity-lost" { assert installs == 1 && reason.contains("identity") }
+            else { assert installs == 0 && reason.contains("Node") }
+            assert !std.sys.Fs.exists("$real/.local/bin/t3")?
+            assert !std.sys.Fs.exists("$real/.local/.haoshoku-t3-install")?
+            assert std.sys.Fs.read_link(home)? == real
+        }
+    }
+}
+
+test "cliArchServiceRefusal restores an exact nightly alias whose target is absent" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let home = tmp.join("user")?
+        let system = "$home/.bun/bin"
+        let prefix = "$home/.local"
+        std.sys.Fs.make_dir_all(system)?
+        std.sys.Fs.make_dir_all("$prefix/bin")?
+        fakeCliFile("$system/t3", "stable")?
+        let alias = "$prefix/bin/t3"
+        std.sys.Fs.symlink("$system/t3-nightly", alias)?
+        let result = prepareCli(home, ["PATH=$prefix/bin:$system"], "0.1.4",
+            .Some(ArchCliPaths { stable: "$system/t3", nightly: "$system/t3-nightly", pacman: "$system/pacman" }),
+            { => true }, { argv, _ =>
+                let out = if argv == ["$system/pacman", "-Qqo", "$system/t3"] { "t3code-bin" }
+                    else {
+                        assert argv == ["$system/t3", "--version"] || argv == [alias.clone(), "--version"]
+                        "0.1.4"
+                    }
+                haoshoku_runtime.Outcome { code: 0, stdout: out }
+            }, { c =>
+                assert c.executable == alias
+                assert (std.sys.Fs.read_text(alias) ?? "") == "stable"
+                false
+            })
+        let .Held(reason) = result else { assert false; return }
+        assert reason.contains("service")
+        assert std.sys.Fs.read_link(alias)? == "$system/t3-nightly"
+        assert std.sys.Fs.read_text("$system/t3")? == "stable"
+        assert !std.sys.Fs.exists("$prefix/.haoshoku-t3-install")?
+    }
+}
