@@ -30,7 +30,7 @@ pub fn prepareT3Service(home: str, env: Vec<str>, latest: str,
 }
 
 @derive(Copy, Eq)
-priv struct ServiceState { installed: bool, enabled: bool, active: bool }
+priv struct ServiceState { installed: bool, enabled: bool, active: bool, failed: bool = false }
 
 priv const NO_SERVICE: ServiceState = ServiceState { installed: false, enabled: false, active: false }
 priv const READY_SERVICE: ServiceState = ServiceState { installed: true, enabled: true, active: true }
@@ -46,7 +46,7 @@ priv fn serviceCommand(args: Vec<str>, env: Vec<str>,
 }
 
 priv fn serviceState(unit: str, env: Vec<str>,
-    runner: (Vec<str>, haoshoku_runtime.Options) -> haoshoku_runtime.Outcome)
+    runner: (Vec<str>, haoshoku_runtime.Options) -> haoshoku_runtime.Outcome, allowFailed: bool = false)
     -> ServiceState fails { std.sys.IoError } {
     let out = serviceCommand(["show", "--property=LoadState,UnitFileState,ActiveState,FragmentPath",
         "t3code.service"], env, runner)
@@ -76,11 +76,13 @@ priv fn serviceState(unit: str, env: Vec<str>,
     if load == "not-found" && active == "inactive" && file.is_empty() && fragment.is_empty() {
         return NO_SERVICE
     }
+    let failed = active == "failed"
     if out.code != 0 || load != "loaded" || fragment != unit ||
-        (file != "enabled" && file != "disabled") || (active != "active" && active != "inactive") {
+        (file != "enabled" && file != "disabled") ||
+        (active != "active" && active != "inactive" && !(allowFailed && failed)) {
         fail std.sys.io(.Invalid, "")
     }
-    ServiceState { installed: true, enabled: file == "enabled", active: active == "active" }
+    ServiceState { installed: true, enabled: file == "enabled", active: active == "active", failed }
 }
 
 priv fn changeService(action: str, env: Vec<str>,
@@ -107,12 +109,23 @@ priv fn matchServiceState(unit: str, want: ServiceState, env: Vec<str>,
 }
 
 priv fn quiesceService(unit: str, disable: bool, env: Vec<str>,
-    runner: (Vec<str>, haoshoku_runtime.Options) -> haoshoku_runtime.Outcome) fails { std.sys.IoError } {
-    let current = serviceState(unit, env, runner)?
-    if current.active { changeService("stop", env, runner)? }
-    if disable && current.enabled { changeService("disable", env, runner)? }
-    let confirmed = serviceState(unit, env, runner)?
-    if confirmed.active || (disable && confirmed.enabled) { fail std.sys.io(.WouldBlock, "") }
+    runner: (Vec<str>, haoshoku_runtime.Options) -> haoshoku_runtime.Outcome, allowFailed: bool = false)
+    fails { std.sys.IoError } {
+    let current = serviceState(unit, env, runner, allowFailed)?
+    if current.active || current.failed {
+        changeService("stop", env, runner)?
+        let stopped = serviceState(unit, env, runner, allowFailed)?
+        if stopped.active { fail std.sys.io(.WouldBlock, "") }
+        // A stopped unit may retain its failure and start-limit state.
+        if stopped.failed { changeService("reset-failed", env, runner)? }
+    }
+    let quiescent = serviceState(unit, env, runner)?
+    if quiescent.active { fail std.sys.io(.WouldBlock, "") }
+    if disable && quiescent.enabled {
+        changeService("disable", env, runner)?
+        let confirmed = serviceState(unit, env, runner)?
+        if confirmed.active || confirmed.enabled { fail std.sys.io(.WouldBlock, "") }
+    }
 }
 
 priv fn applyLocalService(paths: CliPaths, before: CliLive, cli: PreparedT3Cli,
