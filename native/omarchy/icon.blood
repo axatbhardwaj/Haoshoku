@@ -71,7 +71,14 @@ pub fn configureGtkIconTheme(name: str, env: Vec<str>,
     }
     let installed = for root in roots {
         let path = std.path.OsPath.from_str("$root/$name/index.theme")
-        let stat = std.sys.Fs.stat_follow_os(path) catch { _ => continue }
+        let stat = std.sys.Fs.stat_follow_os(path) catch {
+            std.sys.IoError { kind, .. } => {
+                if !(kind is .NotFound || kind is .NotDir) {
+                    warn("Could not inspect GTK icon theme $name in $root.")
+                }
+                continue
+            },
+        }
         if stat.kind is .File { break true }
     } else { false }
     if !installed {
