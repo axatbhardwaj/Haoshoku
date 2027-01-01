@@ -48,7 +48,7 @@ test "firewall refuses malformed addresses, ports and protocols in both views" {
         "from banana to any port 80", "to 203.0.113.05 port 80", "to 2001:db8::/129 proto esp", "to 2001:db8::/64 proto extra", "to any proto udp proto extra",
         "to any proto icmp", "to any proto UDP", "to any proto", "to 2001:db8::/64 proto ipv6", "from 2001:db8::/64 proto igmp", "to any port 22 proto esp",
         "from any port 22 to any proto gre", "to any port 22/udp proto tcp", "to any port 22/tcp proto udp", "from any port 53/tcp to any proto udp",
-        "to any port 0", "to any port 25:20 proto udp", "to any port 65536", "to any app OpenSSH proto tcp", "22/esp", "0/tcp"] {
+        "to any port 0", "to any port 25:20 proto udp", "to any port 65536", "to any app OpenSSH", "to any app OpenSSH proto udp", "22/esp", "0/tcp"] {
         assert ufwRefused(ufwSavedAnswer("ufw allow $rule"))
     }
 }
