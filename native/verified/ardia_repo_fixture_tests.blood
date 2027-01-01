@@ -30,6 +30,13 @@ priv fn repoFixture(root: str, original: str) -> RepoFixture
     }
 }
 
+// The packaged hook appends and truncates in place, including through a link.
+priv fn repoFixtureWrite(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Truncate)?
+    defer std.sys.Fs.close(move fd)?
+    std.sys.Fs.write_all(fd, text)?
+}
+
 priv fn repoCommand(mut f: RepoFixture, argv: Vec<str>, opts: haoshoku_runtime.Options)
     -> haoshoku_runtime.Outcome needs { std.sys.Fs } fails { std.sys.IoError } {
     let ok = haoshoku_runtime.Outcome { code: 0 }
@@ -51,9 +58,11 @@ priv fn repoCommand(mut f: RepoFixture, argv: Vec<str>, opts: haoshoku_runtime.O
             assert opts.stdout is .Capture && opts.stderr is .Capture
             f.steps.push("setup")
             if f.fault == "before-capped" { ok.stdoutCapped = true }
-            if f.fault == "setup" { return haoshoku_runtime.Outcome { code: 1 } }
-            if f.fault != "missing" { std.sys.write_text(conf, "$prefix$REPO_BLOCK")? }
-            if f.fault == "partial" { std.sys.write_text(conf, "${f.original}\n[ardia]\n")? }
+            if f.fault == "setup" {
+                return haoshoku_runtime.Outcome { code: 1, stderr: "sudo: a password is required\n" }
+            }
+            if f.fault != "missing" { repoFixtureWrite(conf, "$prefix$REPO_BLOCK")? }
+            if f.fault == "partial" { repoFixtureWrite(conf, "${f.original}\n[ardia]\n")? }
             ok.stdout = match f.fault {
                 "competitor" => "",
                 "invalid" => "-1\n",
@@ -67,18 +76,18 @@ priv fn repoCommand(mut f: RepoFixture, argv: Vec<str>, opts: haoshoku_runtime.O
             assert argv == ["/usr/bin/bash", hook.clone(), "--rollback", offset.clone()]
             f.steps.push("rollback")
             f.rollbackVisible = opts.stdout is .Forward && opts.stderr is .Forward
-            if f.fault == "before-conflict" { std.sys.write_text(conf, "$prefix${REPO_BLOCK}edit")? }
+            if f.fault == "before-conflict" { repoFixtureWrite(conf, "$prefix${REPO_BLOCK}edit")? }
             ok = f.rollback.clone()
             if ok.code != 0 || ok.signal != 0 || ok.timedOut { return ok }
             if (std.sys.Fs.read_text(conf) ?? "") != "$prefix$REPO_BLOCK" { ok.code = 1 }
-            else { std.sys.write_text(conf, prefix)? }
+            else { repoFixtureWrite(conf, prefix)? }
         }
     } else if argv[0] == "/usr/bin/sudo" && argv[2] == "/usr/bin/pacman" {
         assert argv == ["/usr/bin/sudo", "-n", "/usr/bin/pacman", argv[3].clone(),
             "--needed", "--noconfirm", "ardia-bin"]
         f.installVisible = opts.stdout is .Forward && opts.stderr is .Forward
         f.steps.push(argv[3].clone())
-        if f.fault == "edit" { std.sys.write_text(conf, "${f.original}${REPO_BLOCK}edit")? }
+        if f.fault == "edit" { repoFixtureWrite(conf, "${f.original}${REPO_BLOCK}edit")? }
         return f.install.clone()
     } else {
         f.steps.push("key")
