@@ -56,11 +56,17 @@ priv fn planFleetSsh(ssh: str, fleet: haoshoku_shared.Fleet, own: str, report: s
         let old = fleetSshBytes(config) ?? []
         // A key may have any name. An Include would break it.
         let found: Vec<str> = [start.clone() for start in SSH_KEY_STARTS if std.bytes.starts_with(old, std.bytes.of_str(start))]
-        if !holdFleetSsh(config, names, found.is_empty(), mut plan) {
-            config.bytes = withFleetSshInclude(old)
-            config.userOwned = true
-            plan.files.push(config)
-        }
+        config.bytes = withFleetSshInclude(old)
+        config.userOwned = true
+        let held = holdFleetSsh(config, names, found.is_empty(), mut plan)
+        // First whether anything would change, then whether this user can write it. A read-only config that
+        // is already right keeps its permissions as well.
+        if config.original.is_some() && !fleetSshWritable(config.target)? {
+            if config.bytes != old {
+                let reason: Option<str> = if held { (try plan.warnings.pop()).ok() } else { .None }
+                plan.readOnly = readOnlyFleetSshConfig(config, reason)
+            }
+        } else if !held { plan.files.push(config) }
         plan
     } catch {
         FleetSshProblem { message } => fail FleetSshFailed { step, message },
@@ -70,7 +76,10 @@ priv fn planFleetSsh(ssh: str, fleet: haoshoku_shared.Fleet, own: str, report: s
 
 /// Check everything against the newest report, prepare the folders, check again and write one file after
 /// the other. A failure stops there, names what was written and leaves the rest to the next run.
-priv fn publishFleetSsh(home: str, fleet: haoshoku_shared.Fleet, own: str, report: str, warn: str -> ())
+/// Held is the warning for a config found read-only earlier. It is then left alone in any case, because
+/// Tailscale SSH was not turned on. The one warning for such a config ends with the state of Tailscale SSH.
+priv fn publishFleetSsh(home: str, fleet: haoshoku_shared.Fleet, own: str, report: str, warn: str -> (),
+    held: str = "", state: str = "Tailscale SSH was already on and stays on")
     needs { std.sys.Fs, std.sys.Process } fails { FleetSshFailed } {
     let written: Vec<str> = []
     let step = FLEET_SSH_CONFIG_STEP.clone()
@@ -85,7 +94,10 @@ priv fn publishFleetSsh(home: str, fleet: haoshoku_shared.Fleet, own: str, repor
         }
         let plan = planFleetSsh(ssh, fleet, own, report)?
         for warning in plan.warnings { warn(warning) }
+        let readOnly = if held.is_empty() { plan.readOnly } else { held }
+        if !readOnly.is_empty() { warn("$readOnly $state.") }
         for file in plan.files {
+            if file.userOwned && !readOnly.is_empty() { continue }
             step = file.step.clone()
             if (fleetSshBytes(file) ?? []) != file.bytes || file.original.is_none() {
                 let split = writeFleetSshFile(file) catch {
@@ -116,7 +128,8 @@ priv fn writeFleetSshFile(file: FleetSshFile) -> bool needs { std.sys.Fs } fails
     fillFleetSshStage(move fd, file.bytes)?
     if file.userOwned {
         let now = readFleetSshFile(file.path, file.step)?
-        if now.target != file.target || fleetSshBytes(now) != fleetSshBytes(file) {
+        let locked = now.original.is_some() && !fleetSshWritable(now.target)?
+        if locked || now.target != file.target || fleetSshBytes(now) != fleetSshBytes(file) {
             fail FleetSshProblem { message: "${file.path} changed after setup read it, so it was left alone" }
         }
     }
