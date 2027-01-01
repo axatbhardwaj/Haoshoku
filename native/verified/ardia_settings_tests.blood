@@ -234,3 +234,26 @@ test "Ardia refuses to read a replacement descriptor" {
         assert false
     }
 }
+
+test "Ardia reports the JSON nesting limit and leaves the original intact" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let root = tmp.join("config")?
+        // The enclosing object counts as one of Blood's 128 containers.
+        let open = std.text.repeat("[", 127)
+        let close = std.text.repeat("]", 127)
+        let atLimit = "{\"extra\":$open 0 $close}"
+        assert std.json.Value.parse(atLimit)?.is_object()
+        let original = " \n{\"extra\":$open [0] $close}\r\n"
+        let path = ardiaFixture(root, original)?
+        let before = std.sys.Fs.lstat(path)?
+        let result = configureArdiaSettings(root, root)
+        assert !result.ok && !result.changed
+        assert std.sys.Fs.read_text(path)? == original
+        let after = std.sys.Fs.lstat(path)?
+        assert after.file_id() == before.file_id()
+        assert after == before
+        assert result.reason == "nesting-limit"
+    }
+}
