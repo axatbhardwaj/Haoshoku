@@ -40,10 +40,10 @@ test "workspaceUsesPersistedDevice" {
             }
             if scenario == "malformed" { std.sys.write_text(path, "{broken")? }
             else if scenario == "fallback" {
-                assert promptDeviceType(input, { => .Detected(.None) }, { _ => assert false; .Skip }) { _ => () }? == .Some("pc")
+                assert promptDeviceType(input, { => .Detected(.None) }, { _ => assert false; .Skip }, { _ => () }) { _ => () }? == .Some("pc")
                 assert readConfiguredDeviceType(home) { _ => assert false }.is_none()
             } else if scenario != "unset" {
-                let _ = promptDeviceType(input, { => assert false; .Failed }, { _ => assert false; .Cancel }) { _ => assert false }?
+                let _ = promptDeviceType(input, { => assert false; .Failed(.DetectorUnavailable) }, { _ => assert false; .Cancel }, { _ => () }) { _ => assert false }?
                 assert (readConfiguredDeviceType(home) { _ => assert false } ?? "") == scenario
             }
             let worker = scenario == "iobox" || scenario == "iosatellite"
