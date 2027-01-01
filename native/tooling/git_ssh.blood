@@ -81,7 +81,7 @@ priv fn gitKeyNameClear(path: str) -> bool needs { std.sys.Fs } {
 
 priv fn prepareGitKey(key: str, name: str, email: str, options: haoshoku_runtime.Options,
     run: (Vec<str>, haoshoku_runtime.Options) -> haoshoku_runtime.Outcome,
-    log: (GitLogLevel, str) -> ()) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    log: (GitLogLevel, str) -> ()) -> bool needs { std.sys.Fs } {
     let existing = try {
         std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(key))?.kind is .File
     } catch { std.sys.IoError { .. } => false }
