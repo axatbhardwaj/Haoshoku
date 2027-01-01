@@ -16,6 +16,7 @@ RUN rm /etc/apt/sources.list.d/debian.sources \
 
 COPY scripts/native-ci/run-suite.sh /opt/haoshoku/.github/ci/run-suite.sh
 COPY native/ /opt/haoshoku/native/
+COPY common/omarchy-plugins.json /opt/haoshoku/common/omarchy-plugins.json
 COPY package.json /opt/haoshoku/package.json
 COPY scripts/native-ci/caller.blood scripts/native-ci/regressions.sh \
     scripts/native-ci/suite.py scripts/native-ci/test.sh /opt/haoshoku/scripts/native-ci/
