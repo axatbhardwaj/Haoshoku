@@ -235,14 +235,16 @@ priv fn installAppearanceTemplate(theme: str, config: str, previous: Option<Vec<
             return
         }
         if !(stat.kind is .File) { fail std.sys.io(.Invalid, dest) }
+        if !settingsFileWritable(dest) {
+            let current = try readAppearanceTemplate(dest, stat)
+            if current is .Ok(bytes) && bytes == template.bytes { return }
+            warn("Preserving read-only Hyprland template at $dest.")
+            return
+        }
         let bytes = readAppearanceTemplate(dest, stat)?
         if bytes == template.bytes { return }
         if previous != .Some(bytes.clone()) {
             warn("Preserving personal Hyprland template at $dest; it does not match the current checkout.")
-            return
-        }
-        if !settingsFileWritable(dest) {
-            warn("Preserving read-only Hyprland template at $dest.")
             return
         }
         mode = stat.mode.to_u32() & 0o777
