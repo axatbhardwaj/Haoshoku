@@ -4,6 +4,11 @@ priv fn parityReply(code: u8, stdout: str = "") -> haoshoku_runtime.Outcome {
     haoshoku_runtime.Outcome { code, stdout: stdout.clone(), stderr: if code == 0 { "" } else { "SYNTHETIC_PRIVATE" } }
 }
 
+priv fn parityCappedOutput() -> haoshoku_runtime.Outcome {
+    haoshoku_runtime.Outcome { code: 0, stdout: "SYNTHETIC_PRIVATE truncated output",
+        stdoutCapped: true, stderrCapped: true }
+}
+
 priv fn parityEvent(home: str, event: str) needs { std.sys.Fs } {
     try {
         let fd = std.sys.Fs.open("$home/parity-events", .Append)?
@@ -16,7 +21,12 @@ priv fn paritySystem(home: str, mode: str, argv: Vec<str>, options: haoshoku_run
     -> haoshoku_runtime.Outcome needs { std.sys.Fs } {
     let alias = "$home/.local/bin/t3"
     let unit = "$home/.config/systemd/user/t3code.service"
-    if argv == ["tailscale", "status"] { parityEvent(home, "login"); return parityReply(if mode == "logged-out" { 1 } else { 0 }) }
+    if argv == ["tailscale", "status"] {
+        assert options.stdout is .Quiet && options.stderr is .Quiet
+        parityEvent(home, "login")
+        if mode == "capped-login" { return parityCappedOutput() }
+        return parityReply(if mode == "logged-out" { 1 } else { 0 })
+    }
     if argv == ["node", "--version"] {
         assert options.timeoutMs == 5000
         parityEvent(home, "node")
@@ -50,7 +60,18 @@ priv fn paritySystem(home: str, mode: str, argv: Vec<str>, options: haoshoku_run
             return parityReply(0)
         }
         assert argv[2] == "status" && argv[3] == "--json"
+        assert options.stderr is .Quiet && options.ignoreInput
         parityEvent(home, "connect")
+        if mode == "large-connect" {
+            if !(options.stdout is .Capture) { return parityCappedOutput() }
+            let privateData = "SYNTHETIC_PRIVATE".repeat(4096)
+            return haoshoku_runtime.Outcome { code: 0, stdout: "{\"extra\":\"$privateData\",\"desired\":false}",
+                stderr: "SYNTHETIC_PRIVATE", stderrCapped: true }
+        }
+        if mode == "capped-connect" {
+            return haoshoku_runtime.Outcome { code: 0, stdout: r#"{"desired":false}"#, stdoutCapped: true }
+        }
+        if mode == "malformed-connect" { return parityReply(0, r#"{"desired":false"#) }
         if mode == "invalid-connect" { return parityReply(0, r#"{"desired":"false"}"#) }
         if std.sys.Fs.exists("$home/connect-disabled") ?? false { return parityReply(0, r#"{"desired":false}"#) }
         return parityReply(0, r#"{"desired":true}"#)
@@ -62,7 +83,10 @@ priv fn paritySystem(home: str, mode: str, argv: Vec<str>, options: haoshoku_run
         assert !(std.sys.Fs.exists("$home/.local/.haoshoku-t3-install") ?? true)
         parityEvent(home, argv[2].clone())
         if mode == "install-fails" || (mode == "restart-fails" && argv[2] == "restart") { return parityReply(1) }
+        if mode == "timed-out-install" { return haoshoku_runtime.Outcome { code: 0, timedOut: true } }
+        if mode == "signaled-install" { return haoshoku_runtime.Outcome { code: 0, signal: 15 } }
         if argv[2] == "install" { std.sys.write_text(unit, "generated service") ?? assert false }
+        if mode == "capped-install" { return parityCappedOutput() }
         return parityReply(0)
     }
     assert argv[0] == "systemctl" && argv[1] == "--user"
@@ -144,6 +168,77 @@ test "debianParity retains CLI recovery for bad staged downloads and versions" {
             assert events == ["login", "node", "stable", "download"]
             assert std.sys.Fs.read_text("$home/.local/bin/t3")? == "old CLI"
             assert !std.sys.Fs.exists("$home/.local/.haoshoku-t3-install")?
+        }
+    }
+}
+
+test "debianOutput accepts a successful login with capped stdout" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let home = tmp.join("user")?
+        parityHome(home)?
+        let events: Vec<str> = []
+        assert paritySetup(home, "capped-login", true, mut events) is .Ready
+        assert events == ["login", "node", "stable", "desktop", "connect", "unlink", "connect", "install", "is-active", "https"]
+    }
+}
+
+test "debianOutput accepts a successful service install with capped stdout" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let home = tmp.join("user")?
+        parityHome(home)?
+        let events: Vec<str> = []
+        let .Ready(report) = paritySetup(home, "capped-install", true, mut events) else { assert false; return }
+        assert events == ["login", "node", "stable", "desktop", "connect", "unlink", "connect", "install", "is-active", "https"]
+        assert report.commands.len() == 2 && report.commands[1].contains("service install --base-dir")
+    }
+}
+
+test "debianOutput captures large valid Connect status privately" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let home = tmp.join("user")?
+        parityHome(home)?
+        let events: Vec<str> = []
+        let .Ready(report) = paritySetup(home, "large-connect", true, mut events) else { assert false; return }
+        assert events == ["login", "node", "stable", "desktop", "connect", "install", "is-active", "https"]
+        assert !report.connectUnlinked && report.commands.len() == 1
+        assert !report.commands[0].contains("SYNTHETIC_PRIVATE")
+    }
+}
+
+test "debianOutput refuses incomplete or malformed Connect status before effects" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        for mode in ["capped-connect", "malformed-connect"] {
+            let home = tmp.join(mode)?
+            parityHome(home)?
+            let events: Vec<str> = []
+            let .Held(report, reason) = paritySetup(home, mode, true, mut events) else { assert false; return }
+            assert events == ["login", "node", "stable", "desktop", "connect"]
+            assert report.dropIns.is_empty() && report.commands.is_empty()
+            assert reason.contains("connect status --json") && !reason.contains("SYNTHETIC_PRIVATE")
+        }
+    }
+}
+
+test "debianOutput holds on a nonzero signaled or timed-out service install" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        for mode in ["install-fails", "signaled-install", "timed-out-install"] {
+            let home = tmp.join(mode)?
+            parityHome(home)?
+            let events: Vec<str> = []
+            let .Held(report, reason) = paritySetup(home, mode, true, mut events) else { assert false; return }
+            assert events == ["login", "node", "stable", "desktop", "connect", "unlink", "connect", "install"]
+            assert report.dropIns.len() == 5 && report.commands.len() == 1
+            assert reason.contains("service install --base-dir") && !reason.contains("SYNTHETIC_PRIVATE")
         }
     }
 }
