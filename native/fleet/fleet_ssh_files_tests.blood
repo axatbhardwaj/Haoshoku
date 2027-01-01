@@ -1,0 +1,321 @@
+namespace haoshoku_fleet
+
+/// Entries for text behind a managed name, directly or through a link to another file under home.
+priv fn sshBehind(name: str, target: str, text: str) -> Vec<(str, str, u32)> {
+    if target == "" { return [(".ssh/$name", text.clone(), 0o640)] }
+    [(target.clone(), text.clone(), 0o640), (".ssh/$name", "-> ~/$target", 0)]
+}
+
+priv fn sshMode(path: str) -> u32 needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.lstat(path)?.mode.to_u32() & 0o7777
+}
+
+/// Names, kinds, modes, contents and the inodes and times that any write would change.
+priv fn sshTree(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let stat = std.sys.Fs.lstat(path)?
+    let text = "$path ${stat.mode} ${stat.inode} ${stat.modified.ns} ${stat.changed.ns}"
+    match stat.kind {
+        .Symlink => text.push(" -> ${std.sys.Fs.read_link(path)?}\n"),
+        .Dir => {
+            text.push("\n")
+            let names: Vec<str> = [entry.name.clone() for entry in std.sys.Fs.list(path)?]
+            names.sort()
+            for name in names { text.push(sshTree("$path/$name")?) }
+        }
+        _ => text.push(" ${std.text.from_utf8_lossy(std.sys.Fs.read(path)?)}\n"),
+    }
+    text
+}
+
+/// Everything a reader of this name can observe, through a link as well.
+priv fn sshState(path: str) -> str needs { std.sys.Fs } {
+    "${sshTree(path) ?? "absent"}${sshTree(std.sys.Fs.resolve(path) ?? "") ?? "absent"}"
+}
+
+priv const SSH_KEYS: str = "iobook,iobook.lab.t1 ssh-ed25519 TkVX\niobox,iobox.lab.t1 ssh-ed25519 Qk9Y\n"
+priv const SSH_OLD_KEYS: str = "iobook,iobook.lab.t1 ssh-ed25519 T0xE\n"
+priv const SSH_OLD_BLOCK: str = "Host gone\n  HostName gone.lab.t1\n  User a\n  StrictHostKeyChecking accept-new\n"
+priv const SSH_USER: str = "# mine\r\nHost a\n  User b"
+priv const SSH_KEY_LINE: str = "ssh-ed25519 AAAAC3NzFIXTURE"
+priv const SSH_BLOCKS: str = "config.d/haoshoku-fleet"
+priv const SSH_CACHE: str = "known_hosts_fleet"
+priv const SSH_MANAGED: [str; 3] = ["config", SSH_BLOCKS, SSH_CACHE]
+
+priv fn setUpSsh(home: str) -> SshRun needs { std.sys.Fs, std.sys.Process } {
+    runSsh(sshRequest(home), [sshPeers()], [SSH_OFF.clone(), SSH_ON.clone()])
+}
+
+priv fn sshStable(home: str) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let before = sshTree(home)?
+    assert setUpSsh(home).outcome is .Configured && sshTree(home)? == before
+}
+
+priv fn sshPrivate(ssh: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    for name in SSH_MANAGED { if sshMode(std.sys.Fs.resolve("$ssh/$name")?)? != 0o600 { return false } }
+    sshMode(ssh)? == 0o700 && sshMode("$ssh/config.d")? == 0o700
+}
+
+/// Set up once without any warning. Check every managed file against the user text expected
+/// after the Include, and every mode.
+priv fn checkSshSetup(home: str, user: str) needs { std.sys.Fs, std.sys.Process }
+    fails { std.sys.IoError, std.Malformed, haoshoku_shared.FleetError } {
+    let ssh = "$home/.ssh"
+    let run = setUpSsh(home)
+    assert run.outcome is .Configured && run.warnings.is_empty()
+    assert sshPrivate(ssh)?
+    assert std.sys.Fs.read_text("$ssh/config")? == "Include config.d/haoshoku-fleet\n$user"
+    assert std.sys.Fs.read_text("$ssh/config.d/haoshoku-fleet")? == fleetSshBlocks(sshFleet()?, "io")
+    assert std.sys.Fs.read_text("$ssh/known_hosts_fleet")? == SSH_KEYS
+    // No backup and no temporary file, not even a hidden one.
+    for entry in std.sys.Fs.list(ssh)? { assert !entry.name.starts_with(".") && !entry.name.contains("bak") }
+    assert std.sys.Fs.list("$ssh/config.d")?.len() == 1
+}
+
+/// An empty home, or an established layout with wider permissions than setup allows.
+priv fn sshHome(existing: bool) -> str needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    let home = sshTemp()?
+    if !existing { return home }
+    sshLayout(home, [(".ssh/", "", 0o755), (".ssh/config.d/", "", 0o750), (".ssh/config", SSH_USER.clone(), 0o640),
+        (".ssh/config.d/haoshoku-fleet", SSH_OLD_BLOCK.clone(), 0o600), (".ssh/known_hosts_fleet", SSH_OLD_KEYS.clone(), 0o444)])?
+    home
+}
+
+test "fleetSshPermissions become private while unrelated files and the home stay as they are" {
+    provide { std.sys.Host } {
+        let home = sshHome(true)?
+        let ssh = "$home/.ssh"
+        // User bytes need not be UTF-8.
+        let user: Vec<u8> = b"# caf\xe9\r\nHost a\n  User b"
+        std.sys.Fs.write("$ssh/config", user.slice(0, user.len()))?
+        let others = ["known_hosts", "authorized_keys", "id_fixture", "id_fixture.pub", "config.d/personal"]
+        sshLayout(home, [("/", "", 0o755)])?
+        for name in others { sshLayout(ssh, [(name.clone(), "private $name\n", if name.ends_with("fixture") { 0o600 } else { 0o664 })])? }
+        let before = [sshState("$ssh/$name") for name in others]
+        // The second pass has nothing to write but still corrects the modes of the same files.
+        for pass in 0u64..2 {
+            let inodes = [std.sys.Fs.lstat("$ssh/$name")?.inode for name in SSH_MANAGED]
+            assert setUpSsh(home).outcome is .Configured && sshPrivate(ssh)?
+            assert pass == 0 || [std.sys.Fs.lstat("$ssh/$name")?.inode for name in SSH_MANAGED] == inodes
+            assert [sshState("$ssh/$name") for name in others] == before && sshMode(home)? == 0o755
+            assert std.sys.Fs.read("$ssh/config")? == withFleetSshInclude(user) && std.sys.Fs.list(ssh)?.len() == 7
+            sshLayout(home, [(".ssh/", "", 0o775), (".ssh/config.d/", "", 0o707), (".ssh/known_hosts_fleet", "", 0o666)])?
+        }
+    }
+}
+
+test "fleetSshDirectories work with any spelling of home and any owner permissions" {
+    provide { std.sys.Host } {
+        for suffix in ["/", "/.", "/../home", "/not/yet"] {
+            let home = "${sshTemp()?}/home"
+            sshLayout(home, [("/", "", 0o755)])?
+            checkSshSetup("$home$suffix", "")?
+        }
+        for name in [".ssh/", ".ssh/config.d/"] {
+            for mode in [0o300u32, 0o600u32, 0u32] {
+                let home = sshHome(true)?
+                sshLayout(home, [(name.clone(), "", mode)])?
+                checkSshSetup(home, SSH_USER)?
+            }
+        }
+    }
+}
+
+/// Run setup twice on one layout. Returns the failed step or the skipped files, plus "home" for one
+/// warning that an SSH directory leads there. Returns "wrong" and a name when a file, mode or message
+/// breaks the rules: failures, skipped files and the user's own files change nothing, all others do.
+priv fn sshOutcome(entries: Vec<(str, str, u32)>) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process }
+    fails { std.sys.IoError, haoshoku_shared.FleetError } {
+    let parent = sshTemp()?
+    let home = "$parent/home"
+    sshLayout(parent, [("home/", "", 0o755), ("away/", "", 0o755)])?
+    let names = [entry.0.clone() for entry in entries]
+    for directory in ["dotfiles", ".ssh", ".ssh/config.d"] {
+        if names.contains(directory) { break }
+        sshLayout(home, [("$directory/", "", 0o755)])?
+    }
+    sshLayout(home, entries)?
+    if names.contains(".ssh/binary") { std.sys.Fs.write("$home/.ssh/$SSH_CACHE", [255])? }
+    let ssh = "$home/.ssh"
+    let user = std.sys.Fs.read("$ssh/config") ?? []
+    let own = ["known_hosts", "authorized_keys", "id_fixture"]
+    let states = [sshState("$ssh/$name") for name in SSH_MANAGED]
+    let ownStates = [sshState("$ssh/$name") for name in own]
+    let before = sshTree(parent)?
+    let skipped: Vec<str> = []
+    for _ in 0..2 {
+        let run = setUpSsh(home)
+        if run.outcome is .Failed(failure) {
+            let clean = failure.message.contains(home) && run.trace == ["status"] && sshTree(parent)? == before
+            return if clean { failure.step.clone() } else { "wrong failure" }
+        }
+        skipped = [name.clone() for name in SSH_MANAGED if std.text.join(run.warnings, "\n").contains("Skipped $ssh/$name: ")]
+        if std.text.join(run.warnings, "\n").contains("permissions of $home ") { skipped.push("home") }
+        if run.trace.len() != 6 || run.warnings.len() != skipped.len() { return "wrong warnings" }
+        for message in run.warnings { if message.contains("AAAA") || message.contains("mine") { return "wrong message" } }
+        for i in 0..3 {
+            let path = "$ssh/${SSH_MANAGED[i]}"
+            let expected = if i == 0 { withFleetSshInclude(user) }
+                else { std.bytes.of_str(if i == 1 { fleetSshBlocks(sshFleet()?, "io") } else { SSH_KEYS }) }
+            let right = if skipped.contains(SSH_MANAGED[i]) { sshState(path) == states[i] }
+                else { std.sys.Fs.read(path)? == expected && sshMode(std.sys.Fs.resolve(path)?)? == 0o600 }
+            if !right { return "wrong ${SSH_MANAGED[i]}" }
+        }
+        for i in 0..3 { if sshState("$ssh/${own[i]}") != ownStates[i] { return "wrong ${own[i]}" } }
+        if sshMode(home)? != 0o755 { return "wrong home" }
+    }
+    sshStable(home)?
+    std.text.join(skipped, " ")
+}
+
+/// Labels of layouts with another outcome than expected.
+priv fn otherSshOutcomes(cases: Vec<(str, Vec<(str, str, u32)>)>, expected: str) -> str
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError, haoshoku_shared.FleetError } {
+    let others = ""
+    for (label, entries) in cases {
+        let outcome = sshOutcome(entries)?
+        if outcome != expected { others.push("$label ($outcome); ") }
+    }
+    others
+}
+
+test "fleetSshLinks and other ordinary layouts are written as today" {
+    provide { std.sys.Host } {
+        let blocks = ".ssh/$SSH_BLOCKS"
+        let keys = ".ssh/$SSH_CACHE"
+        let cases: Vec<(str, Vec<(str, str, u32)>)> = [
+            ("relative links", [("dotfiles/a", SSH_USER.clone(), 0o604), (".ssh/config", "-> ../dotfiles/a", 0),
+                ("dotfiles/b", SSH_OLD_BLOCK.clone(), 0o604), (blocks.clone(), "-> ../../dotfiles/b", 0),
+                ("dotfiles/c", SSH_OLD_KEYS.clone(), 0o604), (keys.clone(), "-> ../dotfiles/c", 0)]),
+            ("empty targets", [("dotfiles/a", "", 0o600), (".ssh/config", "-> ~/dotfiles/a", 0), ("dotfiles/known_hosts", "", 0o600),
+                (blocks.clone(), "-> ~/dotfiles/known_hosts", 0), ("dotfiles/authorized_keys", "", 0o600),
+                (keys.clone(), "-> ~/dotfiles/authorized_keys", 0)]),
+            ("ssh outside home", [(".ssh", "-> ~/../away", 0)]),
+            ("config outside home", [("../away/config", SSH_USER.clone(), 0o600), (".ssh/config", "-> ~/../away/config", 0)]),
+            ("config in a shared directory", [("dotfiles/", "", 0o770), ("dotfiles/config", SSH_USER.clone(), 0o600),
+                (".ssh/config", "-> ../dotfiles/config", 0)]),
+            ("writable by others", [(".ssh/", "", 0o720), (".ssh/config.d/", "", 0o702), (".ssh/config", SSH_USER.clone(), 0o620),
+                (blocks.clone(), SSH_OLD_BLOCK.clone(), 0o602), (keys.clone(), SSH_OLD_KEYS.clone(), 0o602)]),
+            ("sibling config", [(".ssh/config.main", SSH_USER.clone(), 0o600), (".ssh/config", "-> config.main", 0)]),
+            ("sibling fragment", [(".ssh/config.d/other", SSH_OLD_BLOCK.clone(), 0o600), (blocks.clone(), "-> other", 0)]),
+            ("config shared with a personal fragment", [(".ssh/config.d/other", SSH_USER.clone(), 0o600),
+                (".ssh/config", "-> config.d/other", 0)]),
+            ("blank files", [(blocks.clone(), "\n", 0o600), (keys.clone(), " \n", 0o600)]),
+            ("renamed tailnet", [(blocks.clone(), "Host gone\n  HostName gone.old.t1\n  User a\n$SSH_TAILSCALE_POLICY", 0o600),
+                (keys.clone(), SSH_OLD_KEYS.replace("lab.t1", "old.t1"), 0o600)]),
+        ]
+        for text in ["# only notes\n\n", "Port 22\nPermitRootLogin no\n", "[user]\n\tname = me\n", "buy milk\n", "Host\n",
+            "IgnoreUnknown Fancy\nFancy yes\n", "restrict $SSH_KEY_LINE me\n", "port\tssh-rsa QUJD\n", "tunnel=\"0\" $SSH_KEY_LINE\n"] {
+            cases.push(("config with $text", sshBehind("config", "dotfiles/notes", text)))
+        }
+        // Directory links may have any name.
+        for (link, target, file, text) in [(".ssh", "documents", "config", SSH_USER), (".ssh", "documents/nested", "config", SSH_USER),
+            (".ssh/config.d", ".", "haoshoku-fleet", SSH_OLD_BLOCK), (".ssh/config.d", "../documents", "haoshoku-fleet", SSH_OLD_BLOCK)] {
+            let entries: Vec<(str, str, u32)> = [("documents/", "", 0o755), ("documents/nested/", "", 0o755)]
+            entries.push((link.clone(), "-> $target", 0))
+            cases.push(("$link>$target", entries.clone()))
+            entries.push(("$link/$file", text.clone(), 0o640))
+            cases.push(("$link>$target occupied", entries))
+        }
+        assert otherSshOutcomes(cases, "")? == ""
+    }
+}
+
+test "fleetSshHome keeps its permissions with one warning when an SSH directory leads back" {
+    provide { std.sys.Host } {
+        let cases: Vec<(str, Vec<(str, str, u32)>)> = [("ssh", [(".ssh", "-> .", 0)]), ("fragments", [(".ssh/config.d", "-> ..", 0)]),
+            ("ssh with a config", [(".ssh", "-> ~/", 0), ("config", SSH_USER.clone(), 0o644)]),
+            ("fragments with one", [(".ssh/config.d", "-> ~/", 0), ("haoshoku-fleet", SSH_OLD_BLOCK.clone(), 0o644)]),
+            ("both", [(".ssh", "-> .", 0), ("config.d", "-> .", 0), ("config", SSH_USER.clone(), 0o644),
+                ("haoshoku-fleet", SSH_OLD_BLOCK.clone(), 0o644)])]
+        assert otherSshOutcomes(cases, "home")? == ""
+    }
+}
+
+test "fleetSshHardLinks split when the text changes and share the private mode otherwise" {
+    provide { std.sys.Host } {
+        for (text, mode) in [("Host a\n", 0o644u32), ("Include config.d/haoshoku-fleet\nHost a\n", 0o600u32)] {
+            let home = sshTemp()?
+            sshLayout(home, [("dotfiles/", "", 0o755), ("dotfiles/config", text.clone(), 0o644), (".ssh/", "", 0o700),
+                (".ssh/config", "=> ~/dotfiles/config", 0)])?
+            checkSshSetup(home, "Host a\n")?
+            assert std.sys.Fs.read_text("$home/dotfiles/config")? == text && sshMode("$home/dotfiles/config")? == mode
+        }
+    }
+}
+
+test "fleetSshUnsafe layouts that fail today still fail before any change" {
+    provide { std.sys.Host } {
+        let cases: Vec<(str, Vec<(str, str, u32)>)> = [
+            ("dangling ssh", [(".ssh", "-> ~/missing", 0)]),
+            ("ssh is a file", [(".ssh", "mine", 0o600)]),
+            ("dangling fragments", [(".ssh/config.d", "-> missing", 0)]),
+            ("config is a directory", [(".ssh/config/", "", 0o700)]),
+            ("dangling config", [(".ssh/config", "-> missing", 0)]),
+            ("dangling fragment", [(".ssh/$SSH_BLOCKS", "-> ~/missing", 0)]),
+            ("looping config", [(".ssh/config", "-> config", 0)]),
+        ]
+        assert otherSshOutcomes(cases, "Fleet SSH config")? == ""
+        assert sshOutcome([(".ssh/$SSH_CACHE/", "", 0o700)])? == "Fleet SSH key refresh"
+        assert sshOutcome([(".ssh/$SSH_CACHE", "-> missing", 0)])? == "Fleet SSH key refresh"
+    }
+}
+
+/// Stop or interfere with the write of one file. "deny" fails its last step, "full" the first byte of
+/// every file, and "edit" changes the config right after that file was written.
+priv layer SshFault(kind: str, target: str): std.sys.Fs needs { std.sys.Fs } {
+    fn write_all(fd: std.os.Fd, bytes: [u8]) fails { std.sys.IoError } {
+        if kind != "full" || bytes.len() < 2 { return std.sys.Fs.write_all(fd, bytes)? }
+        std.sys.Fs.write_all(fd, bytes[0..1])?
+        fail std.sys.io(.Invalid, "full")
+    }
+    fn rename_os(from_: std.path.OsPath, to: std.path.OsPath) fails { std.sys.IoError } {
+        let here = (to.to_str() ?? "") == target
+        if here && kind == "deny" { fail std.sys.io(.Denied, target) }
+        std.sys.Fs.rename_os(from_, to)?
+        if here && kind == "edit" { std.sys.write_text(target.replace(SSH_CACHE, "config"), "edited meanwhile\n")? }
+    }
+    ..
+}
+
+priv fn setUpWithFault(home: str, kind: str, target: str) -> SshRun needs { std.sys.Fs, std.sys.Process } {
+    provide { SshFault(kind, target) } { setUpSsh(home) }
+}
+
+test "fleetSshWrites stop at the first failure, name what is done and finish on the next run" {
+    provide { std.sys.Host } {
+        let order = [SSH_BLOCKS, SSH_CACHE, "config"]
+        for existing in [true, false] {
+            for (kind, stop) in [("deny", 0u64), ("full", 0u64), ("deny", 1u64), ("deny", 2u64)] {
+                let home = sshHome(existing)?
+                let paths = ["$home/.ssh/$name" for name in order]
+                let before = [sshState(path) for path in paths]
+                let failure = sshFailure(setUpWithFault(home, kind, paths[stop]))
+                assert failure.step == (if stop == 1 { "Fleet SSH key refresh" } else { "Fleet SSH config" })
+                let names = std.text.join(paths.slice(0, stop), ", ")
+                let done = if stop == 0 { "No SSH file was written" } else { "Already written: $names" }
+                assert failure.message.contains("Cannot write ${paths[stop]}: ")
+                assert failure.message.contains("$done. Running setup again finishes the job. Retry haoshoku --fleet-ssh.")
+                let written = [fleetSshBlocks(sshFleet()?, "io"), SSH_KEYS.clone()]
+                for i in 0..3 {
+                    if i >= stop { assert sshState(paths[i]) == before[i] }
+                    else { assert sshMode(paths[i])? == 0o600 && std.sys.Fs.read_text(paths[i])? == written[i] }
+                }
+                checkSshSetup(home, if existing { SSH_USER } else { "" })?
+                sshStable(home)?
+            }
+        }
+    }
+}
+
+test "fleetSshConfig that changed after it was read is left alone" {
+    provide { std.sys.Host } {
+        for existing in [true, false] {
+            let home = sshHome(existing)?
+            let failure = sshFailure(setUpWithFault(home, "edit", "$home/.ssh/$SSH_CACHE"))
+            assert failure.step == "Fleet SSH config" && failure.message.contains("$home/.ssh/config changed after setup read it")
+            assert failure.message.contains("Already written: $home/.ssh/$SSH_BLOCKS, $home/.ssh/$SSH_CACHE. Running setup again")
+            assert std.sys.Fs.read_text("$home/.ssh/config")? == "edited meanwhile\n"
+            checkSshSetup(home, "edited meanwhile\n")?
+        }
+    }
+}
