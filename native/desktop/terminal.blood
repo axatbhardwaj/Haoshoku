@@ -1,0 +1,144 @@
+namespace haoshoku_desktop
+
+priv struct DesktopPath {
+    requested: str,
+    target: str,
+    directory: std.sys.Stat,
+    entry: Option<std.sys.Stat>,
+    file: Option<std.sys.Stat>,
+}
+
+priv fn desktopParent(path: str) -> str fails { std.sys.IoError } {
+    std.path.parent(path) catch { _ => fail std.sys.io(.Invalid, path) }
+}
+
+priv fn desktopEntry(path: str) -> Option<std.sys.Stat>
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let stat = std.sys.Fs.lstat(path) catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is .NotFound { return .None }
+            fail std.sys.io(kind, path)
+        }
+    }
+    .Some(stat)
+}
+
+priv fn desktopFollow(path: str) -> std.sys.Stat needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?
+}
+
+priv fn desktopMode(stat: std.sys.Stat) -> u32 {
+    stat.mode.to_u32() & 0o777
+}
+
+priv fn sameDesktopEntry(a: std.sys.Stat, b: std.sys.Stat) -> bool {
+    a.kind == b.kind && a.dev == b.dev && a.inode == b.inode && a.inode_hi == b.inode_hi
+}
+
+priv fn sameDesktopFile(a: std.sys.Stat, b: std.sys.Stat) -> bool {
+    sameDesktopEntry(a, b) && a.mode == b.mode && a.len == b.len
+}
+
+priv fn sameDesktopOptional(a: Option<std.sys.Stat>, b: Option<std.sys.Stat>) -> bool {
+    if a is .Some(previous) {
+        if b is .Some(current) { return sameDesktopFile(previous, current) }
+        return false
+    }
+    b.is_none()
+}
+
+/// Use the resolved target for atomic replacement so the user's links remain.
+priv fn inspectDesktopPath(path: str) -> DesktopPath needs { std.sys.Fs } fails { std.sys.IoError } {
+    let parent = desktopParent(path)?
+    let directory = desktopFollow(parent)?
+    if !(directory.kind is .Dir) { fail std.sys.io(.NotDir, parent) }
+    let entry = desktopEntry(path)?
+    let name = std.path.file_name(path) ?? fail std.sys.io(.Invalid, path)
+    let linked = if entry is .Some(stat) { stat.kind is .Symlink } else { false }
+    let target = if linked {
+        // resolve must find a live target. Never create through a dangling link.
+        std.sys.Fs.resolve(path)?
+    } else {
+        std.path.join(std.sys.Fs.resolve(parent)?, name)
+    }
+    let file: Option<std.sys.Stat> = if linked { .Some(std.sys.Fs.lstat(target)?) } else { entry }
+    if file is .Some(stat) && !(stat.kind is .File) { fail std.sys.io(.Invalid, path) }
+    DesktopPath { requested: path.clone(), target: target, directory: directory, entry: entry, file: file }
+}
+
+priv fn verifyDesktopPath(original: DesktopPath) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let current = inspectDesktopPath(original.requested)?
+    if current.target != original.target || !sameDesktopEntry(original.directory, current.directory) ||
+        !sameDesktopOptional(original.entry, current.entry) || !sameDesktopOptional(original.file, current.file) {
+        fail std.sys.io(.WouldBlock, original.requested)
+    }
+}
+
+priv fn readDesktopFile(path: str, expected: std.sys.Stat) -> Vec<u8>
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
+    defer std.sys.Fs.close(move fd)?
+    let opened = std.sys.Fs.stat_fd(fd)?
+    if !sameDesktopFile(expected, opened) { fail std.sys.io(.WouldBlock, path) }
+    let bytes = std.sys.Fs.read_exact_at(fd, 0, opened.len)?
+    if !sameDesktopFile(opened, std.sys.Fs.stat_fd(fd)?) { fail std.sys.io(.WouldBlock, path) }
+    bytes
+}
+
+priv fn desktopBytes(path: DesktopPath) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
+    if path.file is .Some(file) { return readDesktopFile(path.target, file)? }
+    []
+}
+
+priv fn copyDesktopAsset(source: str, dest: str) -> bool
+    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    if !(desktopFollow(source)?.kind is .File) { fail std.sys.io(.Invalid, source) }
+    std.sys.Fs.make_dir_all(desktopParent(dest)?)?
+    let path = inspectDesktopPath(dest)?
+    haoshoku_files.guardedCopyFile(source, path.target, haoshoku_files.CopyOptions { atomic: true }) {
+        _ => verifyDesktopPath(path)?
+    }?
+}
+
+priv fn writeDesktopStage(move fd: std.os.Fd, bytes: [u8], mode: u32)
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    defer std.sys.Fs.close(move fd)?
+    std.sys.Fs.write_all(fd, bytes)?
+    std.sys.set_file_mode(fd, mode)?
+}
+
+priv fn discardDesktopStage(name: std.path.OsPath, owned: std.sys.Stat) needs { std.sys.Fs } {
+    let current = std.sys.Fs.stat_os(name) catch { std.sys.IoError { .. } => return }
+    if sameDesktopEntry(owned, current) { std.sys.Fs.remove_os(name) ?? () }
+}
+
+/// Recheck content, links and modes after staging. An absent destination is
+/// published exclusively, so a concurrent file or link wins without damage.
+priv fn publishDesktopBytes(path: DesktopPath, before: [u8], after: [u8], preserveMode: Option<u32>)
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let stage = std.sys.AtomicFile.create(path.target, if preserveMode.is_some() { 0o600 } else { 0o666 })?
+    let (name, fd) = stage.into_parts()
+    let owned = std.sys.Fs.stat_fd(fd) catch {
+        std.sys.IoError { kind, .. } => {
+            std.sys.Fs.close_quiet(move fd)
+            fail std.sys.io(kind, path.requested)
+        }
+    }
+    defer discardDesktopStage(name, owned)
+    let mode = preserveMode ?? desktopMode(owned)
+    writeDesktopStage(move fd, after, mode)?
+    let staged = std.sys.Fs.stat_os(name)?
+    if !sameDesktopEntry(owned, staged) || desktopMode(staged) != mode {
+        fail std.sys.io(.WouldBlock, path.requested)
+    }
+    verifyDesktopPath(path)?
+    if path.file.is_none() {
+        std.sys.Fs.link_os(name, std.path.OsPath.from_str(path.target))?
+        return
+    }
+    if std.bytes.cmp(desktopBytes(path)?, before) != .Equal {
+        fail std.sys.io(.WouldBlock, path.requested)
+    }
+    let temporary = name.to_str() catch { std.Malformed { .. } => fail std.sys.io(.Invalid, path.requested) }
+    std.sys.Fs.rename(temporary, path.target)?
+}
