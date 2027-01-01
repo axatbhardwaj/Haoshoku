@@ -22,10 +22,11 @@ test "appearance ignores symbolic templates and preserves personal links" {
         std.sys.Fs.make_dir_all("$config/themed")?
         std.sys.Fs.symlink(personal, dest)?
         let warnings: Vec<str> = []
-        installAppearanceTemplate(theme, config, .Some(std.bytes.of_str("personal content")), { message =>
+        installAppearanceTemplate(theme, config, .Some(std.bytes.of_str("old pin")), { message =>
             warnings.push(message.clone())
         })?
         assert warnings.len() == 1 && warnings[0].contains("Preserving personal Hyprland template link")
+        assert warnings[0].contains(dest) && warnings[0].contains(personal)
         assert std.sys.Fs.read_link(dest)? == personal
         assert std.sys.Fs.read_text(personal)? == "personal content"
         assert std.sys.Fs.read_text(source)? == "from checkout"
