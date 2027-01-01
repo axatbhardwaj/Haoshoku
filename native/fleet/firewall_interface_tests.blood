@@ -1,0 +1,27 @@
+namespace haoshoku_fleet
+
+test "firewall tells tailscale0 from other interfaces in both views" {
+    for (name, expected) in [("tailscale0", "clean"), ("wg0", "public"), ("eth1", "public"), ("br-vpc.10", "public"), ("wg+", "public"), ("tailscale01", "public")] {
+        for action in ["allow", "limit"] {
+            for (logging, mark) in [("", ""), (" log", " (log)"), (" log-all", " (log-all)")] {
+                for (saved, shown) in [("", ""), (" comment 'vpc # proto udp in on tailscale0'", " # vpc # proto udp in on tailscale0")] {
+                    assert ufwSavedAnswer("ufw $action in on $name$logging$saved") == expected
+                    for family in ["", " (v6)"] {
+                        assert ufwActiveAnswer("Anywhere$family on $name   ${std.text.ascii_upper_str(action)}   Anywhere$family$mark$shown") == expected
+                    }
+                }
+            }
+        }
+    }
+    assert ufwSavedAnswer("ufw allow in on wg0 log-all proto udp") == "clean"
+    assert ufwActiveAnswer("Anywhere/udp (v6) on wg0   ALLOW   Anywhere/udp (v6)") == "clean"
+}
+
+test "firewall refuses malformed or cut off interface rules" {
+    for rule in ["ufw allow", "ufw allow log", "ufw allow in", "ufw allow in on", "ufw allow in on ''", "ufw allow in on .", "ufw allow in on ..",
+        "ufw allow in on eth0:1", "ufw allow in on wg/0", "ufw allow in on 1234567890123456", "ufw allow in on 'wg 0'", "ufw allow in on 'wg;id'",
+        "ufw allow in on wg0 nonsense", "ufw allow in on wg0 log log-all", "ufw allow in on wg0 proto", "ufw allow in on tailscale0 proto extra",
+        "ufw allow in on tailscale0 nonsense", "ufw allow in on tailscale0 to any port 0"] {
+        assert ufwRefused(ufwSavedAnswer(rule))
+    }
+}
