@@ -8,6 +8,8 @@ pub struct PreparedT3Cli {
     warning: Option<str> = .None,
 }
 /// Accepted commits the CLI after the synchronous service callback succeeds.
+/// A later commit or cleanup failure can still return Held. Reconcile service
+/// state with CLI recovery before assuming which executable is active.
 pub enum T3CliPreparation { Accepted(PreparedT3Cli), Held(str) }
 
 priv const CLI_PREREQUISITES: str =
@@ -69,11 +71,11 @@ priv fn prepareCli(home: str, ambient: Vec<str>, latest: str, arch: Option<ArchC
         executable
     } else { .None }
 
-    if selection is .Reuse(executable, version, warning) {
+    if selection is .Reuse(executable, version, shadow) {
         let live = cliLive(paths) ?? return .Held(CLI_ORIGIN_GUIDANCE)
         if live.alias != before.alias || live.package != before.package { return .Held(CLI_ORIGIN_GUIDANCE) }
         let cli = PreparedT3Cli { executable: executable.clone(), latest: latest.clone(),
-            version: version.clone(), env: env.clone(), warning: warning.clone() }
+            version: version.clone(), env: env.clone(), warning: cliShadowWarning(shadow, executable, version) }
         return if accept(cli) { .Accepted(cli) } else { .Held(CLI_SERVICE_REFUSED) }
     }
 
@@ -152,7 +154,9 @@ priv fn activateCli(paths: CliPaths, before: CliLive, selection: CliSelection, n
     if !cliExecutable(alias)? || selectedCliVersion(alias, latest, env, runner) != .Some(version.clone()) {
         return .Held("The published T3 alias failed version readback. Inspect the T3 CLI before retrying.")
     }
-    let warning: Option<str> = if selection is .Npm(_, diagnostic) { diagnostic.clone() } else { .None }
+    let warning: Option<str> = if selection is .Npm(_, shadow) {
+        cliShadowWarning(shadow, alias, version)
+    } else { .None }
     let cli = PreparedT3Cli { executable: alias, latest: latest.clone(), version, env: env.clone(), warning }
     if !accept(cli) { return .Held(CLI_SERVICE_REFUSED) }
     .Accepted(cli)
