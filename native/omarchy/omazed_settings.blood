@@ -25,7 +25,7 @@ priv struct OmazedEdit {
     applied: OmazedEntry,
 }
 
-priv struct OmazedReadOnly { path: str }
+priv struct OmazedReadOnly { path: str, target: Option<str> }
 
 priv fn omazedPermissions(stat: std.sys.Stat) -> u32 { stat.mode.to_u32() & 0o777 }
 
@@ -146,7 +146,7 @@ priv fn discardOmazedStage(name: std.path.OsPath, owned: std.sys.Stat) needs { s
 }
 
 priv fn finishOmazedPublication(directory: OmazedDirectory, destination: str, temporary: str,
-    staged: std.sys.Stat, old: Option<OmazedEntry>, warn: str -> ())
+    staged: std.sys.Stat, old: Option<OmazedEntry>, warn: str -> (), protectReadOnly: bool = true)
     needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
     checkOmazedDestination(directory, destination, old)?
     if !sameOmazedMeta(staged, std.sys.Fs.lstat(temporary)?) {
@@ -155,7 +155,7 @@ priv fn finishOmazedPublication(directory: OmazedDirectory, destination: str, te
     if old is .Some(expected) {
         let entry = std.sys.Fs.lstat(destination)?
         if !sameOmazedMeta(expected.stat, entry) { fail std.sys.io(.WouldBlock, destination) }
-        if expected.file.is_some() && !settingsFileWritable(destination) {
+        if protectReadOnly && expected.file.is_some() && !settingsFileWritable(destination) {
             fail std.sys.io(.Denied, destination)
         }
         std.sys.Fs.rename(temporary, destination)?
@@ -167,7 +167,7 @@ priv fn finishOmazedPublication(directory: OmazedDirectory, destination: str, te
 }
 
 priv fn publishOmazedFile(directory: OmazedDirectory, name: str, old: Option<OmazedEntry>,
-    bytes: Vec<u8>, mode: u32, warn: str -> ()) -> OmazedEntry
+    bytes: Vec<u8>, mode: u32, warn: str -> (), protectReadOnly: bool = true) -> OmazedEntry
     needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
     checkOmazedDirectory(directory)?
     let destination = std.path.join(directory.resolved, name)
@@ -189,20 +189,20 @@ priv fn publishOmazedFile(directory: OmazedDirectory, name: str, old: Option<Oma
         omazedPermissions(staged) != mode || staged.len != bytes.len() {
         fail std.sys.io(.WouldBlock, temporary)
     }
-    finishOmazedPublication(directory, destination, temporary, staged, old, warn)?
+    finishOmazedPublication(directory, destination, temporary, staged, old, warn, protectReadOnly)?
     OmazedEntry { stat: staged, file: .Some(OmazedFile { stat: staged, bytes: bytes.clone() }) }
 }
 
-priv fn backupOmazedSettings(directory: OmazedDirectory, file: OmazedFile, stamp: i64) -> str
+priv fn backupOmazedFile(directory: OmazedDirectory, name: str, file: OmazedFile, stamp: i64) -> str
     needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
-    let base = "$OMAZED_SETTINGS.bak.$stamp"
+    let base = "$name.bak.$stamp"
     let suffix: u64 = 0
     loop {
         let tail = if suffix == 0 { "" } else { ".$suffix" }
-        let name = "$base$tail"
-        let path = std.path.join(directory.resolved, name)
+        let slot = "$base$tail"
+        let path = std.path.join(directory.resolved, slot)
         if omazedStat(path)?.is_none() {
-            let _ = publishOmazedFile(directory, name, .None, file.bytes, omazedPermissions(file.stat), { _ => () }) catch {
+            let _ = publishOmazedFile(directory, slot, .None, file.bytes, omazedPermissions(file.stat), { _ => () }) catch {
                 std.sys.IoError { kind, path: label } => {
                     if !(kind is .Exists) { fail std.sys.io(kind, label) }
                     suffix += 1
@@ -215,7 +215,7 @@ priv fn backupOmazedSettings(directory: OmazedDirectory, file: OmazedFile, stamp
     }
 }
 
-priv fn selectOmazedSettings(zed: str, timestamp: Option<i64>, onBackup: str -> (), warn: str -> ()) -> Option<OmazedEdit>
+priv fn selectOmazedSettings(zed: str, timestamp: Option<i64>, onBackup: (str, Option<str>) -> (), warn: str -> ()) -> Option<OmazedEdit>
     needs { std.sys.Fs, std.sys.Clock, std.os.Libc } fails { std.sys.IoError, std.Malformed, OmazedJsoncError, OmazedReadOnly } {
     let directory = openOmazedDirectory(zed)?
     let path = std.path.join(directory.resolved, OMAZED_SETTINGS)
@@ -225,10 +225,13 @@ priv fn selectOmazedSettings(zed: str, timestamp: Option<i64>, onBackup: str -> 
     let edited = editOmazedTheme(originalText)?
     if edited == originalText { return .None }
     let mode: u32 = if file is .Some(existing) {
-        if !settingsFileWritable(path) { fail OmazedReadOnly { path: "$zed/$OMAZED_SETTINGS" } }
+        let target: Option<str> = if original is .Some(entry) && entry.link.is_some() {
+            .Some(std.sys.Fs.resolve(path)?)
+        } else { .None }
+        if !settingsFileWritable(path) { fail OmazedReadOnly { path: "$zed/$OMAZED_SETTINGS", target: target } }
         let stamp = timestamp ?? (std.sys.Clock.wall().ns / 1000000)
-        let backup = backupOmazedSettings(directory, existing, stamp)?
-        onBackup(backup)
+        let backup = backupOmazedFile(directory, OMAZED_SETTINGS, existing, stamp)?
+        onBackup(backup, target)
         omazedPermissions(existing.stat)
     } else { 0o600 }
     let applied = publishOmazedFile(directory, OMAZED_SETTINGS, original, std.bytes.of_str(edited), mode, warn)?
