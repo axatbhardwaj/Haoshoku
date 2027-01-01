@@ -1,0 +1,15 @@
+namespace haoshoku_tooling
+
+test "t3NodeCompatibility" {
+    for version in ["v22.16.0", "22.21.1", "v23.11.0", "24.10.0", "v25.0.0",
+        "v00024.010.0", "999999999999999999999.0.0", "24.999999999999999999999.0",
+        "24.10.999999999999999999999"] {
+        assert isT3NodeVersionSupported(.Some(version.clone()))
+    }
+    assert !isT3NodeVersionSupported(.None)
+    for version in ["", "node", "v20.19.0", "22.15.9", "23.10.9", "24.9.9", "v24.10.0-rc.1",
+        "24.10.0+build", "V24.10.0", "24.10", "24.10.", "24.10.0.0", " 24.10.0", "24.10.0\n",
+        "24.10.０"] {
+        assert !isT3NodeVersionSupported(.Some(version.clone()))
+    }
+}
