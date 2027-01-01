@@ -110,9 +110,19 @@ priv fn warnHardLinkReplacement(path: str, entry: std.sys.Stat, warn: str -> ())
     }
 }
 
+// Check effective write access to the file, following links without opening it.
+// A writable parent directory allows rename even when the file is read-only.
+priv fn settingsFileWritable(path: str) -> bool needs { std.os.Libc } {
+    let writeAccess: i32 = 2 // POSIX W_OK
+    let cwd = std.os.DirFd.from_raw(std.os.AT_FDCWD)
+    let writable = cwd.access_bytes(path, writeAccess)
+    let _ = std.os.DirFd.into_raw(move cwd)
+    writable
+}
+
 priv fn publishAppearanceTemplate(directory: str, parent: std.sys.Stat, dest: str, bytes: [u8],
     mode: u32, original: Option<AppearanceTemplate>, warn: str -> ())
-    needs { std.sys.Fs } fails { std.sys.IoError } {
+    needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
     let resolved = std.sys.Fs.resolve(directory)?
     if !sameAppearanceEntry(parent, appearanceFollowStat(resolved)?) { fail std.sys.io(.WouldBlock, dest) }
     let target = "$resolved/hyprland.lua.tpl"
@@ -139,9 +149,14 @@ priv fn publishAppearanceTemplate(directory: str, parent: std.sys.Stat, dest: st
         }
         let current = readAppearanceTemplate(target, old.stat)?
         let entry = std.sys.Fs.lstat(target)?
-        if current != old.bytes || !sameAppearanceEntry(old.stat, entry) || entry.mode != old.stat.mode {
+        if current != old.bytes || !sameAppearanceEntry(old.stat, entry) {
             fail std.sys.io(.WouldBlock, dest)
         }
+        if !settingsFileWritable(target) {
+            warn("Preserving read-only Hyprland template at $dest.")
+            return
+        }
+        if entry.mode != old.stat.mode { fail std.sys.io(.WouldBlock, dest) }
         std.sys.Fs.rename(temp, target)?
         warnHardLinkReplacement(dest, entry, warn)
     } else {
@@ -158,7 +173,7 @@ priv fn appearanceTemplateLinkCurrent(dest: str, bytes: Vec<u8>) -> bool
 }
 
 priv fn installAppearanceTemplate(theme: str, config: str, previous: Option<Vec<u8>>,
-    warn: str -> ()) needs { std.sys.Fs } fails { std.sys.IoError } {
+    warn: str -> ()) needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
     let directory = "$config/themed"
     let dest = "$directory/hyprland.lua.tpl"
     let .Some(template) = readCheckoutTemplate(theme)? else {
@@ -176,7 +191,12 @@ priv fn installAppearanceTemplate(theme: str, config: str, previous: Option<Vec<
     if existing is .Some(stat) {
         if stat.kind is .Symlink {
             if !(appearanceTemplateLinkCurrent(dest, template.bytes) ?? false) {
-                warn("Preserving personal Hyprland template link at $dest; it does not match the current checkout.")
+                let target = try appearanceFollowStat(dest)
+                if target is .Ok(file) && file.kind is .File && !settingsFileWritable(dest) {
+                    warn("Preserving personal Hyprland template link at $dest; its target is read-only.")
+                } else {
+                    warn("Preserving personal Hyprland template link at $dest; it does not match the current checkout.")
+                }
             }
             return
         }
@@ -185,6 +205,10 @@ priv fn installAppearanceTemplate(theme: str, config: str, previous: Option<Vec<
         if bytes == template.bytes { return }
         if previous != .Some(bytes.clone()) {
             warn("Preserving personal Hyprland template at $dest; it does not match the current checkout.")
+            return
+        }
+        if !settingsFileWritable(dest) {
+            warn("Preserving read-only Hyprland template at $dest.")
             return
         }
         mode = stat.mode.to_u32() & 0o777
