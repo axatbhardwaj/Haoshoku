@@ -1,0 +1,104 @@
+namespace haoshoku_desktop
+
+priv fn checkCorrectReadOnlySetting(role: ParityLinkCase)
+    needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { std.sys.IoError, std.Malformed } {
+    withDesktopFixture(.Both) { fixture =>
+        let bash = role is .Startup || role is .Fragment
+        let expected: Vec<str> = if bash { ["bashrc unchanged — skipping"] }
+            else { ["config unchanged — skipping", "Configured Ghostty."] }
+        for linked in [false, true] {
+            let home = "${fixture.home}/case-$linked"
+            let path = "$home/${desktopLinkCasePath(role)}"
+            let target = if linked { "$home/target" } else { path.clone() }
+            let shipped = match role {
+                .Startup => BASH_STARTUP,
+                .Fragment => BASH_FIXTURE,
+                .Config => GHOSTTY_FIXTURE,
+                _ => GHOSTTY_PREFERENCE,
+            }
+            desktopFixture(target, shipped, 0o444)?
+            if linked {
+                std.sys.Fs.make_dir_all(desktopParent(path)?)?
+                std.sys.Fs.symlink(target, path)?
+            }
+            match role {
+                .Startup => desktopFixture("$home/$PARITY_FRAGMENT", BASH_FIXTURE)?,
+                .Fragment => desktopFixture("$home/$PARITY_RC", BASH_STARTUP)?,
+                .Config => {
+                    desktopFixture("$home/$PARITY_PREFERENCE", GHOSTTY_PREFERENCE)?
+                    desktopFixture("$home/$PARITY_CAPTURE", GHOSTTY_PREFERENCE)?
+                },
+                _ => desktopFixture("$home/$PARITY_CONFIG", GHOSTTY_FIXTURE)?,
+            }
+            let before = parityTree(home)?
+            for _ in 0..2 {
+                let messages: Vec<str> = []
+                if bash {
+                    let result = configureBashWithInfo(home, fixture.root, { msg => messages.push(msg.clone()) })?
+                    assert !result.changed && !result.bashrcChanged
+                } else {
+                    configureGhosttyWithInfo(home, fixture.root, "", { msg => messages.push(msg.clone()) })?
+                }
+                assertSameParityTree(home, before)?
+                assert messages == expected
+            }
+        }
+    }?
+}
+
+test "correct read-only Bash startup needs no manual source instruction" {
+    provide { std.sys.Host } { checkCorrectReadOnlySetting(.Startup)? }
+}
+
+test "correct read-only Bash fragment is a quiet no-op with the startup line present" {
+    provide { std.sys.Host } { checkCorrectReadOnlySetting(.Fragment)? }
+}
+
+test "correct read-only Ghostty config is a quiet no-op" {
+    provide { std.sys.Host } { checkCorrectReadOnlySetting(.Config)? }
+}
+
+test "correct read-only terminal choices and links are quiet no-ops without a capture" {
+    provide { std.sys.Host } { checkCorrectReadOnlySetting(.Preference)? }
+}
+
+test "Bash adds the startup line for a matching read-only fragment" {
+    provide { std.sys.Host } {
+        withDesktopFixture(.Bash) { fixture =>
+            desktopFixture(fixture.fragment, BASH_FIXTURE, 0o444)?
+            desktopFixture(fixture.rc, PARITY_PERSONAL, 0o640)?
+            let fragment = std.sys.Fs.lstat(fixture.fragment)?
+            for attempt in 0..2 {
+                let before = parityTree(fixture.home)?
+                let messages: Vec<str> = []
+                let result = configureBashWithInfo(fixture.home, fixture.root, { msg => messages.push(msg.clone()) })?
+                assert !result.changed && result.bashrcChanged == (attempt == 0)
+                assertDesktopFile(fixture.rc, "$PARITY_PERSONAL$BASH_STARTUP", 0o640)?
+                assertDesktopFile(fixture.fragment, BASH_FIXTURE, 0o444)?
+                assert sameDesktopFile(fragment, std.sys.Fs.lstat(fixture.fragment)?)
+                assert parityTree(fixture.home)?.files.len() == 2
+                assert messages == (if attempt == 0 {
+                    ["bashrc unchanged — skipping", "Added Haoshoku Bash additions to ~/.bashrc"]
+                } else { ["bashrc unchanged — skipping"] })
+                if attempt == 1 { assertSameParityTree(fixture.home, before)? }
+            }
+        }?
+    }
+}
+
+test "Bash reports only the protected foreign fragment when startup already sources it" {
+    provide { std.sys.Host } {
+        withDesktopFixture(.Bash) { fixture =>
+            desktopFixture(fixture.fragment, PARITY_PERSONAL, 0o444)?
+            desktopFixture(fixture.rc, BASH_STARTUP, 0o444)?
+            let before = parityTree(fixture.home)?
+            for _ in 0..2 {
+                let messages: Vec<str> = []
+                let result = configureBashWithInfo(fixture.home, fixture.root, { msg => messages.push(msg.clone()) })?
+                assert !result.changed && !result.bashrcChanged
+                assertSameParityTree(fixture.home, before)?
+                assert messages == ["Skipped read-only ${fixture.fragment}; left it unchanged."]
+            }
+        }?
+    }
+}
