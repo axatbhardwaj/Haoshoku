@@ -30,27 +30,6 @@ priv fn reserveLinkedAssetBackup(asset: haoshoku_files.SettingPath, backup: str,
     true
 }
 
-priv fn linkedAssetBackups(asset: haoshoku_files.SettingPath, before: [u8], mode: u32, stamp: i64) -> str
-    needs { std.sys.Fs } fails { std.sys.IoError } {
-    let dest = asset.requested
-    let capture = "${dest}.haoshoku-first-capture"
-    let backup = "${dest}.bak"
-    let legacy = independentBackupTarget(asset.target, "${dest}.orig")?
-    let _ = independentBackupTarget(asset.target, capture)?
-    let _ = independentBackupTarget(asset.target, backup)?
-    if haoshoku_files.settingEntry(capture)?.is_none() {
-        if legacy is .Some(target) {
-            let original = std.sys.Fs.lstat(target)?
-            if !(original.kind is .File) { fail std.sys.io(.Invalid, target) }
-            let bytes = haoshoku_files.readSettingFile(target, original)?
-            let _ = reserveLinkedAssetBackup(asset, capture, bytes, mode & haoshoku_files.settingMode(original))?
-        } else {
-            let _ = reserveLinkedAssetBackup(asset, capture, before, mode)?
-        }
-    }
-    reserveVersionedDesktopBackup(asset, before, mode, stamp)?
-}
-
 priv fn reserveVersionedDesktopBackup(asset: haoshoku_files.SettingPath, before: [u8], mode: u32, stamp: i64) -> str
     needs { std.sys.Fs } fails { std.sys.IoError } {
     let backup = "${asset.requested}.bak"
@@ -63,31 +42,4 @@ priv fn reserveVersionedDesktopBackup(asset: haoshoku_files.SettingPath, before:
         slot = "$timestamped.$suffix"
     }
     slot
-}
-
-/// Keep backups beside the requested dotfile and replace only its live target.
-priv fn copyLinkedDesktopAsset(source: str, asset: haoshoku_files.SettingPath, info: str -> ()) -> bool
-    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
-    let sourcePath = haoshoku_files.inspectSettingPath(source)?
-    let .Live(shipped) = sourcePath.state else { fail std.sys.io(.NotFound, source) }
-    let after = haoshoku_files.readSettingFile(sourcePath.target, shipped)?
-    if asset.state is .BrokenLink(_) {
-        haoshoku_files.publishSettingBytes(asset, b"", after, .Some(haoshoku_files.settingMode(shipped)), .CreateLinkedTarget)?
-        return true
-    }
-    let .Live(existing) = asset.state else { fail std.sys.io(.NotFound, asset.requested) }
-    let before = haoshoku_files.settingBytes(asset)?
-    if before == after {
-        info("${std.path.file_name(asset.requested) ?? asset.requested.clone()} unchanged — skipping")
-        return false
-    }
-
-    haoshoku_files.verifySettingPath(asset)?
-    let mode = haoshoku_files.settingMode(existing)
-    let stamp = std.sys.Clock.wall().ns / 1000000
-    let saved = linkedAssetBackups(asset, before, mode & 0o666, stamp)?
-    info(desktopBackupMessage(asset.requested, saved))
-    haoshoku_files.publishSettingBytes(asset, before, after, .Some(mode))?
-    if existing.nlink > 1 { info(desktopHardLinkWarning(asset.requested)) }
-    true
 }
