@@ -11,7 +11,7 @@ const INSTALLED: str = "success Brave managed browser policies installed."
 priv struct PolicyFixture { root: str, input: BravePolicyInputs, fault: str = "", refuse: u64 = 0,
     outcome: haoshoku_runtime.Outcome = haoshoku_runtime.Outcome { code: 1 }, brave: bool = true }
 
-priv struct PolicyRun { ok: bool = false, error: str = "", log: Vec<str> = [] }
+priv struct PolicyRun { ok: bool = false, error: str = "", log: Vec<str> = [], seen: Vec<str> = [] }
 
 priv fn policyMode(path: str, mode: u32) needs { std.sys.Fs } fails { std.sys.IoError } {
     let fd = std.sys.Fs.open(path, .ReadNonBlock)?
@@ -27,6 +27,10 @@ priv fn policyLine(path: str, line: str) needs { std.sys.Fs } {
 priv fn policyInode(path: str) -> u64 needs { std.sys.Fs } {
     let stat = std.sys.Fs.lstat(path) catch { std.sys.IoError { .. } => return 0 }
     stat.inode
+}
+
+priv fn policyLines(path: str) -> Vec<str> needs { std.sys.Fs } {
+    [line.clone() for line in (std.sys.Fs.read_text(path) ?? "").split("\n") if !line.is_empty()]
 }
 
 // Tie an owner to the inode, so a replacement does not inherit it.
@@ -103,21 +107,61 @@ priv fn fakePolicyCommand(f: PolicyFixture, argv: Vec<str>, opts: haoshoku_runti
     haoshoku_runtime.Outcome { code: 0 }
 }
 
-priv layer PolicyFault(fault: str): std.sys.Fs needs { std.sys.Fs } {
+// What a browser could list in the managed folder around each write, then the
+// staging folder, its mode and the mode of each file in it.
+priv fn policySeen(root: str, op: str) needs { std.sys.Fs } {
+    let managed = "$root/etc/brave/policies/managed"
+    let plain: Vec<str> = []
+    let staging = "\t"
+    for entry in std.sys.Fs.list(managed) ?? [] {
+        if !(entry.kind is .Dir) { plain.push(entry.name.clone()) }
+        else if entry.name.starts_with(".haoshoku-") {
+            let folder = "$managed/${entry.name}"
+            staging = "${entry.name}\t${policyBits(folder)}"
+            for file in std.sys.Fs.list(folder) ?? [] { staging.push(",${policyBits("$folder/${file.name}")}") }
+        }
+    }
+    plain.sort()
+    policyLine("$root/seen", "$op\t${std.text.join(plain, ",")}\t$staging")
+}
+
+priv fn policyBits(path: str) -> u32 needs { std.sys.Fs } {
+    let stat = std.sys.Fs.lstat(path) catch { std.sys.IoError { .. } => return 0 }
+    stat.mode.to_u32() & 0o7777
+}
+
+priv layer PolicyFault(root: str, fault: str): std.sys.Fs needs { std.sys.Fs } {
+    fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } {
+        if fault == "random" && path == "/dev/urandom" { fail std.sys.io(.Denied, path) }
+        std.sys.Fs.open(path, how)?
+    }
+    fn create_dir_mode(path: str, mode: u32) fails { std.sys.IoError } {
+        if fault == "folder" { fail std.sys.io(.Denied, path) }
+        std.sys.Fs.create_dir_mode(path, mode)?
+        policySeen(root, "folder")
+    }
     fn open_mode_os(path: std.path.OsPath, how: std.sys.OpenHow, mode: u32) -> std.os.Fd fails { std.sys.IoError } {
         if fault == "create" { fail std.sys.io(.Denied, path.display_safe()) }
-        std.sys.Fs.open_mode_os(path, how, mode)?
+        let fd = std.sys.Fs.open_mode_os(path, how, mode)?
+        policySeen(root, "create")
+        fd
     }
     fn write_all(fd: std.os.Fd, bytes: [u8]) fails { std.sys.IoError } {
         if fault == "write" {
             std.sys.Fs.write_all(fd, bytes[0..1])?
+            policySeen(root, "write")
             fail std.sys.io(.Other { code: 28 }, "disk full")
         }
         std.sys.Fs.write_all(fd, bytes)?
+        policySeen(root, "write")
     }
-    fn rename_os(r#from: std.path.OsPath, to: std.path.OsPath) fails { std.sys.IoError } {
-        if fault == "rename" { fail std.sys.io(.NotPermitted, to.display_safe()) }
-        std.sys.Fs.rename_os(r#from, to)?
+    fn rename(r#from: str, to: str) fails { std.sys.IoError } {
+        policySeen(root, "before")
+        if fault == "rename" || (fault == "second rename" && to.ends_with("/color.json")) {
+            fail std.sys.io(.NotPermitted, to)
+        }
+        std.sys.Fs.rename(r#from, to)?
+        policySeen(root, "after")
     }
     ..
 }
@@ -126,9 +170,10 @@ priv layer PolicyFault(fault: str): std.sys.Fs needs { std.sys.Fs } {
 priv fn runPolicies(f: PolicyFixture) -> PolicyRun
     needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
     std.sys.write_text("${f.root}/log", "")?
+    std.sys.write_text("${f.root}/seen", "")?
     std.sys.write_text("${f.root}/count", "")?
     let run = PolicyRun {}
-    provide { std.sys.Env.Test, PolicyFault(f.fault) } {
+    provide { std.sys.Env.Test, PolicyFault(f.root, f.fault) } {
         std.sys.Env.Test.set("PATH", if f.brave { "${f.root}/bin" } else { "${f.root}/home" })
         try {
             run.ok = applyBravePolicies(f.input, { path => fixtureEntry(f.root, path) }, { argv, opts =>
@@ -143,7 +188,8 @@ priv fn runPolicies(f: PolicyFixture) -> PolicyRun
             }?
         } catch { std.sys.IoError { kind, .. } => { run.error = kind.message() } }
     }
-    run.log = [line.clone() for line in (std.sys.Fs.read_text("${f.root}/log") ?? "").split("\n") if !line.is_empty()]
+    run.log = policyLines("${f.root}/log")
+    run.seen = policyLines("${f.root}/seen")
     run
 }
 
@@ -225,7 +271,10 @@ test "managed policies stay quiet when everything is correct" {
         std.sys.Fs.symlink("mine.json", "$leaf/alias.json")?
         let names = ["color.json", "no-default-hijack.json", "mine.json", "alias.json"]
         let before = [std.sys.Fs.lstat("$leaf/$name")? for name in names]
-        for _ in 0..2 { assert runPolicies(f)?.log == [INSTALLED] }
+        for _ in 0..2 {
+            let run = runPolicies(f)?
+            assert run.log == [INSTALLED] && run.seen.is_empty()
+        }
         for i in 0..names.len() { assert std.sys.Fs.lstat("$leaf/${names[i]}")? == before[i] }
         assert policyNames(f)?.len() == 4
     }
@@ -306,7 +355,7 @@ test "managed policies stop at the first failed Brave repair" {
                 f.refuse = step
                 f.outcome = outcome.clone()
                 let run = runPolicies(f)?
-                assert !run.ok && run.error.is_empty() && run.log.len() == step + 1
+                assert !run.ok && run.error.is_empty() && run.log.len() == step + 1 && run.seen.is_empty()
                 assert run.log[step] == "warning Could not install Brave's managed browser policies."
                 if step == 4 { assert policyNames(f)?.is_empty() }
             }
@@ -412,7 +461,7 @@ test "managed policies keep a folder that holds files and say so on every run" {
 
 test "managed policies keep the working entry when a replacement cannot be prepared" {
     provide { std.sys.Host, std.os.Libc } {
-        for fault in ["create", "write", "rename"] {
+        for fault in ["random", "folder", "create", "write", "rename"] {
             for kind in ["file", "link", "empty folder"] {
                 if fault == "rename" && kind == "empty folder" { continue }
                 let tmp = std.r#test.TempDir.new()?
@@ -437,6 +486,62 @@ test "managed policies keep the working entry when a replacement cannot be prepa
                 assert runPolicies(f)?.ok && std.sys.Fs.read_text(path)? == HIJACK_BYTES
                 assert std.sys.Fs.read_text("${f.root}/other")? == "working"
             }
+        }
+    }
+}
+
+test "managed policies never show the browser a second plain file during a swap" {
+    provide { std.sys.Host, std.os.Libc } {
+        for before in ["old", "missing"] {
+            let tmp = std.r#test.TempDir.new()?
+            defer tmp.close()?
+            let f = readyPolicies(tmp.path())?
+            let mode = createdMode(f.root)?
+            let names: Vec<str> = ["color.json", "no-default-hijack.json"]
+            let previous = ""
+            for _ in 0..2 {
+                for name in names {
+                    let path = "${f.input.policyDirectory}/$name"
+                    if before == "old" { policyFile(path, "old")? } else { std.sys.Fs.remove(path)? }
+                }
+                let run = runPolicies(f)?
+                assert run.log == [INSTALLED] && !run.seen.is_empty()
+                let folder = run.seen[0].split("\t")[2].clone()
+                let ops: Vec<str> = []
+                for line in run.seen {
+                    let parts = line.split("\t")
+                    ops.push(parts[0].clone())
+                    for name in parts[1].split(",") { assert name.is_empty() || names.contains(name) }
+                    if before == "old" { assert parts[1] == "color.json,no-default-hijack.json" }
+                    // One private folder for both files, and the final mode before the swap.
+                    assert parts[2] == folder
+                    if parts[0] == "before" { assert parts[3] == "${0o700u32},$mode" }
+                    else { assert parts[3].starts_with("${0o700u32}") }
+                }
+                assert std.text.join(ops, " ") == "folder create write before after create write before after"
+                assert folder.len() > 32 && folder != previous
+                previous = folder.clone()
+                assert policyNames(f)? == ["color.json", "no-default-hijack.json"]
+            }
+        }
+    }
+}
+
+test "managed policies remove the staging folder after a failure" {
+    provide { std.sys.Host, std.os.Libc } {
+        for fault in ["create", "write", "rename", "second rename"] {
+            let tmp = std.r#test.TempDir.new()?
+            defer tmp.close()?
+            let f = readyPolicies(tmp.path())?
+            for name in ["color.json", "no-default-hijack.json"] { policyFile("${f.input.policyDirectory}/$name", "old")? }
+            f.fault = fault.clone()
+            let run = runPolicies(f)?
+            assert !run.ok && !run.error.is_empty() && run.log.is_empty()
+            assert !run.seen.is_empty() && run.seen[run.seen.len() - 1].contains("\t.haoshoku-")
+            assert policyNames(f)? == ["color.json", "no-default-hijack.json"]
+            assert std.sys.Fs.read_text("${f.input.policyDirectory}/color.json")? == "old"
+            assert std.sys.Fs.read_text("${f.input.policyDirectory}/no-default-hijack.json")? ==
+                (if fault == "second rename" { HIJACK_BYTES } else { "old" })
         }
     }
 }
