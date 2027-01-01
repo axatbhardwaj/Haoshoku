@@ -1,0 +1,160 @@
+namespace haoshoku_omarchy
+
+priv const STOCK_ROOT: str = "/usr/share/omarchy/default/hypr"
+priv const SWAPS_FILE: str = "configs/omarchy/keybinding-swaps.json"
+priv const SWAP_EXAMPLE: str = r#"{"swaps":[{"previous_binding":"stock","hl_unbind":"unbind"}]}"#
+
+test "doctor swaps checks literal nested Lua only and reports drift in registry order" {
+    let registryReads: Vec<str> = []
+    let directories: Vec<str> = []
+    let stockReads: Vec<str> = []
+    let findings = runOmarchyDoctorSwaps(.Common(.Desktop), { path =>
+        registryReads.push(path.clone())
+        assert path == SWAPS_FILE
+        .Some(r#"{"schemaVersion":1,"swaps":[
+            {"previous_binding":"stock.*(A)","hl_unbind":"first","config_file":"../../ignored"},
+            {"previous_binding":"bind(B)","hl_unbind":"second"},
+            {"previous_binding":"stock(C)","hl_unbind":"third"},
+            {"previous_binding":"bind(D)","hl_unbind":"fourth"}]}"#)
+    }, { dir =>
+        directories.push(dir.clone())
+        if dir == STOCK_ROOT { .Some([.File("top.lua"), .Directory("nested.lua"), .File("ignore.conf")]) }
+        else { assert dir == "$STOCK_ROOT/nested.lua"; .Some([.File("binds.lua"), .File("ignore.LUA")]) }
+    }, { file =>
+        stockReads.push(file.clone())
+        if file == "$STOCK_ROOT/top.lua" { .Some("stockXYZ(A)\nbind(D)") }
+        else { assert file == "$STOCK_ROOT/nested.lua/binds.lua"; .Some("-- bind(B) quoted literally") }
+    })
+    let expectedRegistry: Vec<str> = [SWAPS_FILE]
+    let expectedDirs: Vec<str> = [STOCK_ROOT, "$STOCK_ROOT/nested.lua"]
+    let expectedStock: Vec<str> = ["$STOCK_ROOT/top.lua", "$STOCK_ROOT/nested.lua/binds.lua"]
+    assert registryReads == expectedRegistry && directories == expectedDirs && stockReads == expectedStock
+    assert findings.len() == 2
+    for finding in findings {
+        assert finding.class is .SchemaDrift && finding.area == "keybindings"
+        assert finding.message == "Swap registry records a stock binding Omarchy no longer ships."
+    }
+    assert findings[0].evidence == "first" && findings[1].evidence == "third"
+}
+
+test "doctor swaps treats missing unreadable and syntactically malformed registries as unverified" {
+    let fixtures: Vec<Option<str>> = [.None, .Some("null"), .Some("{"), .Some("$SWAP_EXAMPLE{}")]
+    for fixture in fixtures {
+        let reads: u64 = 0
+        let findings = runOmarchyDoctorSwaps(.Common(.Desktop), { path =>
+            assert path == SWAPS_FILE
+            reads += 1
+            fixture.clone()
+        }, { _ => assert false; .None }, { _ => assert false; .None })
+        assert reads == 1 && findings.len() == 1
+        assert findings[0].class is .Unverified && findings[0].area == "keybindings"
+        assert findings[0].message == "configs/omarchy/keybinding-swaps.json is unreadable."
+        assert findings[0].evidence == ""
+    }
+}
+
+test "doctor swaps gives a failed diagnostic for registry shapes that throw in JavaScript" {
+    for fixture in ["{}", "[]", r#"{"swaps":{}}"#, r#"{"swaps":null}"#, r#"{"swaps":[null]}"#,
+        r#"{"swaps":[{"previous_binding":{"toString":"private"}}]}"#,
+        r#"{"swaps":[{"previous_binding":"missing","hl_unbind":{"toString":"private"}}]}"#] {
+        let findings = runOmarchyDoctorSwaps(.Common(.Desktop), { _ => .Some(fixture.clone()) },
+            { dir => assert dir == STOCK_ROOT; .Some([]) }, { _ => assert false; .None })
+        assert findings.len() == 1 && findings[0].class is .Broken
+        assert findings[0].area == "keybindings" && findings[0].message == "Omarchy swap registry check failed."
+        assert findings[0].evidence == SWAPS_FILE
+        assert doctorExitCode(findings) == 1
+    }
+}
+
+test "doctor swaps preserves JavaScript field coercion without emitting stock literals" {
+    let findings = runOmarchyDoctorSwaps(.Common(.Desktop), { _ =>
+        .Some(r#"{"swaps":null,"swaps":[
+            {"hl_unbind":"redundant"},{"previous_binding":null},{"previous_binding":true},
+            {"previous_binding":1e21},{"previous_binding":0.000001},{"previous_binding":0.0000001},
+            {"previous_binding":-0},{"previous_binding":1e400},
+            {"previous_binding":["one",null,["two",3],{}]},
+            {"previous_binding":"no","previous_binding":"replaced"},
+            3,{},{"previous_binding":"missing private literal","hl_unbind":"marked"},
+            {"previous_binding":"more private details"}, {"previous_binding":"drift","hl_unbind":42}]}"#)
+    }, { dir =>
+        assert dir == STOCK_ROOT
+        .Some([.File("stock.lua")])
+    }, { path =>
+        assert path == "$STOCK_ROOT/stock.lua"
+        .Some("undefined\nnull\ntrue\n1e+21\n0.000001\n1e-7\n0\nInfinity\none,,two,3,[object Object]\nreplaced")
+    })
+    assert findings.len() == 3
+    for finding in findings {
+        assert finding.class is .SchemaDrift && finding.area == "keybindings"
+    }
+    assert findings[0].evidence == "marked" && findings[1].evidence == "" && findings[2].evidence == "42"
+}
+
+test "doctor swaps iterates a string swaps value as JavaScript does" {
+    let findings = runOmarchyDoctorSwaps(.Common(.Desktop), { _ => .Some(r#"{"swaps":"a🎵"}"#) },
+        { _ => .Some([]) }, { _ => assert false; .None })
+    assert findings.len() == 2
+    for finding in findings {
+        assert finding.class is .SchemaDrift && finding.evidence == ""
+    }
+}
+
+test "doctor swaps reports unreadable directories and refuses paths outside the fixed stock root" {
+    let unsafeNames: Vec<str> = ["", ".", "..", "../outside.lua", "/outside.lua", "a\0b.lua"]
+    for entry in unsafeNames {
+        let findings = runOmarchyDoctorSwaps(.Common(.Desktop), { _ => .Some(SWAP_EXAMPLE) }, { dir =>
+            assert dir == STOCK_ROOT
+            .Some([.Directory(entry.clone())])
+        }, { _ => assert false; .None })
+        assertUnreadableStock(findings)
+        let files = runOmarchyDoctorSwaps(.Common(.Desktop), { _ => .Some(SWAP_EXAMPLE) }, { dir =>
+            assert dir == STOCK_ROOT
+            .Some([.File(entry.clone())])
+        }, { _ => assert false; .None })
+        assertUnreadableStock(files)
+    }
+    for nested in [false, true] {
+        let dirs: Vec<str> = []
+        let findings = runOmarchyDoctorSwaps(.Common(.Desktop), { _ => .Some(SWAP_EXAMPLE) }, { dir =>
+            dirs.push(dir.clone())
+            if nested && dir == STOCK_ROOT { .Some([.Directory("nested")]) } else { .None }
+        }, { _ => assert false; .None })
+        let expected: Vec<str> = if nested { [STOCK_ROOT, "$STOCK_ROOT/nested"] } else { [STOCK_ROOT] }
+        assert dirs == expected
+        assertUnreadableStock(findings)
+    }
+}
+
+priv fn assertUnreadableStock(findings: Vec<DoctorFinding>) {
+    assert findings.len() == 1
+    assert findings[0].class is .Unverified && findings[0].area == "keybindings"
+    assert findings[0].message == "Stock Omarchy bindings are unreadable."
+    assert findings[0].evidence == STOCK_ROOT
+}
+
+test "doctor swaps treats an unreadable Lua file as empty and retains other stock" {
+    let calls: Vec<str> = []
+    let findings = runOmarchyDoctorSwaps(.Common(.Desktop), { _ =>
+        .Some(r#"{"swaps":[{"previous_binding":"missing","hl_unbind":"one"},
+            {"previous_binding":"stock","hl_unbind":"two"}]}"#)
+    }, { dir =>
+        assert dir == STOCK_ROOT
+        .Some([.File("missing.lua"), .File("readable.lua")])
+    }, { path =>
+        calls.push(path.clone())
+        if path == "$STOCK_ROOT/missing.lua" { .None }
+        else { assert path == "$STOCK_ROOT/readable.lua"; .Some("stock") }
+    })
+    let expected: Vec<str> = ["$STOCK_ROOT/missing.lua", "$STOCK_ROOT/readable.lua"]
+    assert calls == expected && findings.len() == 1
+    assert findings[0].class is .SchemaDrift && findings[0].evidence == "one"
+}
+
+test "doctor swaps leaves every reader idle on non-desktop scopes" {
+    let scopes: Vec<DoctorScope> = [.Skipped(.OmarchyAbsent), .Common(.Worker)]
+    for scope in scopes {
+        let findings = runOmarchyDoctorSwaps(scope, { _ => assert false; .None },
+            { _ => assert false; .None }, { _ => assert false; .None })
+        assert findings.is_empty()
+    }
+}

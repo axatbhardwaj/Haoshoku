@@ -31,15 +31,16 @@ pub fn runOmarchyDoctorCommon(deviceType: str, env: Vec<str>, which: (str, str) 
     }
 }
 
-priv fn doctorCappedOutput(area: str, message: str, code: u8) -> Option<DoctorFinding> {
-    .Some(DoctorFinding { class: .Broken, area: area.clone(), message: message.clone(), evidence: "exit $code" })
+priv fn doctorCappedOutput(area: str, probe: str, code: u8) -> Option<DoctorFinding> {
+    .Some(DoctorFinding { class: .Broken, area: area.clone(), message: "$probe output was too long to read fully.",
+        evidence: "exit $code" })
 }
 
 priv fn checkDoctorVersion(env: Vec<str>,
     runner: (Vec<str>, haoshoku_runtime.Options) -> haoshoku_runtime.Outcome) -> Option<DoctorFinding> {
     let result = runDoctorCommand(.Version, env, runner)
     let code = result.code
-    if result.stdoutCapped { return doctorCappedOutput("version", "Omarchy version output was truncated.", code) }
+    if result.stdoutCapped { return doctorCappedOutput("version", "Omarchy version", code) }
     let supplied: Option<haoshoku_runtime.Outcome> = .Some(result)
     let gate = haoshoku_shared.checkOmarchyAtLeast(4, 6, .Supplied(supplied.clone()), env, runner, { _ => () })
     if gate is .Accepted(_) { return .None }
