@@ -1,0 +1,48 @@
+namespace haoshoku_verified
+
+priv fn fixtureManifest() -> str {
+    let a = "1".repeat(64)
+    let b = "2".repeat(64)
+    "{\"release\":{\"targets\":{\"sha256sums\":{\"url\":\"/release/darkline/files/$a/SHA256SUMS\"},\"sha256sums-sig\":{\"url\":\"/release/darkline/files/$b/SHA256SUMS.sig\"}}}}"
+}
+
+test "manifest pins both checksum paths and file names" {
+    let text = fixtureManifest()
+    let .Some(paths) = releasePaths(text) else { assert false; return }
+    let a = "1".repeat(64)
+    let b = "2".repeat(64)
+    assert paths.sums == "/release/darkline/files/$a/SHA256SUMS"
+    assert paths.signature == "/release/darkline/files/$b/SHA256SUMS.sig"
+    for bad in ["https://evil.example/", "//evil/", "/release/darkline/files/../", "/%2e%2e/"] {
+        assert releasePaths(text.replace("/release/", bad)).is_none()
+    }
+    for bad in ["", "a", "f".repeat(65), "A".repeat(64), "g".repeat(64), "$a/..", "$a?"] {
+        assert releasePaths(text.replace(a, bad)).is_none()
+    }
+    for bad in ["SHA256SUMS", "SHA256SUMS.sig?x", "SHA256SUMS.sig/", "SHA256SUMS.sig#"] {
+        assert releasePaths(text.replace("SHA256SUMS.sig", bad)).is_none()
+    }
+}
+
+test "manifest rejects malformed JSON, duplicate decoded keys and wrong shapes" {
+    let text = fixtureManifest()
+    for bad in ["", "[]", "{}", "$text{}", "$text!", text.replace("targets", "target"),
+        text.replace("\"url\":", "\"url\":null,\"url\":"),
+        text.replace("\"release\":", "\"releas\\u0065\":{},\"release\":"),
+        text.replace("\"targets\":", "\"other\":[{\"x\":1,\"x\":2}],\"targets\":"),
+        text.replace("\"targets\":", "\"unknown\":01,\"targets\":"),
+        text.replace("\"targets\":", "\"unknown\":\"\\uD800\",\"targets\":")] {
+        assert releasePaths(bad).is_none()
+    }
+}
+
+test "manifest distinguishes valid surrogate pairs and literal backslashes" {
+    let text = fixtureManifest()
+    let prefix = "\"targets\":"
+    for good in [r#"\uD83C\uDF00"#, r#"\\uD800"#, "�"] {
+        assert releasePaths(text.replace(prefix, "\"other\":\"$good\",$prefix")).is_some()
+    }
+    for bad in [r#"\udc00"#, r#"\ud800x\udc01"#, r#"\ud800\ud800"#] {
+        assert releasePaths(text.replace(prefix, "\"other\":\"$bad\",$prefix")).is_none()
+    }
+}
