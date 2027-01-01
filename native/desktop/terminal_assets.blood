@@ -38,10 +38,6 @@ priv fn linkedAssetBackups(asset: DesktopPath, before: [u8], mode: u32, stamp: i
     let legacy = independentBackupTarget(asset.target, "${dest}.orig")?
     let _ = independentBackupTarget(asset.target, capture)?
     let _ = independentBackupTarget(asset.target, backup)?
-    let physical = std.path.join(std.sys.Fs.resolve(desktopParent(dest)?)?,
-        std.path.file_name(dest) ?? fail std.sys.io(.Invalid, dest))
-    if asset.target.starts_with("$physical.bak.") { fail std.sys.io(.Invalid, dest) }
-
     if desktopEntry(capture)?.is_none() {
         if legacy is .Some(target) {
             let original = std.sys.Fs.lstat(target)?
@@ -81,13 +77,17 @@ priv fn copyLinkedDesktopAsset(source: str, asset: DesktopPath, info: str -> ())
     }
     let .Live(existing) = asset.state else { fail std.sys.io(.NotFound, asset.requested) }
     let before = desktopBytes(asset)?
-    if before == after { return false }
+    if before == after {
+        info("${std.path.file_name(asset.requested) ?? asset.requested.clone()} unchanged — skipping")
+        return false
+    }
 
     verifyDesktopPath(asset)?
     let mode = desktopMode(existing)
     let stamp = std.sys.Clock.wall().ns / 1000000
     let saved = linkedAssetBackups(asset, before, mode & 0o666, stamp)?
-    reportDesktopBackup(asset.requested, saved, info)
+    info(desktopBackupMessage(asset.requested, saved))
     publishDesktopBytes(asset, before, after, .Some(mode))?
+    if existing.nlink > 1 { info(desktopHardLinkWarning(asset.requested)) }
     true
 }
