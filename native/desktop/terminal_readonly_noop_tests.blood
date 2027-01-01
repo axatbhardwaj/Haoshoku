@@ -4,7 +4,7 @@ priv fn checkCorrectReadOnlySetting(role: ParityLinkCase)
     needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { std.sys.IoError, std.Malformed } {
     withDesktopFixture(.Both) { fixture =>
         let bash = role is .Startup || role is .Fragment
-        let expected = if bash { ["bashrc unchanged — skipping"] }
+        let expected: Vec<str> = if bash { ["bashrc unchanged — skipping"] }
             else { ["config unchanged — skipping", "Configured Ghostty."] }
         for linked in [false, true] {
             let home = "${fixture.home}/case-$linked"
