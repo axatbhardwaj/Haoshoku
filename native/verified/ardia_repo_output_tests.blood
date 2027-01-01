@@ -73,6 +73,12 @@ test "ardiaRepo refuses changed prefixes and rolls back only the proven suffix" 
                 let conflict = fault == "before-conflict"
                 assert !result.ok && !result.installed && result.reason == "pacman-conf"
                 assert result.rollbackFailed == conflict && f.rollbackVisible
+                if conflict {
+                    assert result.warning.contains("rollback failed")
+                    assert result.warning.contains("Check it before retrying")
+                } else {
+                    assert result.warning.contains("Run setup again")
+                }
                 let suffix = if conflict { "${REPO_BLOCK}edit" } else { "" }
                 assert std.sys.Fs.read_text(f.input.pacmanConf)? == "# é\n$suffix"
             }
