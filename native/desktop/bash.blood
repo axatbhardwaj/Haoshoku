@@ -19,8 +19,14 @@ pub fn configureBashWithInfo(home: str, projectRoot: str, info: str -> ()) -> Ba
     let rc = std.path.join(home, ".bashrc")
     let source = std.path.join(projectRoot, "configs/bash/haoshoku.bash")
     checkDesktopCompanion(fragment, rc)?
-    let changed = copyDesktopAssetWithInfo(source, fragment, info)?
+    let copied = copyDesktopAssetWithInfo(source, fragment, info)?
+    if copied is .ReadOnly { return BashResult { changed: false, bashrcChanged: false } }
+    let changed = copied is .Changed
     let startup = inspectDesktopPath(rc)?
+    if !desktopSettingWritable(startup)? {
+        info("${desktopReadOnlyMessage(rc)} To load the fragment manually, run: source \"$$HOME/.config/haoshoku/bashrc\"")
+        return BashResult { changed: changed, bashrcChanged: false }
+    }
     let broken = startup.state is .BrokenLink(_)
     let before = if broken { [] } else { desktopBytes(startup)? }
     // Match the existing substring rule, including indented and commented uses.

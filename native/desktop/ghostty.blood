@@ -29,9 +29,9 @@ pub fn configureGhosttyWithInfo(home: str, projectRoot: str, xdgConfigHome: str,
     checkDesktopCompanion(config, preference)?
     checkDesktopCompanion(config, capture)?
     checkDesktopCompanion(preference, capture)?
-    let _ = copyDesktopAssetWithInfo(source, config, info)?
+    let copied = copyDesktopAssetWithInfo(source, config, info)?
     if configureXdgTerminalPreferenceWithInfo(preference, "com.mitchellh.ghostty.desktop", info)? {
         info("Set Ghostty as the XDG terminal default.")
     }
-    info("Configured Ghostty.")
+    if !(copied is .ReadOnly) { info("Configured Ghostty.") }
 }
