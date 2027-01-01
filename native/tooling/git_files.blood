@@ -60,28 +60,27 @@ priv fn warnLegacyGitProfile(home: str, profile: GitProfile, log: (GitLogLevel, 
     }
 }
 
+// Match existsSync during discovery. An unused Work path need not be
+// writable or even a directory when only personal setup is requested.
+priv fn gitPathExists(path: str) -> bool needs { std.sys.Fs } {
+    let _ = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) catch {
+        std.sys.IoError { .. } => return false,
+    }
+    true
+}
+
 priv fn migrateGitWork(home: str, log: (GitLogLevel, str) -> ()) -> bool
     needs { std.sys.Fs } fails { std.sys.IoError } {
     let dir = std.path.join(home, GIT_WORK.directory)
     let target = std.path.join(dir, GIT_WORK.filename)
-    if gitEntry(dir, .Dir)?.is_some() && gitEntry(target, .File)?.is_some() { return true }
+    if gitPathExists(target) { return true }
     let .Some(legacy) = gitLegacyPath(home, GIT_WORK) else { return false }
     ensureGitDir(dir, 0o777)?
-    // link fails if another writer creates the target after inspection.
-    let moved = try {
-        std.sys.Fs.link_os(std.path.OsPath.from_str(legacy), std.path.OsPath.from_str(target))?
-        true
-    } catch {
-        std.sys.IoError { kind, .. } => {
-            if !(kind is .Exists) { fail std.sys.io(kind, target) }
-            false
-        }
-    }
-    if moved {
-        std.sys.Fs.remove(legacy)?
-        log(.Info, "Moved legacy Git profile $legacy to $target.")
-    }
-    gitEntry(target, .File)?.is_some()
+    // Rename can replace a dangling link and move a profile owned by
+    // another user without creating a hard link to their file.
+    std.sys.Fs.rename(legacy, target)?
+    log(.Info, "Moved legacy Git profile $legacy to $target.")
+    gitPathExists(target)
 }
 
 priv fn writeGitProfile(dest: str, content: str) needs { std.sys.Fs } fails { std.sys.IoError } {
