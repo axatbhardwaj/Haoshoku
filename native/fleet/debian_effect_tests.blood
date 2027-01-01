@@ -173,6 +173,7 @@ test "debianDropIn replaces managed links and preserves the user's files and per
         assert paritySetup(root, "normal", true, mut replacement) is .Ready
         assert std.sys.Fs.lstat("$freshDir/axstack-path.conf")?.mode.to_u32() & 0o777 == 0o600
         assert std.sys.Fs.lstat("$freshDir/axstack-sandbox.conf")?.mode.to_u32() & 0o777 == 0o400
+        assert !std.sys.Fs.exists("$freshDir/axstack-sandbox.conf.bak")?
         assert std.sys.Fs.read_text("$freshDir/axstack-path.conf.bak")? == ""
     }
 }
