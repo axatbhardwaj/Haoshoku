@@ -108,3 +108,35 @@ test "firewall refuses an unclear state, header or line and shows the bad rule s
     assert ufwActiveAnswer("22/\u{1b}]0;x\u{7}esp ALLOW Anywhere") ==
         "Cannot verify the active UFW rule \"22/]0;xesp ALLOW Anywhere\": invalid protocol or port and address combination; operator inspection required"
 }
+
+test "firewall never reads a comment as part of a rule" {
+    for (row, public, ipv4, ipv6) in [("22/tcp on tailscale0   ALLOW   Anywhere\n22/tcp on tailscale0   ALLOW   10.0.0.0/8 # also (v6)", false, true, false),
+        ("22/tcp (v6) on tailscale0   ALLOW   Anywhere (v6) # \"(v6)\"", false, false, true), ("22/tcp   DENY   Anywhere # ALLOW IN", false, false, false),
+        ("22/tcp   ALLOW   Anywhere # on tailscale0", true, false, false), ("80/tcp   ALLOW   Anywhere # 22/tcp", false, false, false),
+        ("Anywhere   ALLOW   Anywhere # 53/udp", true, false, false)] {
+        assert readActiveFirewall(ufwStatusText(row), mut FirewallProfiles.new(), noUfwProfile)? ==
+            FirewallView { active: true, publicSsh: public, tailnetIpv4: ipv4, tailnetIpv6: ipv6 }
+    }
+    assert ufwActiveAnswer("Anywhere # web on tailscale0   ALLOW   Anywhere") ==
+        "Cannot verify the active UFW rule \"Anywhere # web on tailscale0   ALLOW   Anywhere\": unknown line; operator inspection required"
+    assert ufwSavedAnswer("ufw allow 80/tcp comment '(v6) ALLOW in on tailscale0 \"22/tcp\"'") == "clean"
+    assert ufwSavedAnswer("ufw allow 22/tcp comment '(v6) DENY in on tailscale0 \"80/udp'") == "public"
+    for next in ["second", "ufw allow out 80/tcp comment x"] {
+        let asked: Vec<str> = []
+        assert ufwAnswer(ufwStatusText("80/tcp   ALLOW   Anywhere # first\n$next"), ufwAddedText("ufw allow 80/tcp comment 'first\n$next'"), "", .None, mut asked) ==
+            "Cannot verify the saved UFW rule \"ufw allow 80/tcp comment 'first\": its comment contains a line break, so remove or rewrite the comment; operator inspection required"
+    }
+}
+
+test "firewall accepts the line forms that UFW writes" {
+    let rows = ["80/tcp                     ALLOW       Anywhere                   (log) # say \"hi\"", "25                         DENY        10.0.0.0/8 on eth0",
+        "Nginx Full (v6) on eth1    LIMIT       Anywhere (v6)              (log-all)", "2001:db8::5 Nginx Full     REJECT      Nginx Full (v6)", "",
+        "22/tcp                     ALLOW OUT   Anywhere on eth0", "", "10.0.0.0/8 22 on eth1      ALLOW FWD   Anywhere on eth0", "2001:db8:1:2:3:4:5:6 80/tcp ALLOW       2001:db8::/32 1024:65535/tcp"]
+    let rules = ["ufw allow log 80/tcp comment 'say \"hi\"'", "ufw deny from 10.0.0.0/8 to any port 25", "ufw limit in on eth1 log-all to any app 'Nginx Full'",
+        "ufw reject from any app 'Nginx Full' to 2001:db8::5 app 'Nginx Full'", "ufw allow out on eth0 to any port 22 proto tcp", "ufw allow out log 22/tcp",
+        "ufw route allow in on eth0 out on eth1 to 10.0.0.0/8 port 22", "ufw allow from 2001:db8::/32 port 1024:65535 to 2001:db8:1:2:3:4:5:6 port 80 proto tcp",
+        "ufw allow 'Nginx Full'", "ufw allow in on eth0 from 10.0.0.1 proto udp", "ufw allow from any app 'Nginx Full' to any port 80"]
+    let asked: Vec<str> = []
+    assert ufwAnswer(ufwStatusText(std.text.join(rows, "\n")), ufwAddedText(std.text.join(rules, "\n")), "Nginx Full",
+        .Some(ufwProfileText("Nginx Full", "80,443/tcp")), mut asked) == "clean" && asked == ["Nginx Full"]
+}
