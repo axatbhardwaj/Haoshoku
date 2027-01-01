@@ -1,0 +1,138 @@
+namespace haoshoku_fleet
+
+/// The named step that failed and a message safe to print.
+priv struct FleetSshFailed { step: str, message: str }
+
+priv fn fleetSshIo(kind: std.sys.IoKind, path: str) -> str { "${kind.message()}: $path" }
+
+priv fn setFleetSshMode(path: str, mode: u32) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let target = std.sys.Fs.resolve(path)?
+    let now = std.sys.Fs.lstat(target)?.mode.to_u32()
+    if now & 0o777 == mode { return }
+    // Blood changes a mode only through an open file. An unreadable directory needs the system tool.
+    if now & 0o400 == 0 {
+        let command = std.sys.command("/usr/bin/chmod")
+        command.args = ["0700", "--", target.clone()]
+        if std.sys.run_bytes(command, 0)?.status != .Code(0) { fail std.sys.io(.Denied, target) }
+        return
+    }
+    let fd = std.sys.Fs.open(target, .ReadNonBlockNoFollow)?
+    defer std.sys.Fs.close(move fd)?
+    std.sys.set_file_mode(fd, mode)?
+}
+
+/// Create a directory and its missing parents, and keep it private unless it is home itself.
+priv fn prepareFleetSshDirectory(path: str, home: str)
+    needs { std.sys.Fs, std.sys.Process } fails { FleetSshProblem, std.sys.IoError } {
+    if fleetSshDirectoryMode(path)?.is_none() {
+        let parent = std.path.parent(path) ?? "."
+        if fleetSshEntry(parent)?.is_none() { prepareFleetSshDirectory(parent, home)? }
+        std.sys.Fs.create_dir_mode(path, 0o700)?
+    }
+    if std.sys.Fs.resolve(path)? != std.sys.Fs.resolve(home)? { setFleetSshMode(path, 0o700)? }
+}
+
+/// Read-only. Fragment, key cache and then the config with the Include.
+priv fn planFleetSsh(ssh: str, fleet: haoshoku_shared.Fleet, own: str, report: str) -> FleetSshPlan
+    needs { std.sys.Fs, std.sys.Process } fails { FleetSshFailed } {
+    let step = FLEET_SSH_CONFIG_STEP.clone()
+    let plan = FleetSshPlan { files: [], warnings: [] }
+    try {
+        // Files behind a directory that needs its private mode to be searchable wait for that.
+        for path in [ssh.clone(), "$ssh/config.d"] {
+            if (fleetSshDirectoryMode(path)? ?? 0o700) & 0o100 == 0 { return plan }
+        }
+        let names = fleetSshNames(ssh, fleet)
+        let fragment = readFleetSshFile("$ssh/$FLEET_SSH_FRAGMENT", step)?
+        // Binary data never passes as generated text.
+        let blocks = fleetSshText(fragment) ?? "binary"
+        let previous = fleetSshTailnet(blocks)
+        let generated = ownedFleetSshBlocks(blocks, fleet.tailnet) || ownedFleetSshBlocks(blocks, previous)
+        if !holdFleetSsh(fragment, names, generated, mut plan) {
+            fragment.bytes = fleetSshBlocks(fleet, own).into_bytes().into_vec()
+            plan.files.push(fragment)
+        }
+        step = FLEET_SSH_KEYS_STEP.clone()
+        let cache = readFleetSshFile("$ssh/known_hosts_fleet", step)?
+        let cached = fleetSshText(cache) ?? "binary"
+        let refreshed = ownedFleetSshCache(cached, fleet.tailnet) || (generated && ownedFleetSshCache(cached, previous))
+        if !holdFleetSsh(cache, names, refreshed, mut plan) {
+            let keys = fleetSshKeys(fleet, own, report, cached)?
+            for warning in keys.warnings { plan.warnings.push(warning.clone()) }
+            cache.bytes = keys.text.into_bytes().into_vec()
+            plan.files.push(cache)
+        }
+        step = FLEET_SSH_CONFIG_STEP.clone()
+        let config = readFleetSshFile("$ssh/config", step)?
+        let old = fleetSshBytes(config) ?? []
+        // A private key may have any name. An Include would break it.
+        let settings = !std.bytes.starts_with(old, std.bytes.of_str("-----BEGIN "))
+        if !holdFleetSsh(config, names, settings, mut plan) {
+            config.bytes = withFleetSshInclude(old)
+            config.userOwned = true
+            plan.files.push(config)
+        }
+        plan
+    } catch {
+        FleetSshProblem { message } => fail FleetSshFailed { step, message },
+        std.sys.IoError { kind, path } => fail FleetSshFailed { step, message: fleetSshIo(kind, path) },
+    }
+}
+
+/// Plan from the verified report and write one file after the other. A failure stops there, names
+/// what was written and leaves the rest to the next run.
+priv fn publishFleetSsh(home: str, fleet: haoshoku_shared.Fleet, own: str, report: str, warn: str -> ())
+    needs { std.sys.Fs, std.sys.Process } fails { FleetSshFailed } {
+    let written: Vec<str> = []
+    let step = FLEET_SSH_CONFIG_STEP.clone()
+    let message = try {
+        let ssh = std.path.join(home, ".ssh")
+        for path in [ssh.clone(), "$ssh/config.d"] { prepareFleetSshDirectory(path, home)? }
+        // Only a link can lead back, so creating a missing home never warns.
+        let real = std.sys.Fs.resolve(home)?
+        if std.sys.Fs.resolve(ssh)? == real || std.sys.Fs.resolve("$ssh/config.d")? == real {
+            warn("Kept the permissions of $home because an SSH directory leads back to it.")
+        }
+        let plan = planFleetSsh(ssh, fleet, own, report)?
+        for warning in plan.warnings { warn(warning) }
+        for file in plan.files {
+            step = file.step.clone()
+            if fleetSshChanged(file) {
+                writeFleetSshFile(file) catch {
+                    std.sys.IoError { kind, .. } => fail FleetSshProblem { message: "Cannot write ${file.path}: ${kind.message()}" },
+                    FleetSshProblem { message } => fail FleetSshProblem { message },
+                }
+                written.push(file.path.clone())
+            } else { setFleetSshMode(file.target, 0o600)? }
+        }
+        return
+    } catch {
+        std.sys.IoError { kind, path } => fleetSshIo(kind, path),
+        FleetSshProblem { message } => message,
+        FleetSshFailed { step: failed, message } => { step = failed; message },
+    }
+    let done = if written.is_empty() { "No SSH file was written" } else { "Already written: ${std.text.join(written, ", ")}" }
+    fail FleetSshFailed { step, message: "$message. $done. Running setup again finishes the job" }
+}
+
+priv fn fleetSshChanged(file: FleetSshFile) -> bool {
+    if file.original is .Some(original) { original.bytes != file.bytes } else { true }
+}
+
+/// Write the file completely or not at all. User text is compared with what was read just before.
+priv fn writeFleetSshFile(file: FleetSshFile) needs { std.sys.Fs } fails { FleetSshProblem, std.sys.IoError } {
+    let (name, fd) = std.sys.AtomicFile.create(file.target, 0o600)?.into_parts()
+    errdefer dropFleetSshStage(name)
+    defer std.sys.Fs.close(move fd)?
+    std.sys.Fs.write_all(fd, file.bytes)?
+    std.sys.set_file_mode(fd, 0o600)?
+    if file.userOwned {
+        let now = readFleetSshFile(file.path, file.step)?
+        if now.target != file.target || fleetSshBytes(now) != fleetSshBytes(file) {
+            fail FleetSshProblem { message: "${file.path} changed after setup read it, so it was left alone" }
+        }
+    }
+    std.sys.Fs.rename_os(name, std.path.OsPath.from_str(file.target))?
+}
+
+priv fn dropFleetSshStage(name: std.path.OsPath) needs { std.sys.Fs } { std.sys.Fs.remove_os(name) ?? () }
