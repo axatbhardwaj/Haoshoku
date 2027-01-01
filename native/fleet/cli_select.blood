@@ -1,0 +1,125 @@
+namespace haoshoku_fleet
+
+priv struct ArchCliPaths { stable: str, nightly: str, pacman: str }
+priv enum CliSelection {
+    Reuse(str, str),
+    Npm(Vec<str>),
+    Packaged(str, str),
+    Hold(str),
+}
+
+priv const CLI_VERSION_GUIDANCE: str =
+    "Verify the installed T3 version and the current stable release before retrying. Automatic downgrade is disabled."
+
+priv fn selectedCliVersion(path: str, latest: str, env: Vec<str>,
+    runner: (Vec<str>, haoshoku_runtime.Options) -> haoshoku_runtime.Outcome) -> Option<str> {
+    let output = cliProbe([path.clone(), "--version"], env, runner)
+    let result = installedT3Version(.Some(path.clone()), output, latest)
+    let .Verified(version) = result else { return .None }
+    .Some(version)
+}
+
+priv fn selectCli(paths: CliPaths, env: Vec<str>, ambient: Vec<str>, latest: str,
+    arch: Option<ArchCliPaths>, runner: (Vec<str>, haoshoku_runtime.Options) -> haoshoku_runtime.Outcome)
+    -> CliSelection needs { std.sys.Fs } fails { std.sys.IoError } {
+    let local = inspectNpmT3(paths.prefix, latest)
+    let alias = "${paths.home}/.local/bin/t3"
+    let link = if cliEntry(paths.alias)? is .Some(stat) {
+        if stat.kind is .Symlink { std.sys.Fs.read_link(paths.alias)? } else { "" }
+    } else { "" }
+
+    let nightlyAlias = if arch is .Some(system) { link == system.nightly } else { false }
+    let packagedAlias = if arch is .Some(system) { link == system.stable } else { false }
+    let absentNightly = if arch is .Some(system) {
+        nightlyAlias && cliEntry(system.nightly)?.is_none()
+    } else { false }
+    let dangling: Option<str> = if absentNightly { .Some(paths.alias.clone()) } else { .None }
+    let .Some(servicePath) = cliPathValue(env) else { return .Hold(CLI_ORIGIN_GUIDANCE) }
+    let resolved = findCliOnPath("t3", servicePath, dangling)?
+    if arch is .Some(_) {
+        let .Some(originalPath) = cliPathValue(ambient) else { return .Hold(CLI_ORIGIN_GUIDANCE) }
+        let original = findCliOnPath("t3", originalPath, dangling)?
+        if original is .Some(found) {
+            let service = resolved ?? ""
+            if service.is_empty() || std.sys.Fs.resolve(std.path.parent(found) ?? "")? !=
+                std.sys.Fs.resolve(std.path.parent(service) ?? "")? {
+                return .Hold("T3 resolves differently on the ambient and service PATH. Inspect the shadowing executable before retrying.")
+            }
+        }
+    }
+
+    let onLocal = if resolved is .Some(found) { sameCliParent(found, paths.alias)? } else { false }
+    if local.origin is .Managed(entry) {
+        if !onLocal { return .Hold(CLI_ORIGIN_GUIDANCE) }
+        let .Some(version) = selectedCliVersion(alias, latest, env, runner) else {
+            return .Hold(CLI_VERSION_GUIDANCE)
+        }
+        if !validMetadata(entry, version) { return .Hold(CLI_ORIGIN_GUIDANCE) }
+        if haoshoku_shared.meetsT3Floor(version) { return .Reuse(alias, version) }
+        let previous: Vec<str> = [version]
+        if arch is .Some(system) {
+            let (valid, nightly) = observedNightly(system, env, latest, runner)?
+            if !valid { return .Hold(CLI_VERSION_GUIDANCE) }
+            if nightly is .Some(seen) { previous.push(seen.clone()) }
+        }
+        return .Npm(previous)
+    }
+    if local.origin is .NewerThanStable { return .Hold(CLI_VERSION_GUIDANCE) }
+    if local.packageOccupied || (!(local.origin is .Absent) && !nightlyAlias && !packagedAlias) {
+        return .Hold(CLI_ORIGIN_GUIDANCE)
+    }
+    let .Some(system) = arch else {
+        return if resolved.is_none() { .Npm([]) } else { .Hold(CLI_ORIGIN_GUIDANCE) }
+    }
+    let packagedPath = if resolved is .Some(found) {
+        !onLocal && sameCliParent(found, system.stable)?
+    } else { false }
+    if resolved.is_some() && !packagedPath && !(onLocal && (nightlyAlias || packagedAlias)) {
+        return .Hold(CLI_ORIGIN_GUIDANCE)
+    }
+
+    if cliEntry(system.stable)?.is_some() {
+        if !ownedArchCli(system.stable, system.pacman, "t3code-bin", env, runner)? {
+            return .Hold(CLI_ORIGIN_GUIDANCE)
+        }
+        let .Some(version) = selectedCliVersion(system.stable, latest, env, runner) else {
+            return .Hold(CLI_VERSION_GUIDANCE)
+        }
+        if !haoshoku_shared.meetsT3Floor(version) { return .Hold(CLI_VERSION_GUIDANCE) }
+        if (packagedPath && !nightlyAlias) || (onLocal && packagedAlias) {
+            return .Reuse(if packagedAlias { alias } else { system.stable.clone() }, version)
+        }
+        let (valid, _) = observedNightly(system, env, version, runner)?
+        if !valid { return .Hold(CLI_VERSION_GUIDANCE) }
+        return .Packaged(system.stable.clone(), version)
+    }
+    if packagedAlias { return .Hold(CLI_ORIGIN_GUIDANCE) }
+    let (valid, previous) = observedNightly(system, env, latest, runner)?
+    if !valid { return .Hold(CLI_VERSION_GUIDANCE) }
+    let bounds: Vec<str> = []
+    if previous is .Some(seen) { bounds.push(seen.clone()) }
+    .Npm(bounds)
+}
+
+priv fn observedNightly(system: ArchCliPaths, env: Vec<str>, ceiling: str,
+    runner: (Vec<str>, haoshoku_runtime.Options) -> haoshoku_runtime.Outcome)
+    -> (bool, Option<str>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if cliEntry(system.nightly)?.is_none() { return (true, .None) }
+    if !ownedArchCli(system.nightly, system.pacman, "t3code-nightly-bin", env, runner)? {
+        return (false, .None)
+    }
+    let version = selectedCliVersion(system.nightly, ceiling, env, runner)
+    (version.is_some(), version)
+}
+
+
+priv fn ownedArchCli(path: str, pacman: str, owner: str, env: Vec<str>,
+    runner: (Vec<str>, haoshoku_runtime.Options) -> haoshoku_runtime.Outcome)
+    -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    if cliProbe([pacman.clone(), "-Qqo", path.clone()], env, runner) != .Some(owner.clone()) {
+        return false
+    }
+    let target = std.sys.Fs.resolve(path)?
+    if !cliExecutable(target)? { return false }
+    target == path || cliProbe([pacman.clone(), "-Qqo", target], env, runner) == .Some(owner.clone())
+}
