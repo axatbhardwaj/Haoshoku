@@ -1,6 +1,10 @@
 namespace haoshoku_verified
 
-// Replace a final symlink by rename. Reject links in every directory below home.
+// Follow live directory links, but rename over the final entry itself.
+priv fn ardiaDirectory(path: str) -> std.sys.Stat needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?
+}
+
 priv fn ardiaHookDir(home: str, create: bool) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
     let dir = home.clone()
     for part in [".config", "omarchy", "hooks", "pre-refresh-pacman.d"] {
@@ -12,7 +16,7 @@ priv fn ardiaHookDir(home: str, create: bool) -> str needs { std.sys.Fs } fails 
                 }
             }
         }
-        if !(std.sys.Fs.lstat(dir)?.kind is .Dir) { fail std.sys.io(.Invalid, dir) }
+        if !(ardiaDirectory(dir)?.kind is .Dir) { fail std.sys.io(.Invalid, dir) }
     }
     dir
 }
@@ -27,7 +31,7 @@ priv fn writeArdiaHook(move fd: std.os.Fd, contents: str)
 priv fn installArdiaHook(home: str, contents: str)
     needs { std.sys.Fs } fails { std.sys.IoError } {
     let dir = ardiaHookDir(home, true)?
-    let parent = std.sys.Fs.lstat(dir)?
+    let parent = ardiaDirectory(dir)?
     let target = "$dir/haoshoku-ardia-repo"
     let stage = std.sys.AtomicFile.create(target, 0o600)?
     let (name, fd) = stage.into_parts()
@@ -43,7 +47,7 @@ priv fn installArdiaHook(home: str, contents: str)
     let temp = name.to_str() catch {
         std.Malformed { .. } => fail std.sys.io(.Invalid, target)
     }
-    let now = std.sys.Fs.lstat(ardiaHookDir(home, false)?)?
+    let now = ardiaDirectory(ardiaHookDir(home, false)?)?
     let pending = std.sys.Fs.lstat(temp)?
     if !sameArdiaEntry(parent, now) || !sameArdiaEntry(owned, pending) ||
         !(pending.kind is .File) || (pending.mode & 0o7777) != 0o755 {
