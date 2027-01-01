@@ -55,15 +55,12 @@ priv fn ardiaReportsAbsent(report: str) -> bool {
 }
 
 // gpg gives that same status for a pubring.gpg it cannot open. An initialized pacman
-// keyring always holds a master key, so a listing without any key proves nothing.
+// keyring always holds a master key, so only a complete listing of other keys counts.
 priv fn ardiaRingReadable(ring: haoshoku_runtime.Outcome) -> bool {
-    if !ardiaSucceeded(ring) { return false }
-    let keys = false
-    for line in ring.stdout.split("\n") {
-        if line.starts_with("[GNUPG:] ERROR") || line.contains(ARDIA_KEY_PIN) { return false }
-        if line.starts_with("pub:") { keys = true }
-    }
-    keys
+    if !ardiaSucceeded(ring) || ring.stdout.contains(ARDIA_KEY_PIN) { return false }
+    let .Some(records) = ardiaRecords(ring.stdout) else { return false }
+    let .Some(keys) = readArdiaPrimaries(records) else { return false }
+    !keys.is_empty()
 }
 
 // Unreadable covers every failed, ambiguous or contradictory lookup. An unusable
@@ -77,14 +74,8 @@ priv fn ardiaLocalTrust(keyring: str, options: haoshoku_runtime.Options,
     if out.code == 2 && ardiaReportsAbsent(out.stdout) &&
         ardiaRingReadable(runner(ardiaListKeys(keyring), options)) { return .Untrusted }
     if out.code != 0 { return .Unreadable }
-    let records: Vec<str> = []
-    for line in out.stdout.split("\n") {
-        if line.starts_with("[GNUPG:] ERROR") || line.starts_with("[GNUPG:] FAILURE") {
-            return .Unreadable
-        }
-        if !line.starts_with("[GNUPG:] ") { records.push(line.clone()) }
-    }
-    let .Some(key) = readArdiaPrimary(std.text.join(records, "\n")) else { return .Unreadable }
+    let .Some(records) = ardiaRecords(out.stdout) else { return .Unreadable }
+    let .Some(key) = readArdiaPrimary(records) else { return .Unreadable }
     if key.fingerprint != ARDIA_KEY_PIN { return .Unreadable }
     if key.usable && (key.validity == "f" || key.validity == "u") { .Trusted } else { .Untrusted }
 }
