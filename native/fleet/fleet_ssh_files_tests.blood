@@ -1,0 +1,265 @@
+namespace haoshoku_fleet
+
+priv fn sshDirectory(path: str, mode: u32) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !std.sys.Fs.exists(path)? { std.sys.Fs.create_dir_mode(path, 0o700)? }
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close(move fd)?
+    std.sys.set_file_mode(fd, mode)?
+}
+
+priv fn sshMode(path: str) -> u32 needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.lstat(path)?.mode.to_u32() & 0o7777
+}
+
+/// Names, kinds, modes, inodes and contents. Exact adds the times that any write would change.
+priv fn sshTree(path: str, exact: bool) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let stat = std.sys.Fs.lstat(path)?
+    let text = "$path ${stat.mode} ${stat.inode} ${stat.nlink}"
+    if exact { text.push(" ${stat.modified.ns} ${stat.changed.ns}") }
+    match stat.kind {
+        .Symlink => text.push(" -> ${std.sys.Fs.read_link(path)?}\n"),
+        .Dir => {
+            text.push("\n")
+            let names: Vec<str> = [entry.name.clone() for entry in std.sys.Fs.list(path)?]
+            names.sort()
+            for name in names { text.push(sshTree("$path/$name", exact)?) }
+        }
+        _ => text.push(" ${std.text.from_utf8_lossy(std.sys.Fs.read(path)?)}\n"),
+    }
+    text
+}
+
+priv const SSH_KEYS: str = "iobook,iobook.lab.t1 ssh-ed25519 TkVX\niobox,iobox.lab.t1 ssh-ed25519 Qk9Y\n"
+priv const SSH_OLD_KEYS: str = "iobook,iobook.lab.t1 ssh-ed25519 T0xE\n"
+priv const SSH_OLD_BLOCK: str = "Host gone\n  HostName gone.lab.t1\n  User a\n  StrictHostKeyChecking accept-new\n"
+priv const SSH_USER: str = "# mine\r\nHost a\n  User b"
+priv const SSH_MANAGED: [str; 3] = ["config", "config.d/haoshoku-fleet", "known_hosts_fleet"]
+
+priv fn setUpSsh(home: str) -> SshRun needs { std.sys.Fs, std.sys.Process } {
+    runSsh(sshRequest(home), [sshPeers()], [SSH_OFF.clone(), SSH_ON.clone()])
+}
+
+priv fn checkSshFiles(ssh: str, user: str) needs { std.sys.Fs, std.sys.Process }
+    fails { std.sys.IoError, std.Malformed, haoshoku_shared.FleetError } {
+    assert std.sys.Fs.read_text("$ssh/config")? == "Include config.d/haoshoku-fleet\n$user"
+    assert std.sys.Fs.read_text("$ssh/config.d/haoshoku-fleet")? == fleetSshBlocks(sshFleet()?, "io")
+    assert std.sys.Fs.read_text("$ssh/known_hosts_fleet")? == SSH_KEYS
+}
+
+/// An established layout whose permissions differ from the private defaults.
+priv fn existingSsh(home: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    sshDirectory("$home/.ssh", 0o755)?
+    sshDirectory("$home/.ssh/config.d", 0o750)?
+    sshFile("$home/.ssh/config", SSH_USER, 0o644)?
+    sshFile("$home/.ssh/config.d/haoshoku-fleet", SSH_OLD_BLOCK, 0o640)?
+    sshFile("$home/.ssh/known_hosts_fleet", SSH_OLD_KEYS, 0o444)?
+}
+
+test "fleetSshFirstRun creates private files and a rerun changes nothing" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let home = tmp.path()
+        assert setUpSsh(home).outcome is .Configured
+        checkSshFiles("$home/.ssh", "")?
+        for name in ["", "/config.d"] { assert sshMode("$home/.ssh$name")? == 0o700 }
+        for name in SSH_MANAGED { assert sshMode("$home/.ssh/$name")? == 0o600 }
+        assert std.sys.Fs.list("$home/.ssh")?.len() == 3 && std.sys.Fs.list("$home/.ssh/config.d")?.len() == 1
+        let before = sshTree(home, true)?
+        assert setUpSsh(home).outcome is .Configured
+        assert sshTree(home, true)? == before
+    }
+}
+
+test "fleetSshPermissions and unrelated files stay as the user left them" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let home = tmp.path()
+        let ssh = "$home/.ssh"
+        existingSsh(home)?
+        let others = ["known_hosts", "authorized_keys", "id_fixture", "id_fixture.pub", "config.d/personal"]
+        for name in others { sshFile("$ssh/$name", "private $name\n", if name.ends_with("fixture") { 0o600 } else { 0o664 })? }
+        let before: Vec<str> = []
+        for name in others { before.push(sshTree("$ssh/$name", true)?) }
+        assert setUpSsh(home).outcome is .Configured
+        checkSshFiles(ssh, SSH_USER)?
+        for (name, mode) in [("config", 0o644u32), ("config.d/haoshoku-fleet", 0o640u32), ("known_hosts_fleet", 0o444u32),
+            ("config.d", 0o750u32)] { assert sshMode("$ssh/$name")? == mode }
+        assert sshMode(ssh)? == 0o755
+        for i in 0..others.len() { assert sshTree("$ssh/${others[i]}", true)? == before[i] }
+        assert std.sys.Fs.list(ssh)?.len() == 7 && std.sys.Fs.list("$ssh/config.d")?.len() == 2
+        let after = sshTree(home, true)?
+        assert setUpSsh(home).outcome is .Configured && sshTree(home, true)? == after
+    }
+}
+
+test "fleetSshLinks keep pointing to their updated dotfiles" {
+    provide { std.sys.Host } {
+        for (name, old) in [("config", SSH_USER), ("config.d/haoshoku-fleet", SSH_OLD_BLOCK), ("known_hosts_fleet", SSH_OLD_KEYS),
+            ("config", ""), ("config.d/haoshoku-fleet", ""), ("known_hosts_fleet", "")] {
+            let tmp = std.r#test.TempDir.new()?
+            defer tmp.close()?
+            let home = tmp.path()
+            for path in ["$home/.ssh", "$home/.ssh/config.d", "$home/dotfiles"] { sshDirectory(path, 0o755)? }
+            sshFile("$home/dotfiles/ssh-file", old, 0o640)?
+            let link = if name.contains("/") { "../../dotfiles/ssh-file" } else { "../dotfiles/ssh-file" }
+            std.sys.Fs.symlink(link, "$home/.ssh/$name")?
+            assert setUpSsh(home).outcome is .Configured
+            assert std.sys.Fs.read_link("$home/.ssh/$name")? == link && sshMode("$home/dotfiles/ssh-file")? == 0o640
+            checkSshFiles("$home/.ssh", if name == "config" { old } else { "" })?
+            assert std.sys.Fs.list("$home/dotfiles")?.len() == 1
+            let before = sshTree(home, true)?
+            assert setUpSsh(home).outcome is .Configured && sshTree(home, true)? == before
+        }
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let home = tmp.path()
+        for path in ["$home/dotfiles", "$home/dotfiles/ssh"] { sshDirectory(path, 0o755)? }
+        std.sys.Fs.symlink("dotfiles/ssh", "$home/.ssh")?
+        assert setUpSsh(home).outcome is .Configured && std.sys.Fs.read_link("$home/.ssh")? == "dotfiles/ssh"
+        checkSshFiles("$home/dotfiles/ssh", "")?
+    }
+}
+
+priv fn unsafeSsh(kind: str, home: str, outside: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let ssh = "$home/.ssh"
+    let blocks = "$ssh/config.d/haoshoku-fleet"
+    let keys = "$ssh/known_hosts_fleet"
+    if kind == "dangling home link" { std.sys.Fs.symlink("$home/missing", ssh)?; return }
+    if kind == "ssh outside home" { std.sys.Fs.symlink(outside, ssh)?; return }
+    if kind == "ssh is a file" { sshFile(ssh, "mine", 0o600)?; return }
+    for path in [ssh.clone(), "$ssh/config.d", "$home/dotfiles"] { sshDirectory(path, 0o700)? }
+    match kind {
+        "group-writable home" => sshDirectory(home, 0o770)?,
+        "group-writable ssh" => sshDirectory(ssh, 0o720)?,
+        "world-writable fragments" => sshDirectory("$ssh/config.d", 0o702)?,
+        "group-writable config" => sshFile("$ssh/config", SSH_USER, 0o620)?,
+        "world-writable fragment" => sshFile(blocks, SSH_OLD_BLOCK, 0o602)?,
+        "world-writable cache" => sshFile(keys, SSH_OLD_KEYS, 0o602)?,
+        "config is a directory" => sshDirectory("$ssh/config", 0o700)?,
+        "cache is a directory" => sshDirectory(keys, 0o700)?,
+        "cache is not text" => std.sys.Fs.write(keys, [255])?,
+        "hard link" => {
+            sshFile("$home/dotfiles/config", SSH_USER, 0o600)?
+            std.sys.Fs.link_os(std.path.OsPath.from_str("$home/dotfiles/config"), std.path.OsPath.from_str("$ssh/config"))?
+        }
+        "dangling config" => std.sys.Fs.symlink("missing", "$ssh/config")?,
+        "dangling fragment" => std.sys.Fs.symlink("$home/missing", blocks)?,
+        "dangling cache" => std.sys.Fs.symlink("missing", keys)?,
+        "looping config" => std.sys.Fs.symlink("config", "$ssh/config")?,
+        "config outside home" => { sshFile("$outside/config", SSH_USER, 0o600)?; std.sys.Fs.symlink("$outside/config", "$ssh/config")? }
+        "config in a shared directory" => {
+            sshFile("$home/dotfiles/config", SSH_USER, 0o600)?
+            sshDirectory("$home/dotfiles", 0o770)?
+            std.sys.Fs.symlink("../dotfiles/config", "$ssh/config")?
+        }
+        "fragment linked to other data" => {
+            sshFile("$home/dotfiles/a", SSH_USER, 0o600)?
+            std.sys.Fs.symlink("$home/dotfiles/a", blocks)?
+        }
+        "cache linked to other data" => {
+            sshFile("$home/dotfiles/a", "git.example ssh-ed25519 T0xE\n", 0o600)?
+            std.sys.Fs.symlink("$home/dotfiles/a", keys)?
+        }
+        "cache linked to empty known_hosts" => { sshFile("$ssh/known_hosts", "", 0o600)?; std.sys.Fs.symlink("known_hosts", keys)? }
+        "fragment linked to an empty sibling" => { sshFile("$ssh/config.d/mine", "", 0o600)?; std.sys.Fs.symlink("mine", blocks)? }
+        _ => {
+            assert kind == "two names for one file"
+            sshFile("$home/dotfiles/a", "", 0o600)?
+            std.sys.Fs.symlink("$home/dotfiles/a", blocks)?
+            std.sys.Fs.symlink("$home/dotfiles/a", keys)?
+        }
+    }
+}
+
+test "fleetSshUnsafe layouts are refused before enabling or changing anything" {
+    provide { std.sys.Host } {
+        for kind in ["dangling home link", "ssh outside home", "ssh is a file", "group-writable home", "group-writable ssh",
+            "world-writable fragments", "group-writable config", "world-writable fragment", "world-writable cache",
+            "config is a directory", "cache is a directory", "cache is not text", "hard link", "dangling config",
+            "dangling fragment", "dangling cache", "looping config", "config outside home", "config in a shared directory",
+            "fragment linked to other data", "cache linked to other data", "cache linked to empty known_hosts",
+            "fragment linked to an empty sibling", "two names for one file"] {
+            let tmp = std.r#test.TempDir.new()?
+            defer tmp.close()?
+            let home = tmp.join("home")?
+            // The same length as home, so only a real prefix check can tell them apart.
+            let outside = tmp.join("away")?
+            sshDirectory(home, 0o700)?
+            sshDirectory(outside, 0o700)?
+            unsafeSsh(kind, home, outside)?
+            let before = sshTree(tmp.path(), true)?
+            let run = setUpSsh(home)
+            let failure = sshFailure(run)
+            let keys = kind.contains("cache") || kind.contains("two names")
+            assert failure.step == (if keys { "Fleet SSH key refresh" } else { "Fleet SSH config" })
+            assert failure.message.contains(home) || kind.contains("two names")
+            assert run.trace == [SSH_STATUS.clone()] && sshTree(tmp.path(), true)? == before
+        }
+        assert sshFailure(setUpSsh("relative/home")).message.contains("absolute")
+    }
+}
+
+/// Interfere with publication of one target, as a full disk or another editor would.
+priv layer SshFault(kind: str, target: str): std.sys.Fs needs { std.sys.Fs } {
+    fn exchange(from_: str, to: str) fails { std.sys.IoError } {
+        if to == target && kind == "deny" { fail std.sys.io(.Denied, to) }
+        if to == target && !(std.sys.Fs.read_text(to) ?? "").contains("Include config.d") {
+            std.sys.write_text(to, "edited meanwhile\n")?
+        }
+        std.sys.Fs.exchange(from_, to)?
+    }
+    fn link_os(from_: std.path.OsPath, to: std.path.OsPath) fails { std.sys.IoError } {
+        let name = to.to_str() ?? ""
+        if name == target && kind == "deny" { fail std.sys.io(.Denied, name) }
+        if name == target { std.sys.write_text(name, "edited meanwhile\n")? }
+        std.sys.Fs.link_os(from_, to)?
+    }
+    ..
+}
+
+priv fn setUpWithFault(home: str, kind: str, target: str) -> SshRun needs { std.sys.Fs, std.sys.Process } {
+    provide { SshFault(kind, target) } { setUpSsh(home) }
+}
+
+test "fleetSshRollback restores the same files after any failed publication and allows a retry" {
+    provide { std.sys.Host } {
+        for existing in [true, false] {
+            for name in SSH_MANAGED {
+                let tmp = std.r#test.TempDir.new()?
+                defer tmp.close()?
+                let home = tmp.path()
+                if existing { existingSsh(home)? }
+                let before = sshTree(home, false)?
+                let failure = sshFailure(setUpWithFault(home, "deny", "$home/.ssh/$name"))
+                assert failure.step == (if name == "known_hosts_fleet" { "Fleet SSH key refresh" } else { "Fleet SSH config" })
+                assert failure.message.contains("$home/.ssh/$name") && !failure.message.contains("Could not undo")
+                assert sshTree(home, false)? == before
+                assert setUpSsh(home).outcome is .Configured
+                checkSshFiles("$home/.ssh", if existing { SSH_USER } else { "" })?
+            }
+        }
+    }
+}
+
+test "fleetSshRace never replaces a file that changed or appeared meanwhile" {
+    provide { std.sys.Host } {
+        for existing in [true, false] {
+            let tmp = std.r#test.TempDir.new()?
+            defer tmp.close()?
+            let home = tmp.path()
+            if existing { existingSsh(home)? }
+            let failure = sshFailure(setUpWithFault(home, "edit", "$home/.ssh/config"))
+            assert failure.step == "Fleet SSH config"
+            assert std.sys.Fs.read_text("$home/.ssh/config")? == "edited meanwhile\n"
+            if existing {
+                assert !failure.message.contains("Could not undo")
+                assert std.sys.Fs.read_text("$home/.ssh/known_hosts_fleet")? == SSH_OLD_KEYS
+                assert std.sys.Fs.read_text("$home/.ssh/config.d/haoshoku-fleet")? == SSH_OLD_BLOCK
+            } else {
+                assert !std.sys.Fs.exists("$home/.ssh/known_hosts_fleet")? && failure.message.contains("Could not undo")
+            }
+        }
+    }
+}
