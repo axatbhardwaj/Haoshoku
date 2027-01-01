@@ -1,0 +1,134 @@
+namespace haoshoku_omarchy
+
+priv const DOCTOR_MAIN_OVERLAYS: Vec<str> = ["bindings", "workspaces"]
+priv const DOCTOR_RETIRED_OVERLAYS: Vec<str> = ["dictation", "voa_desk", "workspace_targets", "primary_app"]
+priv const DOCTOR_LEGACY_FILES: Vec<str> = [
+    ".config/hypr/haoshoku/dictation.lua",
+    ".config/hypr/haoshoku/voa_desk.lua",
+    ".config/hypr/haoshoku/workspace_targets.lua",
+    ".config/hypr/haoshoku/primary_app.lua",
+    ".config/haoshoku/workspace-monitors",
+    ".local/bin/haoshoku-special-workspace",
+    ".local/bin/haoshoku-workspace-target",
+    ".local/bin/haoshoku-primary-app",
+]
+
+/// Append these findings after common checks and before swap diagnostics.
+/// Pass the common report's scope and the captured PATH. Read callbacks take
+/// paths relative to the project root (configs/omarchy/haoshoku/*.lua) and
+/// home (.config/hypr/hyprland.lua and .config/hypr/haoshoku/*.lua).
+/// None means unreadable. Existence receives fixed home-relative legacy
+/// paths. Lookup receives only "nautilus" and the supplied PATH.
+pub fn runOmarchyDoctorOverlays(scope: DoctorScope, path: str,
+    readRepo: (str) -> Option<str>, readHome: (str) -> Option<str>,
+    existsHome: (str) -> bool, which: (str, str) -> bool) -> Vec<DoctorFinding> {
+    let findings: Vec<DoctorFinding> = []
+    if !(scope is .Common(.Desktop)) { return findings }
+
+    checkDoctorOverlayLoaders(readHome(".config/hypr/hyprland.lua") ?? "", mut findings)
+    for module in DOCTOR_MAIN_OVERLAYS {
+        let name = "$module.lua"
+        let repo = readRepo("configs/omarchy/haoshoku/$name") ?? ""
+        let deployed = readHome(".config/hypr/haoshoku/$name")
+        checkDoctorOverlay(name, repo, deployed, path, which, mut findings)
+    }
+    for file in DOCTOR_LEGACY_FILES {
+        if existsHome(file) {
+            findings.push(DoctorFinding {
+                class: .SchemaDrift, area: "workspaces",
+                message: "Retired Haoshoku file is still deployed.", evidence: "~/$file",
+            })
+        }
+    }
+    findings
+}
+
+priv fn doctorOverlayEvidence(module: str) -> str {
+    "require(\"${DOCTOR_OVERLAY_PREFIX}$module\")"
+}
+
+priv fn doctorExtraOverlay(area: str, module: str) -> DoctorFinding {
+    let evidence = doctorOverlayEvidence(module)
+    if DOCTOR_RETIRED_OVERLAYS.contains(module) {
+        return DoctorFinding { class: .SchemaDrift, area: area.clone(),
+            message: "Retired overlay module is still required.", evidence }
+    }
+    DoctorFinding { class: .Personal, area: area.clone(), message: "Local extra overlay module.", evidence }
+}
+
+priv fn checkDoctorOverlayLoaders(main: str, mut findings: Vec<DoctorFinding>) {
+    let modules: Vec<str> = []
+    for call in doctorOverlayRequires(doctorLuaCode(main)) {
+        if !DOCTOR_MAIN_OVERLAYS.contains(call.module) {
+            findings.push(doctorExtraOverlay("hyprland.lua", call.module))
+        }
+        modules.push(call.module.clone())
+    }
+    let missing: Vec<str> = []
+    for module in DOCTOR_MAIN_OVERLAYS {
+        if !modules.contains(module) { missing.push(doctorOverlayEvidence(module)) }
+    }
+    if !missing.is_empty() {
+        findings.push(DoctorFinding {
+            class: .Broken, area: "hyprland.lua",
+            message: "hyprland.lua does not load the Haoshoku overlays.", evidence: std.text.join(missing, ", "),
+        })
+    }
+}
+
+priv fn doctorOverlayLines(code: str) -> Vec<str> {
+    let lines: Vec<str> = []
+    for raw in code.split("\n") {
+        let line = std.text.trim(raw)
+        if !line.is_empty() && line != haoshoku_shared.STEAM_AUTOSTART_LINE &&
+            line != haoshoku_shared.OMAKADE_AUTOSTART_LINE {
+            lines.push(line)
+        }
+    }
+    lines
+}
+
+priv fn doctorOverlayUsesNautilus(code: str) -> bool {
+    let start = 0
+    while start < code.len() {
+        let tail = code[start..code.len()]
+        let at = start + (tail.find("nautilus") ?? tail.len())
+        if at == code.len() { return false }
+        let end = at + 8
+        if (at == 0 || !doctorLuaWordByte(code.byte(at - 1))) &&
+            (end == code.len() || !doctorLuaWordByte(code.byte(end))) { return true }
+        start = end
+    }
+    false
+}
+
+priv fn checkDoctorOverlay(name: str, repoText: str, deployedText: Option<str>,
+    path: str, which: (str, str) -> bool, mut findings: Vec<DoctorFinding>) {
+    let .Some(deployed) = deployedText else {
+        findings.push(DoctorFinding { class: .Broken, area: name.clone(),
+            message: "$name is not deployed.", evidence: "~/.config/hypr/haoshoku/$name" })
+        return
+    }
+    let repoCode = doctorLuaCode(repoText)
+    let repoModules: Vec<str> = []
+    for call in doctorOverlayRequires(repoCode) { repoModules.push(call.module.clone()) }
+
+    let deployedCode = doctorLuaCode(deployed)
+    let kept = ""
+    let start = 0
+    for call in doctorOverlayRequires(deployedCode) {
+        if repoModules.contains(call.module) { continue }
+        findings.push(doctorExtraOverlay(name, call.module))
+        kept.push(deployedCode[start..call.start])
+        start = call.end
+    }
+    kept.push(deployedCode[start..deployedCode.len()])
+    if doctorOverlayLines(kept) != doctorOverlayLines(repoCode) {
+        findings.push(DoctorFinding { class: .Broken, area: name.clone(),
+            message: "Deployed $name differs from the repo; rerun haoshoku --workspaces.", evidence: "content differs" })
+    }
+    if doctorOverlayUsesNautilus(deployedCode) && !which("nautilus", path) {
+        findings.push(DoctorFinding { class: .Broken, area: name.clone(),
+            message: "$name launches a missing binary.", evidence: "nautilus" })
+    }
+}
