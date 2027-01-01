@@ -23,10 +23,25 @@ test "ardiaReport extracts the primary fingerprint and validity, never the subke
     }
 }
 
-test "ardiaReport refuses revoked, expired, disabled, invalid and unclear primaries" {
-    for validity in ["r", "e", "d", "i", "n", "", "x", "ff"] {
-        assert soleArdiaPrimary(ardiaListing(validity)) is .None
+// Lowercase letters describe the primary alone. Uppercase S covers the whole key.
+test "ardiaReport needs a signing capability that is usable now" {
+    let pin = ardiaFpr(ARDIA_KEY_PIN)
+    for caps in ["scESC", "scSC", "cSC", "cS"] {
+        assert soleArdiaPrimary("${ardiaPub("-", caps)}$pin") is .Some(_)
     }
+    for caps in ["cC", "sc", "scEC", "", "cSCD"] {
+        let report = "${ardiaPub("-", caps)}$pin"
+        assert soleArdiaPrimary(report) is .None
+        assert readArdiaPrimary(report) is .Some(key) && !key.usable
+    }
+}
+
+test "ardiaReport refuses revoked, expired, disabled, invalid and unclear primaries" {
+    for validity in ["r", "e", "d", "i", "n"] {
+        assert soleArdiaPrimary(ardiaListing(validity)) is .None
+        assert readArdiaPrimary(ardiaListing(validity)) is .Some(key) && !key.usable
+    }
+    for validity in ["", "x", "ff"] { assert readArdiaPrimary(ardiaListing(validity)) is .None }
     let disabled = ardiaPub("f", "scESCD")
     assert soleArdiaPrimary("$disabled${ardiaFpr(ARDIA_KEY_PIN)}") is .None
 }
@@ -40,7 +55,7 @@ test "ardiaReport refuses missing, extra and ambiguous records" {
         "${primary}fpr:::::::::\n", "${primary}fpr:short\n", "pub:-:255\n$pin",
         "${good}rvs:::::::::\n", "${good}sec:-\n", "${good}ssb:-\n", "${good}crt:-\n",
         "gpg: warning\n$good"] {
-        assert soleArdiaPrimary(report) is .None
+        assert readArdiaPrimary(report) is .None
     }
 }
 
@@ -49,5 +64,5 @@ test "ardiaReport refuses an empty primary fingerprint even when the pin follows
     let primary = ardiaPub("-")
     let pin = ardiaFpr(ARDIA_KEY_PIN)
     assert soleArdiaPrimary("$primary$pin") is .Some(_)
-    assert soleArdiaPrimary("$primary${ardiaFpr("")}$pin") is .None
+    assert readArdiaPrimary("$primary${ardiaFpr("")}$pin") is .None
 }
