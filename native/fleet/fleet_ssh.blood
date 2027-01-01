@@ -15,6 +15,7 @@ pub struct FleetSshFailure { step: str, message: str, stopsSetup: bool }
 pub enum FleetSshOutcome { Configured, Skipped(str), Failed(FleetSshFailure) }
 
 priv const FLEET_SSH_TAILSCALE_STEP: str = "Tailscale SSH"
+priv const FLEET_SSH_OFF: str = "turn it off, run tailscale set --ssh=false"
 
 /// Production runner. Output is captured and never printed.
 pub fn runFleetCommand(argv: Vec<str>) -> std.sys.BytesOutput needs { std.sys.Process } {
@@ -31,7 +32,8 @@ pub fn runFleetCommand(argv: Vec<str>) -> std.sys.BytesOutput needs { std.sys.Pr
 /// and nothing changes before a fresh Running report for the fleet tailnet.
 /// Warnings are already delivered, including one for each file left alone to protect user content.
 /// The caller reports a failure and decides whether to continue.
-/// Tailscale SSH stays enabled if a later step fails.
+/// The report and files are checked before Tailscale SSH is turned on. It stays on if a later step
+/// fails, and the message then says so and how to turn it off.
 pub fn configureFleetSsh(request: FleetSshRequest, runner: Vec<str> -> std.sys.BytesOutput,
     warn: str -> ()) -> FleetSshOutcome needs { std.sys.Fs, std.sys.Process } {
     let stops = request.standalone || haoshoku_shared.isEngineeringWorker(request.deviceType ?? "")
@@ -71,16 +73,22 @@ priv fn applyFleetSsh(home: str, fleet: haoshoku_shared.Fleet, own: str, first: 
     runner: Vec<str> -> std.sys.BytesOutput, warn: str -> ()) needs { std.sys.Fs, std.sys.Process }
     fails { FleetSshFailed } {
     let _ = planFleetSsh(std.path.join(home, ".ssh"), fleet, own, first)?
+    let advice = ""
     if !fleetSshEnabled(runner)? {
         let _ = confirmFleetNetwork(fleet, runner)?
         if !fleetCommandSucceeded(runner(["tailscale", "set", "--ssh"])) {
             fail FleetSshFailed { step: FLEET_SSH_TAILSCALE_STEP.clone(), message: "tailscale set --ssh failed. Run it for details" }
         }
-        if !fleetSshEnabled(runner)? {
-            fail FleetSshFailed { step: FLEET_SSH_TAILSCALE_STEP.clone(), message: "RunSSH: true was not verified" }
+        let on = fleetSshEnabled(runner) catch {
+            FleetSshFailed { step, message } =>
+                fail FleetSshFailed { step, message: "$message. Tailscale SSH may now be on. If it is and you want to $FLEET_SSH_OFF" },
         }
+        if !on { fail FleetSshFailed { step: FLEET_SSH_TAILSCALE_STEP.clone(), message: "RunSSH: true was not verified" } }
+        advice = ". Tailscale SSH is now on, because this run turned it on. To $FLEET_SSH_OFF"
     }
-    publishFleetSsh(home, fleet, own, confirmFleetNetwork(fleet, runner)?, warn)?
+    try { publishFleetSsh(home, fleet, own, confirmFleetNetwork(fleet, runner)?, warn)? } catch {
+        FleetSshFailed { step, message } => fail FleetSshFailed { step, message: "$message$advice" },
+    }
 }
 
 /// The shared check decides. Only the reason is read from the same answer, never quoting it.
