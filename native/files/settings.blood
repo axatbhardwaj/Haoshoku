@@ -1,0 +1,231 @@
+namespace haoshoku_files
+
+pub enum SettingState { Absent, BrokenLink(str), Live(std.sys.Stat) }
+
+pub struct SettingPath {
+    requested: str,
+    physical: str,
+    target: str,
+    directory: std.sys.Stat,
+    entry: Option<std.sys.Stat>,
+    state: SettingState,
+}
+
+pub fn settingParent(path: str) -> str fails { std.sys.IoError } {
+    std.path.parent(path) catch { _ => fail std.sys.io(.Invalid, path) }
+}
+
+pub fn settingEntry(path: str) -> Option<std.sys.Stat>
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let stat = std.sys.Fs.lstat(path) catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is .NotFound { return .None }
+            fail std.sys.io(kind, path)
+        }
+    }
+    .Some(stat)
+}
+
+pub fn followSettingPath(path: str) -> std.sys.Stat needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?
+}
+
+pub fn settingMode(stat: std.sys.Stat) -> u32 {
+    stat.mode.to_u32() & 0o777
+}
+
+pub fn sameSettingEntry(a: std.sys.Stat, b: std.sys.Stat) -> bool {
+    a.kind == b.kind && a.dev == b.dev && a.inode == b.inode && a.inode_hi == b.inode_hi
+}
+
+pub fn sameSettingFile(a: std.sys.Stat, b: std.sys.Stat) -> bool {
+    sameSettingEntry(a, b) && a.mode == b.mode && a.len == b.len && a.nlink == b.nlink
+}
+
+priv fn sameOptionalSettingFile(a: Option<std.sys.Stat>, b: Option<std.sys.Stat>) -> bool {
+    if a is .Some(previous) {
+        if b is .Some(current) { return sameSettingFile(previous, current) }
+        return false
+    }
+    b.is_none()
+}
+
+pub fn physicalSettingEntry(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let name = std.path.file_name(path) ?? fail std.sys.io(.Invalid, path)
+    std.path.join(std.sys.Fs.resolve(settingParent(path)?)?, name)
+}
+
+priv fn inspectSettingLink(path: str, physical: str) -> (str, SettingState)
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let hop = physical.clone()
+    for depth in 1..=40 {
+        let link = std.sys.Fs.read_link(hop)?
+        let parent = settingParent(hop)?
+        let raw = if std.path.is_abs(link) { link.clone() } else { "$parent/$link" }
+        let target = physicalSettingEntry(raw)?
+        if target == physical || target == "$physical.orig" || target == "$physical.bak" ||
+            target.starts_with("$physical.bak.") || target == "$physical.haoshoku-first-capture" {
+            fail std.sys.io(.Invalid, "$path: link chain returns to the setting or its backup")
+        }
+        let slash = raw.ends_with("/")
+        let file = try { if slash { settingEntry(target)? } else { settingEntry(raw)? } } catch {
+            std.sys.IoError { kind, .. } => {
+                if kind is .NotDir { fail std.sys.io(.Invalid, "$path: linked target must be a regular file") }
+                fail std.sys.io(kind, path)
+            }
+        }
+        let .Some(stat) = file else {
+            if depth == 1 { return (target, .BrokenLink(raw)) }
+            fail std.sys.io(.Invalid, "$path: link chain ends at a missing file")
+        }
+        if !slash && stat.kind is .Symlink { hop = target; continue }
+        if slash || !(stat.kind is .File) { fail std.sys.io(.Invalid, "$path: linked target must be a regular file") }
+        return (target, .Live(stat))
+    }
+    fail std.sys.io(.Invalid, "$path: link chain loops or exceeds 40 links")
+}
+
+pub fn inspectSettingPath(path: str) -> SettingPath needs { std.sys.Fs } fails { std.sys.IoError } {
+    let parent = settingParent(path)?
+    let directory = followSettingPath(parent)?
+    if !(directory.kind is .Dir) { fail std.sys.io(.NotDir, parent) }
+    let entry = settingEntry(path)?
+    let physical = physicalSettingEntry(path)?
+    let (target, state) = if entry is .Some(stat) {
+        match stat.kind {
+            .Symlink => inspectSettingLink(path, physical)?,
+            .File => (physical.clone(), SettingState.Live(stat)),
+            _ => fail std.sys.io(.Invalid, path),
+        }
+    } else { (physical.clone(), SettingState.Absent) }
+    SettingPath { requested: path.clone(), physical: physical, target: target,
+        directory: directory, entry: entry, state: state }
+}
+
+priv fn sameSettingState(before: SettingState, after: SettingState) -> bool {
+    match (before, after) {
+        (.Absent, .Absent) => true,
+        (.BrokenLink(a), .BrokenLink(b)) => a == b,
+        (.Live(a), .Live(b)) => sameSettingFile(a, b),
+        _ => false,
+    }
+}
+
+pub fn verifySettingPath(original: SettingPath) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let current = inspectSettingPath(original.requested)?
+    if current.target != original.target || current.physical != original.physical ||
+        !sameSettingEntry(original.directory, current.directory) ||
+        !sameOptionalSettingFile(original.entry, current.entry) || !sameSettingState(original.state, current.state) {
+        fail std.sys.io(.WouldBlock, original.requested)
+    }
+}
+
+pub fn readSettingFile(path: str, expected: std.sys.Stat) -> Vec<u8>
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
+    defer std.sys.Fs.close(move fd)?
+    let opened = std.sys.Fs.stat_fd(fd)?
+    if !sameSettingFile(expected, opened) { fail std.sys.io(.WouldBlock, path) }
+    let bytes = std.sys.Fs.read_exact_at(fd, 0, opened.len)?
+    if !sameSettingFile(opened, std.sys.Fs.stat_fd(fd)?) { fail std.sys.io(.WouldBlock, path) }
+    bytes
+}
+
+pub fn settingBytes(path: SettingPath) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
+    match path.state {
+        .Absent => [],
+        .BrokenLink(_) => fail std.sys.io(.NotFound, path.requested),
+        .Live(file) => readSettingFile(path.target, file)?,
+    }
+}
+
+pub fn readSetting(path: SettingPath) -> Option<Vec<u8>>
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    if path.state is .BrokenLink(_) { return .Some([]) }
+    let bytes = settingBytes(path) catch {
+        std.sys.IoError { kind, path: failed } => {
+            if kind is .Denied || kind is .NotPermitted { return .None }
+            fail std.sys.io(kind, failed)
+        }
+    }
+    .Some(bytes)
+}
+
+pub fn sameSettingDestination(a: SettingPath, b: SettingPath) -> bool {
+    if a.target == b.target { return true }
+    if a.state is .Live(left) && b.state is .Live(right) { return sameSettingEntry(left, right) }
+    false
+}
+
+pub fn inspectPresentSettingPath(path: str) -> Option<SettingPath>
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    if settingEntry(path)?.is_none() { return .None }
+    .Some(inspectSettingPath(path)?)
+}
+
+pub fn settingHasHardLinks(path: SettingPath) -> bool {
+    path.state is .Live(file) && file.nlink > 1
+}
+
+/// Check the setup user's access without creating or truncating the target.
+pub fn settingWritable(path: SettingPath) -> bool
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let .Live(expected) = path.state else { return true }
+    let fd = std.sys.Fs.open(path.target, .ReadWriteNoFollow) catch {
+        std.sys.IoError { kind, path: failed } => {
+            if kind is .Denied || kind is .NotPermitted { return false }
+            if kind is .Other(code) && code == std.os.EROFS { return false }
+            fail std.sys.io(kind, failed)
+        }
+    }
+    defer std.sys.Fs.close(move fd)?
+    if !sameSettingFile(expected, std.sys.Fs.stat_fd(fd)?) { fail std.sys.io(.WouldBlock, path.requested) }
+    true
+}
+
+priv fn discardSettingStage(name: std.path.OsPath, owned: std.sys.Stat) needs { std.sys.Fs } {
+    let current = std.sys.Fs.stat_os(name) catch { std.sys.IoError { .. } => return }
+    if sameSettingEntry(owned, current) { std.sys.Fs.remove_os(name) ?? () }
+}
+
+@derive(Copy)
+pub enum SettingDestination { Target, CreateLinkedTarget, ReplaceLink }
+
+/// Recheck content, links and modes after staging before publishing.
+pub fn publishSettingBytes(path: SettingPath, before: [u8], after: [u8], preserveMode: Option<u32>,
+    publication: SettingDestination = .Target)
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    if path.state is .BrokenLink(raw) {
+        if publication is .Target { fail std.sys.io(.NotFound, path.requested) }
+        if publication is .CreateLinkedTarget && raw.ends_with("/") { fail std.sys.io(.IsDir, raw) }
+        if publication is .CreateLinkedTarget && !(followSettingPath(settingParent(raw)?)?.kind is .Dir) {
+            fail std.sys.io(.NotDir, raw)
+        }
+    }
+    let dest = if publication is .ReplaceLink { path.physical.clone() } else { path.target.clone() }
+    let stage = std.sys.AtomicFile.create(dest, if preserveMode.is_some() { 0o600 } else { 0o666 })?
+    let (name, fd) = stage.into_parts()
+    let owned = std.sys.Fs.stat_fd(fd) catch {
+        std.sys.IoError { kind, .. } => {
+            std.sys.Fs.close_quiet(move fd)
+            fail std.sys.io(kind, path.requested)
+        }
+    }
+    defer discardSettingStage(name, owned)
+    let mode = preserveMode ?? settingMode(owned)
+    writeAndClose(move fd, after, mode)?
+    let staged = std.sys.Fs.stat_os(name)?
+    if !sameSettingEntry(owned, staged) || settingMode(staged) != mode {
+        fail std.sys.io(.WouldBlock, path.requested)
+    }
+    verifySettingPath(path)?
+    if path.state is .Absent || publication is .CreateLinkedTarget {
+        std.sys.Fs.link_os(name, std.path.OsPath.from_str(dest))?
+        return
+    }
+    if path.state is .Live(_) && std.bytes.cmp(settingBytes(path)?, before) != .Equal {
+        fail std.sys.io(.WouldBlock, path.requested)
+    }
+    let temporary = name.to_str() catch { std.Malformed { .. } => fail std.sys.io(.Invalid, path.requested) }
+    std.sys.Fs.rename(temporary, dest)?
+}

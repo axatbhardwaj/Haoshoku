@@ -13,7 +13,7 @@ priv fn checkReadOnlyDesktopSetting(role: ParityLinkCase)
             let target = if linked { "$home/dots/target" } else { path.clone() }
             desktopFixture(target, PARITY_PERSONAL, 0o444)?
             if linked {
-                std.sys.Fs.make_dir_all(desktopParent(path)?)?
+                std.sys.Fs.make_dir_all(haoshoku_files.settingParent(path)?)?
                 std.sys.Fs.symlink(target, path)?
             }
             let original = std.sys.Fs.lstat(target)?
@@ -84,7 +84,7 @@ test "terminal choice preserves a link to a read-only target while Ghostty confi
             let target = "${fixture.home}/target"
             desktopFixture(target, PARITY_PERSONAL, 0o444)?
             let old = std.sys.Fs.lstat(target)?
-            std.sys.Fs.make_dir_all(desktopParent(fixture.preference)?)?
+            std.sys.Fs.make_dir_all(haoshoku_files.settingParent(fixture.preference)?)?
             std.sys.Fs.symlink("../target", fixture.preference)?
             let link = std.sys.Fs.lstat(fixture.preference)?
             let expected = [parityFile(PARITY_CONFIG, 0o644, GHOSTTY_FIXTURE),
@@ -93,7 +93,7 @@ test "terminal choice preserves a link to a read-only target while Ghostty confi
                 let prior = parityTree(fixture.home)?
                 let messages: Vec<str> = []
                 configureGhosttyWithInfo(fixture.home, fixture.root, "", { msg => messages.push(msg.clone()) })?
-                assert sameDesktopFile(link, std.sys.Fs.lstat(fixture.preference)?)
+                assert haoshoku_files.sameSettingFile(link, std.sys.Fs.lstat(fixture.preference)?)
                 assert std.sys.Fs.read_link(fixture.preference)? == "../target"
                 assertDesktopFile(target, PARITY_PERSONAL, 0o444)?
                 assert std.sys.Fs.lstat(target)?.inode == old.inode
@@ -114,12 +114,12 @@ priv fn checkUnreadableSetting(role: ParityLinkCase, hasLine: bool = false)
         let path = "$home/${desktopLinkCasePath(role)}"
         let linked = role is .Config || role is .Preference
         let target = if linked { "$home/target" } else { path.clone() }
-        std.sys.Fs.make_dir_all(desktopParent(target)?)?
+        std.sys.Fs.make_dir_all(haoshoku_files.settingParent(target)?)?
         let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(target), .ReadWriteCreateNew, 0o600)?
         defer std.sys.Fs.close(move fd)?
         std.sys.Fs.write_all(fd, PARITY_PERSONAL)?
         if linked {
-            std.sys.Fs.make_dir_all(desktopParent(path)?)?
+            std.sys.Fs.make_dir_all(haoshoku_files.settingParent(path)?)?
             std.sys.Fs.symlink(target, path)?
         }
         let bash = role is .Startup || role is .Fragment
@@ -148,7 +148,7 @@ priv fn checkUnreadableSetting(role: ParityLinkCase, hasLine: bool = false)
             } else {
                 configureGhosttyWithInfo(home, fixture.root, "", { msg => messages.push(msg.clone()) })?
             }
-            assert sameDesktopFile(locked, std.sys.Fs.lstat(target)?)
+            assert haoshoku_files.sameSettingFile(locked, std.sys.Fs.lstat(target)?)
             std.sys.set_file_mode(fd, 0o600)?
             assert parityTree(home)?.files == expected
             if attempt == 1 { assertSameParityTree(home, prior)? }

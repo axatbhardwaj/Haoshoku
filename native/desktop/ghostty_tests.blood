@@ -293,16 +293,16 @@ test "atomic terminal publication rejects a same-size personal edit and clears i
         withDesktopFixture(.Empty) { fixture =>
             let preference = "${fixture.root}/xdg-terminals.list"
             desktopFixture(preference, "first\n", 0o640)?
-            let path = inspectDesktopPath(preference)?
-            let before = desktopBytes(path)?
+            let path = haoshoku_files.inspectSettingPath(preference)?
+            let before = haoshoku_files.settingBytes(path)?
             {
                 let fd = std.sys.Fs.open(preference, .WriteOnly)?
                 defer std.sys.Fs.close(move fd)?
                 std.sys.Fs.write_all(fd, b"fresh\n")?
             }
             let current = std.sys.Fs.lstat(preference)?
-            assert path.state is .Live(original) && sameDesktopFile(original, current)
-            let refused = try publishDesktopBytes(path, before, "managed\n", .Some(0o640))
+            assert path.state is .Live(original) && haoshoku_files.sameSettingFile(original, current)
+            let refused = try haoshoku_files.publishSettingBytes(path, before, "managed\n", .Some(0o640))
             assert refused.is_err()
             assertDesktopFile(preference, "fresh\n", 0o640)?
             assert std.sys.Fs.list(fixture.root)?.len() == 1

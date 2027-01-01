@@ -1,0 +1,119 @@
+namespace haoshoku_fleet
+
+priv const FLEET_SSH_MANIFEST: str = r#"{"name":"sample","tailnet":"lab.t1","hosts":[
+{"hostname":"io","role":"control","os":"arch","deviceType":"pc","sshUser":"fixture","transport":"tailscale"},
+{"hostname":"iobook","role":"access","os":"arch","deviceType":"laptop","sshUser":"fixture","transport":"tailscale"},
+{"hostname":"iobox","role":"worker","os":"arch","deviceType":"iobox","sshUser":"worker","transport":"tailscale"},
+{"hostname":"iosatellite","role":"worker","os":"arch","deviceType":"iosatellite","sshUser":"fixture","transport":"tailscale"},
+{"hostname":"vps","role":"control","os":"debian","sshUser":"root","transport":"openssh","identityFile":"id_fixture"},
+{"hostname":"spare","role":"access","os":"debian","sshUser":"guest","transport":"openssh"}]}"#
+
+priv fn sshFleet() -> haoshoku_shared.Fleet needs { std.sys.Fs, std.sys.Process } fails { haoshoku_shared.FleetError } {
+    haoshoku_shared.loadFleet(.Fixture(FLEET_SSH_MANIFEST.clone()))?
+}
+
+priv fn sshReport(peers: str) -> str {
+    "{\"BackendState\":\"Running\",\"MagicDNSSuffix\":\"lab.t1\",\"Self\":{\"Note\":\"private-marker\"},\"Peer\":$peers}"
+}
+
+priv fn sshPeer(name: str, keys: str, online: bool = true) -> str {
+    "\"$name\":{\"DNSName\":\"$name.lab.t1.\",\"Online\":$online,\"sshHostKeys\":$keys}"
+}
+
+/// The refreshed cache followed by any warnings, or nothing when the report is refused.
+priv fn sshKeyFile(peers: str, cached: str) -> Option<str> needs { std.sys.Fs, std.sys.Process } {
+    let fleet = sshFleet() catch { haoshoku_shared.FleetError { .. } => return .None }
+    let keys = fleetSshKeys(fleet, "io", sshReport(peers), cached) catch {
+        FleetSshProblem { message } => {
+            assert !message.contains("private-marker")
+            return .None
+        },
+    }
+    .Some("${keys.text}${std.text.join(keys.warnings, "\n")}")
+}
+
+test "fleetSshKeyOrder follows the manifest and leaves out this host, OpenSSH hosts and strangers" {
+    provide { std.sys.Host } {
+        let box = sshPeer("iobox", "[\"ssh-ed25519 Qk9Y\"]")
+        let book = sshPeer("iobook", "[\"ssh-ed25519 TkVX\",\" ssh-rsa UlNB== fixture comment \"]")
+        let own = sshPeer("io", "[\"ssh-ed25519 U0VMRg==\"]")
+        let vps = sshPeer("vps", "[\"ssh-ed25519 VlBT\"]")
+        let stranger = sshPeer("stranger", "[\"ssh-ed25519 U1RS\"]")
+        let satellite = sshPeer("iosatellite", "null", false)
+        let old = "iobook,iobook.lab.t1 ssh-ed25519 T0xE\nremoved,removed.lab.t1 ssh-ed25519 T0xE\n"
+        assert sshKeyFile("{$stranger,$box,$own,$satellite,$book,$vps,\"empty\":null}", old) ==
+            .Some("iobook,iobook.lab.t1 ssh-ed25519 TkVX\niobook,iobook.lab.t1 ssh-rsa UlNB== fixture comment\niobox,iobox.lab.t1 ssh-ed25519 Qk9Y\n")
+    }
+}
+
+test "fleetSshKeyCache survives for offline and keyless peers only" {
+    provide { std.sys.Host } {
+        let old = "iobook,iobook.lab.t1 ssh-ed25519 T0xE\niobook,iobook.lab.t1 ssh-rsa T0xE\n"
+        let rest = "${sshPeer("iobox", "[]")},${sshPeer("iosatellite", "null")}"
+        for peer in [sshPeer("iobook", "[\"ssh-ed25519 TkVX\"]", false), sshPeer("iobook", "[]"),
+            sshPeer("iobook", "null"), "\"a\":{\"DNSName\":\"iobook.lab.t1.\",\"Online\":true}",
+            "\"a\":{\"DNSName\":\"iobook.lab.t1.\",\"sshHostKeys\":[\"ssh-ed25519 TkVX\"]}",
+            sshPeer("iobook", "\"\""), sshPeer("iobook", "[\"bad\",7]", false), sshPeer("iobook", "{}", false),
+            sshPeer("iobook", "[\"ssh-ed25519 TkVX\"]").replace("true", "\"yes\"")] {
+            assert sshKeyFile("{$peer,$rest}", old) == .Some(old.clone())
+        }
+    }
+}
+
+test "fleetSshKeyMatch needs one exact peer name and warns otherwise" {
+    provide { std.sys.Host } {
+        let old = "iobook,iobook.lab.t1 ssh-ed25519 T0xE\n"
+        let rest = "${sshPeer("iobox", "[\"ssh-ed25519 Qk9Y\"]")},${sshPeer("iosatellite", "[]")}"
+        let book = sshPeer("iobook", "[\"ssh-ed25519 TkVX\"]")
+        for (peer, count) in [(book.replace("lab.t1.", "other.t1."), "0"), (book.replace("lab.t1.", "lab.t1"), "0"),
+            (book.replace("\"iobook.", "\"x.iobook."), "0"), ("$book,${book.replace("\"iobook\"", "\"second\"")}", "2")] {
+            assert sshKeyFile("{$peer,$rest}", old) ==
+                .Some("iobox,iobox.lab.t1 ssh-ed25519 Qk9Y\nSkipping fleet keys for iobook: $count matching peers.")
+        }
+        let none = [" fleet keys for $name: 0 matching peers." for name in ["iobook", "iobox", "iosatellite"]]
+        assert sshKeyFile("null", old) == .Some("Skipping${std.text.join(none, "\nSkipping")}")
+    }
+}
+
+test "fleetSshKeyGrammar refuses malformed and multiline keys" {
+    provide { std.sys.Host } {
+        for key in ["", "ssh-ed25519", "ssh-ed25519 ", "ssh-ed25519  Qk9Y", "ssh-ed25519 Qk9Y===", "ssh-ed25519 ==",
+            "ssh-ed25519 Qk=Y", "ssh-ed25519 Qk9Y!", "@revoked Qk9Y", "ssh/ed25519 Qk9Y", "ssh-ed25519\\tQk9Y",
+            "ssh-ed25519 Qk9Y\\nHost private-marker", "ssh-ed25519 Qk9Y a\\rb"] {
+            assert sshKeyFile("{${sshPeer("iobook", "[\"ssh-ed25519 TkVX\",\"$key\"]")}}", "").is_none()
+        }
+        let keys = "[\"\\n sk-ssh-ed25519@openssh.com QUJD+/== a  b\\tc\\u007f\\u00e9 \"]"
+        assert (sshKeyFile("{${sshPeer("iobook", keys)}}", "") ?? "").contains("t1 sk-ssh-ed25519@openssh.com QUJD+/== a  b\tc\u{7f}é\n")
+    }
+}
+
+test "fleetSshPeerReport judges only matching online peers and lets the last name win" {
+    provide { std.sys.Host } {
+        let book = sshPeer("iobook", "[\"ssh-ed25519 TkVX\"]")
+        for peers in ["[]", "\"private-marker\"", "7", "true", "{$book}} {", "{$book},\"Peer\":7",
+            "{${sshPeer("iobook", "\"ssh-ed25519 TkVX\"")}}", "{${sshPeer("iobook", "{}")}}", "{${sshPeer("iobook", "[7]")}}",
+            "{${sshPeer("iobook", "true")}}"] {
+            assert sshKeyFile(peers, "").is_none()
+        }
+        let missing = "Skipping fleet keys for iobox: 0 matching peers.\nSkipping fleet keys for iosatellite: 0 matching peers."
+        let expected = "iobook,iobook.lab.t1 ssh-ed25519 TkVX\n$missing"
+        let stranger = sshPeer("stranger", "[\"bad\",7]")
+        for peers in ["{$book}", "{\"a\":null,\"b\":[],\"c\":7,\"d\":\"x\",\"e\":{\"DNSName\":7,\"Online\":[]},$stranger,$book}",
+            "{${sshPeer("iobook", "[\"ssh-ed25519 T0xE\"]")},${book.replace("\"iobook\"", "\"iob\\u006fok\"")}}",
+            "7,\"Peer\":{$book}", "{${book.replace("\"Online\"", "\"DNSName\":\"iobook.lab.t1.\",\"Online\"")}}",
+            "{${book.replace("\"Online\"", "\"sshHostKeys\":7,\"Online\":false,\"Online\"")}}"] {
+            assert sshKeyFile(peers, "") == .Some(expected.clone())
+        }
+    }
+}
+
+test "fleetSshPreference takes the last value and accepts only a boolean" {
+    assert fleetSshPreference("{\"Private\":{\"RunSSH\":true},\"RunSSH\":false}") == .Some(false)
+    assert fleetSshPreference("{\"RunSSH\":true}\n") == .Some(true)
+    assert fleetSshPreference("{\"RunSSH\":false,\"RunSSH\":true}") == .Some(true)
+    assert fleetSshPreference("{\"RunSSH\":\"no\",\"RunSSH\":false}") == .Some(false)
+    for prefs in ["", "{", "{}", "null", "[true]", "true", "{\"RunSSH\":\"true\"}", "{\"RunSSH\":1}", "{\"RunSSH\":null}",
+        "{\"RunSSH\":true}{}", "{\"RunSSH\":true,\"RunSSH\":1}", "{\"runSSH\":true}"] {
+        assert fleetSshPreference(prefs).is_none()
+    }
+}

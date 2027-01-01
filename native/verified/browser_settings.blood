@@ -1,0 +1,220 @@
+namespace haoshoku_verified
+
+pub const BRAVE_SYSTEM_FLAGS: str = "/usr/share/omarchy/config/chrome-flags.conf"
+
+/// ~/.haoshoku.json before device selection, which can repair a broken file.
+/// DanglingLink is one link whose missing target could still be created.
+/// BrokenLink covers loops, missing folders and longer chains to nothing.
+pub enum BrowserOriginal { Missing, DanglingLink, BrokenLink, Unreadable, Bytes(Vec<u8>) }
+
+@derive(Copy)
+pub enum BrowserFileState { Absent, MissingTarget, Live }
+
+/// The entry the write function found, its resolved target and its old bytes.
+pub struct BrowserFile { state: BrowserFileState, target: str = "", mode: u32 = 0, before: Vec<u8> = [] }
+
+/// Swap stages a file and renames it. InPlace keeps the file's identity.
+@derive(Copy)
+pub enum BrowserPublication { Swap, InPlace, SwapOrInPlaceForLink }
+
+/// freshMode applies to new files only, before the umask. Existing files keep
+/// their permissions.
+@derive(Copy)
+pub struct BrowserWriteOptions { publication: BrowserPublication, versionedBackup: bool, freshMode: u32 }
+
+/// The write function never raises. It returns WriteFailed for an I/O failure
+/// and names every backup it saved, also when the change was not published.
+pub enum BrowserWrite {
+    Unchanged,
+    Denied { target: str },
+    Refused { reason: str, path: str },
+    ChangedSinceRead { target: str, backup: Option<str> },
+    Written { target: str, backup: Option<str>, splitHardLinks: bool },
+    WriteFailed { target: str, backup: Option<str>, kind: std.sys.IoKind },
+}
+
+@derive(Copy)
+pub enum BrowserStatus { Unchanged, Written, Skipped, Failed }
+pub enum BrowserMessage { Info(str), Success(str), Warning(str) }
+
+/// Print the messages in order, then continue with the other setup steps.
+pub struct BrowserStep {
+    status: BrowserStatus,
+    messages: Vec<BrowserMessage> = [],
+    backup: Option<str> = .None,
+}
+
+/// Call once before the device prompt and pass the result to both steps.
+pub fn captureBrowserOriginal(home: str) -> BrowserOriginal needs { std.sys.Fs } {
+    let path = std.path.join(home, ".haoshoku.json")
+    let entry = std.sys.Fs.lstat(path) catch {
+        std.sys.IoError { kind, .. } => return if kind is .NotFound { .Missing } else { .Unreadable }
+    }
+    let file = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) catch {
+        std.sys.IoError { kind, .. } => {
+            if !(entry.kind is .Symlink) || kind is .Denied { return .Unreadable }
+            return if canCreateThrough(path) ?? false { .DanglingLink } else { .BrokenLink }
+        }
+    }
+    if !(file.kind is .File) { return .Unreadable }
+    .Bytes(std.sys.Fs.read(path) catch { std.sys.IoError { .. } => return .Unreadable })
+}
+
+priv fn canCreateThrough(link: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let target = std.path.join(std.path.parent(link) ?? "/", std.sys.Fs.read_link(link)?)
+    if std.sys.Fs.exists(target)? { return false }
+    let folder = std.path.OsPath.from_str(std.path.parent(target) ?? "/")
+    std.sys.Fs.stat_follow_os(folder)?.kind is .Dir
+}
+
+priv fn browserText(bytes: Vec<u8>) -> BrowserConfig {
+    .Text(std.text.from_utf8_lossy(bytes.view_of()))
+}
+
+// Profiles create the target of a dangling link. Brave cannot read one.
+priv fn originalConfig(original: BrowserOriginal, creates: bool) -> BrowserConfig {
+    match original {
+        .Missing => .Missing,
+        .DanglingLink => if creates { .Missing } else { .Unreadable },
+        .BrokenLink | .Unreadable => .Unreadable,
+        .Bytes(bytes) => browserText(bytes),
+    }
+}
+
+priv fn stoppedStep(warning: str) -> BrowserStep {
+    if warning.is_empty() { return BrowserStep { status: .Unchanged } }
+    BrowserStep { status: .Skipped, messages: [.Warning(warning.clone())] }
+}
+
+priv fn failedStep(label: str, error: std.sys.IoError) -> BrowserStep {
+    let reason = error.kind.message()
+    let path = error.path
+    BrowserStep { status: .Failed, messages: [.Warning("Could not update $label ($path: $reason). It was left unchanged.")] }
+}
+
+// Name the linked file too, so the user can see what setup touched.
+priv fn linkedLabel(label: str, path: str, target: str) -> str {
+    if target.is_empty() || target == path { label.clone() } else { "$label (which points to $target)" }
+}
+
+// One step per write. stopped is the planner's own reason for no change.
+priv fn finishedStep(path: str, label: str, stopped: str, done: BrowserMessage, write: BrowserWrite) -> BrowserStep {
+    match write {
+        .Unchanged => stoppedStep(stopped),
+        .Denied { target } => {
+            let file = linkedLabel(label, path, target)
+            stoppedStep("Skipped $file because setup cannot write to it. Check file permissions and run setup again.")
+        }
+        .Refused { reason, path: refused } => {
+            let file = linkedLabel(label, path, refused)
+            stoppedStep("Skipped $file: $reason. It was left unchanged.")
+        }
+        .ChangedSinceRead { target, backup } => savedStep(.Skipped, linkedLabel(label, path, target), backup,
+            [.Warning("$label changed during setup. Review the file and run setup again.")]),
+        .Written { target, backup, splitHardLinks } => {
+            let messages: Vec<BrowserMessage> = [done.clone()]
+            if splitHardLinks {
+                messages.push(.Warning("$label was replaced. Other hard links retain the old content and are no longer linked to this file."))
+            }
+            savedStep(.Written, linkedLabel(label, path, target), backup, messages)
+        }
+        .WriteFailed { target, backup, kind } => {
+            let file = linkedLabel(label, path, target)
+            let reason = kind.message()
+            // An in-place write can stop halfway, so do not promise old content.
+            savedStep(.Failed, file, backup, [.Warning("Could not write $file ($reason). Check the file and run setup again.")])
+        }
+    }
+}
+
+priv fn savedStep(status: BrowserStatus, file: str, backup: Option<str>, later: Vec<BrowserMessage>) -> BrowserStep {
+    let messages: Vec<BrowserMessage> = []
+    if backup is .Some(saved) { messages.push(.Info("Backed up $file to $saved.")) }
+    for message in later { messages.push(message.clone()) }
+    BrowserStep { status, messages, backup: backup.clone() }
+}
+
+// The planner works on text. For a file that is not valid UTF-8, put the same
+// registry into the original bytes. Both searched keys are ASCII, so masking
+// other bytes keeps every offset and never creates a match.
+priv fn profileBytes(plan: BrowserPlan, file: BrowserFile) -> Option<Vec<u8>> {
+    let .Some(text) = plan.bytes else { return .None }
+    let output = text.clone().into_bytes().into_vec()
+    if !(file.state is .Live) { return .Some(output) }
+    let data = file.before.view_of()
+    if std.text.from_utf8_lossy(data).into_bytes().into_vec() == file.before { return .Some(output) }
+    let scan = file.before.clone()
+    for i in 0..scan.len() {
+        if scan[i] >= 128 { scan[i] = 63 }
+    }
+    let tokens = scan.view_of()
+    let field = ardiaField(tokens, std.json.skip_ws(tokens, 0), "chromiumProfiles") catch {
+        // The planner has already parsed the same structure.
+        std.json.Bad { .. } => return .None
+    }
+    let name = if field.start == field.end { "\"chromiumProfiles\":" } else { "" }
+    .Some(spliceArdia(data, field, "$name[$FLUX_PROFILE]"))
+}
+
+/// Workers skip this step in the caller. write resolves the path, shows edit
+/// the current file, and publishes the returned bytes. None means no change.
+/// It must check write access only after edit asks for a change.
+pub fn configureChromiumProfiles(home: str, original: BrowserOriginal,
+    write: (str, BrowserWriteOptions, BrowserFile -> Option<Vec<u8>>) -> BrowserWrite)
+    -> BrowserStep {
+    let label = "~/.haoshoku.json"
+    if original is .BrokenLink { return stoppedStep("$label is a broken link; leaving it unchanged.") }
+    let before = originalConfig(original, true)
+    // A refused or already valid original never reaches the file again.
+    let first = planChromiumProfiles(before, .Missing)
+    if first.bytes.is_none() { return stoppedStep(first.warning) }
+    let path = std.path.join(home, ".haoshoku.json")
+    let stopped = ""
+    let result = write(path, BrowserWriteOptions { publication: .SwapOrInPlaceForLink, versionedBackup: false, freshMode: 0o666 }, { file =>
+        let current: BrowserConfig = if file.state is .Live { browserText(file.before) } else { .Missing }
+        let plan = planChromiumProfiles(before, current)
+        stopped = plan.warning.clone()
+        profileBytes(plan, file)
+    })
+    finishedStep(path, label, stopped, .Info("Seeded Haoshoku setup configuration."), result)
+}
+
+// Like existsSync, a file that cannot be reached counts as absent. One that
+// is there but cannot be read is an error, never a reason to try the next.
+priv fn stockFlags(path: str) -> Option<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let file = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) catch {
+        std.sys.IoError { .. } => return .None
+    }
+    if !(file.kind is .File) { fail std.sys.io(.Invalid, path) }
+    .Some(std.text.from_utf8_lossy(std.sys.Fs.read(path)?.view_of()))
+}
+
+/// Only non-worker Omarchy setups call this step, with the config captured
+/// before device selection. installed runs before any file is read.
+pub fn configureBraveOriginFlags(home: str, original: BrowserOriginal, systemFlags: str, installed: () -> bool,
+    write: (str, BrowserWriteOptions, BrowserFile -> Option<Vec<u8>>) -> BrowserWrite)
+    -> BrowserStep needs { std.sys.Fs } {
+    if !installed() {
+        return BrowserStep { status: .Skipped, messages: [.Info("Brave Origin not found. Skipping flags configuration.")] }
+    }
+    let config = originalConfig(original, false)
+    let overrides = planBraveOriginFlags(true, config, .None, .None)
+    if overrides.skipped { return stoppedStep(overrides.warning) }
+    let label = "~/.config/brave-origin-flags.conf"
+    let path = std.path.join(home, ".config/brave-origin-flags.conf")
+    try {
+        let system = stockFlags(systemFlags)?
+        let user: Option<str> = if system.is_some() { .None }
+            else { stockFlags(std.path.join(home, ".local/share/omarchy/config/chrome-flags.conf"))? }
+        if std.sys.Fs.exists(path)? {
+            if std.sys.Fs.lstat(path)?.kind is .Symlink { return stoppedStep("$label is a symlink; leaving it unchanged.") }
+        } else { std.sys.Fs.make_dir_all(std.path.join(home, ".config"))? }
+        let result = write(path, BrowserWriteOptions { publication: .SwapOrInPlaceForLink, versionedBackup: true, freshMode: 0o666 }, { file =>
+            let plan = planBraveOriginFlags(true, config, system, user)
+            let .Some(text) = plan.bytes else { return .None }
+            if file.state is .Live && std.text.from_utf8_lossy(file.before.view_of()) == text { return .None }
+            .Some(text.clone().into_bytes().into_vec())
+        })
+        finishedStep(path, label, "", .Success("Brave Origin flags written."), result)
+    } catch { error => failedStep(label, error) }
+}
