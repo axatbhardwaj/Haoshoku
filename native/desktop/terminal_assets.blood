@@ -1,0 +1,93 @@
+namespace haoshoku_desktop
+
+priv fn independentBackupTarget(assetTarget: str, backup: str) -> Option<str>
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let target = std.sys.Fs.resolve(backup) catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is .NotFound { return .None }
+            if kind is .Other(code) && code == std.os.ELOOP { return .None }
+            fail std.sys.io(kind, backup)
+        }
+    }
+    if target == assetTarget { fail std.sys.io(.Invalid, backup) }
+    if desktopEntry(target)?.is_none() { return .None }
+    .Some(target)
+}
+
+priv fn reserveLinkedAssetBackup(asset: DesktopPath, backup: str, bytes: [u8], mode: u32) -> bool
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    if desktopEntry(backup)?.is_some() {
+        let _ = independentBackupTarget(asset.target, backup)?
+        return false
+    }
+    let slot = inspectDesktopPath(backup)?
+    if !sameDesktopEntry(asset.directory, slot.directory) { fail std.sys.io(.WouldBlock, backup) }
+    if slot.entry.is_some() {
+        if slot.target == asset.target { fail std.sys.io(.Invalid, backup) }
+        return false
+    }
+    publishDesktopBytes(slot, b"", bytes, .Some(mode))?
+    true
+}
+
+priv fn linkedAssetBackups(asset: DesktopPath, before: [u8], mode: u32, stamp: i64) -> str
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let dest = asset.requested
+    let capture = "${dest}.haoshoku-first-capture"
+    let backup = "${dest}.bak"
+    let legacy = independentBackupTarget(asset.target, "${dest}.orig")?
+    let _ = independentBackupTarget(asset.target, capture)?
+    let _ = independentBackupTarget(asset.target, backup)?
+    if desktopEntry(capture)?.is_none() {
+        if legacy is .Some(target) {
+            let original = std.sys.Fs.lstat(target)?
+            if !(original.kind is .File) { fail std.sys.io(.Invalid, target) }
+            let bytes = readDesktopFile(target, original)?
+            let _ = reserveLinkedAssetBackup(asset, capture, bytes, mode & desktopMode(original))?
+        } else {
+            let _ = reserveLinkedAssetBackup(asset, capture, before, mode)?
+        }
+    }
+    reserveVersionedDesktopBackup(asset, before, mode, stamp)?
+}
+
+priv fn reserveVersionedDesktopBackup(asset: DesktopPath, before: [u8], mode: u32, stamp: i64) -> str
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let backup = "${asset.requested}.bak"
+    let _ = reserveLinkedAssetBackup(asset, backup, before, mode)?
+    let timestamped = "$backup.$stamp"
+    let slot = timestamped.clone()
+    let suffix: u64 = 0
+    while !reserveLinkedAssetBackup(asset, slot, before, mode)? {
+        suffix += 1
+        slot = "$timestamped.$suffix"
+    }
+    slot
+}
+
+/// Keep backups beside the requested dotfile and replace only its live target.
+priv fn copyLinkedDesktopAsset(source: str, asset: DesktopPath, info: str -> ()) -> bool
+    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let sourcePath = inspectDesktopPath(source)?
+    let .Live(shipped) = sourcePath.state else { fail std.sys.io(.NotFound, source) }
+    let after = readDesktopFile(sourcePath.target, shipped)?
+    if asset.state is .BrokenLink(_) {
+        publishDesktopBytes(asset, b"", after, .Some(desktopMode(shipped)), .CreateLinkedTarget)?
+        return true
+    }
+    let .Live(existing) = asset.state else { fail std.sys.io(.NotFound, asset.requested) }
+    let before = desktopBytes(asset)?
+    if before == after {
+        info("${std.path.file_name(asset.requested) ?? asset.requested.clone()} unchanged — skipping")
+        return false
+    }
+
+    verifyDesktopPath(asset)?
+    let mode = desktopMode(existing)
+    let stamp = std.sys.Clock.wall().ns / 1000000
+    let saved = linkedAssetBackups(asset, before, mode & 0o666, stamp)?
+    info(desktopBackupMessage(asset.requested, saved))
+    publishDesktopBytes(asset, before, after, .Some(mode))?
+    if existing.nlink > 1 { info(desktopHardLinkWarning(asset.requested)) }
+    true
+}

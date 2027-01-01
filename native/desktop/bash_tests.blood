@@ -1,0 +1,287 @@
+namespace haoshoku_desktop
+
+priv const BASH_FIXTURE: str = "alias fixture='printf synthetic'\n"
+priv const BASH_STARTUP: str = "\n# Haoshoku managed shell additions\n[[ -r \"$$HOME/.config/haoshoku/bashrc\" ]] && source \"$$HOME/.config/haoshoku/bashrc\"\n"
+
+priv struct DesktopFixturePaths {
+    root: str,
+    home: str,
+    rc: str,
+    fragment: str,
+    config: str,
+    preference: str,
+    capture: str,
+}
+
+@derive(Copy)
+priv enum DesktopFixtureAssets { Empty, Bash, Ghostty, Both }
+
+priv fn withDesktopFixture(assets: DesktopFixtureAssets, body: DesktopFixturePaths -> () fails E)
+    needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError, E } {
+    let temp = std.r#test.TempDir.new()?
+    defer temp.close()?
+    let root = temp.path()
+    let home = "$root/home"
+    if assets is .Bash || assets is .Both {
+        desktopFixture("$root/configs/bash/haoshoku.bash", BASH_FIXTURE)?
+    }
+    if assets is .Ghostty || assets is .Both {
+        desktopFixture("$root/configs/ghostty/config", GHOSTTY_FIXTURE)?
+    }
+    body(DesktopFixturePaths { root: root, home: home, rc: "$home/$PARITY_RC",
+        fragment: "$home/$PARITY_FRAGMENT", config: "$home/$PARITY_CONFIG",
+        preference: "$home/$PARITY_PREFERENCE", capture: "$home/$PARITY_CAPTURE" })?
+}
+
+priv fn desktopFixture(path: str, bytes: [u8], mode: u32 = 0o644)
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let dir = std.path.parent(path) catch { _ => fail std.sys.io(.Invalid, path) }
+    std.sys.Fs.make_dir_all(dir)?
+    let name = std.path.OsPath.from_str(path)
+    let fd = std.sys.Fs.open_mode_os(name, .CreateNew, 0o600)?
+    defer std.sys.Fs.close(move fd)?
+    std.sys.Fs.write_all(fd, bytes)?
+    std.sys.set_file_mode(fd, mode)?
+}
+
+priv fn assertDesktopFile(path: str, bytes: [u8], mode: u32)
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    assert std.bytes.cmp(std.sys.Fs.read(path)?, bytes) == .Equal
+    assert std.sys.Fs.lstat(path)?.mode.to_u32() & 0o777 == mode
+}
+
+test "Bash deploys the asset and appends exactly once to fresh and existing startup bytes" {
+    provide { std.sys.Host } {
+        withDesktopFixture(.Bash) { fixture =>
+            let freshMode = modeUnderUmask("${fixture.root}/mode-reference")?
+            let variants: Vec<Vec<u8>> = [[], [255, 13, 10, 128], b"personal\r\n"]
+            for index in 0..variants.len() {
+                let home = "${fixture.root}/home-$index"
+                let rc = "$home/.bashrc"
+                let fragment = "$home/.config/haoshoku/bashrc"
+                let old = variants[index].clone()
+                std.sys.Fs.make_dir_all(home)?
+                desktopFixture("$home/unrelated", "keep me\n")?
+                if index != 0 { desktopFixture(rc, old, 0o640)? }
+
+                let first = configureBash(home, fixture.root)?
+                assert first.changed && first.bashrcChanged
+                assert std.sys.Fs.read_text(fragment)? == BASH_FIXTURE
+                let expected = std.bytes.Bytes.from_vec(old.clone())
+                if index == 1 { expected.push_byte(10) }
+                expected.push_str(BASH_STARTUP)
+                let updated = std.sys.Fs.read(rc)?
+                assert updated == expected.into_vec()
+                let before = std.sys.Fs.lstat(rc)?
+                assert before.mode.to_u32() & 0o777 == (if index == 0 { freshMode } else { 0o640 })
+                let fragmentBefore = std.sys.Fs.lstat(fragment)?
+                let second = configureBash(home, fixture.root)?
+                assert !second.changed && !second.bashrcChanged
+                assert std.sys.Fs.read(rc)? == updated
+                assert std.sys.Fs.lstat(rc)?.inode == before.inode
+                assert std.sys.Fs.lstat(fragment)?.inode == fragmentBefore.inode
+                assert std.sys.Fs.read_text("$home/unrelated")? == "keep me\n"
+                if index == 2 {
+                    std.sys.Fs.write("${fixture.root}/configs/bash/haoshoku.bash", b"# revised managed asset\n")?
+                    let refreshed = configureBash(home, fixture.root)?
+                    assert refreshed.changed && !refreshed.bashrcChanged
+                    assert std.sys.Fs.read_text(fragment)? == "# revised managed asset\n"
+                    assert std.sys.Fs.lstat(rc)?.inode == before.inode
+                }
+            }
+        }?
+    }
+}
+
+priv fn checkBashSourceMatch(prefix: str, suffix: str)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Env } fails { std.sys.IoError } {
+    withDesktopFixture(.Bash) { fixture =>
+        let source = "[[ -r \"$$HOME/.config/haoshoku/bashrc\" ]] && source \"$$HOME/.config/haoshoku/bashrc\""
+        let original = std.bytes.Bytes.with_capacity(128)
+        original.push_bytes(b"# Personal bytes: ")
+        original.push_byte(255)
+        original.push_str("\n${prefix}${source}${suffix}")
+        desktopFixture(fixture.rc, original.view_of(), 0o640)?
+        let before = std.sys.Fs.lstat(fixture.rc)?
+
+        let result = configureBash(fixture.home, fixture.root)?
+        assert result.changed && !result.bashrcChanged
+        assert std.sys.Fs.read(fixture.rc)? == original.into_vec()
+        assert std.sys.Fs.lstat(fixture.rc)?.inode == before.inode
+        assert std.bytes.cmp(std.sys.Fs.read("${fixture.home}/.config/haoshoku/bashrc")?, BASH_FIXTURE) == .Equal
+    }?
+}
+
+test "Bash does not append another source statement after an indented match" {
+    provide { std.sys.Host } { checkBashSourceMatch("  \t", "\n")? }
+}
+
+test "Bash does not append another source statement after a match with an inline comment" {
+    provide { std.sys.Host } { checkBashSourceMatch("", " # personal comment")? }
+}
+
+test "Bash recognizes a commented-out source statement as the baseline does" {
+    provide { std.sys.Host } { checkBashSourceMatch("# disabled: ", "\r\n")? }
+}
+
+test "Bash upgrades linked settings and keeps legacy and collision backups beside the link" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed } {
+        withDesktopFixture(.Bash) { fixture =>
+            let config = "${fixture.root}/config-home"
+            let fragment = "${fixture.root}/profile/fragment"
+            let startup = "${fixture.root}/profile/startup"
+            let link = "$config/haoshoku/bashrc"
+            let stamp = std.sys.Clock.wall().ns / 1000000
+            let backup = "${link}.bak.$stamp"
+            let capture = "${link}.haoshoku-first-capture"
+            desktopFixture(startup, "# personal\n", 0o600)?
+            desktopFixture(fragment, "old fragment\n", 0o640)?
+            std.sys.Fs.make_dir_all("$config/haoshoku")?
+            std.sys.Fs.make_dir_all(fixture.home)?
+            std.sys.Fs.symlink("../config-home", "${fixture.home}/.config")?
+            std.sys.Fs.symlink("../fragment-link", link)?
+            std.sys.Fs.symlink("../profile/fragment", "$config/fragment-link")?
+            std.sys.Fs.symlink("../profile/startup", "${fixture.home}/.bashrc")?
+            desktopFixture("${link}.orig", "legacy personal fragment\n", 0o600)?
+            desktopFixture(backup, "first collision\n")?
+            std.sys.Fs.symlink("absent", "${backup}.1")?
+
+            let notes: Vec<str> = []
+            let first = configureBashWithInfo(fixture.home, fixture.root, { message => notes.push(message.clone()) })?
+            assert first.changed && first.bashrcChanged
+            assert std.sys.Fs.read_link("${fixture.home}/.config")? == "../config-home"
+            assert std.sys.Fs.read_link(link)? == "../fragment-link"
+            assert std.sys.Fs.read_link("$config/fragment-link")? == "../profile/fragment"
+            assert std.sys.Fs.read_link("${fixture.home}/.bashrc")? == "../profile/startup"
+            assert std.sys.Fs.read_text(startup)? == "# personal\n$BASH_STARTUP"
+            assert std.sys.Fs.read_text(fragment)? == BASH_FIXTURE
+            assert std.sys.Fs.lstat(startup)?.mode.to_u32() & 0o777 == 0o600
+            assert std.sys.Fs.lstat(fragment)?.mode.to_u32() & 0o777 == 0o640
+            assert std.sys.Fs.read_text("${link}.orig")? == "legacy personal fragment\n"
+            assertDesktopFile(capture, "legacy personal fragment\n", 0o600)?
+            assert std.sys.Fs.read_text("${link}.bak")? == "old fragment\n"
+            assert std.sys.Fs.read_text(backup)? == "first collision\n"
+            assert std.sys.Fs.read_link("${backup}.1")? == "absent"
+            assert std.sys.Fs.read_text("${backup}.2")? == "old fragment\n"
+            let reported = "${fixture.home}/.config/haoshoku/bashrc.bak.$stamp.2"
+            assert notes == ["Backed up existing bashrc to $reported", "Added Haoshoku Bash additions to ~/.bashrc"]
+            assert std.sys.Fs.list("${fixture.root}/profile")?.len() == 2
+            let fragmentId = std.sys.Fs.lstat(fragment)?.inode
+            notes.clear()
+            let second = configureBashWithInfo(fixture.home, fixture.root, { message => notes.push(message.clone()) })?
+            assert !second.changed && !second.bashrcChanged
+            assert notes == ["bashrc unchanged — skipping"]
+            assert std.sys.Fs.lstat(fragment)?.inode == fragmentId
+            assert std.sys.Fs.list("$config/haoshoku")?.len() == 7
+        }?
+    }
+}
+
+test "Bash preserves the linked fragment and startup if a legacy original cannot be read safely" {
+    provide { std.sys.Host } {
+        withDesktopFixture(.Bash) { fixture =>
+            let target = "${fixture.root}/fragment"
+            desktopFixture(target, "previous fragment\n", 0o640)?
+            desktopFixture("${fixture.home}/.bashrc", "personal startup\n", 0o600)?
+            std.sys.Fs.make_dir_all("${fixture.fragment}.orig")?
+            std.sys.Fs.symlink(target, fixture.fragment)?
+            assertRefusalWithoutWrites(fixture.home) { (try configureBash(fixture.home, fixture.root)).is_err() }?
+        }?
+    }
+}
+
+test "Bash makes a first capture beside a linked fragment without earlier backups" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed } {
+        withDesktopFixture(.Bash) { fixture =>
+            let link = "${fixture.root}/config/haoshoku/bashrc"
+            let target = "${fixture.root}/dots/fragment"
+            let original: Vec<u8> = [255, 0, 10]
+            desktopFixture(target, original, 0o641)?
+            desktopFixture(fixture.rc, "personal startup\n", 0o600)?
+            std.sys.Fs.make_dir_all("${fixture.root}/config/haoshoku")?
+            std.sys.Fs.symlink("../config", "${fixture.home}/.config")?
+            std.sys.Fs.symlink("../../dots/fragment", link)?
+
+            let first = configureBash(fixture.home, fixture.root)?
+            assert first.changed && first.bashrcChanged
+            let stamp = std.sys.Clock.wall().ns / 1000000
+            assert std.sys.Fs.read("${link}.haoshoku-first-capture")? == original
+            assert std.sys.Fs.read("${link}.bak")? == original
+            assert std.sys.Fs.read("${link}.bak.$stamp")? == original
+            assertDesktopFile(target, BASH_FIXTURE, 0o641)?
+            assert std.sys.Fs.read_text(fixture.rc)? == "personal startup\n$BASH_STARTUP"
+            assert std.sys.Fs.read_link(link)? == "../../dots/fragment"
+            assert std.sys.Fs.read_link("${fixture.home}/.config")? == "../config"
+            let targetId = std.sys.Fs.lstat(target)?.inode
+            let second = configureBash(fixture.home, fixture.root)?
+            assert !second.changed && !second.bashrcChanged
+            assert std.sys.Fs.lstat(target)?.inode == targetId
+            assert std.sys.Fs.list("${fixture.root}/config/haoshoku")?.len() == 4
+            assert std.sys.Fs.list("${fixture.root}/dots")?.len() == 1
+        }?
+    }
+}
+
+test "Bash leaves startup alone when the fragment source or destination fails" {
+    provide { std.sys.Host } {
+        withDesktopFixture(.Empty) { fixture =>
+            desktopFixture(fixture.rc, "personal\n", 0o600)?
+            assertRefusalWithoutWrites(fixture.home) { (try configureBash(fixture.home, fixture.root)).is_err() }?
+
+            desktopFixture("${fixture.root}/configs/bash/haoshoku.bash", BASH_FIXTURE)?
+            std.sys.Fs.make_dir_all("${fixture.home}/.config/haoshoku")?
+            std.sys.Fs.symlink("missing-dir/target", fixture.fragment)?
+            assertRefusalWithoutWrites(fixture.home) { (try configureBash(fixture.home, fixture.root)).is_err() }?
+        }?
+    }
+}
+
+test "Bash creates a missing fragment target beside an existing startup file" {
+    provide { std.sys.Host } {
+        withDesktopFixture(.Bash) { fixture =>
+            desktopFixture("${fixture.home}/.bashrc", "personal\n", 0o640)?
+            let fragment = "${fixture.root}/linked-config/haoshoku/bashrc"
+            let target = "${fixture.root}/dots/fragment"
+            std.sys.Fs.make_dir_all("${fixture.root}/linked-config/haoshoku")?
+            std.sys.Fs.make_dir_all("${fixture.root}/dots")?
+            std.sys.Fs.symlink("../linked-config", "${fixture.home}/.config")?
+            std.sys.Fs.symlink("../../dots/fragment", fragment)?
+            let first = configureBash(fixture.home, fixture.root)?
+            assert first.changed && first.bashrcChanged
+            let repeat = configureBash(fixture.home, fixture.root)?
+            assert !repeat.changed && !repeat.bashrcChanged
+            assert std.sys.Fs.read_link("${fixture.home}/.config")? == "../linked-config"
+            assert std.sys.Fs.read_link(fragment)? == "../../dots/fragment"
+            assertDesktopFile(target, BASH_FIXTURE, 0o644)?
+            assertDesktopFile("${fixture.home}/.bashrc", "personal\n$BASH_STARTUP", 0o640)?
+            assert std.sys.Fs.list("${fixture.root}/linked-config/haoshoku")?.len() == 1
+        }?
+    }
+}
+
+test "Bash refuses a fragment link that aliases the user's startup file" {
+    provide { std.sys.Host } {
+        withDesktopFixture(.Bash) { fixture =>
+            desktopFixture("${fixture.home}/.bashrc", "personal\n", 0o640)?
+            std.sys.Fs.make_dir_all("${fixture.home}/.config/haoshoku")?
+            std.sys.Fs.symlink("../../.bashrc", fixture.fragment)?
+            assertRefusalWithoutWrites(fixture.home) { (try configureBash(fixture.home, fixture.root)).is_err() }?
+        }?
+    }
+}
+
+test "Bash never widens a linked legacy original capture beyond a narrower destination" {
+    provide { std.sys.Host } {
+        withDesktopFixture(.Bash) { fixture =>
+            let target = "${fixture.root}/fragment"
+            desktopFixture(target, "previous fragment\n", 0o600)?
+            desktopFixture("${fixture.fragment}.orig", "legacy personal fragment\n", 0o640)?
+            std.sys.Fs.symlink(target, fixture.fragment)?
+            let result = configureBash(fixture.home, fixture.root)?
+            assert result.changed && result.bashrcChanged
+            let capture = "${fixture.fragment}.haoshoku-first-capture"
+            assertDesktopFile(capture, "legacy personal fragment\n", 0o600)?
+            assert std.sys.Fs.lstat(target)?.mode.to_u32() & 0o777 == 0o600
+        }?
+    }
+}
