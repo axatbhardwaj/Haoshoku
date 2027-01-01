@@ -16,6 +16,11 @@ pub fn resolveGhosttyPaths(home: str, xdgConfigHome: str = "") -> GhosttyPaths {
 
 pub fn configureGhostty(home: str, projectRoot: str, xdgConfigHome: str = "")
     needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    configureGhosttyWithInfo(home, projectRoot, xdgConfigHome, { _ => () })?
+}
+
+pub fn configureGhosttyWithInfo(home: str, projectRoot: str, xdgConfigHome: str, info: str -> ())
+    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
     let paths = resolveGhosttyPaths(home, xdgConfigHome)
     let source = std.path.join(projectRoot, "configs/ghostty/config")
     let config = std.path.join(paths.configDir, "config")
@@ -23,9 +28,10 @@ pub fn configureGhostty(home: str, projectRoot: str, xdgConfigHome: str = "")
     let capture = "${preference}.haoshoku-first-capture"
     checkDesktopCompanion(config, preference)?
     checkDesktopCompanion(config, capture)?
-    if desktopEntry(preference)?.is_some() && desktopEntry(capture)?.is_some() {
-        verifyIndependentTerminalCapture(inspectDesktopPath(preference)?, inspectDesktopPath(capture)?)?
+    checkDesktopCompanion(preference, capture)?
+    let _ = copyDesktopAssetWithInfo(source, config, info)?
+    if configureXdgTerminalPreferenceWithInfo(preference, "com.mitchellh.ghostty.desktop", info)? {
+        info("Set Ghostty as the XDG terminal default.")
     }
-    let _ = copyDesktopAsset(source, config)?
-    let _ = configureXdgTerminalPreference(preference, "com.mitchellh.ghostty.desktop")?
+    info("Configured Ghostty.")
 }
