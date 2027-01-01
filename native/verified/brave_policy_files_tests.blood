@@ -1,0 +1,496 @@
+namespace haoshoku_verified
+
+const HIJACK_BYTES: str = "{\n\t\"DefaultBrowserSettingEnabled\": false\n}\n"
+const GREY_BYTES: str = "{\"BrowserThemeColor\": \"#1c2027\", \"BrowserColorScheme\": \"device\"}\n"
+const BLUE_BYTES: str = "{\"BrowserThemeColor\": \"#0c2238\", \"BrowserColorScheme\": \"device\"}\n"
+const REPAIR_SCRIPT: str = r#"set -e; if [ -L "$1" ]; then rm -f -- "$1"; elif [ -e "$1" ]; then if [ ! -d "$1" ]; then rm -f -- "$1"; fi; fi; install -d -o root -g root -m 0755 -- "$1""#
+const INSTALLED: str = "success Brave managed browser policies installed."
+
+// Everything lives below one temporary root. The fake runner applies the two known
+// operations to that root and keeps pretended owners in a file. Nothing is executed.
+priv struct PolicyFixture { root: str, input: BravePolicyInputs, fault: str = "", refuse: u64 = 0,
+    outcome: haoshoku_runtime.Outcome = haoshoku_runtime.Outcome { code: 1 }, brave: bool = true }
+
+priv struct PolicyRun { ok: bool = false, error: str = "", log: Vec<str> = [] }
+
+priv fn policyMode(path: str, mode: u32) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .ReadNonBlock)?
+    defer std.sys.Fs.close(move fd)?
+    std.sys.set_file_mode(fd, mode)?
+}
+
+priv fn policyLine(path: str, line: str) needs { std.sys.Fs } {
+    let old = std.sys.Fs.read_text(path) ?? ""
+    std.sys.write_text(path, "$old$line\n") ?? ()
+}
+
+priv fn policyInode(path: str) -> u64 needs { std.sys.Fs } {
+    let stat = std.sys.Fs.lstat(path) catch { std.sys.IoError { .. } => return 0 }
+    stat.inode
+}
+
+// Tie an owner to the inode, so a replacement does not inherit it.
+priv fn policyOwner(root: str, path: str, uid: u32, gid: u32) needs { std.sys.Fs } {
+    let inode = policyInode(path)
+    policyLine("$root/owners", "$uid\t$gid\t$inode\t$path")
+}
+
+priv fn fixtureEntry(root: str, path: str) -> Option<PolicyEntry> needs { std.sys.Fs, std.os.Libc } {
+    let .Some(entry) = policyEntry(path) else { return .None }
+    let inode = policyInode(path)
+    for line in (std.sys.Fs.read_text("$root/owners") ?? "").split("\n") {
+        let parts = line.split("\t")
+        if parts.len() == 4 && parts[2] == "$inode" && parts[3] == path {
+            entry.uid = (parts[0].parse_u64() ?? 0).to_u32()
+            entry.gid = (parts[1].parse_u64() ?? 0).to_u32()
+        }
+    }
+    .Some(entry)
+}
+
+priv fn policyDirectory(root: str, path: str, uid: u32 = 0, gid: u32 = 0)
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(path)?
+    policyMode(path, 0o755)?
+    policyOwner(root, path, uid, gid)
+}
+
+priv fn policyFile(path: str, text: str, mode: u32 = 0o644) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(std.path.parent(path) ?? "/")?
+    std.sys.write_text(path, text)?
+    policyMode(path, mode)?
+}
+
+priv fn policyFixture(root: str) -> PolicyFixture needs { std.sys.Fs } fails { std.sys.IoError } {
+    policyFile("$root/bin/brave-origin", "#!/bin/false\n", 0o755)?
+    PolicyFixture { root: root.clone(), input: BravePolicyInputs {
+        uid: std.os.current_euid() ?? 0, gid: std.os.current_egid() ?? 0, home: "$root/home",
+        policyDirectory: "$root/etc/brave/policies/managed",
+        chromiumPolicyDirectory: "$root/etc/chromium/policies/managed" } }
+}
+
+// Correct folders and the two correct files, whatever the umask is.
+priv fn readyPolicies(root: str) -> PolicyFixture needs { std.sys.Fs } fails { std.sys.IoError } {
+    let f = policyFixture(root)?
+    policyDirectory(root, "$root/etc/brave")?
+    policyDirectory(root, "$root/etc/brave/policies")?
+    policyDirectory(root, f.input.policyDirectory, f.input.uid, f.input.gid)?
+    policyFile("${f.input.policyDirectory}/no-default-hijack.json", HIJACK_BYTES)?
+    policyFile("${f.input.policyDirectory}/color.json", GREY_BYTES)?
+    f
+}
+
+priv fn chromiumTree(root: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for part in ["", "/policies", "/policies/managed"] { policyDirectory(root, "$root/etc/chromium$part")? }
+}
+
+priv fn fakePolicyCommand(f: PolicyFixture, argv: Vec<str>, opts: haoshoku_runtime.Options)
+    -> haoshoku_runtime.Outcome needs { std.sys.Fs } fails { std.sys.IoError } {
+    // sudo needs the terminal and the user's environment.
+    let visible = opts.stdout is .Forward && opts.stderr is .Forward && !opts.ignoreInput && opts.env.is_none()
+    let line = std.text.join(argv, "|").replace(REPAIR_SCRIPT, "SCRIPT").replace(f.root, "ROOT")
+    policyLine("${f.root}/log", if visible { line } else { "hidden $line" })
+    policyLine("${f.root}/count", "x")
+    if f.refuse != 0 && std.sys.Fs.read("${f.root}/count")?.len() == f.refuse * 2 { return f.outcome.clone() }
+    let path = argv[argv.len() - 1].clone()
+    assert path.starts_with("${f.root}/etc/")
+    if argv.contains("chown") {
+        policyOwner(f.root, path, f.input.uid, f.input.gid)
+        return haoshoku_runtime.Outcome { code: 0 }
+    }
+    if policyInode(path) != 0 && !(std.sys.Fs.lstat(path)?.kind is .Dir) { std.sys.Fs.remove(path)? }
+    policyDirectory(f.root, path)?
+    haoshoku_runtime.Outcome { code: 0 }
+}
+
+priv layer PolicyFault(fault: str): std.sys.Fs needs { std.sys.Fs } {
+    fn open_mode_os(path: std.path.OsPath, how: std.sys.OpenHow, mode: u32) -> std.os.Fd fails { std.sys.IoError } {
+        if fault == "create" { fail std.sys.io(.Denied, path.display_safe()) }
+        std.sys.Fs.open_mode_os(path, how, mode)?
+    }
+    fn write_all(fd: std.os.Fd, bytes: [u8]) fails { std.sys.IoError } {
+        if fault == "write" {
+            std.sys.Fs.write_all(fd, bytes[0..1])?
+            fail std.sys.io(.Other { code: 28 }, "disk full")
+        }
+        std.sys.Fs.write_all(fd, bytes)?
+    }
+    fn rename_os(r#from: std.path.OsPath, to: std.path.OsPath) fails { std.sys.IoError } {
+        if fault == "rename" { fail std.sys.io(.NotPermitted, to.display_safe()) }
+        std.sys.Fs.rename_os(r#from, to)?
+    }
+    ..
+}
+
+// The log keeps commands and notices in the order the user would see them.
+priv fn runPolicies(f: PolicyFixture) -> PolicyRun
+    needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
+    std.sys.write_text("${f.root}/log", "")?
+    std.sys.write_text("${f.root}/count", "")?
+    let run = PolicyRun {}
+    provide { std.sys.Env.Test, PolicyFault(f.fault) } {
+        std.sys.Env.Test.set("PATH", if f.brave { "${f.root}/bin" } else { "${f.root}/home" })
+        try {
+            run.ok = applyBravePolicies(f.input, { path => fixtureEntry(f.root, path) }, { argv, opts =>
+                fakePolicyCommand(f, argv, opts) catch { std.sys.IoError { .. } => haoshoku_runtime.Outcome { code: 99 } }
+            }) { notice =>
+                let line = match notice {
+                    .Info(text) => "info $text",
+                    .Success(text) => "success $text",
+                    .Warning(text) => "warning $text",
+                }
+                policyLine("${f.root}/log", line.replace(f.root, "ROOT"))
+            }?
+        } catch { std.sys.IoError { kind, .. } => { run.error = kind.message() } }
+    }
+    run.log = [line.clone() for line in (std.sys.Fs.read_text("${f.root}/log") ?? "").split("\n") if !line.is_empty()]
+    run
+}
+
+priv fn repairLine(path: str, sudo: str = "sudo") -> str { "$sudo|bash|-c|SCRIPT|_|ROOT/etc/$path" }
+
+priv fn rootReady(f: PolicyFixture, path: str) -> bool needs { std.sys.Fs, std.os.Libc } {
+    rootPolicyDirectory(fixtureEntry(f.root, "${f.root}/etc/$path"))
+}
+
+priv fn userPolicyFile(f: PolicyFixture, path: str) -> bool needs { std.sys.Fs, std.os.Libc } {
+    let .Some(entry) = fixtureEntry(f.root, path) else { return false }
+    entry.uid == f.input.uid && entry.gid == f.input.gid
+}
+
+priv fn policyNames(f: PolicyFixture) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let names = [entry.name.clone() for entry in std.sys.Fs.list(f.input.policyDirectory)?]
+    names.sort()
+    names
+}
+
+// What a new 0644 file gets under the umask of this process.
+priv fn createdMode(root: str) -> u32 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = "$root/reference"
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 0o644)?
+    std.sys.Fs.close(move fd)?
+    std.sys.Fs.stat(path)?.mode.to_u32() & 0o7777
+}
+
+test "managed policies do nothing without Brave Origin" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let f = policyFixture(tmp.path())?
+        f.brave = false
+        policyDirectory(f.root, "${f.root}/etc/chromium/policies/managed", 7, 7)?
+        let run = runPolicies(f)?
+        assert run.ok && run.error.is_empty()
+        assert run.log == ["info Brave Origin not found. Skipping managed-policy configuration."]
+        assert !std.sys.Fs.exists("${f.root}/etc/brave")?
+    }
+}
+
+test "managed policies repair a fresh tree from the root down and report in order" {
+    provide { std.sys.Host, std.os.Libc } {
+        for quiet in [false, true] {
+            let tmp = std.r#test.TempDir.new()?
+            defer tmp.close()?
+            let f = policyFixture(tmp.path())?
+            f.input.nonInteractiveSudo = quiet
+            policyDirectory(f.root, "${f.root}/etc/chromium/policies/managed", 7, 7)?
+            let sudo = if quiet { "sudo|-n" } else { "sudo" }
+            let run = runPolicies(f)?
+            assert run.ok
+            assert run.log == [repairLine("brave", sudo), repairLine("brave/policies", sudo),
+                repairLine("brave/policies/managed", sudo),
+                "$sudo|chown|${f.input.uid}:${f.input.gid}|--|ROOT/etc/brave/policies/managed", INSTALLED,
+                repairLine("chromium", sudo), repairLine("chromium/policies", sudo),
+                repairLine("chromium/policies/managed", sudo)]
+            for path in ["brave", "brave/policies", "chromium", "chromium/policies", "chromium/policies/managed"] {
+                assert rootReady(f, path)
+            }
+            assert userPolicyDirectory(fixtureEntry(f.root, f.input.policyDirectory), f.input.uid, f.input.gid)
+            assert policyNames(f)? == ["color.json", "no-default-hijack.json"]
+            assert std.sys.Fs.read_text("${f.input.policyDirectory}/color.json")? == GREY_BYTES
+            assert std.sys.Fs.read_text("${f.input.policyDirectory}/no-default-hijack.json")? == HIJACK_BYTES
+            assert std.sys.Fs.list(f.input.chromiumPolicyDirectory)?.is_empty()
+        }
+    }
+}
+
+test "managed policies stay quiet when everything is correct" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let f = readyPolicies(tmp.path())?
+        chromiumTree(f.root)?
+        let leaf = f.input.policyDirectory.clone()
+        policyFile("$leaf/mine.json", "mine", 0o600)?
+        std.sys.Fs.symlink("mine.json", "$leaf/alias.json")?
+        let names = ["color.json", "no-default-hijack.json", "mine.json", "alias.json"]
+        let before = [std.sys.Fs.lstat("$leaf/$name")? for name in names]
+        for _ in 0..2 { assert runPolicies(f)?.log == [INSTALLED] }
+        for i in 0..names.len() { assert std.sys.Fs.lstat("$leaf/${names[i]}")? == before[i] }
+        assert policyNames(f)?.len() == 4
+    }
+}
+
+test "managed policies accept group 0 and the user's own group on the Brave leaf" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let f = readyPolicies(tmp.path())?
+        for (gid, accepted) in [(0u32, true), (f.input.gid, true), (f.input.gid + 1, false)] {
+            policyOwner(f.root, f.input.policyDirectory, f.input.uid, gid)
+            let run = runPolicies(f)?
+            if accepted { assert run.log == [INSTALLED] }
+            else {
+                assert run.log == [repairLine("brave/policies/managed"),
+                    "sudo|chown|${f.input.uid}:${f.input.gid}|--|ROOT/etc/brave/policies/managed", INSTALLED]
+            }
+        }
+    }
+}
+
+test "managed policies repair each wrong folder and leave linked targets alone" {
+    provide { std.sys.Host, std.os.Libc } {
+        for tree in ["brave", "chromium"] {
+            for part in ["", "/policies", "/policies/managed"] {
+                for problem in ["mode", "owner", "link", "broken", "file"] {
+                    let tmp = std.r#test.TempDir.new()?
+                    defer tmp.close()?
+                    let f = readyPolicies(tmp.path())?
+                    chromiumTree(f.root)?
+                    let path = "${f.root}/etc/$tree$part"
+                    let away = "${f.root}/away"
+                    if problem == "mode" { policyMode(path, 0o777)? }
+                    else if problem == "owner" { policyOwner(f.root, path, 7, 0) }
+                    else {
+                        std.sys.Fs.rename(path, away)?
+                        if problem == "file" { policyFile(path, "not a folder")? }
+                        else { std.sys.Fs.symlink(if problem == "link" { away } else { "absent" }, path)? }
+                    }
+                    let kept = std.sys.Fs.exists(away)?
+                    let run = runPolicies(f)?
+                    // A broken Chromium parent hides the leaf, so today nothing is repaired.
+                    let hidden = tree == "chromium" && !part.ends_with("managed") &&
+                        (problem == "broken" || problem == "file")
+                    let expected: Vec<str> = []
+                    if tree == "chromium" { expected.push(INSTALLED.clone()) }
+                    if !hidden {
+                        if tree == "chromium" || !part.ends_with("managed") {
+                            expected.push(repairLine(tree))
+                            expected.push(repairLine("$tree/policies"))
+                        }
+                        expected.push(repairLine("$tree/policies/managed"))
+                    }
+                    if tree == "brave" {
+                        expected.push("sudo|chown|${f.input.uid}:${f.input.gid}|--|ROOT/etc/brave/policies/managed")
+                        expected.push(INSTALLED.clone())
+                    }
+                    assert run.ok && run.log == expected
+                    if hidden { continue }
+                    assert std.sys.Fs.lstat(path)?.kind is .Dir && std.sys.Fs.exists(away)? == kept
+                    assert runPolicies(f)?.log == [INSTALLED]
+                }
+            }
+        }
+    }
+}
+
+test "managed policies stop at the first failed Brave repair" {
+    provide { std.sys.Host, std.os.Libc } {
+        for outcome in [haoshoku_runtime.Outcome { code: 1 }, haoshoku_runtime.Outcome { code: 0, signal: 9 },
+            haoshoku_runtime.Outcome { code: 0, timedOut: true }] {
+            for step in 1..=4u64 {
+                let tmp = std.r#test.TempDir.new()?
+                defer tmp.close()?
+                let f = policyFixture(tmp.path())?
+                policyDirectory(f.root, "${f.root}/etc/chromium/policies/managed", 7, 7)?
+                f.refuse = step
+                f.outcome = outcome.clone()
+                let run = runPolicies(f)?
+                assert !run.ok && run.error.is_empty() && run.log.len() == step + 1
+                assert run.log[step] == "warning Could not install Brave's managed browser policies."
+                if step == 4 { assert policyNames(f)?.is_empty() }
+            }
+        }
+    }
+}
+
+test "managed policies follow the current theme and fall back to grey" {
+    provide { std.sys.Host, std.os.Libc } {
+        for theme in ["linked", "missing", "folder", "bytes", "malformed"] {
+            let tmp = std.r#test.TempDir.new()?
+            defer tmp.close()?
+            let f = readyPolicies(tmp.path())?
+            let path = "${f.root}/themes/blue/chromium.theme"
+            policyFile(path, if theme == "malformed" { "12,34" } else { "12,34,56\n" })?
+            if theme == "bytes" { std.sys.Fs.write(path, [49, 44, 50, 44, 255])? }
+            if theme == "missing" || theme == "folder" { std.sys.Fs.remove(path)? }
+            if theme == "folder" { std.sys.Fs.make_dir_all(path)? }
+            std.sys.Fs.make_dir_all("${f.root}/home/.config/omarchy/current")?
+            std.sys.Fs.symlink("${f.root}/themes/blue", "${f.root}/home/.config/omarchy/current/theme")?
+            let hijack = std.sys.Fs.lstat("${f.input.policyDirectory}/no-default-hijack.json")?
+            policyFile("${f.input.policyDirectory}/color.json", "old")?
+            assert runPolicies(f)?.log == [INSTALLED]
+            assert std.sys.Fs.read_text("${f.input.policyDirectory}/color.json")? ==
+                (if theme == "linked" { BLUE_BYTES } else { GREY_BYTES })
+            // The other file was correct and is not written again.
+            assert std.sys.Fs.lstat("${f.input.policyDirectory}/no-default-hijack.json")? == hijack
+        }
+    }
+}
+
+test "managed policies replace wrong entries under this umask and keep linked content" {
+    provide { std.sys.Host, std.os.Libc } {
+        for name in ["color.json", "no-default-hijack.json"] {
+            for problem in ["old", "read-only", "read-only correct", "owner", "group", "hard link", "link",
+                "folder link", "broken", "empty folder"] {
+                let tmp = std.r#test.TempDir.new()?
+                defer tmp.close()?
+                let f = readyPolicies(tmp.path())?
+                let path = "${f.input.policyDirectory}/$name"
+                let bytes = if name == "color.json" { GREY_BYTES } else { HIJACK_BYTES }
+                let other = "${f.root}/other"
+                policyFile("$other/notes", "personal", 0o600)?
+                policyFile("${f.input.policyDirectory}/mine.json", "mine", 0o400)?
+                if problem == "owner" { policyOwner(f.root, path, 0, f.input.gid) }
+                else if problem == "group" { policyOwner(f.root, path, f.input.uid, 0) }
+                else if problem == "read-only correct" { policyMode(path, 0o444)? }
+                else if problem == "old" || problem == "read-only" {
+                    policyFile(path, "old", if problem == "old" { 0o644 } else { 0o400 })?
+                } else {
+                    std.sys.Fs.remove(path)?
+                    if problem == "hard link" {
+                        std.sys.Fs.link_os(std.path.OsPath.from_str("$other/notes"), std.path.OsPath.from_str(path))?
+                    } else if problem == "empty folder" { std.sys.Fs.make_dir_all(path)? }
+                    else {
+                        std.sys.Fs.symlink(match problem {
+                            "link" => "$other/notes", "folder link" => other.clone(), _ => "absent" }, path)?
+                    }
+                }
+                let run = runPolicies(f)?
+                assert run.ok && run.log == [INSTALLED]
+                let now = std.sys.Fs.lstat(path)?
+                let mode = createdMode(f.root)?
+                assert now.kind is .File && now.nlink == 1 && (now.mode.to_u32() & 0o7777) == mode
+                assert userPolicyFile(f, path) && std.sys.Fs.read_text(path)? == bytes
+                assert std.sys.Fs.read_text("$other/notes")? == "personal"
+                assert (std.sys.Fs.stat("$other/notes")?.mode & 0o7777) == 0o600
+                assert std.sys.Fs.read_text("${f.input.policyDirectory}/mine.json")? == "mine"
+                assert policyNames(f)? == ["color.json", "mine.json", "no-default-hijack.json"]
+                // As today, a tighter umask leaves a mode that the next run replaces again.
+                assert runPolicies(f)?.log == [INSTALLED]
+                assert (std.sys.Fs.lstat(path)?.inode == now.inode) == (mode == 0o644)
+            }
+        }
+    }
+}
+
+test "managed policies keep a folder that holds files and say so on every run" {
+    provide { std.sys.Host, std.os.Libc } {
+        for name in ["color.json", "no-default-hijack.json"] {
+            let tmp = std.r#test.TempDir.new()?
+            defer tmp.close()?
+            let f = readyPolicies(tmp.path())?
+            chromiumTree(f.root)?
+            policyMode(f.input.chromiumPolicyDirectory, 0o777)?
+            let leaf = f.input.policyDirectory.clone()
+            let other = if name == "color.json" { "no-default-hijack.json" } else { "color.json" }
+            std.sys.Fs.remove("$leaf/$name")?
+            policyFile("$leaf/$name/notes", "personal", 0o600)?
+            policyFile("$leaf/$other", "old")?
+            let warning = "warning ROOT/etc/brave/policies/managed/$name is a folder with files in it. Setup left it alone. Move it and run setup again."
+            let run = runPolicies(f)?
+            assert run.ok && run.log == [warning.clone(), repairLine("chromium"), repairLine("chromium/policies"),
+                repairLine("chromium/policies/managed")]
+            assert std.sys.Fs.read_text("$leaf/$other")? == (if other == "color.json" { GREY_BYTES } else { HIJACK_BYTES })
+            let again = runPolicies(f)?
+            assert again.ok && again.log == [warning]
+            assert std.sys.Fs.read_text("$leaf/$name/notes")? == "personal"
+            assert policyNames(f)? == ["color.json", "no-default-hijack.json"]
+        }
+    }
+}
+
+test "managed policies keep the working entry when a replacement cannot be prepared" {
+    provide { std.sys.Host, std.os.Libc } {
+        for fault in ["create", "write", "rename"] {
+            for kind in ["file", "link", "empty folder"] {
+                if fault == "rename" && kind == "empty folder" { continue }
+                let tmp = std.r#test.TempDir.new()?
+                defer tmp.close()?
+                let f = readyPolicies(tmp.path())?
+                chromiumTree(f.root)?
+                policyMode(f.input.chromiumPolicyDirectory, 0o777)?
+                let path = "${f.input.policyDirectory}/no-default-hijack.json"
+                policyFile("${f.root}/other", "working")?
+                std.sys.Fs.remove(path)?
+                if kind == "file" { policyFile(path, "working", 0o600)? }
+                else if kind == "link" { std.sys.Fs.symlink("${f.root}/other", path)? }
+                else { std.sys.Fs.make_dir_all(path)? }
+                let before = std.sys.Fs.lstat(path)?
+                f.fault = fault.clone()
+                let run = runPolicies(f)?
+                assert !run.ok && !run.error.is_empty() && run.log.is_empty()
+                assert policyInode(path) == before.inode && std.sys.Fs.lstat(path)? == before
+                if kind != "empty folder" { assert std.sys.Fs.read_text(path)? == "working" }
+                assert policyNames(f)? == ["color.json", "no-default-hijack.json"]
+                f.fault = ""
+                assert runPolicies(f)?.ok && std.sys.Fs.read_text(path)? == HIJACK_BYTES
+                assert std.sys.Fs.read_text("${f.root}/other")? == "working"
+            }
+        }
+    }
+}
+
+test "managed policies only warn when the Chromium repair fails" {
+    provide { std.sys.Host, std.os.Libc } {
+        for step in 1..=3u64 {
+            let tmp = std.r#test.TempDir.new()?
+            defer tmp.close()?
+            let f = readyPolicies(tmp.path())?
+            policyDirectory(f.root, "${f.root}/etc/chromium/policies/managed", 7, 7)?
+            f.refuse = step
+            let run = runPolicies(f)?
+            assert run.ok && run.log.len() == step + 2 && run.log[0] == INSTALLED
+            assert run.log[step + 1] == "warning Could not repair Chromium's managed-policy directory; continuing."
+        }
+    }
+}
+
+test "managed policies leave a missing Chromium tree alone" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let f = readyPolicies(tmp.path())?
+        assert runPolicies(f)?.log == [INSTALLED] && !std.sys.Fs.exists("${f.root}/etc/chromium")?
+        policyDirectory(f.root, "${f.root}/etc/chromium/policies", 7, 7)?
+        assert runPolicies(f)?.log == [INSTALLED] && !std.sys.Fs.exists(f.input.chromiumPolicyDirectory)?
+    }
+}
+
+// The public step uses real owners. This tree belongs to the test user, so the
+// root-owned parents need a repair and the refused command ends the step.
+test "managed policies read real owners and ask for the repair" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let f = readyPolicies(tmp.path())?
+        policyMode(f.input.policyDirectory, 0o700)?
+        let .Some(leaf) = policyEntry(f.input.policyDirectory) else { assert false; return }
+        assert leaf.kind is .Dir && leaf.mode == 0o700 && leaf.uid == f.input.uid && leaf.gid == f.input.gid
+        std.sys.Fs.symlink("absent", "${f.root}/link")?
+        let .Some(link) = policyEntry("${f.root}/link") else { assert false; return }
+        assert link.kind is .Other && policyEntry("${f.root}/absent").is_none()
+        let .Some(file) = policyEntry("${f.input.policyDirectory}/color.json") else { assert false; return }
+        assert file.kind is .File && file.mode == 0o644
+        let calls: Vec<str> = []
+        let shown: u64 = 0
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("PATH", "${f.root}/bin")
+            assert !configureBraveManagedPolicies(f.input, { argv, _opts =>
+                calls.push(argv[argv.len() - 1].clone())
+                haoshoku_runtime.Outcome { code: 1 }
+            }) { _ => shown += 1 }?
+        }
+        assert calls == ["${f.root}/etc/brave"] && shown == 1
+    }
+}
