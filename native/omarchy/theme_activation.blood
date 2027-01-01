@@ -109,7 +109,7 @@ priv fn warnHardLinkReplacement(path: str, entry: std.sys.Stat, warn: str -> ())
     }
 }
 
-// Check effective write access to the file, following links without opening it.
+// Check effective write access, following links without opening the path.
 // A writable parent directory allows rename even when the file is read-only.
 priv fn settingsFileWritable(path: str) -> bool needs { std.os.Libc } {
     let writeAccess: i32 = 2 // POSIX W_OK
@@ -198,13 +198,54 @@ priv fn updateLinkedAppearanceTemplate(directory: str, dest: str, target: str, e
         !sameAppearanceEntry(stat, appearanceFollowStat(dest)?) {
         fail std.sys.io(.WouldBlock, target)
     }
+    refreshManagedAppearanceTemplate(target, fd, stat, template)?
+}
+
+priv fn refreshManagedAppearanceTemplate(path: str, fd: std.os.Fd, stat: std.sys.Stat, template: [u8])
+    needs { std.sys.Fs } fails { std.sys.IoError } {
     let opened = std.sys.Fs.stat_fd(fd)?
     if !(opened.kind is .File) || !sameAppearanceEntry(stat, opened) || opened.mode != stat.mode ||
         opened.len != stat.len || opened.modified.ns != stat.modified.ns || opened.changed.ns != stat.changed.ns {
-        fail std.sys.io(.WouldBlock, target)
+        fail std.sys.io(.WouldBlock, path)
     }
     std.sys.Fs.write_all(fd, template)?
     if template.len() < opened.len { std.sys.Fs.truncate(fd, template.len())? }
+}
+
+priv fn updateDirectAppearanceTemplate(directory: str, parent: std.sys.Stat, dest: str,
+    template: AppearanceTemplate, existing: Option<std.sys.Stat>, previous: Option<Vec<u8>>, warn: str -> ())
+    needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
+    let .Some(stat) = existing else {
+        publishAppearanceTemplate(directory, parent, dest, template.bytes, template.stat.mode.to_u32() & 0o777, .None, warn)?
+        return
+    }
+    let current = try readAppearanceTemplate(dest, stat)
+    if current is .Ok(bytes) && bytes == template.bytes { return }
+    if !settingsFileWritable(dest) {
+        warn("Preserving read-only Hyprland template at $dest.")
+        return
+    }
+    let .Ok(bytes) = current else {
+        warn("Preserving personal Hyprland template at $dest; could not read it.")
+        return
+    }
+    if previous != .Some(bytes.clone()) {
+        warn("Preserving personal Hyprland template at $dest; it does not match the current checkout.")
+        return
+    }
+    if !settingsFileWritable(directory) {
+        // The known pin can be refreshed without replacing its name or changing permissions.
+        let fd = std.sys.Fs.open(dest, .ReadWriteNoFollow)?
+        defer std.sys.Fs.close(move fd)?
+        if !sameAppearanceEntry(parent, appearanceFollowStat(directory)?) ||
+            !sameAppearanceEntry(stat, std.sys.Fs.lstat(dest)?) {
+            fail std.sys.io(.WouldBlock, dest)
+        }
+        refreshManagedAppearanceTemplate(dest, fd, stat, template.bytes)?
+        return
+    }
+    publishAppearanceTemplate(directory, parent, dest, template.bytes, stat.mode.to_u32() & 0o777,
+        .Some(AppearanceTemplate { stat: stat, bytes: bytes }), warn)?
 }
 
 priv fn installAppearanceTemplate(theme: str, config: str, previous: Option<Vec<u8>>,
@@ -220,9 +261,12 @@ priv fn installAppearanceTemplate(theme: str, config: str, previous: Option<Vec<
     std.sys.Fs.make_dir_all(directory)?
     let parent = appearanceFollowStat(directory)?
     if !(parent.kind is .Dir) { fail std.sys.io(.NotDir, directory) }
-    let existing = appearanceStat(dest)?
-    let original: Option<AppearanceTemplate> = .None
-    let mode = template.stat.mode.to_u32() & 0o777
+    let existing = appearanceStat(dest) catch {
+        std.sys.IoError { .. } => {
+            warn("Could not inspect the Omarchy Hyprland template at $dest.")
+            return
+        },
+    }
     if existing is .Some(stat) {
         if stat.kind is .Symlink {
             let resolved: Option<str> = try std.sys.Fs.resolve(dest)
@@ -236,20 +280,8 @@ priv fn installAppearanceTemplate(theme: str, config: str, previous: Option<Vec<
             return
         }
         if !(stat.kind is .File) { fail std.sys.io(.Invalid, dest) }
-        if !settingsFileWritable(dest) {
-            let current = try readAppearanceTemplate(dest, stat)
-            if current is .Ok(bytes) && bytes == template.bytes { return }
-            warn("Preserving read-only Hyprland template at $dest.")
-            return
-        }
-        let bytes = readAppearanceTemplate(dest, stat)?
-        if bytes == template.bytes { return }
-        if previous != .Some(bytes.clone()) {
-            warn("Preserving personal Hyprland template at $dest; it does not match the current checkout.")
-            return
-        }
-        mode = stat.mode.to_u32() & 0o777
-        original = .Some(AppearanceTemplate { stat: stat, bytes: bytes })
     }
-    publishAppearanceTemplate(directory, parent, dest, template.bytes, mode, original, warn)?
+    updateDirectAppearanceTemplate(directory, parent, dest, template, existing, previous, warn) catch {
+        std.sys.IoError { .. } => warn("Could not synchronize the Omarchy Hyprland template at $dest."),
+    }
 }
