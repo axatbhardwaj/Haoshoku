@@ -31,7 +31,9 @@ priv fn repoPath(path: str) -> bool {
     true
 }
 
-priv fn repoConfigured(text: str) -> bool {
+// Decode only for section discovery. Receipts and edits use the original bytes.
+priv fn repoConfigured(bytes: [u8]) -> bool {
+    let text = std.text.from_utf8_lossy(bytes)
     for line in text.split("\n") {
         let section = line.trim()
         if section == "[ardia]" || section == "[ardia-nightly]" { return true }
@@ -50,8 +52,8 @@ priv fn repoRead(path: str, follow: bool) -> Vec<u8> needs { std.sys.Fs } fails 
     std.sys.Fs.read_exact_at(fd, 0, info.len)?
 }
 
-priv fn repoText(path: str, follow: bool = false) -> Option<str> needs { std.sys.Fs } {
-    let bytes = repoRead(path, follow) catch { std.sys.IoError { .. } => return .None }
+priv fn repoText(path: str) -> Option<str> needs { std.sys.Fs } {
+    let bytes = repoRead(path, false) catch { std.sys.IoError { .. } => return .None }
     let text = std.text.from_utf8(bytes) catch { std.Malformed { .. } => return .None }
     if text.contains("\u{0}") { return .None }
     .Some(text.clone())
@@ -68,14 +70,16 @@ priv fn repoHookOptions(input: ArdiaRepoInputs) -> haoshoku_runtime.Options {
 
 // The hook prints stat's byte count followed by LF. A competing writer prints
 // nothing. Do not pass an arbitrary number or untrusted text to truncate.
-priv fn repoReceipt(output: str, original: str, current: str) -> Option<(str, bool)> {
+priv fn repoReceipt(output: str, original: Vec<u8>, current: Vec<u8>) -> Option<(str, bool)> {
     if !repoConfigured(current) { return .None }
     if output.is_empty() { return .Some(("", false)) }
     let block = "\n[ardia]\nSigLevel = Required TrustedOnly\nServer = https://ardia.dev/arch/stable/\u{24}arch\n"
-    if !current.ends_with(block) { return .None }
-    let offset = "${current.len() - block.len()}"
+    if current.len() < block.len() { return .None }
+    let start = current.len() - block.len()
+    if current[start..current.len()].to_vec() != std.bytes.of_str(block) { return .None }
+    let offset = "$start"
     if output != "$offset\n" { return .None }
-    .Some((offset, current != "$original$block"))
+    .Some((offset, current[0..start].to_vec() != original))
 }
 
 // Redact the complete diagnostic before shortening it. A retained fragment
@@ -133,8 +137,8 @@ pub fn configureArdiaRepo(input: ArdiaRepoInputs,
         return ArdiaRepoResult { reason: "unowned-binary",
             warning: "Refusing to overwrite an unmanaged Ardia installation." }
     }
-    let .Some(original) = repoText(input.pacmanConf, true) else {
-        return ArdiaRepoResult { reason: "pacman-conf" }
+    let original = repoRead(input.pacmanConf, true) catch {
+        std.sys.IoError { .. } => return ArdiaRepoResult { reason: "pacman-conf" }
     }
     let configured = repoConfigured(original)
     let synced = configured && ardiaSucceeded(runner(["/usr/bin/pacman", "-Si", "ardia-bin"], options))
@@ -158,7 +162,9 @@ pub fn configureArdiaRepo(input: ArdiaRepoInputs,
             result.warning.push(repoCause("Setup", setup))
             return result
         }
-        let .Some(current) = repoText(input.pacmanConf, true) else { return result }
+        let current = repoRead(input.pacmanConf, true) catch {
+            std.sys.IoError { .. } => return result
+        }
         let .Some(receipt) = repoReceipt(setup.stdout, original, current) else { return result }
         let (bytes, changed) = receipt
         if changed {
