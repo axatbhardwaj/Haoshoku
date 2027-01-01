@@ -9,9 +9,8 @@ priv struct RetiredLauncher { name: str, forms: Vec<str> }
 @derive(Copy)
 priv enum LauncherRule { Mime, Plasma }
 
-priv enum LauncherFolder { Plain, Missing, Unsafe(str) }
-
-priv enum LauncherOutcome { Absent, Removed, Kept(str) }
+/// Kept leaves one launcher alone. Unsafe ends the step for all that are left.
+priv enum LauncherOutcome { Absent, Removed, Kept(str), Unsafe(str) }
 
 priv fn generatedLauncher(name: str, command: str, shortcut: str) -> str {
     "[Desktop Entry]\nType=Application\nName=Haoshoku $name\nExec=$command\nX-KDE-Shortcuts=$shortcut\nNoDisplay=true\n"
@@ -46,45 +45,45 @@ pub fn pruneRetiredPlasmaLaunchers(home: str, liveApplicationsDir: str, info: st
 
 priv fn pruneLaunchers(home: str, applications: str, launchers: Vec<RetiredLauncher>, rule: LauncherRule,
     info: str -> (), warn: str -> ()) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let root = std.path.normalize(home)
     let dir = std.path.normalize(applications)
-    match launcherFolder(std.path.normalize(home), dir)? {
-        .Plain => (),
-        .Missing => return,
-        .Unsafe(reason) => {
-            let names = std.text.join([launcher.name.clone() for launcher in launchers], ", ")
-            warn("Skipped retired launcher check in $dir because $reason; remove any stale $names manually.")
-            return
-        },
-    }
-    for launcher in launchers {
-        let path = std.path.join(dir, launcher.name)
-        match pruneLauncher(path, launcher.forms, rule)? {
+    for index in 0..launchers.len() {
+        let name = launchers[index].name.clone()
+        match pruneLauncher(root, dir, launchers[index], rule)? {
             .Absent => (),
-            .Removed => if rule is .Mime { info("Removed retired owned launcher applications/${launcher.name}") },
+            .Removed => if rule is .Mime { info("Removed retired owned launcher applications/$name") },
             .Kept(reason) => if rule is .Plasma {
-                warn("Kept retired launcher $path because $reason. Remove it yourself if you no longer need it.")
+                warn("Kept retired launcher $dir/$name because $reason. Remove it yourself if you no longer need it.")
+            },
+            .Unsafe(reason) => {
+                let names = std.text.join([launchers[i].name.clone() for i in index..launchers.len()], ", ")
+                warn("Skipped retired launcher check in $dir because $reason; remove any stale $names manually.")
+                return
             },
         }
     }
 }
 
-/// Every folder from the home down must be a real directory. The home itself
-/// may be a link, as today.
-priv fn launcherFolder(home: str, dir: str) -> LauncherFolder
+/// None when every folder from the home down is a real directory. The home
+/// itself may be a link, as today. Callbacks run between launchers, so this is
+/// asked again for each one and before each removal.
+priv fn launcherFolderProblem(home: str, dir: str) -> Option<LauncherOutcome>
     needs { std.sys.Fs } fails { std.sys.IoError } {
     let inside = if home.ends_with("/") { home.clone() } else { "$home/" }
-    if !std.path.is_abs(home) || !dir.starts_with(inside) { return .Unsafe("it is not inside $home") }
+    if !std.path.is_abs(home) || !dir.starts_with(inside) { return .Some(.Unsafe("it is not inside $home")) }
     let current = home.clone()
     for part in dir[inside.len()..dir.len()].clone().split("/") {
         current = std.path.join(current, part)
-        let .Some(entry) = haoshoku_files.settingEntry(current)? else { return .Missing }
-        if !(entry.kind is .Dir) { return .Unsafe("$current is not a plain directory") }
+        let .Some(entry) = haoshoku_files.settingEntry(current)? else { return .Some(.Absent) }
+        if !(entry.kind is .Dir) { return .Some(.Unsafe("$current is not a plain directory")) }
     }
-    .Plain
+    .None
 }
 
-priv fn pruneLauncher(path: str, forms: Vec<str>, rule: LauncherRule) -> LauncherOutcome
+priv fn pruneLauncher(home: str, dir: str, launcher: RetiredLauncher, rule: LauncherRule) -> LauncherOutcome
     needs { std.sys.Fs } fails { std.sys.IoError } {
+    if launcherFolderProblem(home, dir)? is .Some(problem) { return problem }
+    let path = std.path.join(dir, launcher.name)
     let .Some(entry) = haoshoku_files.settingEntry(path)? else { return .Absent }
     if !(entry.kind is .File) { return .Kept("it is not a regular file") }
     let bytes = haoshoku_files.readSettingFile(path, entry) catch {
@@ -97,8 +96,8 @@ priv fn pruneLauncher(path: str, forms: Vec<str>, rule: LauncherRule) -> Launche
             fail std.sys.io(kind, failed)
         }
     }
-    if !isGeneratedLauncher(bytes, forms, rule) { return .Kept("it is not exactly as Haoshoku generated it") }
-    removeCheckedLauncher(path, entry)?
+    if !isGeneratedLauncher(bytes, launcher.forms, rule) { return .Kept("it is not exactly as Haoshoku generated it") }
+    removeCheckedLauncher(home, dir, path, entry)?
 }
 
 priv fn isGeneratedLauncher(bytes: Vec<u8>, forms: Vec<str>, rule: LauncherRule) -> bool {
@@ -106,9 +105,10 @@ priv fn isGeneratedLauncher(bytes: Vec<u8>, forms: Vec<str>, rule: LauncherRule)
     forms.contains(if rule is .Mime { text.replace("\r\n", "\n") } else { text })
 }
 
-/// Unlink only the entry whose bytes were checked.
-priv fn removeCheckedLauncher(path: str, checked: std.sys.Stat) -> LauncherOutcome
+/// Unlink only the entry whose bytes were checked, in a folder that is still safe.
+priv fn removeCheckedLauncher(home: str, dir: str, path: str, checked: std.sys.Stat) -> LauncherOutcome
     needs { std.sys.Fs } fails { std.sys.IoError } {
+    if launcherFolderProblem(home, dir)? is .Some(problem) { return problem }
     let .Some(current) = haoshoku_files.settingEntry(path)? else { return .Absent }
     if !haoshoku_files.sameSettingFile(checked, current) || checked.changed != current.changed {
         return .Kept("it changed during the check")
