@@ -28,20 +28,40 @@ priv fn completed(out: haoshoku_runtime.Outcome) -> bool {
     out.code == 0 && out.signal == 0 && !out.timedOut && !out.stdoutCapped && !out.stderrCapped
 }
 
-priv fn createPrivate(path: str, content: str) needs { std.sys.Fs } fails { std.sys.IoError } {
-    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 0o600)?
-    defer std.sys.Fs.close(move fd)?
-    std.sys.Fs.write_all(fd, content)?
+// Keep each creation descriptor open until its last use so an unlinked
+// inode cannot be recycled while a command reopens the name.
+priv fn createPrivate(path: str) -> std.os.Fd needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 0o600)?
 }
 
-priv fn fetchBody(root: str, path: str, name: str,
+priv fn sameReleaseFile(expected: std.sys.Stat, actual: std.sys.Stat) -> bool {
+    actual.kind is .File && expected.dev == actual.dev && expected.inode == actual.inode &&
+        expected.inode_hi == actual.inode_hi
+}
+
+priv fn checkedBytes(path: str, original: std.os.Fd, read: bool = false) -> Vec<u8>
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let owned = std.sys.Fs.stat_fd(original)?
+    if !(owned.kind is .File) || !sameReleaseFile(owned, std.sys.Fs.lstat(path)?) {
+        fail std.sys.io(.Invalid, path)
+    }
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
+    defer std.sys.Fs.close(move fd)?
+    let current = std.sys.Fs.stat_fd(fd)?
+    if !sameReleaseFile(owned, current) { fail std.sys.io(.Invalid, path) }
+    if read { return std.sys.Fs.read_exact_at(fd, 0, current.len)? }
+    []
+}
+
+priv fn fetchBody(root: str, path: str, name: str, original: std.os.Fd,
     runner: (Vec<str>, haoshoku_runtime.Options) -> haoshoku_runtime.Outcome)
     -> str needs { std.sys.Fs } fails { std.sys.IoError } {
-    createPrivate("$root/$name", "")?
+    let _ = checkedBytes("$root/$name", original)?
     let response = haoshoku_shared.runCurl("/usr/bin/curl", [
         "--proto", "=https", "--max-redirs", "0", "--max-time", "60", "--silent",
         "--output", name.clone(), "--write-out", "%{http_code}", "https://anoma.ly$path",
     ], releaseOptions(root), runner)
+    let _ = checkedBytes("$root/$name", original)?
     if !completed(response) { return "failed" }
     let status = response.stdout
     if status == "404" { return "missing" }
@@ -61,34 +81,50 @@ priv fn acquireInto(root: str, arch: str, cliOnly: bool, key: str,
     if !(info.kind is .Dir) || (info.mode & 0o7777) != 0o700 || !std.sys.Fs.list(root)?.is_empty() {
         return rejected("unsafe-scratch")
     }
-    let channel = "stable"
-    let status = fetchBody(root, "/release/darkline/cli/stable.json", "stable.json", runner)?
-    if status == "missing" {
-        channel = "dev"
-        status = fetchBody(root, "/release/darkline/cli/dev.json", "dev.json", runner)?
-    }
-    if status != "ok" { return rejected("manifest-http") }
-    let manifest = std.sys.Fs.read_text("$root/$channel.json") catch {
-        std.Malformed { .. } => return rejected("invalid-manifest"),
-        std.sys.IoError { .. } => return rejected("io-error")
+    let channel = ""
+    let manifest = ""
+    for candidate in ["stable", "dev"] {
+        let name = "$candidate.json"
+        let file = createPrivate("$root/$name")?
+        defer std.sys.Fs.close(move file)?
+        let status = fetchBody(root, "/release/darkline/cli/$name", name, file, runner)?
+        if status == "missing" && candidate == "stable" { continue }
+        if status != "ok" { return rejected("manifest-http") }
+        let bytes = checkedBytes("$root/$name", file, true)?
+        manifest = std.text.from_utf8(bytes) catch {
+            std.Malformed { .. } => return rejected("invalid-manifest")
+        }
+        channel = candidate.clone()
+        break
     }
     let .Some(paths) = releasePaths(manifest) else { return rejected("invalid-release-url") }
-    if fetchBody(root, paths.sums, "SHA256SUMS", runner)? != "ok" ||
-        fetchBody(root, paths.signature, "SHA256SUMS.sig", runner)? != "ok" {
+    let list = createPrivate("$root/SHA256SUMS")?
+    defer std.sys.Fs.close(move list)?
+    if fetchBody(root, paths.sums, "SHA256SUMS", list, runner)? != "ok" {
         return rejected("download-http")
     }
-
-    if std.sys.Fs.lstat("$root/SHA256SUMS.sig")?.len != 64 { return rejected("invalid-signature") }
-    createPrivate("$root/key.pem", key)?
+    let sig = createPrivate("$root/SHA256SUMS.sig")?
+    defer std.sys.Fs.close(move sig)?
+    if fetchBody(root, paths.signature, "SHA256SUMS.sig", sig, runner)? != "ok" {
+        return rejected("download-http")
+    }
+    if std.sys.Fs.stat_fd(sig)?.len != 64 { return rejected("invalid-signature") }
+    let publicKey = createPrivate("$root/key.pem")?
+    defer std.sys.Fs.close(move publicKey)?
+    std.sys.Fs.write_all(publicKey, key)?
+    let _ = checkedBytes("$root/key.pem", publicKey)?
+    let _ = checkedBytes("$root/SHA256SUMS", list)?
     let opts = releaseOptions(root)
     let verify = runner(["/usr/bin/openssl", "pkeyutl", "-verify", "-rawin", "-pubin",
         "-inkey", "key.pem", "-sigfile", "SHA256SUMS.sig", "-in", "SHA256SUMS"], opts)
     if !completed(verify) || verify.stdout != "Signature Verified Successfully\n" {
         return rejected("invalid-signature")
     }
-    let sums = std.sys.Fs.read_text("$root/SHA256SUMS") catch {
-        std.Malformed { .. } => return rejected("invalid-checksums"),
-        std.sys.IoError { .. } => return rejected("io-error")
+    let _ = checkedBytes("$root/key.pem", publicKey)?
+    let _ = checkedBytes("$root/SHA256SUMS.sig", sig)?
+    let signed = checkedBytes("$root/SHA256SUMS", list, true)?
+    let sums = std.text.from_utf8(signed) catch {
+        std.Malformed { .. } => return rejected("invalid-checksums")
     }
     let .Some(rows) = parseChecksums(sums) else { return rejected("invalid-checksums") }
     let .Some(asset) = selectArtifact(rows, arch, cliOnly) else {
@@ -96,13 +132,16 @@ priv fn acquireInto(root: str, arch: str, cliOnly: bool, key: str,
     }
     let digest = asset.digest
     let name = asset.name
-    if fetchBody(root, "/release/darkline/files/$digest/$name", "release.tar.gz", runner)? != "ok" {
+    let artifact = createPrivate("$root/release.tar.gz")?
+    defer std.sys.Fs.close(move artifact)?
+    if fetchBody(root, "/release/darkline/files/$digest/$name", "release.tar.gz", artifact, runner)? != "ok" {
         return rejected("download-http")
     }
     let hash = runner(["/usr/bin/sha256sum", "release.tar.gz"], opts)
     if !completed(hash) || hash.stdout != "$digest  release.tar.gz\n" {
         return rejected("checksum-mismatch")
     }
+    let _ = checkedBytes("$root/release.tar.gz", artifact)?
     DarklineRelease { ok: true, reason: "verified", channel, tarball: "$root/release.tar.gz" }
 }
 
