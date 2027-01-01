@@ -18,7 +18,8 @@ priv fn isArdiaFingerprint(value: str) -> bool {
 priv fn ardiaRecords(report: str) -> Option<str> {
     let records: Vec<str> = []
     for line in report.split("\n") {
-        if line.starts_with("[GNUPG:] KEY_CONSIDERED ") { continue }
+        if line.starts_with("[GNUPG:] KEY_CONSIDERED ") ||
+            line.starts_with("[GNUPG:] KEYEXPIRED ") { continue }
         if line.starts_with("[GNUPG:]") { return .None }
         records.push(line.clone())
     }
