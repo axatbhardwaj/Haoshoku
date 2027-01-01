@@ -21,8 +21,12 @@ priv fn trimArchPackageText(text: str) -> str {
     if end == 0 { "" } else { text[start..end].clone() }
 }
 
-priv fn isArchBunPackage(name: str) -> bool {
-    name == "bun" || name == "bun-bin"
+priv fn excludedArchPackage(name: str) -> bool {
+    match name {
+        "bun" | "bun-bin" | "claude-desktop" | "openai-codex-desktop" | "codex-desktop" |
+            "chatgpt" | "antigravity" | "antigravity-ide" | "antigravity-bin" => true,
+        _ => false,
+    }
 }
 
 priv fn validArchPackageName(name: str) -> bool {
@@ -57,13 +61,10 @@ pub fn archPackageListPath(root: str, deviceType: str) -> str {
 
 /// Select the requested entries from caller-supplied list text.
 pub fn selectArchPackages(content: str, isOmarchy: bool) -> Vec<str> {
-    let retired: Vec<str> = ["claude-desktop", "openai-codex-desktop", "codex-desktop",
-        "chatgpt", "antigravity", "antigravity-ide", "antigravity-bin"]
     let packages: Vec<str> = []
     for line in content.split("\n") {
         let name = trimArchPackageText(line)
-        if name.is_empty() || name.starts_with("#") || isArchBunPackage(name) ||
-            retired.contains(name) { continue }
+        if name.is_empty() || name.starts_with("#") || excludedArchPackage(name) { continue }
         if isOmarchy && (name == "nautilus" || name == "yaru-icon-theme") { continue }
         packages.push(name)
     }
