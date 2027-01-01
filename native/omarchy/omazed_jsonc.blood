@@ -1,0 +1,164 @@
+namespace haoshoku_omarchy
+
+struct OmazedJsoncError { message: str }
+
+@derive(Copy)
+priv struct OmazedJsoncSpan { start: u64, end: u64 }
+priv struct OmazedJsoncScan {
+    at: u64 = 0,
+    captureComments: bool = false,
+    comments: Vec<OmazedJsoncSpan> = [],
+}
+
+priv fn invalidOmazedJsonc() -> OmazedJsoncError {
+    OmazedJsoncError { message: "Zed settings must contain one valid JSONC object." }
+}
+
+priv fn omazedByteIs(data: [u8], at: u64, byte: u8) -> bool {
+    at < data.len() && data[at] == byte
+}
+
+priv fn skipOmazedTrivia(data: [u8], mut scan: OmazedJsoncScan) fails { OmazedJsoncError } {
+    while true {
+        scan.at = std.json.skip_ws(data, scan.at)
+        let start = scan.at
+        if !omazedByteIs(data, start, '/') { return }
+        if omazedByteIs(data, start + 1, '/') {
+            scan.at += 2
+            while scan.at < data.len() && data[scan.at] != '\r' && data[scan.at] != '\n' {
+                scan.at += 1
+            }
+            // Retain the terminator so a moved line comment cannot swallow later syntax.
+            if omazedByteIs(data, scan.at, '\r') { scan.at += 1 }
+            if omazedByteIs(data, scan.at, '\n') { scan.at += 1 }
+        } else if omazedByteIs(data, start + 1, '*') {
+            scan.at += 2
+            while scan.at + 1 < data.len() && !(data[scan.at] == '*' && data[scan.at + 1] == '/') {
+                scan.at += 1
+            }
+            if scan.at + 1 >= data.len() { fail invalidOmazedJsonc() }
+            scan.at += 2
+        } else {
+            fail invalidOmazedJsonc()
+        }
+        if scan.captureComments { scan.comments.push(OmazedJsoncSpan { start, end: scan.at }) }
+    }
+}
+
+priv fn takeOmazedByte(data: [u8], mut scan: OmazedJsoncScan, byte: u8) -> bool {
+    if !omazedByteIs(data, scan.at, byte) { return false }
+    scan.at += 1
+    true
+}
+
+priv fn skipOmazedString(data: [u8], mut scan: OmazedJsoncScan) fails { OmazedJsoncError } {
+    let .Some(span) = std.json.scan_string_span(data, scan.at, .Replace) else { fail invalidOmazedJsonc() }
+    scan.at = span.end
+}
+
+priv fn skipOmazedColon(data: [u8], mut scan: OmazedJsoncScan) fails { OmazedJsoncError } {
+    skipOmazedTrivia(data, mut scan)?
+    if !takeOmazedByte(data, mut scan, ':') { fail invalidOmazedJsonc() }
+    skipOmazedTrivia(data, mut scan)?
+}
+
+priv fn skipOmazedScalar(data: [u8], mut scan: OmazedJsoncScan) fails { OmazedJsoncError } {
+    let start = scan.at
+    while scan.at < data.len() {
+        // A JSONC comment can begin immediately after a number, boolean or null.
+        match data[scan.at] {
+            ' ' | '\t' | '\r' | '\n' | ',' | ']' | '}' | '/' => break,
+            _ => scan.at += 1,
+        }
+    }
+    let token = data[start..scan.at]
+    let consumed: u64 = 0
+    std.json.skip_value(token, mut consumed) catch { std.json.Bad { .. } => fail invalidOmazedJsonc() }
+    if consumed != token.len() { fail invalidOmazedJsonc() }
+}
+
+priv fn skipOmazedValue(data: [u8], mut scan: OmazedJsoncScan, depth: u64) fails { OmazedJsoncError } {
+    if scan.at == data.len() { fail invalidOmazedJsonc() }
+    match data[scan.at] {
+        '"' => skipOmazedString(data, mut scan)?,
+        '{' => skipOmazedContainer(data, mut scan, depth, true)?,
+        '[' => skipOmazedContainer(data, mut scan, depth, false)?,
+        _ => skipOmazedScalar(data, mut scan)?,
+    }
+}
+
+priv fn skipOmazedContainer(data: [u8], mut scan: OmazedJsoncScan, depth: u64, object: bool)
+    fails { OmazedJsoncError } {
+    if depth >= std.json.MAX_DEPTH { fail invalidOmazedJsonc() }
+    let close: u8 = if object { '}' } else { ']' }
+    scan.at += 1
+    skipOmazedTrivia(data, mut scan)?
+    while !takeOmazedByte(data, mut scan, close) {
+        if object {
+            skipOmazedString(data, mut scan)?
+            skipOmazedColon(data, mut scan)?
+        }
+        skipOmazedValue(data, mut scan, depth + 1)?
+        skipOmazedTrivia(data, mut scan)?
+        if takeOmazedByte(data, mut scan, close) { return }
+        if !takeOmazedByte(data, mut scan, ',') { fail invalidOmazedJsonc() }
+        skipOmazedTrivia(data, mut scan)?
+    }
+}
+
+priv fn decodeOmazedString(token: str) -> str fails { OmazedJsoncError } {
+    std.json.decode<str>(token) catch { std.json.Bad { .. } => fail invalidOmazedJsonc() }
+}
+
+/// Validates one JSONC settings object and selects Omazed by changing only the outer theme.
+/// Pass `{}` for missing settings. Equal output means no edit is needed.
+fn editOmazedTheme(settings: str) -> str fails { OmazedJsoncError } {
+    let bytes = std.bytes.of_str(settings)
+    let data = bytes.view_of()
+    let scan = OmazedJsoncScan {}
+    skipOmazedTrivia(data, mut scan)?
+    if !takeOmazedByte(data, mut scan, '{') { fail invalidOmazedJsonc() }
+    skipOmazedTrivia(data, mut scan)?
+
+    let theme: Option<OmazedJsoncSpan> = .None
+    let lastValueEnd: Option<u64> = .None
+    while !omazedByteIs(data, scan.at, '}') {
+        let keyStart = scan.at
+        skipOmazedString(data, mut scan)?
+        let isTheme = decodeOmazedString(settings[keyStart..scan.at])? == "theme"
+        if isTheme && theme.is_some() {
+            fail OmazedJsoncError { message: "Zed settings contain more than one top-level theme." }
+        }
+        skipOmazedColon(data, mut scan)?
+        let valueStart = scan.at
+        scan.captureComments = isTheme
+        skipOmazedValue(data, mut scan, 1)?
+        scan.captureComments = false
+        lastValueEnd = .Some(scan.at)
+        if isTheme { theme = .Some(OmazedJsoncSpan { start: valueStart, end: scan.at }) }
+        skipOmazedTrivia(data, mut scan)?
+        if omazedByteIs(data, scan.at, '}') { break }
+        if !takeOmazedByte(data, mut scan, ',') { fail invalidOmazedJsonc() }
+        skipOmazedTrivia(data, mut scan)?
+    }
+    let close = scan.at
+    scan.at += 1
+    skipOmazedTrivia(data, mut scan)?
+    if scan.at != data.len() { fail invalidOmazedJsonc() }
+
+    let .Some(value) = theme else {
+        let insert = lastValueEnd.unwrap_or(close)
+        let separator = if lastValueEnd.is_some() { ", " } else { "" }
+        return "${settings[..insert]}${separator}\"theme\":\"Omazed\"${settings[insert..]}"
+    }
+    if data[value.start] == '"' && decodeOmazedString(settings[value.start..value.end])? == "Omazed" {
+        return settings.clone()
+    }
+    let edited = "${settings[..value.start]}\"Omazed\""
+    for comment in scan.comments {
+        edited.push(" ")
+        edited.push(settings[comment.start..comment.end])
+    }
+    edited.push(settings[value.end..])
+    edited
+}
