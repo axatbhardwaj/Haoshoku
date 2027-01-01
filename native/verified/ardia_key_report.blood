@@ -1,0 +1,47 @@
+namespace haoshoku_verified
+
+priv struct ArdiaPrimary { fingerprint: str, validity: str }
+
+/// Reads `gpg --with-colons` output. Field 1 is validity, 9 the fingerprint and
+/// 11 the capabilities. Returns None unless the report holds exactly one usable
+/// primary key, so a subkey fingerprint can never stand in for the pin.
+priv fn soleArdiaPrimary(report: str) -> Option<ArdiaPrimary> {
+    let primaries: u64 = 0
+    let fingerprint = ""
+    let validity = ""
+    let inPrimary = false
+    for line in report.split("\n") {
+        if line.is_empty() { continue }
+        let fields = line.split(":")
+        match fields[0] {
+            "pub" => {
+                primaries += 1
+                if primaries > 1 || fields.len() < 12 { return .None }
+                // Revoked, expired, disabled, invalid and never-trusted keys have
+                // other letters. GnuPG 2.x reports disabled as "D" in field 11.
+                match fields[1] {
+                    "-" | "o" | "q" | "m" | "f" | "u" => validity = fields[1].clone(),
+                    _ => return .None,
+                }
+                if fields[11].contains("D") { return .None }
+                inPrimary = true
+            },
+            "sub" => {
+                if primaries == 0 { return .None }
+                inPrimary = false
+            },
+            "fpr" => {
+                if primaries == 0 || fields.len() < 10 { return .None }
+                if inPrimary {
+                    if !fingerprint.is_empty() { return .None }
+                    fingerprint = fields[9].clone()
+                }
+            },
+            "tru" | "cfg" | "uid" | "uat" | "fp2" | "grp" | "rvk" => (),
+            // Secret keys, standalone revocations and anything unknown.
+            _ => return .None,
+        }
+    }
+    if fingerprint.is_empty() { return .None }
+    .Some(ArdiaPrimary { fingerprint, validity })
+}
