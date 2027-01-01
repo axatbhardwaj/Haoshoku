@@ -7,6 +7,61 @@ priv fn fixture(path: str, data: str, mode: u32) needs { std.sys.Fs } fails { st
     std.sys.set_file_mode(fd, mode)?
 }
 
+priv fn checkLegacyCaptureMode(atomic: bool)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Env } fails { std.sys.IoError, std.Malformed } {
+    let tmp = std.r#test.TempDir.new()?
+    defer tmp.close()?
+    let src = tmp.join("source")?
+    fixture(src, "shipped settings", 0o600)?
+    let options = CopyOptions { atomic: atomic, timestamp: .Some(42) }
+    let cases: Vec<(str, u32, u32, u32)> = [
+        ("private-orig", 0o600, 0o640, 0o600),
+        ("private-live", 0o640, 0o600, 0o600),
+        ("both-private", 0o600, 0o600, 0o600),
+        ("both-readable", 0o640, 0o640, 0o640),
+        ("different-group-bits", 0o620, 0o640, 0o600),
+        ("executable", 0o750, 0o750, 0o640)
+    ]
+    for (name, origMode, destMode, captureMode) in cases {
+        let dst = tmp.join(name)?
+        let orig = "${dst}.orig"
+        let capture = "${dst}.haoshoku-first-capture"
+        fixture(orig, "legacy settings", origMode)?
+        fixture(dst, "user edits", destMode)?
+
+        assert safeCopyFile(src, dst, options)?
+        assert std.sys.Fs.read_text(dst)? == "shipped settings"
+        assert (std.sys.Fs.stat(capture)?.mode & 0o777) == captureMode
+        assert !safeCopyFile(src, dst, options)?
+        assert !std.sys.Fs.exists("${dst}.bak.42.1")?
+
+        fixture(dst, "later edits", 0o650)?
+        assert safeCopyFile(src, dst, options)?
+        assert std.sys.Fs.read_text(orig)? == "legacy settings"
+        assert (std.sys.Fs.stat(orig)?.mode & 0o777) == origMode
+        assert std.sys.Fs.read_text(capture)? == "legacy settings"
+        assert (std.sys.Fs.stat(capture)?.mode & 0o777) == captureMode
+        for backup in ["${dst}.bak", "${dst}.bak.42"] {
+            assert std.sys.Fs.read_text(backup)? == "user edits"
+            assert (std.sys.Fs.stat(backup)?.mode & 0o777) == (destMode & 0o666)
+        }
+        assert std.sys.Fs.read_text("${dst}.bak.42.1")? == "later edits"
+        assert (std.sys.Fs.stat("${dst}.bak.42.1")?.mode & 0o777) == 0o640
+    }
+}
+
+test "legacy capture intersects original and destination permissions for direct copies" {
+    provide { std.sys.Host } {
+        checkLegacyCaptureMode(false)?
+    }
+}
+
+test "legacy capture intersects original and destination permissions for atomic copies" {
+    provide { std.sys.Host } {
+        checkLegacyCaptureMode(true)?
+    }
+}
+
 test "backup reporting identifies the reserved collision path for direct and atomic copies" {
     provide { std.sys.Host } {
         let tmp = std.r#test.TempDir.new()?

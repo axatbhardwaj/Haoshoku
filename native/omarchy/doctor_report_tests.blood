@@ -1,0 +1,27 @@
+namespace haoshoku_omarchy
+
+test "doctor report groups all classes while preserving order and optional evidence" {
+    let findings: Vec<DoctorFinding> = [
+        DoctorFinding { class: .Personal, area: "bar", message: "extra widget", evidence: "widget-key" },
+        DoctorFinding { class: .Broken, area: "version", message: "too old", evidence: "4.5" },
+        DoctorFinding { class: .Unverified, area: "hyprland", message: "session unavailable" },
+        DoctorFinding { class: .SchemaDrift, area: "legacy", message: "leftover" },
+        DoctorFinding { class: .Broken, area: "capability", message: "missing", evidence: "folio" },
+    ]
+    let expected = std.text.join([
+        "Omarchy doctor: common checks (partial report).",
+        "broken (2)",
+        "  - version: too old [4.5]",
+        "  - capability: missing [folio]",
+        "schema-drift (1)",
+        "  - legacy: leftover",
+        "personal (1)",
+        "  - bar: extra widget [widget-key]",
+        "unverified (1)",
+        "  - hyprland: session unavailable",
+    ], "\n")
+    let report = DoctorReport { scope: .Common(.Desktop), findings: findings.clone() }
+    assert formatDoctorReport(report) == expected
+    assert doctorExitCode(findings) == 1
+    assert doctorExitCode([findings[0].clone(), findings[2].clone(), findings[3].clone()]) == 0
+}

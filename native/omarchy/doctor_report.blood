@@ -1,0 +1,69 @@
+namespace haoshoku_omarchy
+
+@derive(Copy, Eq)
+pub enum DoctorClass { Broken, SchemaDrift, Personal, Unverified }
+
+@derive(Copy)
+pub enum DoctorRole { Desktop, Worker }
+
+@derive(Copy)
+pub enum DoctorSkip { OmarchyAbsent }
+
+@derive(Copy)
+pub enum DoctorScope { Common(DoctorRole), Skipped(DoctorSkip) }
+
+pub struct DoctorFinding {
+    class: DoctorClass,
+    area: str,
+    message: str,
+    evidence: str = "",
+}
+
+pub struct DoctorReport {
+    scope: DoctorScope,
+    findings: Vec<DoctorFinding>,
+}
+
+pub fn doctorExitCode(findings: Vec<DoctorFinding>) -> u8 {
+    for finding in findings {
+        if finding.class is .Broken { return 1 }
+    }
+    0
+}
+
+priv fn doctorClassLabel(class: DoctorClass) -> str {
+    match class {
+        .Broken => "broken",
+        .SchemaDrift => "schema-drift",
+        .Personal => "personal",
+        .Unverified => "unverified",
+    }
+}
+
+pub fn formatDoctorReport(report: DoctorReport) -> str {
+    if report.scope is .Skipped(.OmarchyAbsent) {
+        return "Omarchy doctor: Omarchy is not installed; nothing to check."
+    }
+    if report.findings.is_empty() {
+        return "Omarchy doctor: no drift found in common checks (partial report)."
+    }
+    let lines: Vec<str> = ["Omarchy doctor: common checks (partial report)."]
+    let classes: Vec<DoctorClass> = [.Broken, .SchemaDrift, .Personal, .Unverified]
+    for class in classes {
+        let group: Vec<str> = []
+        for finding in report.findings {
+            if finding.class != class { continue }
+            let detail = "  - ${finding.area}: ${finding.message}"
+            if finding.evidence.is_empty() {
+                group.push(detail)
+            } else {
+                group.push("$detail [${finding.evidence}]")
+            }
+        }
+        if !group.is_empty() {
+            lines.push("${doctorClassLabel(class)} (${group.len()})")
+            lines.push(std.text.join(group, "\n"))
+        }
+    }
+    std.text.join(lines, "\n")
+}

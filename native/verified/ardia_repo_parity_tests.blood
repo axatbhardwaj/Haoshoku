@@ -1,0 +1,116 @@
+namespace haoshoku_verified
+
+test "ardiaRepo updates only the named hook inside linked directories" {
+    provide { std.sys.Host } {
+        for part in [".config", ".config/omarchy/hooks", ".config/omarchy/hooks/pre-refresh-pacman.d"] {
+            let tmp = std.r#test.TempDir.new()?
+            defer tmp.close()?
+            let root = tmp.path()
+            let f = repoFixture(root, "[ardia]\n")?
+            f.input.isOmarchy = true
+            let link = "$root/$part"
+            std.sys.Fs.make_dir_all(std.path.parent(link) ?? "")?
+            std.sys.Fs.create_dir("$root/dotfiles")?
+            std.sys.Fs.symlink("$root/dotfiles", link)?
+            let hook = "$root/.config/$REPO_HOOK"
+            let dir = std.path.parent(hook) ?? ""
+            std.sys.Fs.make_dir_all(dir)?
+            std.sys.write_text(hook, "old hook")?
+            let neighbor = "$dir/neighbor"
+            let fd = std.sys.Fs.open(neighbor, .CreateNew)?
+            defer std.sys.Fs.close(move fd)?
+            std.sys.Fs.write_all(fd, "neighbor\u{0}kept")?
+            std.sys.set_file_mode(fd, 0o640)?
+            assert runRepo(mut f, "sync key key -S").ok
+            assert std.sys.Fs.read_link(link)? == "$root/dotfiles"
+            assert std.sys.Fs.read_text(hook)? == "fixture only"
+            assert (std.sys.Fs.lstat(hook)?.mode & 0o7777) == 0o755
+            assert std.sys.Fs.read_text(neighbor)? == "neighbor\u{0}kept"
+            assert (std.sys.Fs.lstat(neighbor)?.mode & 0o7777) == 0o640
+            assert std.sys.Fs.list(dir)?.len() == 2
+        }
+    }
+}
+
+test "ardiaRepo reads a linked pacman configuration without refreshing" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let f = repoFixture(tmp.path(), "[ardia]\n")?
+        let conf = f.input.pacmanConf.clone()
+        std.sys.Fs.rename(conf, "$conf.real")?
+        std.sys.Fs.symlink("pacman conf.real", conf)?
+        assert runRepo(mut f, "sync key key -S").ok
+        assert std.sys.Fs.read_link(conf)? == "pacman conf.real"
+        assert std.sys.Fs.read_text("$conf.real")? == "[ardia]\n"
+    }
+}
+
+test "ardiaRepo recognizes synced sections beyond four MiB" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let text = "#${"a".repeat(4194304)}\n[ardia]\n"
+        let f = repoFixture(tmp.path(), text)?
+        assert runRepo(mut f, "sync key key -S").ok
+        assert std.sys.Fs.read_text(f.input.pacmanConf)? == text
+    }
+}
+
+test "ardiaRepo reads back and rolls back a large append through a live link" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let text = "#${"a".repeat(4194304)}\n"
+        let f = repoFixture(tmp.path(), text)?
+        let conf = f.input.pacmanConf.clone()
+        std.sys.Fs.rename(conf, "$conf.real")?
+        std.sys.Fs.symlink("$conf.real", conf)?
+        assert runRepo(mut f, "").reason == "db-refresh-required"
+        f.input.allowDbRefresh = true
+        f.install.code = 1
+        let result = runRepo(mut f, "key key setup -Syu rollback")
+        assert !result.ok && !result.rollbackFailed && result.reason == "package-install"
+        assert std.sys.Fs.read_link(conf)? == "$conf.real"
+        assert std.sys.Fs.read_text("$conf.real")? == text
+    }
+}
+
+test "ardiaRepo reports the captured setup failure" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let f = repoFixture(tmp.path(), "")?
+        f.input.allowDbRefresh = true
+        f.fault = "setup"
+        let result = runRepo(mut f, "key key setup")
+        assert !result.ok && result.warning.contains("sudo: a password is required")
+    }
+}
+
+test "ardiaRepo preserves both install and rollback causes without private fields" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let f = repoFixture(tmp.path(), "")?
+        f.input.allowDbRefresh = true
+        f.install = haoshoku_runtime.Outcome { code: 1, stderr: "database locked token=private-value" }
+        f.rollback = haoshoku_runtime.Outcome { code: 1, stderr: "cannot start bash" }
+        let result = runRepo(mut f, "key key setup -Syu rollback")
+        assert result.rollbackFailed && result.warning.contains("database locked")
+        assert result.warning.contains("cannot start bash") && !result.warning.contains("private-value")
+    }
+}
+
+test "ardiaRepo bounds long install diagnostics and excludes terminal escapes" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let f = repoFixture(tmp.path(), "[ardia]")?
+        f.install.code = 1
+        f.install.stderr = "failed\u{1b}[31m${"é".repeat(16000)}"
+        let result = runRepo(mut f, "sync key key -S")
+        assert !result.ok && result.warning.contains("failed")
+        assert !result.warning.contains("\u{1b}") && result.warning.len() < 2048
+    }
+}

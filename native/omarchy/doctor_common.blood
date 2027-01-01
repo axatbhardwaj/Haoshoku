@@ -1,0 +1,111 @@
+namespace haoshoku_omarchy
+
+/// Package boundary for the fixed probes. Desktop probes are called only by
+/// the desktop phase once its own session and role conditions are satisfied.
+@derive(Copy)
+priv enum DoctorCommand { Version, IconsList, IconsCurrent, MonitorService, ConfigErrors }
+
+priv fn runDoctorCommand(command: DoctorCommand, env: Vec<str>,
+    runner: (Vec<str>, haoshoku_runtime.Options) -> haoshoku_runtime.Outcome) -> haoshoku_runtime.Outcome {
+    let argv: Vec<str> = match command {
+        .Version => ["omarchy", "version"],
+        .IconsList => ["omarchy", "icons", "list"],
+        .IconsCurrent => ["omarchy", "icons", "current"],
+        .MonitorService => ["systemctl", "--user", "is-active", "hyprmoncfgd.service"],
+        .ConfigErrors => ["hyprctl", "configerrors"],
+    }
+    haoshoku_shared.runOmarchy(argv, env, "", runner)
+}
+
+priv enum DoctorIconManifest { Missing, Unreadable, NotAString, Declared(str) }
+
+/// Diagnostics only need iconSet. The installer's schema validation is
+/// separate, so older manifests and minimal fixtures still work here.
+priv fn doctorManifestIcon(text: str) -> DoctorIconManifest fails { std.json.Bad } {
+    let document = std.json.Cursor.new(text)
+    let .Some(root) = document.next_doc()? else { return .Unreadable }
+    if !document.at_end() { return .Unreadable }
+    if root.kind()? != .Object { return .Missing }
+    let fields = root
+    let icon: DoctorIconManifest = .Missing
+    // JSON.parse uses the last occurrence, including escaped property names.
+    while fields.next_field()? is .Some(field) {
+        if field.key_eq("iconSet") {
+            let value = field.value
+            icon = match value.kind()? {
+                .Str => {
+                    let name = value.as_str()?
+                    if name.is_empty() { .Missing } else { .Declared(name) }
+                },
+                .Null => .Missing,
+                .Bool => if value.as_bool()? { .NotAString } else { .Missing },
+                // A valid JSON number that overflows f64 is truthy in JavaScript.
+                .Number => if (value.as_f64() ?? 1.0) == 0.0 { .Missing } else { .NotAString },
+                _ => .NotAString,
+            }
+        }
+    }
+    icon
+}
+
+priv fn doctorIconSlug(name: str) -> str {
+    std.text.lower(doctorTrimOutput(name)).replace(" ", "-")
+}
+
+priv fn doctorAppearanceFailure(message: str, code: u8) -> Option<DoctorFinding> {
+    .Some(DoctorFinding { class: .Unverified, area: "appearance", message: message.clone(), evidence: "exit $code" })
+}
+
+priv fn checkDoctorAppearance(text: Option<str>, icons: bool, env: Vec<str>,
+    runner: (Vec<str>, haoshoku_runtime.Options) -> haoshoku_runtime.Outcome) -> Option<DoctorFinding> {
+    // The JS reader supplies null for a missing file, which JSON.parse accepts.
+    let .Some(source) = text else { return .None }
+    let manifest = doctorManifestIcon(source) catch {
+        std.json.Bad { .. } => .Unreadable,
+    }
+    if manifest is .Unreadable {
+        return .Some(DoctorFinding {
+            class: .Unverified, area: "appearance", message: "configs/omarchy/appearance.json is unreadable.",
+        })
+    }
+    if manifest is .Missing || !icons { return .None }
+
+    let listed = runDoctorCommand(.IconsList, env, runner)
+    if listed.stdoutCapped {
+        return doctorCappedOutput("appearance", "Omarchy icon list output was truncated.", listed.code)
+    }
+    if !appearanceCommandOk(listed) {
+        return doctorAppearanceFailure("`omarchy icons list` failed.", listed.code)
+    }
+    let wanted = if manifest is .Declared(name) { doctorIconSlug(name) } else { "" }
+    let offered = for line in listed.stdout.split("\n") {
+        let trimmed = doctorTrimOutput(line)
+        if trimmed.is_empty() { continue }
+        if manifest is .NotAString {
+            return .Some(DoctorFinding { class: .Broken, area: "appearance",
+                message: "Appearance icon set check failed.", evidence: "iconSet" })
+        }
+        if doctorIconSlug(trimmed) == wanted { break true }
+    } else { false }
+    if !offered {
+        return .Some(DoctorFinding {
+            class: .Broken, area: "appearance",
+            message: "The manifest icon set is not offered by `omarchy icons list`.", evidence: "iconSet",
+        })
+    }
+
+    let current = runDoctorCommand(.IconsCurrent, env, runner)
+    if current.stdoutCapped {
+        return doctorCappedOutput("appearance", "Omarchy current icon output was truncated.", current.code)
+    }
+    if !appearanceCommandOk(current) {
+        return doctorAppearanceFailure("`omarchy icons current` failed.", current.code)
+    }
+    if doctorIconSlug(current.stdout) != wanted {
+        return .Some(DoctorFinding {
+            class: .Personal, area: "appearance", message: "Live icon set differs from the manifest.",
+            evidence: "iconSet",
+        })
+    }
+    .None
+}
