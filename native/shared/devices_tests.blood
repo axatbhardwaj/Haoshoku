@@ -1,0 +1,82 @@
+namespace haoshoku_shared
+
+test "explicitVsDefaultRead" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let home = tmp.path()
+        let path = tmp.join(".haoshoku.json")?
+        let warnings: Vec<str> = []
+        assert readConfiguredDeviceType(home, { message => warnings.push(message.clone()) }).is_none()
+        assert readDeviceType(home, { message => warnings.push(message.clone()) }) == "pc"
+        assert !std.sys.Fs.exists(path)?
+        for data in ["{}", "[]", "false", r#"{"deviceType":1}"#, r#"{"deviceType":"PC"}"#,
+            r#"{"deviceType":"iobox "}"#, r#"{"deviceType":"iobox","deviceType":false}"#,
+            r#"{"nested":{"deviceType":"laptop"}}"#] {
+            std.sys.write_text(path, data)?
+            assert readConfiguredDeviceType(home, { message => warnings.push(message.clone()) }).is_none()
+            assert readDeviceType(home, { message => warnings.push(message.clone()) }) == "pc"
+            assert std.sys.Fs.read_text(path)? == data
+        }
+        for device in ["pc", "laptop", "iobox", "iosatellite"] {
+            let data = "{\"deviceType\":\"$device\"}\n"
+            std.sys.write_text(path, data)?
+            assert (readConfiguredDeviceType(home, { message => warnings.push(message.clone()) }) ?? "") == device
+            assert readDeviceType(home, { message => warnings.push(message.clone()) }) == device
+            assert std.sys.Fs.read_text(path)? == data
+        }
+        assert warnings.is_empty()
+        for data in ["", "null", "{private-marker", r#"{"deviceType":"iobox"} private-marker"#] {
+            std.sys.write_text(path, data)?
+            assert readConfiguredDeviceType(home, { message => warnings.push(message.clone()) }).is_none()
+            assert readDeviceType(home, { message => warnings.push(message.clone()) }) == "pc"
+            assert warnings.len() == 2
+            for message in warnings {
+                assert message.contains(path) && message.contains("unset")
+                assert !message.contains("private-marker")
+            }
+            warnings.clear()
+            assert std.sys.Fs.read_text(path)? == data
+        }
+    }
+}
+
+test "workerMatrix" {
+    assert DEVICE_TYPES == ["pc", "laptop", "iobox", "iosatellite"]
+    for device in ["pc", "laptop", "", "worker", "IOBOX", "iosatellite "] {
+        assert !isEngineeringWorker(device)
+    }
+    for device in ["iobox", "iosatellite"] {
+        assert isEngineeringWorker(device)
+    }
+}
+
+test "workerRefusalsBeforeEffects" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let path = tmp.join(".haoshoku.json")?
+        for device in ["", "pc", "laptop", "iobox", "iosatellite"] {
+            let data = "{\"deviceType\":\"$device\"}"
+            std.sys.write_text(path, data)?
+            for flag in ["--workspaces", "--audio", "--audio-backup"] {
+                for overrideOs in [false, true] {
+                    let args: Vec<str> = [flag.clone()]
+                    if overrideOs { args.push("--os=debian-server") }
+                    let host = haoshoku_arguments.Host { os: .Arch }
+                    assert haoshoku_arguments.decide(args, host).mode == .CheckDevice
+                    let stored = readConfiguredDeviceType(tmp.path()) { _ => assert false }
+                    host.device = .Some(stored ?? "")
+                    let result = haoshoku_arguments.decide(args, host)
+                    if device == "iobox" || device == "iosatellite" {
+                        assert result.mode == .Refused && result.code == 1
+                        assert result.message.contains(device)
+                    } else if flag == "--workspaces" { assert result.mode == .Workspaces }
+                    else if flag == "--audio" { assert result.mode == .Audio }
+                    else { assert result.mode == .AudioBackup }
+                }
+            }
+            assert std.sys.Fs.read_text(path)? == data
+        }
+    }
+}

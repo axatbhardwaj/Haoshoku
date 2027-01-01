@@ -1,0 +1,50 @@
+namespace haoshoku_shared
+
+pub const DEVICE_TYPES: [str; 4] = ["pc", "laptop", "iobox", "iosatellite"]
+
+pub fn isEngineeringWorker(device: str) -> bool {
+    device == "iobox" || device == "iosatellite"
+}
+
+priv fn configuredDevice(path: str) -> Option<str>
+    needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad, std.Malformed } {
+    let text = std.sys.Fs.read_text(path)?
+    let fields = std.json.Cursor.new(text)
+    let document = fields
+    document.skip_value()?
+    if !document.at_end() || fields.kind()? == .Null {
+        fail std.Malformed { at: document.offset() }
+    }
+    if fields.kind()? != .Object { return .None }
+    let result: Option<str> = .None
+    while fields.next_field()? is .Some(field) {
+        if !field.key_eq("deviceType") { continue }
+        // JSON.parse uses the last occurrence, including an invalid replacement.
+        result = .None
+        if field.value.kind()? != .Str { continue }
+        let device = field.value.as_str()?
+        for known in DEVICE_TYPES {
+            if device == known { result = .Some(device.clone()) }
+        }
+    }
+    result
+}
+
+/// Preserve absence for hardware-specific callers. Never echo parser diagnostics or file data.
+pub fn readConfiguredDeviceType(home: str, warn: str -> ()) -> Option<str> needs { std.sys.Fs } {
+    let path = std.path.join(home, ".haoshoku.json")
+    let message = "Malformed ~/.haoshoku.json at $path; treating deviceType as unset"
+    configuredDevice(path) catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is .NotFound { return .None }
+            warn(message)
+            .None
+        }
+        std.Malformed { .. } => { warn(message); .None }
+        std.json.Bad { .. } => { warn(message); .None }
+    }
+}
+
+pub fn readDeviceType(home: str, warn: str -> ()) -> str needs { std.sys.Fs } {
+    readConfiguredDeviceType(home, warn) ?? "pc"
+}

@@ -1,0 +1,66 @@
+namespace haoshoku_shared
+
+// The text runner replaces malformed bytes. Keep the identity document intact,
+// inherit stdin and leave the default command deadline unset.
+priv fn statusBytes(argv: Vec<str>) -> std.sys.BytesOutput
+    needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command(argv[0])
+    cmd.args = argv.slice(1, argv.len())
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+        stdin: .Inherit, stdout: .Capture, stderr: .Null, own_group: false, reset_sigpipe: true,
+    })?
+    let bytes = std.bytes.Bytes.new()
+    try {
+        while child.read_stdout_some(mut bytes)? > 0 {}
+    } catch {
+        std.sys.IoError { kind, path } => {
+            child.abort()
+            fail std.sys.io(kind, path)
+        }
+    }
+    std.sys.BytesOutput { status: child.wait()?, stdout: bytes.into_vec() }
+}
+
+priv fn captureStatus(argv: Vec<str>) -> std.sys.BytesOutput needs { std.sys.Process } {
+    statusBytes(argv) catch {
+        std.sys.IoError { .. } => std.sys.BytesOutput { status: .Unknown, stdout: [] },
+    }
+}
+
+priv fn statusMatches(text: str, suffix: str) -> bool fails { std.json.Bad } {
+    let docs = std.json.Cursor.new(text)
+    let .Some(doc) = docs.next_doc()? else { return false }
+    if !docs.at_end() || doc.kind()? != .Object { return false }
+    let fields = doc
+    let running = false
+    let member = false
+    while fields.next_field()? is .Some(field) {
+        if field.key_eq("BackendState") {
+            if running || field.value.as_str()? != "Running" { return false }
+            running = true
+        }
+        if field.key_eq("MagicDNSSuffix") {
+            if member || field.value.as_str()? != suffix { return false }
+            member = true
+        }
+    }
+    running && member
+}
+
+/// A runner reports spawn or transport failure in BytesOutput. Never log the returned document.
+pub fn readFleetStatus(fleet: Fleet, runner: Vec<str> -> std.sys.BytesOutput) -> str fails { FleetError } {
+    let result = runner(["tailscale", "status", "--json"])
+    if result.spawn.is_some() || result.status != .Code(0) || result.timed_out || result.truncated {
+        fail FleetError { message: "Cannot inspect tailscale status --json" }
+    }
+    let text = std.text.from_utf8(result.stdout) catch {
+        std.Malformed { .. } => fail FleetError { message: "Invalid Tailscale status UTF-8" },
+    }
+    let valid = statusMatches(text, fleet.tailnet) catch { std.json.Bad { .. } => false }
+    if !valid { fail FleetError { message: "Expected Running status on the fleet tailnet" } }
+    text
+}
+
+pub fn probeFleetStatus(fleet: Fleet) -> str needs { std.sys.Process } fails { FleetError } {
+    readFleetStatus(fleet) { argv => captureStatus(argv) }?
+}

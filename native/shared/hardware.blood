@@ -1,0 +1,47 @@
+namespace haoshoku_shared
+
+// Number() also accepts unsigned hex, octal and binary chassis values.
+priv fn prefixedChassis(text: str, radix: u8) -> f64 {
+    let value = 0.0
+    for i in 2..text.len() {
+        let c = std.text.ascii_lower(text.byte(i))
+        let digit = if std.text.is_ascii_digit(c) { c - 48 }
+            else if c >= 97 && c <= 102 { c - 87 } else { return 0.0 }
+        if digit >= radix { return 0.0 }
+        value = value * radix.to_f64() + digit.to_f64()
+        if value > 36.0 { return 0.0 }
+    }
+    value
+}
+
+priv fn chassisNumber(text: str) -> f64 {
+    if text.starts_with("0x") || text.starts_with("0X") { return prefixedChassis(text, 16) }
+    if text.starts_with("0o") || text.starts_with("0O") { return prefixedChassis(text, 8) }
+    if text.starts_with("0b") || text.starts_with("0B") { return prefixedChassis(text, 2) }
+    std.num.parse_f64(text) ?? 0.0
+}
+
+/// The caller supplies the sysfs mount root. Unknown hardware leaves selection to the caller.
+pub fn detectDeviceType(sysfs: str) -> Option<str> needs { std.sys.Fs } {
+    let path = std.path.join(sysfs, "class/dmi/id/chassis_type")
+    // Reuse the package's ECMAScript whitespace handling for both sysfs attributes.
+    let code = chassisNumber(trimT3(std.sys.Fs.read_text(path) ?? ""))
+    for portable in [8.0f64, 9.0, 10.0, 14.0, 30.0, 31.0, 32.0] {
+        if code == portable { return .Some("laptop") }
+    }
+    for desktop in [3.0f64, 4.0, 5.0, 6.0, 7.0, 13.0, 15.0, 16.0, 17.0, 18.0, 19.0,
+        20.0, 21.0, 22.0, 23.0, 24.0, 33.0, 34.0, 35.0, 36.0] {
+        if code == desktop { return .Some("pc") }
+    }
+    let supplies = std.path.join(sysfs, "class/power_supply")
+    let entries = std.sys.Fs.list(supplies) catch { std.sys.IoError { .. } => return .None }
+    for entry in entries {
+        let dir = std.path.join(supplies, entry.name)
+        let bytes = std.sys.Fs.read("$dir/type") catch {
+            std.sys.IoError { .. } => return .None
+        }
+        let kind = std.text.from_utf8_lossy(bytes.view_of())
+        if std.text.eq_ignore_ascii_case(trimT3(kind), "battery") { return .Some("laptop") }
+    }
+    .None
+}

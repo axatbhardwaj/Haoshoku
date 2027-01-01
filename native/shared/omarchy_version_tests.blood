@@ -17,6 +17,16 @@ test "first word bounded version wins even with a packaged suffix" {
     assert omarchyVersion(.Some(haoshoku_runtime.Outcome { code: 0, stderr: "4.6" })).is_none()
 }
 
+test "timeout invalidates valid Omarchy output even with exit zero" {
+    let out = haoshoku_runtime.Outcome { code: 0, stdout: "4.6", timedOut: true }
+    assert omarchyVersion(.Some(out)).is_none()
+}
+
+test "signal invalidates valid Omarchy output even with exit zero" {
+    let out = haoshoku_runtime.Outcome { code: 0, stdout: "4.6", signal: 15 }
+    assert omarchyVersion(.Some(out)).is_none()
+}
+
 test "version probe inherits stdin and preserves explicit environment" {
     let calls: u64 = 0
     let gate = checkOmarchyV4(.Unattempted, ["SENTINEL=kept", "OMARCHY_PATH=/shim"], { argv, opts =>
@@ -134,6 +144,17 @@ test "lookup checks execute permissions without running any capability" {
                 std.sys.set_file_mode(fd, if name == "folio" { 0o600 } else { 0o700 })?
             }
         }
+        // Reach the same fixture from the test process without changing its cwd.
+        let cwd = std.sys.Fs.read_link("/proc/self/cwd")?
+        let relative = "."
+        for part in cwd.split("/") {
+            if !part.is_empty() { relative.push("/..") }
+        }
+        relative.push(dir)
+        assert haoshoku_runtime.commandExists("$relative/omarchy-bar")
+        assert !omarchyWhich("omarchy-bar", "::")
+        assert !omarchyWhich("omarchy-bar", ":$relative:")
+        assert omarchyWhich("omarchy-bar", "$relative::$dir")
         let env: Vec<str> = ["PATH=/nonexistent:$dir"]
         let result = probeOmarchyCapabilities(env) { name, path => omarchyWhich(name, path) }
         assert result.bar && result.icons && !result.launchFiles && result.hyprlandMonitor
