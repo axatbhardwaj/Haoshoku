@@ -127,30 +127,83 @@ test "git profiles rejects a staging root inside home and cleans up after failed
     }
 }
 
-test "git profiles refuses redirected directories and preserves unrelated files" {
+test "git profiles follows linked directories and keeps legacy aliases" {
     provide { std.sys.Host } {
         let tmp = std.r#test.TempDir.new()?
         defer tmp.close()?
         let home = tmp.join("home")?
-        let outside = tmp.join("outside")?
         let input = gitTestInput(home, tmp.join("stage")?)?
-        std.sys.Fs.make_dir_all(outside)?
-        let protected = "$outside/keep"
-        std.sys.write_text(protected, "untouched")?
-        let link = "$home/.ssh"
-        std.sys.Fs.symlink(outside, link)?
-        let denied = try {
-            let _ = gitTestConfigure(input)?
-            ""
-        } catch { std.sys.IoError { path, .. } => path }
-        assert denied == link && std.sys.Fs.list(outside)?.len() == 1
-        std.sys.Fs.remove(link)?
-        std.sys.Fs.symlink(protected, "$home/.gitconfig")?
-        let globalDenied = try {
-            let _ = gitTestConfigure(input)?
-            ""
-        } catch { std.sys.IoError { path, .. } => path }
-        assert globalDenied == "$home/.gitconfig" && std.sys.Fs.read_text(protected)? == "untouched"
-        assert std.sys.Fs.read_link("$home/.gitconfig")? == protected
+        let warnings: Vec<str> = []
+        for dir in ["dev", "Work", ".ssh"] {
+            let target = tmp.join(dir)?
+            std.sys.Fs.create_dir(target)?
+            std.sys.Fs.symlink(target, "$home/$dir")?
+        }
+        std.sys.Fs.symlink("Work", "$home/work")?
+        std.sys.write_text("$home/Work/.gitconfig.work", "work")?
+        let _ = configureGit(input, { _, _ => .Accepted }, gitTestAnswer, gitTestRunner,
+            { level, message => if level is .Warning { warnings.push(message.clone()) } })?
+        assert warnings.contains("Legacy Git profile found at $home/work/.gitconfig.work; move it to $home/Work/.gitconfig.work.")
+        assert std.sys.Fs.read_link("$home/work")? == "Work"
+        for dir in ["dev", "Work", ".ssh"] {
+            assert std.sys.Fs.read_link("$home/$dir")? == tmp.join(dir)?
+        }
+        assert std.sys.Fs.read_text(tmp.join("dev/.gitconfig.dev")?)?.contains("personal@example.test")
+        assert std.sys.Fs.read_text(tmp.join("Work/.gitconfig.work")?)?.contains("work@example.test")
+        assert std.sys.Fs.read_text("$home/.gitconfig")? == "$GIT_TEST_PERSONAL$GIT_TEST_WORK"
+    }
+}
+
+test "git profiles ignores unusable legacy paths" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let home = tmp.join("home")?
+        let input = gitTestInput(home, tmp.join("stage")?)?
+        std.sys.write_text("$home/personal", "keep")?
+        std.sys.Fs.symlink("absent", "$home/work")?
+        let _ = gitTestConfigure(input)?
+        assert std.sys.Fs.read_text("$home/personal")? == "keep"
+        assert std.sys.Fs.read_link("$home/work")? == "absent"
+        assert std.sys.Fs.read_text("$home/.gitconfig")? == GIT_TEST_PERSONAL
+    }
+}
+
+test "git profiles updates linked profile targets in place" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let home = tmp.join("home")?
+        let input = gitTestInput(home, tmp.join("stage")?)?
+        let target = tmp.join("personal-config")?
+        let path = "$home/dev/.gitconfig.dev"
+        std.sys.Fs.create_dir("$home/dev")?
+        std.sys.write_text(target, "previous")?
+        let inode = std.sys.Fs.stat(target)?.inode
+        std.sys.Fs.symlink(target, path)?
+        let _ = gitTestConfigure(input)?
+        assert std.sys.Fs.read_link(path)? == target && std.sys.Fs.stat(target)?.inode == inode
+        assert std.sys.Fs.read_text(target)?.contains("personal@example.test")
+    }
+}
+
+test "git profiles backs up linked global content and preserves a matching rerun" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let home = tmp.join("home")?
+        let input = gitTestInput(home, tmp.join("stage")?)?
+        let target = tmp.join("dotfiles-config")?
+        let path = "$home/.gitconfig"
+        std.sys.write_text(target, "prior")?
+        std.sys.Fs.symlink(target, path)?
+        let _ = gitTestConfigure(input)?
+        assert std.sys.Fs.read_link(path)? == target && std.sys.Fs.read_text(target)? == GIT_TEST_PERSONAL
+        assert std.sys.Fs.read_text("${path}.bak")? == "prior"
+        assert std.sys.Fs.read_text("${path}.haoshoku-first-capture")? == "prior"
+        let modified = std.sys.Fs.stat(target)?.modified
+        let count = std.sys.Fs.list(home)?.len()
+        let _ = gitTestConfigure(input)?
+        assert std.sys.Fs.stat(target)?.modified == modified && std.sys.Fs.list(home)?.len() == count
     }
 }
