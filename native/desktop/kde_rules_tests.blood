@@ -1,0 +1,187 @@
+namespace haoshoku_desktop
+
+priv const KWIN_FLUX_ID: str = "11111111-1111-4111-8111-111111111111"
+priv const KWIN_DEFI_ID: str = "22222222-2222-4222-8222-222222222222"
+priv const KWIN_PALM_ID: str = "33333333-3333-4333-8333-333333333333"
+priv const KWIN_EXTRA_ID: str = "ABCDEF12-ABCD-5ABC-BABC-ABCDEF123456"
+priv const KWIN_MANAGED_IDS: str = "haoshoku-notion,haoshoku-spotify,haoshoku-brave-flux,haoshoku-steam,haoshoku-vesktop,haoshoku-whatsapp,haoshoku-telegram,haoshoku-signal,haoshoku-brave-defi,haoshoku-teams"
+
+priv fn kwinTestIds() -> KwinActivityIds {
+    KwinActivityIds { flux: KWIN_FLUX_ID, defi: KWIN_DEFI_ID, palmUSD: KWIN_PALM_ID }
+}
+
+priv fn kwinTestUpdate(original: str) -> str fails { KwinRulesError } {
+    updateKwinRulesContent(original, kwinTestIds(), kwinWindowClasses())?
+}
+
+priv fn kwinTestRule(id: str, description: str, windowClass: str, activity: str) -> str {
+    "[$id]\nDescription=Haoshoku $description\nwmclass=$windowClass\nwmclassmatch=1\nactivity=$activity\nactivityrule=2\n"
+}
+
+test "KWin rules replace owned blocks and preserve unrelated bytes and rule order" {
+    let preamble = "# preamble stays\n[General]\ncustom = intact  \n"
+    let unrelated = "[keep-me]\n# duplicate keys and spacing are intentional\nvalue=one\nvalue=deux 🦊\n\n"
+    let original = "${preamble}count=99\nrules=keep-me,haoshoku-brave-flux,haoshoku-brave-work,haoshoku-agents, other\n\n$unrelated"
+    original.push("[haoshoku-brave-flux]\ndesktops=4\ndesktopsrule=2\n\n[haoshoku-brave-work]\ndesktops=5\n\n")
+    original.push("[haoshoku-brave]\nDescription=orphan\n\n[haoshoku-agents]\nwmclass=kitty-agents\n")
+
+    let result = kwinTestUpdate(original)?
+    assert result.starts_with("${preamble}count=12\nrules=keep-me, other,$KWIN_MANAGED_IDS\n\n$unrelated")
+    assert !result.contains("haoshoku-brave-work") && !result.contains("[haoshoku-brave]\n")
+    assert !result.contains("haoshoku-agents") && !result.contains("desktops=4")
+    assert result.split("[haoshoku-brave-flux]\n").len() == 2
+}
+
+test "KWin rules emit exactly the measured classes and activity assignments" {
+    let all = "$KWIN_FLUX_ID,$KWIN_DEFI_ID,$KWIN_PALM_ID"
+    let expected = "[General]\nrules=$KWIN_MANAGED_IDS\ncount=10\n"
+    for (id, description, windowClass, activity) in [
+        ("haoshoku-notion", "Notion", "brave-dcokohelbbehjlcjjfmhfbpdgfjcoopf-Default", all.clone()),
+        ("haoshoku-spotify", "Spotify", "Spotify", all),
+        ("haoshoku-brave-flux", "Brave Flux", "brave-flux", KWIN_FLUX_ID),
+        ("haoshoku-steam", "Steam", "steam", KWIN_FLUX_ID),
+        ("haoshoku-vesktop", "Vesktop", "vesktop", KWIN_FLUX_ID),
+        ("haoshoku-whatsapp", "WhatsApp", "brave-hnpfjngllnobngcgfapefoaidbinmjnm-Default", KWIN_FLUX_ID),
+        ("haoshoku-telegram", "Telegram", "org.telegram.desktop", KWIN_FLUX_ID),
+        ("haoshoku-signal", "Signal", "signal", KWIN_FLUX_ID),
+        ("haoshoku-brave-defi", "Brave DeFi", "brave-defi", KWIN_DEFI_ID),
+        ("haoshoku-teams", "Teams", "teams-for-linux", KWIN_DEFI_ID),
+    ] {
+        expected.push("\n")
+        expected.push(kwinTestRule(id, description, windowClass, activity))
+    }
+    assert kwinTestUpdate("")? == expected
+}
+
+test "KWin rules replace Discord with Vesktop and are idempotent" {
+    let original = "[General]\nrules=haoshoku-discord\ncount=1\n\n[haoshoku-discord]\nwmclass=discord\n"
+    let result = kwinTestUpdate(original)?
+    assert !result.contains("haoshoku-discord")
+    assert result.contains(kwinTestRule("haoshoku-vesktop", "Vesktop", "vesktop", KWIN_FLUX_ID))
+    assert kwinTestUpdate(result)? == result
+}
+
+test "KWin rules pin only Steam's exact class to flux" {
+    let result = kwinTestUpdate("")?
+    let steam = kwinTestRule("haoshoku-steam", "Steam", "steam", KWIN_FLUX_ID)
+    assert result.contains("$steam\n[haoshoku-vesktop]\n")
+    assert !result.contains("steam_app_") && !result.contains("wmclasscomplete=")
+}
+
+test "KWin rules generate no screen or desktop placement keys" {
+    let result = kwinTestUpdate("[General]\nrules=\ncount=0\n")?
+    for key in ["screen", "screenrule", "desktops", "desktopsrule"] {
+        assert !result.contains("\n$key=")
+    }
+}
+
+test "KWin rules preserve CRLF, unrelated sections and trailing newline state" {
+    for trailing in ["", "\r\n"] {
+        let original = "[custom][é]\r\n; keep comment\r\ndupe=a\r\ndupe=b$trailing"
+        let result = kwinTestUpdate(original)?
+        assert result.starts_with(original)
+        assert !result.replace("\r\n", "").contains("\n")
+        assert result.ends_with("\r\n") == !trailing.is_empty()
+        assert kwinTestUpdate(result)? == result
+    }
+    let mixed = "[General]\r\ncount=4\ncustom = keep\r\nrules=\r\n"
+    let result = kwinTestUpdate(mixed)?
+    assert result.starts_with("[General]\r\ncount=10\ncustom = keep\r\nrules=$KWIN_MANAGED_IDS\r\n")
+}
+
+test "KWin rules preserve comments before and after a removed section" {
+    let before = "# Retired rule notes also survive\n\n"
+    let after = "\n# Custom rule documentation must survive\n\u{a0}; This comment belongs with the following section\n[custom]\nvalue=keep\n"
+    let original = "[General]\nrules=haoshoku-brave-work,custom\ncount=2\n\n${before}[haoshoku-brave-work]\nwmclass=old\n$after"
+    let result = kwinTestUpdate(original)?
+    assert result.starts_with("[General]\nrules=custom,$KWIN_MANAGED_IDS\ncount=11\n\n$before$after")
+    assert !result.contains("wmclass=old")
+}
+
+test "KWin rules add General, rules and count independently" {
+    for (original, prefix) in [
+        ("", "[General]\nrules=$KWIN_MANAGED_IDS\ncount=10\n"),
+        ("[custom]\nvalue=keep", "[custom]\nvalue=keep\n\n[General]\nrules=$KWIN_MANAGED_IDS\ncount=10\n"),
+        ("[General]\ncustom=keep\n", "[General]\ncustom=keep\nrules=$KWIN_MANAGED_IDS\ncount=10\n"),
+        ("[General]\nrules=custom\n\n[custom]\nvalue=keep\n", "[General]\nrules=custom,$KWIN_MANAGED_IDS\n\ncount=11\n[custom]\nvalue=keep\n"),
+        ("[General]\ncount=1\n\n[custom]\nvalue=keep\n", "[General]\ncount=10\n\nrules=$KWIN_MANAGED_IDS\n[custom]\nvalue=keep\n"),
+        ("[General]\nrules=custom", "[General]\nrules=custom,$KWIN_MANAGED_IDS\ncount=11\n"),
+    ] {
+        let result = kwinTestUpdate(original)?
+        assert result.starts_with(prefix)
+        assert result.ends_with("\n") == (original.is_empty() || original.ends_with("\n"))
+    }
+}
+
+priv fn kwinTestValidationError(original: str) -> str {
+    validateKwinRulesContent(original) catch { KwinRulesError { message } => return message }
+    ""
+}
+
+test "KWin rules reject duplicate or malformed sections and ambiguous General keys" {
+    for (original, message) in [
+        ("[same]\na=1\n[same]\na=2\n", "Duplicate INI section: same"),
+        ("[General]\ncount=0\n[General]\nrules=\n", "Duplicate INI section: General"),
+        ("[General\ncount=0\n", "Malformed INI section header: [General"),
+        ("[General] trailing\ncount=0\n", "Malformed INI section header: [General] trailing"),
+        (" [General]\ncount=0\n", "Malformed INI section header:  [General]"),
+        ("\u{feff}[General]\n", "Malformed INI section header: \u{feff}[General]"),
+        ("[]\n", "Malformed INI section header: []"),
+        ("[General]\nrules=a\nrules=b\n", "Ambiguous duplicate rules/count key in [General]"),
+        ("[General]\ncount=1\ncount=2\n", "Ambiguous duplicate rules/count key in [General]"),
+        ("[General]\nrules=a,,b\n", "Ambiguous [General] rules list"),
+        ("[General]\nrules=a,a\n", "Ambiguous [General] rules list"),
+        ("[General]\nrules=a,\n", "Ambiguous [General] rules list"),
+    ] {
+        assert kwinTestValidationError(original) == message
+        let actual = kwinTestUpdate(original) catch { KwinRulesError { message } => message }
+        assert actual == message
+    }
+    validateKwinRulesContent("\u{85}[ignored]\n[General][nested]\nrules=a,a\n[General]\nrules=\n")?
+}
+
+test "KWin rules reject a lone carriage return before transformation" {
+    let original = "[General]\nrules=keep\rrules=shadow\ncount=1\n\n[keep]\nvalue=untouched\n"
+    let expected = "kwinrulesrc contains unsupported line endings"
+    assert kwinTestValidationError(original) == expected
+    assert kwinTestValidationError("[General]\r") == expected
+}
+
+test "KWin rules reject malformed UUIDs and empty window classes" {
+    let ids = kwinTestIds()
+    ids.flux = "not-a-uuid"
+    let uuidError = updateKwinRulesContent("", ids, kwinWindowClasses()) catch { KwinRulesError { message } => message }
+    assert uuidError == "Invalid activity UUID for flux"
+    let classes = kwinWindowClasses()
+    classes.spotify = ""
+    let classError = updateKwinRulesContent("", kwinTestIds(), classes) catch { KwinRulesError { message } => message }
+    assert classError == "Missing window class for spotify"
+    for malformed in ["11111111-1111-0111-8111-111111111111", "11111111-1111-6111-8111-111111111111",
+        "11111111-1111-4111-7111-111111111111", "11111111-1111-4111-C111-111111111111", "$KWIN_FLUX_ID\n"] {
+        assert !isKwinActivityUuid(malformed)
+    }
+    assert isKwinActivityUuid(KWIN_EXTRA_ID)
+}
+
+test "KWin rules take all activity UUIDs in caller order and use a supplied class" {
+    let classes = kwinWindowClasses()
+    classes.spotify = " synthetic class "
+    let ordered: Vec<str> = [KWIN_EXTRA_ID, KWIN_PALM_ID, KWIN_FLUX_ID, KWIN_DEFI_ID]
+    let all = "$KWIN_EXTRA_ID,$KWIN_PALM_ID,$KWIN_FLUX_ID,$KWIN_DEFI_ID"
+    let result = updateKwinRulesContent("", kwinTestIds(), classes, .Some(ordered))?
+    assert result.contains(kwinTestRule("haoshoku-spotify", "Spotify", " synthetic class ", all))
+    assert result.contains(kwinTestRule("haoshoku-brave-defi", "Brave DeFi", "brave-defi", KWIN_DEFI_ID))
+
+    let invalidLists: Vec<Vec<str>> = [[], [KWIN_FLUX_ID, KWIN_DEFI_ID], [KWIN_FLUX_ID, KWIN_DEFI_ID, KWIN_PALM_ID, KWIN_FLUX_ID],
+        [KWIN_FLUX_ID, KWIN_DEFI_ID, KWIN_PALM_ID, "invalid"]]
+    for invalid in invalidLists {
+        let error = updateKwinRulesContent("", kwinTestIds(), kwinWindowClasses(), .Some(invalid.clone())) catch {
+            KwinRulesError { message } => message
+        }
+        assert error == "Invalid all-activity UUID list"
+    }
+    let ids = kwinTestIds()
+    ids.palmUSD = KWIN_FLUX_ID
+    let result = updateKwinRulesContent("", ids, kwinWindowClasses(), .Some([KWIN_FLUX_ID, KWIN_DEFI_ID]))?
+    assert result.contains("activity=$KWIN_FLUX_ID,$KWIN_DEFI_ID\n")
+}
