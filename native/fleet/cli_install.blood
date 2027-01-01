@@ -1,0 +1,158 @@
+namespace haoshoku_fleet
+
+pub struct PreparedT3Cli { executable: str, latest: str, version: str, env: Vec<str> }
+/// Accepted commits the CLI after the synchronous service callback succeeds.
+pub enum T3CliPreparation { Accepted(PreparedT3Cli), Held(str) }
+
+priv const CLI_PREREQUISITES: str =
+    "Install or update npm and a T3-compatible Node.js on the service PATH. On Arch use nodejs and npm, then retry."
+priv const CLI_IDENTITY_GUIDANCE: str = "Recheck the Arch fleet host identity before changing the T3 CLI."
+priv const CLI_SERVICE_REFUSED: str = "The service declined the prepared T3 CLI."
+
+/// The Debian caller first ensures Node with ensureT3NodeRuntime and supplies
+/// its explicit service environment and latestT3Stable result.
+/// Run both entry points as the owner of the trusted home. Pending CLI changes
+/// recover on the next call. The service caller reconciles its own interrupted
+/// changes and returns true only after successful service acceptance.
+pub fn prepareT3Cli(home: str, env: Vec<str>, latest: str,
+    runner: (Vec<str>, haoshoku_runtime.Options) -> haoshoku_runtime.Outcome,
+    accept: PreparedT3Cli -> bool) -> T3CliPreparation needs { std.sys.Fs } {
+    prepareCli(home, env, latest, .None, { => true }, runner, accept)
+}
+
+/// The Arch caller provides a fresh identity check before filesystem effects.
+/// The synchronous accept callback receives the executable with backups still
+/// available. Return true only after service acceptance, or false to restore.
+/// Keep all service-side recovery inside that callback before returning false.
+pub fn prepareArchT3Cli(home: str, ambient: Vec<str>, latest: str, guard: () -> bool,
+    runner: (Vec<str>, haoshoku_runtime.Options) -> haoshoku_runtime.Outcome,
+    accept: PreparedT3Cli -> bool) -> T3CliPreparation needs { std.sys.Fs } {
+    prepareCli(home, ambient, latest, .Some(ArchCliPaths {
+        stable: "/usr/bin/t3", nightly: "/usr/bin/t3-nightly", pacman: "/usr/bin/pacman",
+    }), guard, runner, accept)
+}
+
+priv fn prepareCli(home: str, ambient: Vec<str>, latest: str, arch: Option<ArchCliPaths>, guard: () -> bool,
+    runner: (Vec<str>, haoshoku_runtime.Options) -> haoshoku_runtime.Outcome,
+    accept: PreparedT3Cli -> bool) -> T3CliPreparation needs { std.sys.Fs } {
+    let paths = cliPaths(home) ?? return .Held(CLI_LAYOUT_GUIDANCE)
+    let lock = std.sys.Fs.open(paths.root, .ReadNonBlockNoFollow) ?? return .Held(CLI_LAYOUT_GUIDANCE)
+    defer { std.sys.Fs.close(move lock) ?? () }
+    std.sys.Fs.lock(lock, .ExclusiveNonBlocking) catch {
+        std.sys.IoError { .. } => return .Held("T3 CLI preparation is busy or its home lock is unavailable. Retry after inspecting the home directory."),
+    }
+    if !cliLayoutUnchanged(paths, lock) { return .Held(CLI_LAYOUT_GUIDANCE) }
+    if !guard() { return .Held(CLI_IDENTITY_GUIDANCE) }
+    recoverCli(paths) catch { std.sys.IoError { .. } => return .Held(CLI_RECOVERY_GUIDANCE) }
+    if !canonicalStableT3(latest) { return .Held(CLI_VERSION_GUIDANCE) }
+
+    let env = if arch.is_some() { archT3Environment(home, ambient) } else { ambient.clone() }
+    let before = cliLive(paths) ?? return .Held(CLI_ORIGIN_GUIDANCE)
+    let selection = selectCli(paths, env, ambient, latest, arch, runner) ?? return .Held(CLI_ORIGIN_GUIDANCE)
+    if selection is .Hold(reason) { return .Held(reason.clone()) }
+    if !cliLayoutUnchanged(paths, lock) { return .Held(CLI_LAYOUT_GUIDANCE) }
+    if !guard() { return .Held(CLI_IDENTITY_GUIDANCE) }
+
+    let npm: Option<str> = if selection is .Npm || (arch.is_some() && selection is .Reuse &&
+        (inspectNpmT3(paths.prefix, latest).origin is .Managed)) {
+        let executable = cliNpmTool(env, arch.is_some(), runner) ?? .None
+        if executable.is_none() { return .Held(CLI_PREREQUISITES) }
+        executable
+    } else { .None }
+
+    if selection is .Reuse(executable, version) {
+        let live = cliLive(paths) ?? return .Held(CLI_ORIGIN_GUIDANCE)
+        if live.alias != before.alias || live.package != before.package { return .Held(CLI_ORIGIN_GUIDANCE) }
+        let cli = PreparedT3Cli { executable: executable.clone(), latest: latest.clone(), version: version.clone(), env: env.clone() }
+        return if accept(cli) { .Accepted(cli) } else { .Held(CLI_SERVICE_REFUSED) }
+    }
+
+    if !cliLayoutUnchanged(paths, lock) { return .Held(CLI_LAYOUT_GUIDANCE) }
+    if !guard() { return .Held(CLI_IDENTITY_GUIDANCE) }
+    let result = activateCli(paths, before, selection, npm, env, latest, guard, runner, accept)
+        ?? .Held("T3 CLI publication failed. Verify ~/.local permissions and keep bin and lib/node_modules on the staging filesystem.")
+    if !cliLayoutUnchanged(paths, lock) { return .Held(CLI_RECOVERY_GUIDANCE) }
+    if result is .Accepted {
+        markCliAccepted(paths) catch { std.sys.IoError { .. } => return .Held(CLI_RECOVERY_GUIDANCE) }
+    }
+    recoverCli(paths) catch { std.sys.IoError { .. } => return .Held(CLI_RECOVERY_GUIDANCE) }
+    result
+}
+
+priv fn cliNpmTool(env: Vec<str>, arch: bool,
+    runner: (Vec<str>, haoshoku_runtime.Options) -> haoshoku_runtime.Outcome)
+    -> Option<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = cliPathValue(env) ?? ""
+    if arch {
+        let .Some(node) = findCliOnPath("node", path)? else { return .None }
+        let version = cliProbe([node, "--version"], env, runner)
+        if !haoshoku_tooling.isT3NodeVersionSupported(version) { return .None }
+    }
+    let .Some(npm) = findCliOnPath("npm", path)? else { return .None }
+    let version = cliProbe([npm.clone(), "--version"], env, runner) ?? ""
+    if version.is_empty() { .None } else { .Some(npm) }
+}
+
+priv fn activateCli(paths: CliPaths, before: CliLive, selection: CliSelection, npm: Option<str>,
+    env: Vec<str>, latest: str, guard: () -> bool,
+    runner: (Vec<str>, haoshoku_runtime.Options) -> haoshoku_runtime.Outcome,
+    accept: PreparedT3Cli -> bool) -> T3CliPreparation needs { std.sys.Fs } fails { std.sys.IoError } {
+    let prefix = paths.prefix
+    std.sys.Fs.make_dir_all("$prefix/bin")?
+    if npm.is_some() { std.sys.Fs.make_dir_all("$prefix/lib/node_modules")? }
+    checkCliLayout(paths)?
+    beginCliStage(paths)?
+    let candidate: (str, str, Option<str>) = match selection {
+        .Packaged(path, version) => (path.clone(), version.clone(), .None),
+        .Npm(previous) => {
+            let stage = cliStageNpm(paths)
+            let out = runner([(npm ?? "").clone(), "--global", "--prefix", stage.clone(), "install", "t3@latest"],
+                haoshoku_runtime.Options { env: .Some(env.clone()), timeoutMs: 180000, ignoreInput: true,
+                    stdout: .Quiet, stderr: .Quiet })
+            if !fleetProbeSucceeded(out) { return .Held("The staged npm T3 installation failed. Retry with npm available on the service PATH.") }
+            let .Some(entry) = stagedCli(paths, stage, latest, previous, env, runner) else {
+                return .Held("The staged T3 package or CLI version could not be verified. Inspect the npm release before retrying.")
+            }
+            ("../lib/node_modules/t3/${entry.binPath}", entry.version, .Some(entry.binPath))
+        }
+        _ => return .Held(CLI_ORIGIN_GUIDANCE),
+    }
+    let (target, version, installedBin) = candidate
+    if !guard() { return .Held(CLI_IDENTITY_GUIDANCE) }
+    std.sys.Fs.symlink(target, cliNextAlias(paths))?
+    startCliPublish(paths, before, installedBin.is_some())?
+    if installedBin is .Some(bin) {
+        let finalBin = "${paths.package}/$bin"
+        if !cliExecutable(finalBin)? || selectedCliVersion(finalBin, latest, env, runner) != .Some(version.clone()) {
+            return .Held("The T3 executable failed version readback at its final package path.")
+        }
+    }
+    if !guard() { return .Held(CLI_IDENTITY_GUIDANCE) }
+    publishCliAlias(paths)?
+    let alias = "${paths.home}/.local/bin/t3"
+    if installedBin.is_some() {
+        let .Managed(entry) = inspectNpmT3(prefix, latest).origin else { return .Held(CLI_ORIGIN_GUIDANCE) }
+        if entry.binPath != (installedBin ?? "") || !validMetadata(entry, version) { return .Held(CLI_ORIGIN_GUIDANCE) }
+    }
+    if !cliExecutable(alias)? || selectedCliVersion(alias, latest, env, runner) != .Some(version.clone()) {
+        return .Held("The published T3 alias failed version readback. Inspect the T3 CLI before retrying.")
+    }
+    let cli = PreparedT3Cli { executable: alias, latest: latest.clone(), version, env: env.clone() }
+    if !accept(cli) { return .Held(CLI_SERVICE_REFUSED) }
+    .Accepted(cli)
+}
+
+priv fn stagedCli(paths: CliPaths, stage: str, latest: str, previous: Vec<str>, env: Vec<str>,
+    runner: (Vec<str>, haoshoku_runtime.Options) -> haoshoku_runtime.Outcome)
+    -> Option<NpmT3Entry> needs { std.sys.Fs } {
+    if (std.sys.Fs.resolve(paths.state) ?? "") != paths.state { return .None }
+    let inspection = inspectNpmT3(stage, latest)
+    let .Managed(entry) = inspection.origin else { return .None }
+    if !canonicalStableT3(entry.version) { return .None }
+    for old in previous {
+        if t3VersionAtMost(old, entry.version).is_none() { return .None }
+    }
+    if !(cliExecutable(inspection.localCli) ?? false) { return .None }
+    let version = selectedCliVersion(inspection.localCli, latest, env, runner) ?? ""
+    if validMetadata(entry, version) { .Some(entry) } else { .None }
+}
