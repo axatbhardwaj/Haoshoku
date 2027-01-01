@@ -74,7 +74,7 @@ test "cliArchNpmShadow checks both packaged owners before a diagnostic version p
                 let expected = if layout == "verified" || layout == "upgrade" { "0.1.4+package" }
                     else { "unknown version" }
                 let warning = cli.warning ?? ""
-                assert warning.contains("$alias ($oldVersion)") && warning.contains("$stable ($expected)")
+                assert warning.contains("$alias ($preparedVersion)") && warning.contains("$stable ($expected)")
                 assert warning.contains("shadowing") && !warning.contains("SYNTHETIC_PRIVATE")
                 assert std.sys.Fs.read_link(stable)? == target
                 assert std.sys.Fs.read_text(target)? == "packaged CLI"
