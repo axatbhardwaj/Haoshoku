@@ -128,21 +128,86 @@ test "Plasma keeps links, folders and unreadable launchers and continues with th
 
 test "an entry that changed after the check is not removed" {
     provide { std.sys.Host } {
-        withLauncherHome { _, dir =>
+        withLauncherHome { home, dir =>
             let path = "$dir/$WORK_NAME"
             desktopFixture(path, OLD_WORK)?
             let checked = std.sys.Fs.lstat(path)?
             desktopFixture("$dir/new", OLD_WORK)?
             std.sys.Fs.rename("$dir/new", path)?
-            assert removeCheckedLauncher(path, checked)? is .Kept(_)
+            assert removeCheckedLauncher(home, dir, path, checked)? is .Kept(_)
             assertDesktopFile(path, OLD_WORK, 0o644)?
             let replaced = std.sys.Fs.lstat(path)?
             std.sys.Fs.link_os(std.path.OsPath.from_str(path), std.path.OsPath.from_str("$dir/other"))?
-            assert removeCheckedLauncher(path, replaced)? is .Kept(_)
+            assert removeCheckedLauncher(home, dir, path, replaced)? is .Kept(_)
             assertDesktopFile(path, OLD_WORK, 0o644)?
             std.sys.Fs.remove(path)?
-            assert removeCheckedLauncher(path, replaced)? is .Absent
+            assert removeCheckedLauncher(home, dir, path, replaced)? is .Absent
             assertDesktopFile("$dir/other", OLD_WORK, 0o644)?
+        }?
+    }
+}
+
+test "a parent linked during a warning protects the launchers still to come" {
+    provide { std.sys.Host } {
+        withLauncherHome { home, dir =>
+            let share = "$home/.local/share"
+            let moved = "$home/elsewhere"
+            fillRetiredLaunchers(home, dir)?
+            std.sys.Fs.remove("$dir/$WORK_NAME")?
+            desktopFixture("$dir/$WORK_NAME", "mine\n")?
+            let info: Vec<str> = []
+            let warn: Vec<str> = []
+            // The same files stay reachable, so only the parent check can tell.
+            pruneRetiredPlasmaLaunchers(home, dir, { msg => info.push(msg.clone()) }) { msg =>
+                if warn.is_empty() {
+                    std.sys.Fs.rename(share, moved) ?? ()
+                    std.sys.Fs.symlink(moved, share) ?? ()
+                }
+                warn.push(msg.clone())
+            }?
+            assert std.sys.Fs.read_link(share)? == moved
+            assert info.is_empty()
+            assert warn == [keptLauncher(dir, WORK_NAME, "it is not exactly as Haoshoku generated it"),
+                "Skipped retired launcher check in $dir because $share is not a plain directory; remove any stale $DEFI_NAME, $AGENTS_NAME manually."]
+            assertDesktopFile("$moved/applications/$WORK_NAME", "mine\n", 0o644)?
+            assertDesktopFile("$moved/applications/$DEFI_NAME", oldDefi(home), 0o644)?
+            assertDesktopFile("$moved/applications/$AGENTS_NAME", OLD_AGENTS_GHOSTTY, 0o644)?
+        }?
+    }
+}
+
+test "a parent linked after the bytes were checked stops the removal" {
+    provide { std.sys.Host } {
+        withLauncherHome { home, dir =>
+            let path = "$dir/$WORK_NAME"
+            desktopFixture(path, OLD_WORK)?
+            let checked = std.sys.Fs.lstat(path)?
+            std.sys.Fs.rename("$home/.local", "$home/elsewhere")?
+            std.sys.Fs.symlink("$home/elsewhere", "$home/.local")?
+            assert removeCheckedLauncher(home, dir, path, checked)? is .Unsafe(reason) && reason == "$home/.local is not a plain directory"
+            assertDesktopFile(path, OLD_WORK, 0o644)?
+        }?
+    }
+}
+
+test "a same-size edit in place after the check is not removed" {
+    provide { std.sys.Host } {
+        withLauncherHome { home, dir =>
+            let path = "$dir/$WORK_NAME"
+            let edited = OLD_WORK.replace("Profile 1", "Profile 2")
+            desktopFixture(path, OLD_WORK)?
+            let checked = std.sys.Fs.lstat(path)?
+            let fd = std.sys.Fs.open(path, .ReadWriteNoFollow)?
+            defer std.sys.Fs.close(move fd)?
+            // Write until the file's clock has ticked, rather than sleep for a guess.
+            for _ in 0..1000000 {
+                let _ = std.sys.Fs.write_at(fd, 0, edited)?
+                if std.sys.Fs.lstat(path)?.changed != checked.changed { break }
+            }
+            let current = std.sys.Fs.lstat(path)?
+            assert haoshoku_files.sameSettingFile(checked, current) && checked.changed != current.changed
+            assert removeCheckedLauncher(home, dir, path, checked)? is .Kept(_)
+            assertDesktopFile(path, edited, 0o644)?
         }?
     }
 }
