@@ -24,6 +24,8 @@ priv const FLEET_SSH_UNCLEAR: str = "Tailscale SSH may now be on. If it is and y
 /// Warnings are already delivered, including one for each file left alone to protect user content.
 /// The caller reports a failure and decides whether to continue.
 /// Tailscale SSH stays on if a later step fails. The message then says so and how to turn it off.
+/// It is not turned on while ~/.ssh/config needs the Include and this user cannot write it. That is one
+/// of the files left alone, so its warning says what to do and the outcome is still Configured.
 pub fn configureFleetSsh(request: FleetSshRequest, runner: Vec<str> -> std.sys.BytesOutput,
     warn: str -> ()) -> FleetSshOutcome needs { std.sys.Fs, std.sys.Process } {
     let stops = request.standalone || haoshoku_shared.isEngineeringWorker(request.deviceType ?? "")
@@ -69,7 +71,8 @@ priv fn applyFleetSsh(home: str, fleet: haoshoku_shared.Fleet, own: str, runner:
     let on = fleetSshEnabled(runner)?
     let report = confirmFleetNetwork(fleet, runner)?
     if on { return publishFleetSsh(home, fleet, own, report, warn)? }
-    let _ = planFleetSsh(std.path.join(home, ".ssh"), fleet, own, report)?
+    let held = planFleetSsh(std.path.join(home, ".ssh"), fleet, own, report)?.readOnly
+    if !held.is_empty() { return publishFleetSsh(home, fleet, own, report, warn, held, "Tailscale SSH was not turned on")? }
     if !fleetCommandSucceeded(runner(["tailscale", "set", "--ssh"])) {
         let message = "tailscale set --ssh failed. Run it for details. $FLEET_SSH_UNCLEAR"
         fail FleetSshFailed { step: FLEET_SSH_TAILSCALE_STEP.clone(), message }
@@ -78,7 +81,7 @@ priv fn applyFleetSsh(home: str, fleet: haoshoku_shared.Fleet, own: str, runner:
         FleetSshFailed { step, message } => fail FleetSshFailed { step, message: "$message. $FLEET_SSH_UNCLEAR" },
     }
     if !verified { fail FleetSshFailed { step: FLEET_SSH_TAILSCALE_STEP.clone(), message: "RunSSH: true was not verified" } }
-    try { publishFleetSsh(home, fleet, own, confirmFleetNetwork(fleet, runner)?, warn)? } catch {
+    try { publishFleetSsh(home, fleet, own, confirmFleetNetwork(fleet, runner)?, warn, "", FLEET_SSH_NOW_ON)? } catch {
         FleetSshFailed { step, message } => fail FleetSshFailed { step, message: "$message. $FLEET_SSH_NOW_ON" },
     }
 }
