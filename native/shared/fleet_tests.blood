@@ -87,8 +87,8 @@ test "fleetValidatesBeforeLookup" {
             refusedManifest(.Fixture(data.replace("Box", name)), "hostname")
         }
         let collision = NODE.replace("Box", "box")
-        refusedManifest(.Fixture(sampleFleet("$NODE,$collision")), "hostname")
-        refusedManifest(.Fixture(sampleFleet("$NODE,$NODE")), "hostname")
+        refusedManifest(.Fixture(sampleFleet("$NODE,$collision")), "duplicate hostname box")
+        refusedManifest(.Fixture(sampleFleet("$NODE,$NODE")), "duplicate hostname Box")
         refusedManifest(.Fixture(data.replace("role", "private-marker")), "host")
         refusedManifest(.Fixture(data.replace("access", "private-marker")), "role")
         refusedManifest(.Fixture(data.replace("arch", "linux")), "os")
