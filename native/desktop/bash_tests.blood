@@ -122,7 +122,8 @@ test "Bash upgrades linked settings and keeps legacy and collision backups besid
         desktopFixture(backup, "first collision\n")?
         std.sys.Fs.symlink("absent", "${backup}.1")?
 
-        let first = configureBash(home, root)?
+        let notes: Vec<str> = []
+        let first = configureBashWithInfo(home, root, { message => notes.push(message.clone()) })?
         assert first.changed && first.bashrcChanged
         assert std.sys.Fs.read_link("$home/.config")? == "../config-home"
         assert std.sys.Fs.read_link(link)? == "../../profile/fragment"
@@ -138,6 +139,8 @@ test "Bash upgrades linked settings and keeps legacy and collision backups besid
         assert std.sys.Fs.read_text(backup)? == "first collision\n"
         assert std.sys.Fs.read_link("${backup}.1")? == "absent"
         assert std.sys.Fs.read_text("${backup}.2")? == "old fragment\n"
+        let reported = "$home/.config/haoshoku/bashrc.bak.$stamp.2"
+        assert notes == ["Backed up existing bashrc to $reported", "Added Haoshoku Bash additions to ~/.bashrc"]
         assert std.sys.Fs.list("$root/profile")?.len() == 2
         let fragmentId = std.sys.Fs.lstat(fragment)?.inode
         let second = configureBash(home, root)?
