@@ -222,6 +222,7 @@ test "Ardia discards staged data when the inspected file has changed" {
         let previous = std.sys.Fs.stat(path)?
         let result = finishArdia("$root/ardia", .Some(old), "replacement")
         assert !result.ok && !result.changed && result.warning.is_empty()
+        assert result.reason == "concurrent-edit"
         assert std.sys.Fs.stat(path)? == previous
         assert std.sys.Fs.stat("$root/original")?.mode == old.mode
         assert std.sys.Fs.list("$root/ardia")?.len() == 1
@@ -419,6 +420,7 @@ test "Ardia refuses a concurrent edit through another name before rename" {
         assert current.file_id() == old.file_id() && current.mode == old.mode
         let result = finishArdia("$root/ardia", .Some(old), "replacement")
         assert !result.ok && !result.changed && result.warning.is_empty()
+        assert result.reason == "concurrent-edit"
         assert std.sys.Fs.stat(path)? == current
         assert std.sys.Fs.stat(other)? == current
         assert std.sys.Fs.read_text(path)? == "concurrent edit"
@@ -442,5 +444,53 @@ test "Ardia prepares exact permissions before publishing the replacement" {
             assert std.sys.Fs.stat(path)? == old
             assert std.sys.Fs.read_text(path)? == "{}"
         }
+    }
+}
+
+test "Ardia skips a read-only config even in a writable directory" {
+    provide { std.sys.Host } {
+        for mode in [0o400u32, 0o444u32] {
+            for linked in [false, true] {
+                let tmp = std.r#test.TempDir.new()?
+                defer tmp.close()?
+                let home = tmp.join("home")?
+                let root = "$home/.config"
+                std.sys.Fs.make_dir_all(home)?
+                if linked {
+                    std.sys.Fs.make_dir_all("$home/real")?
+                    std.sys.Fs.symlink("real", root)?
+                }
+                let path = ardiaFixture(root, "{}", mode)?
+                let alias = tmp.join("alias")?
+                std.sys.Fs.link_os(std.path.OsPath.from_str(path), std.path.OsPath.from_str(alias))?
+                let old = std.sys.Fs.stat(path)?
+                let result = configureArdiaSettings(home, "")
+                assert result.reason == "read-only"
+                assert !result.ok && !result.changed && result.warning.is_empty()
+                assert std.sys.Fs.stat(path)? == old && std.sys.Fs.stat(alias)? == old
+                assert std.sys.Fs.read_text(path)? == "{}"
+                assert std.sys.Fs.list("$root/ardia")?.len() == 1
+                if linked { assert std.sys.Fs.read_link(root)? == "real" }
+            }
+        }
+    }
+}
+
+test "Ardia keeps a config created after inspection and removes the stage" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let root = tmp.join("config")?
+        let dir = "$root/ardia"
+        let old = inspectArdia(dir, true)?
+        assert old.is_none()
+        let path = ardiaFixture(root, "new config")?
+        let current = std.sys.Fs.stat(path)?
+        let result = finishArdia(dir, old, "replacement")
+        assert result.reason == "concurrent-edit"
+        assert !result.ok && !result.changed && result.warning.is_empty()
+        assert std.sys.Fs.stat(path)? == current
+        assert std.sys.Fs.read_text(path)? == "new config"
+        assert std.sys.Fs.list(dir)?.len() == 1
     }
 }
