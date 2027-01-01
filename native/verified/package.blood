@@ -1,0 +1,5 @@
+Package {
+    name: "haoshoku_verified"
+    caps: [.Fs]
+    test_caps: [.Env]
+}
