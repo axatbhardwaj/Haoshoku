@@ -90,7 +90,7 @@ priv fn createGitProfile(profile: GitProfile, home: str, sshDir: str, stage: str
     let _ = gitEntry(path, .File)?
     requireGitDir(sshDir)?
     let key = "$sshDir/${name}_key"
-    let signing = prepareGitKey(key, name, identity.email, options, run, log)?
+    let signing = prepareGitKey(key, name, identity.email, options, run, log)
     requireGitDir(dir)?
     if writeGitProfile(path, stage, gitProfileText(identity, key, signing), log)? {
         log(.Info, "Created $path")
