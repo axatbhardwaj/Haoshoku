@@ -2,23 +2,47 @@ namespace haoshoku_verified
 
 priv struct ArdiaPrimary { fingerprint: str, validity: str, usable: bool }
 
-/// Reads `gpg --with-colons` output. Field 1 is validity, 9 the fingerprint and
-/// 11 the capabilities. Returns None unless the report holds exactly one primary
-/// key, so a subkey fingerprint can never stand in for the pin. usable is false
-/// for a well-formed key that is revoked, expired, disabled or unable to sign.
-priv fn readArdiaPrimary(report: str) -> Option<ArdiaPrimary> {
-    let primaries: u64 = 0
-    let fingerprint = ""
+// A v4 or v5 fingerprint as gpg prints it. Anything shorter was cut or damaged.
+priv fn isArdiaFingerprint(value: str) -> bool {
+    if value.len() != 40 && value.len() != 64 { return false }
+    for i in 0..value.len() {
+        let b = value.byte(i)
+        // 0-9 and A-F
+        if !(b >= 48 && b <= 57) && !(b >= 65 && b <= 70) { return false }
+    }
+    true
+}
+
+/// Drops harmless status lines from a `--status-fd 1` report. Returns None for a
+/// failure or any other status, because the records beside it prove nothing.
+priv fn ardiaRecords(report: str) -> Option<str> {
+    let records: Vec<str> = []
+    for line in report.split("\n") {
+        if line.starts_with("[GNUPG:] KEY_CONSIDERED ") { continue }
+        if line.starts_with("[GNUPG:]") { return .None }
+        records.push(line.clone())
+    }
+    .Some(std.text.join(records, "\n"))
+}
+
+/// Reads every primary key in `gpg --with-colons` output. Field 1 is validity, 9 the
+/// fingerprint and 11 the capabilities. Each key and subkey needs exactly one
+/// fingerprint of its own, so a subkey can never stand in for a primary. Returns None
+/// for any incomplete, repeated or unknown record. usable is false for a well-formed
+/// key that is revoked, expired, disabled or unable to sign.
+priv fn readArdiaPrimaries(report: str) -> Option<Vec<ArdiaPrimary>> {
+    if !report.is_empty() && !report.ends_with("\n") { return .None }
+    let keys: Vec<ArdiaPrimary> = []
     let validity = ""
     let usable = false
     let inPrimary = false
+    let needsFingerprint = false
     for line in report.split("\n") {
         if line.is_empty() { continue }
         let fields = line.split(":")
         match fields[0] {
             "pub" => {
-                primaries += 1
-                if primaries > 1 || fields.len() < 12 { return .None }
+                if needsFingerprint || fields.len() < 12 { return .None }
                 // Uppercase S means the key or a subkey can sign now. GnuPG 2.x
                 // marks a disabled key with "D" there, not in the validity.
                 match fields[1] {
@@ -29,17 +53,22 @@ priv fn readArdiaPrimary(report: str) -> Option<ArdiaPrimary> {
                 }
                 validity = fields[1].clone()
                 inPrimary = true
+                needsFingerprint = true
             },
             "sub" => {
-                if primaries == 0 { return .None }
+                if needsFingerprint || keys.is_empty() { return .None }
                 inPrimary = false
+                needsFingerprint = true
             },
             "fpr" => {
-                if primaries == 0 || fields.len() < 10 { return .None }
+                if !needsFingerprint || fields.len() < 10 { return .None }
+                if !isArdiaFingerprint(fields[9]) { return .None }
+                needsFingerprint = false
                 if inPrimary {
-                    // Empty means not seen yet, so an empty record is refused here.
-                    if !fingerprint.is_empty() || fields[9].is_empty() { return .None }
-                    fingerprint = fields[9].clone()
+                    for key in keys { if key.fingerprint == fields[9] { return .None } }
+                    keys.push(ArdiaPrimary {
+                        fingerprint: fields[9].clone(), validity: validity.clone(), usable,
+                    })
                 }
             },
             "tru" | "cfg" | "uid" | "uat" | "fp2" | "grp" | "rvk" => (),
@@ -47,8 +76,12 @@ priv fn readArdiaPrimary(report: str) -> Option<ArdiaPrimary> {
             _ => return .None,
         }
     }
-    if fingerprint.is_empty() { return .None }
-    .Some(ArdiaPrimary { fingerprint, validity, usable })
+    if needsFingerprint { .None } else { .Some(keys) }
+}
+
+priv fn readArdiaPrimary(report: str) -> Option<ArdiaPrimary> {
+    let .Some(keys) = readArdiaPrimaries(report) else { return .None }
+    if keys.len() == 1 { .Some(keys[0].clone()) } else { .None }
 }
 
 priv fn soleArdiaPrimary(report: str) -> Option<ArdiaPrimary> {
