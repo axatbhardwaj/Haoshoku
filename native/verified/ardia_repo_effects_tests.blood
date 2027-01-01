@@ -86,7 +86,7 @@ test "ardiaRepo distinguishes post-install hook failure and preserves existing f
         let root = tmp.path()
         let f = repoFixture(root, "[ardia]")?
         f.input.isOmarchy = true
-        std.sys.Fs.symlink("$root/configs", "$root/.config")?
+        std.sys.Fs.symlink("$root/missing", "$root/.config")?
         let result = runRepo(mut f, "sync key key -S")
         assert !result.ok && result.installed && result.reason == "omarchy-hook"
         std.sys.Fs.remove("$root/.config")?
