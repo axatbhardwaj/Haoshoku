@@ -1,0 +1,103 @@
+namespace haoshoku_fleet
+
+pub struct DebianT3Inputs { home: str, uid: u64, env: Vec<str>, curl: str }
+pub struct DebianT3Report {
+    cli: Option<str> = .None,
+    connectUnlinked: bool = false,
+    dropIns: Vec<str> = [],
+    commands: Vec<str> = [],
+}
+pub enum DebianT3Result { Ready(DebianT3Report), Held(DebianT3Report, str) }
+
+/// Supply desktop discovery and operator access from the caller. The readiness
+/// callback must verify loopback and HTTPS before reporting the service ready.
+/// Report the completed changes alongside any Held result.
+pub fn configureDebianT3(inputs: DebianT3Inputs,
+    runner: (Vec<str>, haoshoku_runtime.Options) -> haoshoku_runtime.Outcome,
+    installer: (Vec<str>, haoshoku_runtime.Options) -> haoshoku_runtime.Outcome,
+    desktop: PreparedT3Cli -> Option<DebianT3Desktop>, operator: PreparedT3Cli -> bool,
+    ready: (PreparedT3Cli, DebianT3Desktop) -> bool, info: str -> (), warn: str -> ())
+    -> DebianT3Result needs { std.sys.Fs, std.sys.Env } {
+    let report = DebianT3Report {}
+    let env = inputs.env
+    if !debianCommand(["tailscale", "status"], env, runner, true) {
+        return .Held(report, "Tailscale must be installed and logged in. Inspect with tailscale status and retry haoshoku --server-t3-code.")
+    }
+    if !ensureT3NodeRuntime(.Some(env.clone()), { argv, opts => runner(argv, opts) }, { argv, opts =>
+        let quiet = opts.clone()
+        quiet.stdout = .Quiet
+        quiet.stderr = .Quiet
+        installer(argv, quiet)
+    }, info, warn) {
+        return .Held(report, "A compatible Node.js runtime could not be prepared. Inspect with node --version.")
+    }
+
+    let .Some(latest) = latestT3Stable(inputs.curl, .Some(env.clone()), runner) else {
+        return .Held(report, "Cannot verify the current stable T3 release. Check npm registry access and retry haoshoku --server-t3-code.")
+    }
+    let prepared = prepareT3Cli(inputs.home, env, latest, runner, { _ => true })
+    let cli = match prepared {
+        .Accepted(value) => value.clone(),
+        .Held(reason) => return .Held(report, reason.clone()),
+    }
+    report.cli = .Some(cli.version.clone())
+
+    let .Some(desktopPlan) = desktop(cli) else {
+        return .Held(report, "T3 desktop or service preflight held. Inspect the existing desktop and service directory before retrying.")
+    }
+    let decision = inspectDebianT3Record(desktopPlan, cli)
+    let update = match decision {
+        .Checked(value) => value,
+        .Held(reason) => return .Held(report, reason.clone()),
+    }
+    let executable = cli.executable
+    let display = debianQuote(executable)
+    let status: Vec<str> = [executable.clone(), "connect", "status", "--json"]
+    let .Some(desired) = debianConnect(status, env, runner) else {
+        return .Held(report, "Cannot verify Connect exposure. Inspect with $display connect status --json.")
+    }
+    if desired {
+        let unlink = "$display connect unlink"
+        if !recordDebianCommand([executable.clone(), "connect", "unlink"], unlink, env, runner, mut report) {
+            return .Held(report, "Connect unlink failed. Retry with $display connect unlink.")
+        }
+        if debianConnect(status, env, runner) != .Some(false) {
+            return .Held(report, "Connect is not confirmed disabled. Inspect with $display connect status --json.")
+        }
+        report.connectUnlinked = true
+    }
+    if inputs.uid != 0 && !operator(cli) { warn("Could not verify the Tailscale operator. Check operator access before using Serve.") }
+
+    configureDebianDropIns(inputs.home, inputs.uid, mut report.dropIns) catch {
+        std.sys.IoError { .. } => return .Held(report, "Could not finish writing T3 service drop-ins. Check the service directory and retry haoshoku --server-t3-code.")
+    }
+    if debianManager(inputs.home, cli, desktopPlan, update, runner, mut report) is .Some(reason) {
+        return .Held(report, reason.clone())
+    }
+    if !ready(cli, desktopPlan) {
+        return .Held(report, "T3 HTTPS readiness did not pass. Inspect with tailscale serve status --json.")
+    }
+    .Ready(report)
+}
+
+priv fn debianQuote(value: str) -> str {
+    let safe = std.path.OsPath.from_str(value).display_safe()
+    "'${std.text.join(safe.split("'"), "'\\''")}'"
+}
+
+priv fn debianOptions(env: Vec<str>, quietInput: bool) -> haoshoku_runtime.Options {
+    haoshoku_runtime.Options { env: .Some(env.clone()), ignoreInput: quietInput, stdout: .Quiet, stderr: .Quiet }
+}
+
+priv fn debianCommand(argv: Vec<str>, env: Vec<str>,
+    runner: (Vec<str>, haoshoku_runtime.Options) -> haoshoku_runtime.Outcome, probe: bool) -> bool {
+    fleetProbeSucceeded(runner(argv, debianOptions(env, probe)))
+}
+
+priv fn debianConnect(argv: Vec<str>, env: Vec<str>,
+    runner: (Vec<str>, haoshoku_runtime.Options) -> haoshoku_runtime.Outcome) -> Option<bool> {
+    let out = runner(argv, debianOptions(env, true))
+    if !fleetProbeSucceeded(out) { return .None }
+    let doc = std.json.Value.parse(out.stdout) catch { std.json.Bad { .. } => return .None }
+    t3Field(doc, "desired").as_bool()
+}
