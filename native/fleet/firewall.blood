@@ -1,0 +1,68 @@
+namespace haoshoku_fleet
+
+// Reads UFW reports that the caller has already captured in the C locale. Runs nothing and changes nothing.
+
+/// A report or rule that setup cannot verify. The message shows it without control characters.
+pub struct FirewallProblem { pub message: str }
+
+/// What the reports prove. Public SSH is an incoming allow or limit rule outside tailscale0 that reaches TCP 22.
+@derive(Copy, Eq)
+pub struct FirewallView { pub active: bool, pub publicSsh: bool, pub tailnetIpv4: bool, pub tailnetIpv6: bool }
+
+priv const UFW_ADDED_HEADER: str = "Added user rules (see 'ufw status' for running firewall):"
+
+/// Read `ufw status` and `ufw show added` together, before the first change. Public SSH in either one counts,
+/// so that a saved rule is not lost while UFW is inactive. Keep this answer when reading the active rules again.
+/// The lookup gets one exact profile name and returns the text of `ufw app info`, or none if that failed.
+pub fn readFirewall(status: str, added: str, mut profiles: FirewallProfiles, lookup: str -> Option<str>) -> FirewallView fails { FirewallProblem } {
+    let view = readActiveFirewall(status, mut profiles, lookup)?
+    let saved = savedPublicSsh(added, mut profiles, lookup)?
+    FirewallView { publicSsh: view.publicSsh || saved, ..view }
+}
+
+/// Read `ufw status` alone, to check the active rules after a change.
+pub fn readActiveFirewall(status: str, mut profiles: FirewallProfiles, lookup: str -> Option<str>) -> FirewallView fails { FirewallProblem } {
+    let view = FirewallView { active: false, publicSsh: false, tailnetIpv4: false, tailnetIpv6: false }
+    let states: u64 = 0
+    for line in status.split("\n") {
+        if line.trim().is_empty() || ufwTableHead(line) { continue }
+        if line == "Status: active" || line == "Status: inactive" {
+            states += 1
+            view.active = line == "Status: active"
+            continue
+        }
+        let found = ufwStatusRule(line, mut profiles, lookup) catch { UfwRefusal { reason } => fail unverifiedRule("active", line, reason) }
+        let .Some(rule) = found else { continue }
+        if !rule.tailnet { view.publicSsh = true } else if rule.ipv6 { view.tailnetIpv6 = true } else { view.tailnetIpv4 = true }
+    }
+    if states != 1 { fail FirewallProblem { message: "Cannot verify whether UFW is active; operator inspection required" } }
+    view
+}
+
+priv fn savedPublicSsh(added: str, mut profiles: FirewallProfiles, lookup: str -> Option<str>) -> bool fails { FirewallProblem } {
+    let lines = added.trim_end().split("\n")
+    if lines[0] != UFW_ADDED_HEADER { fail unverifiedRule("saved", lines[0], "unknown report header") }
+    if lines.len() == 2 && lines[1] == "(None)" { return false }
+    let public = false
+    for line in lines.slice(1, lines.len()) {
+        if line.trim().is_empty() { continue }
+        let found = ufwSavedRule(line, mut profiles, lookup) catch { UfwRefusal { reason } => fail unverifiedRule("saved", line, reason) }
+        public = public || found
+    }
+    public
+}
+
+priv fn unverifiedRule(view: str, line: str, reason: str) -> FirewallProblem {
+    FirewallProblem { message: "Cannot verify the $view UFW rule \"${printableRule(line)}\": $reason; operator inspection required" }
+}
+
+/// Drop control characters and the invisible marks that reorder or hide text in a terminal.
+priv fn printableRule(line: str) -> str {
+    let text = ""
+    for c in line.trim().chars() {
+        let hidden = c < 32 || (c >= 127 && c < 160) || c == 0x61C || (c >= 0x200B && c <= 0x200F) || (c >= 0x2028 && c <= 0x202E) ||
+            (c >= 0x2060 && c <= 0x206F) || c == 0xFEFF
+        if !hidden { text.push(std.text.from_scalar(c)) }
+    }
+    text
+}
