@@ -183,3 +183,10 @@ test "doctor overlay skips every callback on workers and absent hosts" {
         assert found.is_empty()
     }
 }
+
+test "doctor overlay ignores a BOM and whitespace-only lines" {
+    let deployed = "\u{feff}-- leading comment\n\u{a0}\u{b}\n$OVERLAY_TEST_REPO"
+    let found = overlayFixture(OVERLAY_TEST_MAIN, deployed)
+    assert found.len() == 1 && found[0].class == .SchemaDrift
+    assert doctorExitCode(found) == 0
+}
