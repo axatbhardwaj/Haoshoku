@@ -1,0 +1,54 @@
+namespace haoshoku_fleet
+
+test "firewall accepts native protocol rows and rules that cannot carry SSH" {
+    for protocol in ["udp", "esp", "ah", "gre", "ipv6", "igmp", "vrrp"] {
+        let places: Vec<str> = ["Anywhere", "203.0.113.5", "203.0.113.0/24"]
+        if protocol != "ipv6" && protocol != "igmp" { for place in ["2001:db8::5", "2001:db8::/32", "2001:db8::/64"] { places.push(place.clone()) } }
+        for place in places {
+            let address = if place == "Anywhere" { "any" } else { place }
+            assert ufwActiveAnswer("$place/$protocol   ALLOW   Anywhere") == "clean"
+            assert ufwSavedAnswer("ufw allow log-all from any to $address proto $protocol comment 'TCP SSH stays on tailscale0'") == "clean"
+        }
+        assert ufwActiveAnswer("Anywhere   ALLOW   203.0.113.0/24/$protocol (log)") == "clean"
+        assert ufwSavedAnswer("ufw allow from 203.0.113.0/24 to any proto $protocol") == "clean"
+    }
+    assert ufwActiveAnswer("Anywhere/esp (v6)   ALLOW   Anywhere/esp (v6)") == "clean"
+}
+
+test "firewall tells address and port combinations with and without SSH apart" {
+    for (row, rule, expected) in [("203.0.113.5 80/tcp   ALLOW   Anywhere", "ufw allow from any to 203.0.113.5 port 80 proto tcp", "clean"),
+        ("2001:db8::5 443/tcp   ALLOW   Anywhere (v6)", "ufw allow to 2001:db8::5 port 443 proto tcp", "clean"),
+        ("80/tcp   ALLOW   Anywhere (log) # web to 22", "ufw allow log 80/tcp comment '22'", "clean"),
+        ("22/udp   ALLOW   Anywhere", "ufw allow 22/udp", "clean"),
+        ("2001:db8::/64 20:25/udp   ALLOW   Anywhere (v6)", "ufw allow to 2001:db8::/64 port 20:25 proto udp", "clean"),
+        ("203.0.113.0/24 80,443/udp   ALLOW   Anywhere", "ufw allow to 203.0.113.0/24 port 80,443 proto udp", "clean"),
+        ("Anywhere   ALLOW   53/udp", "ufw allow from any port 53 to any proto udp", "clean"),
+        ("2001:db8::/64   ALLOW   2001:db8:1::/64 53/udp", "ufw allow from 2001:db8:1::/64 port 53 to 2001:db8::/64 proto udp", "clean"),
+        ("Anywhere   ALLOW   53/tcp", "ufw allow from any port 53 to any proto tcp", "public"),
+        ("203.0.113.5 22/tcp   ALLOW   Anywhere", "ufw allow log-all from any to 203.0.113.5 port 22 proto tcp", "public"),
+        ("2001:db8::5 20:25/tcp   ALLOW   Anywhere (v6)", "ufw allow to 2001:db8::5 port 20:25 proto tcp", "public"),
+        ("203.0.113.0/24/tcp   ALLOW   Anywhere", "ufw allow to 203.0.113.0/24 proto tcp", "public"),
+        ("2001:db8::/64/tcp   ALLOW   Anywhere (v6)", "ufw allow to 2001:db8::/64 proto tcp", "public"),
+        ("Anywhere/tcp   ALLOW   Anywhere/tcp", "ufw allow to any proto tcp", "public"),
+        ("Anywhere (v6)   ALLOW   Anywhere (v6)", "ufw allow to any", "public"),
+        ("2001:db8::/64   ALLOW   Anywhere (v6)", "ufw allow to 2001:db8::/64", "public"),
+        ("22   LIMIT IN   198.51.100.7", "ufw limit from 198.51.100.7 to any port 22", "public")] {
+        assert ufwActiveAnswer(row) == expected && ufwSavedAnswer(rule) == expected
+    }
+}
+
+test "firewall refuses malformed addresses, ports and protocols in both views" {
+    for to in ["203.0.113.5/33 80/tcp", "2001:db8::5/129 80/tcp", "203.0.113.5/garbage 80/tcp", "2001:db8::5/64/extra 80/tcp", "203.0.113.5/24/8 80/tcp",
+        "banana 80/tcp", "203.0.113.05 80/tcp", "203.0.113.0/33/udp", "2001:db8::/129/esp", "2001:db8::/64/udp/extra", "Anywhere/icmp", "Anywhere/UDP",
+        "Anywhere/", "Anywhere/ipv6 (v6)", "2001:db8::/64/igmp", "22/esp", "0/tcp", "70000/udp", "25:20/tcp", "Web/udp"] {
+        assert ufwRefused(ufwActiveAnswer("$to   ALLOW   Anywhere"))
+    }
+    for row in ["Anywhere/gre   ALLOW   22/gre", "Anywhere   ALLOW   53/extra", "22/tcp   ALLOW   53/udp"] { assert ufwRefused(ufwActiveAnswer(row)) }
+    for rule in ["to banana port 80 proto tcp", "to 203.0.113.5/33 port 80 proto tcp", "to 2001:db8::5/129 port 80", "from 203.0.113.5/x to any port 80",
+        "from banana to any port 80", "to 203.0.113.05 port 80", "to 2001:db8::/129 proto esp", "to 2001:db8::/64 proto extra", "to any proto udp proto extra",
+        "to any proto icmp", "to any proto UDP", "to any proto", "to 2001:db8::/64 proto ipv6", "from 2001:db8::/64 proto igmp", "to any port 22 proto esp",
+        "from any port 22 to any proto gre", "to any port 22/udp proto tcp", "to any port 22/tcp proto udp", "from any port 53/tcp to any proto udp",
+        "to any port 0", "to any port 25:20 proto udp", "to any port 65536", "to any app OpenSSH proto tcp", "22/esp", "0/tcp"] {
+        assert ufwRefused(ufwSavedAnswer("ufw allow $rule"))
+    }
+}
