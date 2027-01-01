@@ -73,7 +73,8 @@ pub fn configureFleetSsh(request: FleetSshRequest, runner: Vec<str> -> std.sys.B
 
 /// Plan once before enabling Tailscale SSH and again from the newest report before writing.
 priv fn applyFleetSsh(home: str, fleet: haoshoku_shared.Fleet, own: str, first: str,
-    runner: Vec<str> -> std.sys.BytesOutput, warn: str -> ()) needs { std.sys.Fs } fails { FleetSshFailed } {
+    runner: Vec<str> -> std.sys.BytesOutput, warn: str -> ()) needs { std.sys.Fs, std.sys.Process }
+    fails { FleetSshFailed } {
     let _ = planFleetSsh(home, fleet, own, first)?
     if !fleetSshEnabled(runner)? {
         let _ = freshFleetReport(fleet, runner)?
@@ -115,24 +116,25 @@ priv fn fleetSshEnabled(runner: Vec<str> -> std.sys.BytesOutput) -> bool fails {
 
 /// Read-only. The Include goes last so that it never names a missing fragment.
 priv fn planFleetSsh(home: str, fleet: haoshoku_shared.Fleet, own: str, report: str) -> FleetSshPlan
-    needs { std.sys.Fs } fails { FleetSshFailed } {
+    needs { std.sys.Fs, std.sys.Process } fails { FleetSshFailed } {
     let step = FLEET_SSH_CONFIG_STEP.clone()
     try {
         let layout = fleetSshLayout(home)?
         let config = readFleetSshFile(layout.root, "${layout.ssh}/config", step)?
+        checkFleetSshTarget(config, layout, true)?
         config.bytes = withFleetSshInclude(fleetSshConfigBytes(config)?)
         let fragment = readFleetSshFile(layout.root, "${layout.fragments}/haoshoku-fleet", step)?
-        let _ = fleetSshManagedText(fragment, layout) { text => ownedFleetSshBlocks(text, fleet.tailnet) }?
-        // Generated blocks also read as client configuration, so this pair can share a file.
-        if config.target == fragment.target {
-            fail FleetSshProblem { message: "${config.path} and ${fragment.path} must not link to the same file" }
-        }
+        checkFleetSshTarget(fragment, layout, false)?
+        let _ = fleetSshManagedText(fragment) { text => ownedFleetSshBlocks(text, fleet.tailnet) }?
         fragment.bytes = fleetSshBlocks(fleet, own).into_bytes().into_vec()
+        if fragment.bytes.is_empty() { requireFleetSshName(fragment)? }
         step = FLEET_SSH_KEYS_STEP.clone()
         let cache = readFleetSshFile(layout.root, "${layout.ssh}/known_hosts_fleet", step)?
-        let cached = fleetSshManagedText(cache, layout) { text => ownedFleetSshCache(text, fleet.tailnet) }?
+        checkFleetSshTarget(cache, layout, false)?
+        let cached = fleetSshManagedText(cache) { text => ownedFleetSshCache(text, fleet.tailnet) }?
         let keys = fleetSshKeys(fleet, own, report, cached)?
         cache.bytes = keys.text.into_bytes().into_vec()
+        if cache.bytes.is_empty() { requireFleetSshName(cache)? }
         FleetSshPlan { layout, files: [cache, fragment, config], warnings: keys.warnings }
     } catch {
         FleetSshProblem { message } => fail FleetSshFailed { step, message },
