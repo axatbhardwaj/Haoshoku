@@ -1,0 +1,158 @@
+namespace haoshoku_verified
+
+pub struct DesktopRepair {
+    ok: bool
+    changed: bool
+    reason: str
+}
+
+pub fn isSafeUnquotedExecPath(command: str) -> bool {
+    if command.len() < 2 || !command.starts_with("/") { return false }
+    for i in 1..command.len() {
+        let b = command.byte(i)
+        // + - . / @ _
+        if !std.text.is_ascii_alnum(b) && b != 43 && b != 45 && b != 46 &&
+            b != 47 && b != 64 && b != 95 { return false }
+    }
+    true
+}
+
+// Split only at LF. A bare CR is valid after the quote only at end of
+// line, whereas a space or tab introduces an arbitrary argument suffix.
+priv fn unquoteFirstExec(text: str) -> Option<str> {
+    let start: u64 = 0
+    for line in text.split("\n") {
+        if line.starts_with("Exec=") {
+            if !line.starts_with("Exec=\"") { return .None }
+            let rest = line[6..line.len()].clone()
+            let end = rest.find("\"") ?? rest.len()
+            if end == rest.len() { return .None }
+            let command = rest[0..end].clone()
+            if !isSafeUnquotedExecPath(command) { return .None }
+            let suffix = rest[end + 1..rest.len()].clone()
+            if !suffix.is_empty() && suffix != "\r" && !suffix.starts_with(" ") &&
+                !suffix.starts_with("\t") { return .None }
+            let before = text[0..start + 5].clone()
+            let after = text[start + 7 + end..text.len()].clone()
+            return .Some("$before$command$after")
+        }
+        start += line.len() + 1
+    }
+    .None
+}
+
+// Resolve lexically, without dereferencing any links before inspection.
+priv fn absoluteDir(path: str) -> str {
+    if !path.starts_with("/") || path.contains("\u{0}") { return "" }
+    let dir = "/"
+    for part in path.split("/") {
+        if part.is_empty() || part == "." { continue }
+        if part == ".." {
+            dir = std.path.parent(dir) ?? "/"
+        } else {
+            dir = std.path.join(dir, part)
+        }
+    }
+    dir
+}
+
+priv fn inspectLauncher(home: str, data: str, path: str) -> std.sys.Stat
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    // When data is external its parent is trusted. Inside home inspect
+    // every component below home, including .local and share.
+    let prefix = if home == "/" { "/" } else { "$home/" }
+    let dir = data.clone()
+    if data.starts_with(prefix) && data != home {
+        dir = home.clone()
+        for part in data[prefix.len()..data.len()].clone().split("/") {
+            dir = std.path.join(dir, part)
+            if !(std.sys.Fs.lstat(dir)?.kind is .Dir) { fail std.sys.io(.Invalid, dir) }
+        }
+    } else if !(std.sys.Fs.lstat(data)?.kind is .Dir) {
+        fail std.sys.io(.Invalid, data)
+    }
+    let apps = std.path.join(data, "applications")
+    if !(std.sys.Fs.lstat(apps)?.kind is .Dir) { fail std.sys.io(.Invalid, apps) }
+    let info = std.sys.Fs.lstat(path)?
+    if !(info.kind is .File) { fail std.sys.io(.Invalid, path) }
+    info
+}
+
+priv fn sameLauncher(a: std.sys.Stat, b: std.sys.Stat) -> bool {
+    b.kind is .File && a.dev == b.dev && a.inode == b.inode && a.inode_hi == b.inode_hi
+}
+
+priv fn writeLauncher(move fd: std.os.Fd, text: str, mode: u32)
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    defer std.sys.Fs.close(move fd)?
+    std.sys.Fs.write_all(fd, text)?
+    std.sys.set_file_mode(fd, mode)?
+}
+
+priv fn discardLauncher(name: std.path.OsPath, owned: std.sys.Stat) needs { std.sys.Fs } {
+    let current = std.sys.Fs.stat_os(name) catch {
+        std.sys.IoError { .. } => return
+    }
+    if sameLauncher(owned, current) { std.sys.Fs.remove_os(name) ?? () }
+}
+
+priv fn publishLauncher(home: str, data: str, path: str, old: std.sys.Stat, text: str)
+    -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let stage = std.sys.AtomicFile.create(path, 0o600)?
+    let (name, fd) = stage.into_parts()
+    let owned = std.sys.Fs.stat_fd(fd) catch {
+        std.sys.IoError { kind, .. } => {
+            std.sys.Fs.close_quiet(move fd)
+            std.sys.Fs.remove_os(name) ?? ()
+            fail std.sys.io(kind, path)
+        }
+    }
+    errdefer discardLauncher(name, owned)
+    let mode = old.mode.to_u32() & 0o7777
+    writeLauncher(move fd, text, mode)?
+    let temp = name.to_str() catch {
+        std.Malformed { .. } => fail std.sys.io(.Invalid, path)
+    }
+    let current = inspectLauncher(home, data, path)?
+    let pending = std.sys.Fs.lstat(temp)?
+    if !sameLauncher(old, current) || !sameLauncher(owned, pending) ||
+        (pending.mode.to_u32() & 0o7777) != mode {
+        fail std.sys.io(.Invalid, path)
+    }
+    std.sys.Fs.rename(temp, path)?
+    true
+}
+
+/// The caller resolves XDG_DATA_HOME. An empty dataHome uses home's default.
+pub fn fixDarklineDesktopExec(home: str, dataHome: str) -> DesktopRepair needs { std.sys.Fs } {
+    let root = absoluteDir(home)
+    let data = if dataHome.is_empty() { std.path.join(root, ".local/share") }
+        else { absoluteDir(dataHome) }
+    let unsafeTarget = DesktopRepair { ok: false, changed: false, reason: "unsafe-target" }
+    let ioFailure = DesktopRepair { ok: false, changed: false, reason: "io-error" }
+    if root.is_empty() || data.is_empty() { return unsafeTarget }
+    let path = std.path.join(data, "applications/anomaly.darkline.desktop")
+    let info = inspectLauncher(root, data, path) catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is .NotFound {
+                return DesktopRepair { ok: true, changed: false, reason: "missing" }
+            }
+            if kind is .Invalid { return unsafeTarget }
+            return ioFailure
+        }
+    }
+    let text = std.sys.Fs.read_text(path) catch {
+        std.Malformed { .. } => return ioFailure,
+        std.sys.IoError { .. } => return ioFailure
+    }
+    let .Some(updated) = unquoteFirstExec(text) else {
+        return DesktopRepair { ok: true, changed: false, reason: "unchanged" }
+    }
+    let _ = publishLauncher(root, data, path, info, updated) catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is .Invalid { return unsafeTarget }
+            return ioFailure
+        }
+    }
+    DesktopRepair { ok: true, changed: true, reason: "unquoted" }
+}
