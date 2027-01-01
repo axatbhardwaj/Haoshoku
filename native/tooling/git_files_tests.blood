@@ -73,6 +73,10 @@ test "git profiles backs up changes and leaves matching global file untouched" {
         let global = "$home/.gitconfig"
         std.sys.write_text(global, "original")?
         std.sys.Fs.create_dir_mode("$home/.ssh", 0o755)?
+        // CI creates directories under umask 077. Seed a distinct existing mode.
+        let sshDir = std.sys.Fs.open("$home/.ssh", .ReadNonBlockNoFollow)?
+        defer std.sys.Fs.close_quiet(move sshDir)
+        std.sys.set_file_mode(sshDir, 0o755)?
         let _ = gitTestConfigure(input)?
         assert std.sys.Fs.exists("${global}.bak")?
         assert std.sys.Fs.read_text("${global}.bak")? == "original"
