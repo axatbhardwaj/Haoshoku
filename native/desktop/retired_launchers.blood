@@ -1,0 +1,123 @@
+namespace haoshoku_desktop
+
+/// A retired launcher and every complete file Haoshoku generated for it.
+priv struct RetiredLauncher { name: str, forms: Vec<str> }
+
+/// MIME matches today's callback. Plasma removed its three by name alone, so
+/// its rule needs the exact bytes and names each file it keeps. As today, MIME
+/// names what it removes and Plasma does not.
+@derive(Copy)
+priv enum LauncherRule { Mime, Plasma }
+
+priv enum LauncherFolder { Plain, Missing, Unsafe(str) }
+
+priv enum LauncherOutcome { Absent, Removed, Kept(str) }
+
+priv fn generatedLauncher(name: str, command: str, shortcut: str) -> str {
+    "[Desktop Entry]\nType=Application\nName=Haoshoku $name\nExec=$command\nX-KDE-Shortcuts=$shortcut\nNoDisplay=true\n"
+}
+
+/// Remove the generated Claude launcher, the only one the MIME step owns.
+pub fn pruneRetiredOwnedLaunchers(home: str, liveApplicationsDir: str, info: str -> (), warn: str -> ())
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let launchers: Vec<RetiredLauncher> = [RetiredLauncher { name: "haoshoku-claude.desktop",
+        forms: [generatedLauncher("Claude", "claude-desktop", "Meta+I")] }]
+    pruneLaunchers(home, liveApplicationsDir, launchers, .Mime, info, warn)?
+}
+
+/// Remove the three launchers only Plasma retired. Call it beside the MIME one.
+pub fn pruneRetiredPlasmaLaunchers(home: str, liveApplicationsDir: str, info: str -> (), warn: str -> ())
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let profile = std.path.join(std.path.normalize(home), ".local/share/haoshoku/brave-defi")
+    let agents = ["kitty --class=kitty-agents --title=agents fish -C 'claude -r io'",
+        "warp-terminal warp://tab_config/agents?new_window=true",
+        "kitty --class=haoshoku-agents --title=agents --session=~/.config/kitty/agents.session",
+        "haoshoku-special-workspace agents-terminal"]
+    let launchers: Vec<RetiredLauncher> = [
+        RetiredLauncher { name: "haoshoku-brave-work.desktop",
+            forms: [generatedLauncher("Brave Work", "brave --profile-directory=\"Profile 1\"", "Meta+W")] },
+        RetiredLauncher { name: "haoshoku-brave-defi.desktop",
+            forms: [generatedLauncher("Brave DeFi", "brave --user-data-dir=$profile --class=brave-defi", "Meta+W")] },
+        RetiredLauncher { name: "haoshoku-agents.desktop",
+            forms: [generatedLauncher("Agents", command, "Meta+A") for command in agents] },
+    ]
+    pruneLaunchers(home, liveApplicationsDir, launchers, .Plasma, info, warn)?
+}
+
+priv fn pruneLaunchers(home: str, applications: str, launchers: Vec<RetiredLauncher>, rule: LauncherRule,
+    info: str -> (), warn: str -> ()) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let dir = std.path.normalize(applications)
+    match launcherFolder(std.path.normalize(home), dir)? {
+        .Plain => (),
+        .Missing => return,
+        .Unsafe(reason) => {
+            let names = std.text.join([launcher.name.clone() for launcher in launchers], ", ")
+            warn("Skipped retired launcher check in $dir because $reason; remove any stale $names manually.")
+            return
+        },
+    }
+    for launcher in launchers {
+        let path = std.path.join(dir, launcher.name)
+        match pruneLauncher(path, launcher.forms, rule)? {
+            .Absent => (),
+            .Removed => if rule is .Mime { info("Removed retired owned launcher applications/${launcher.name}") },
+            .Kept(reason) => if rule is .Plasma {
+                warn("Kept retired launcher $path because $reason. Remove it yourself if you no longer need it.")
+            },
+        }
+    }
+}
+
+/// Every folder from the home down must be a real directory. The home itself
+/// may be a link, as today.
+priv fn launcherFolder(home: str, dir: str) -> LauncherFolder
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let inside = if home.ends_with("/") { home.clone() } else { "$home/" }
+    if !std.path.is_abs(home) || !dir.starts_with(inside) { return .Unsafe("it is not inside $home") }
+    let current = home.clone()
+    for part in dir[inside.len()..dir.len()].clone().split("/") {
+        current = std.path.join(current, part)
+        let .Some(entry) = haoshoku_files.settingEntry(current)? else { return .Missing }
+        if !(entry.kind is .Dir) { return .Unsafe("$current is not a plain directory") }
+    }
+    .Plain
+}
+
+priv fn pruneLauncher(path: str, forms: Vec<str>, rule: LauncherRule) -> LauncherOutcome
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let .Some(entry) = haoshoku_files.settingEntry(path)? else { return .Absent }
+    if !(entry.kind is .File) { return .Kept("it is not a regular file") }
+    let bytes = haoshoku_files.readSettingFile(path, entry) catch {
+        std.sys.IoError { kind, path: failed } => {
+            if kind is .NotFound { return .Absent }
+            let swapped = kind is .Other(code) && code == std.os.ELOOP
+            if swapped || kind is .WouldBlock || kind is .UnexpectedEof { return .Kept("it changed during the check") }
+            // Today's MIME step stops here. Plasma never read these files.
+            if rule is .Plasma && (kind is .Denied || kind is .NotPermitted) { return .Kept("it cannot be read") }
+            fail std.sys.io(kind, failed)
+        }
+    }
+    if !isGeneratedLauncher(bytes, forms, rule) { return .Kept("it is not exactly as Haoshoku generated it") }
+    removeCheckedLauncher(path, entry)?
+}
+
+priv fn isGeneratedLauncher(bytes: Vec<u8>, forms: Vec<str>, rule: LauncherRule) -> bool {
+    let text = std.text.from_utf8(bytes) catch { std.Malformed { .. } => return false }
+    forms.contains(if rule is .Mime { text.replace("\r\n", "\n") } else { text })
+}
+
+/// Unlink only the entry whose bytes were checked.
+priv fn removeCheckedLauncher(path: str, checked: std.sys.Stat) -> LauncherOutcome
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let .Some(current) = haoshoku_files.settingEntry(path)? else { return .Absent }
+    if !haoshoku_files.sameSettingFile(checked, current) || checked.changed != current.changed {
+        return .Kept("it changed during the check")
+    }
+    std.sys.Fs.remove(path) catch {
+        std.sys.IoError { kind, path: failed } => {
+            if kind is .NotFound { return .Absent }
+            fail std.sys.io(kind, failed)
+        }
+    }
+    .Removed
+}
