@@ -1,0 +1,105 @@
+namespace haoshoku_fleet
+
+/// Why one UFW rule cannot be verified. Never carries text from a report.
+priv struct UfwRefusal { reason: str }
+
+/// Profile answers that hold for one setup run. Start every run with a new value.
+pub struct FirewallProfiles { priv ssh: Map<str, bool> }
+
+pub fn FirewallProfiles.new() -> FirewallProfiles { FirewallProfiles { ssh: Map.new() } }
+
+priv fn ufwOneOf(word: str, words: Vec<str>) -> bool { words.contains(word) }
+
+priv fn ufwDigits(text: str) -> bool {
+    !text.is_empty() && std.text.skip_bytes(text, 0, { b => std.text.is_ascii_digit(b) }) == text.len()
+}
+
+/// Whether a numeric port list such as 80,20:25/tcp reaches TCP 22. None when it is not a port list.
+priv fn ufwPorts(value: str) -> Option<bool> fails { UfwRefusal } {
+    let udp = value.ends_with("/udp")
+    let list = if udp || value.ends_with("/tcp") { value[0..value.len() - 4].clone() } else { value.clone() }
+    let open = false
+    for range in list.split(",") {
+        let ends = range.split(":")
+        if ends.len() > 2 { return .None }
+        for end in ends { if !ufwDigits(end) { return .None } }
+        let first = std.text.parse_u64(ends[0]) ?? 0
+        let last = std.text.parse_u64(ends[ends.len() - 1]) ?? 0
+        if first < 1 || last > 65535 || first > last { fail UfwRefusal { reason: "invalid port range" } }
+        open = open || (first <= 22 && last >= 22)
+    }
+    .Some(open && !udp)
+}
+
+/// Whether the protocol can carry SSH. Follows the limits of UFW: ipv6 and igmp exist for IPv4 only,
+/// and everything except tcp and udp has no ports.
+priv fn ufwProtocol(protocol: str, ipv6: bool, ports: bool) -> bool fails { UfwRefusal } {
+    if protocol == "any" || protocol == "tcp" { return true }
+    if protocol == "udp" { return false }
+    let known = ufwOneOf(protocol, ["esp", "ah", "gre", "ipv6", "igmp", "vrrp"])
+    if !known || ports || (ipv6 && (protocol == "ipv6" || protocol == "igmp")) {
+        fail UfwRefusal { reason: "invalid protocol or port and address combination" }
+    }
+    false
+}
+
+/// 32 or 128 for an IPv4 or IPv6 address with an optional prefix length, 0 for anything else.
+priv fn ufwAddressBits(value: str) -> u64 fails { UfwRefusal } {
+    let parts = value.split("/")
+    let bits: u64 = match std.sys.IpAddr.parse(parts[0]) catch { std.Malformed { .. } => return 0 } { .V4(_) => 32, .V6(_) => 128 }
+    if parts.len() > 2 || (parts.len() == 2 && (!ufwDigits(parts[1]) || (std.text.parse_u64(parts[1]) ?? 999) > bits)) {
+        fail UfwRefusal { reason: "invalid address" }
+    }
+    bits
+}
+
+/// Whether a destination port, service or profile reaches SSH. Only the short form of a saved
+/// rule names services. Elsewhere http can be a profile with any ports.
+priv fn ufwOpensSsh(value: str, service: bool, mut profiles: FirewallProfiles, lookup: str -> Option<str>) -> bool fails { UfwRefusal } {
+    let port = std.text.ascii_lower_str(value)
+    if ufwOneOf(port, ["openssh", "ssh", "any", "anywhere", "any/tcp", "anywhere/tcp"]) { return true }
+    if ufwOneOf(port, ["any/udp", "anywhere/udp"]) { return false }
+    if service && ufwOneOf(value, ["http", "https", "http/tcp", "https/tcp"]) { return false }
+    if ufwPorts(port)? is .Some(open) { return open }
+    ufwProfile(value, mut profiles, lookup)?
+}
+
+/// Ask for a profile once. Only a valid name reaches the lookup, and only an answer is remembered.
+priv fn ufwProfile(name: str, mut profiles: FirewallProfiles, lookup: str -> Option<str>) -> bool fails { UfwRefusal } {
+    if !ufwProfileName(name) { fail UfwRefusal { reason: "invalid profile name" } }
+    if profiles.ssh.get_cloned(name) is .Some(known) { return known }
+    let .Some(report) = lookup(name) else { fail UfwRefusal { reason: "profile $name cannot be read" } }
+    let .Some(open) = ufwProfileReport(name, report) else { fail UfwRefusal { reason: "profile $name has an unclear report" } }
+    profiles.ssh.insert(name.clone(), open)
+    open
+}
+
+priv fn ufwProfileName(name: str) -> bool {
+    if name.is_empty() || name == "all" || !std.text.is_ascii_alnum(name.byte(0)) { return false }
+    std.text.skip_bytes(name, 0, { b => std.text.is_ascii_alnum(b) || b == ' ' || b == '_' || b == '-' || b == '.' || b == '+' }) == name.len()
+}
+
+/// Exactly one matching profile, then one port section with nothing but port lists up to the end.
+priv fn ufwProfileReport(name: str, report: str) -> Option<bool> {
+    let names: u64 = 0
+    let sections: u64 = 0
+    let entries: u64 = 0
+    let open = false
+    for line in report.trim().split("\n") {
+        let text = line.trim()
+        let head = line.trim_end()
+        if line.starts_with("Profile: ") {
+            if line != "Profile: $name" { return .None }
+            names += 1
+        }
+        if head == "Port:" || head == "Ports:" {
+            sections += 1
+            continue
+        }
+        if sections == 0 || (text.is_empty() && entries == 0) { continue }
+        let .Ok(.Some(found)) = try ufwPorts(text) else { return .None }
+        entries += 1
+        open = open || found
+    }
+    if names == 1 && sections == 1 && entries > 0 { .Some(open) } else { .None }
+}
