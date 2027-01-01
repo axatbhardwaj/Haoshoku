@@ -17,7 +17,7 @@ priv fn runDoctorCommand(command: DoctorCommand, env: Vec<str>,
     haoshoku_shared.runOmarchy(argv, env, "", runner)
 }
 
-priv enum DoctorIconManifest { Missing, Unreadable, Declared(str) }
+priv enum DoctorIconManifest { Missing, Unreadable, NotAString, Declared(str) }
 
 /// Diagnostics only need iconSet. The installer's schema validation is
 /// separate, so older manifests and minimal fixtures still work here.
@@ -38,9 +38,9 @@ priv fn doctorManifestIcon(text: str) -> DoctorIconManifest fails { std.json.Bad
                     if name.is_empty() { .Missing } else { .Declared(name) }
                 },
                 .Null => .Missing,
-                .Bool => if value.as_bool()? { .Unreadable } else { .Missing },
-                .Number => if value.as_f64()? == 0.0 { .Missing } else { .Unreadable },
-                _ => .Unreadable,
+                .Bool => if value.as_bool()? { .NotAString } else { .Missing },
+                .Number => if value.as_f64()? == 0.0 { .Missing } else { .NotAString },
+                _ => .NotAString,
             }
         }
     }
@@ -48,7 +48,7 @@ priv fn doctorManifestIcon(text: str) -> DoctorIconManifest fails { std.json.Bad
 }
 
 priv fn doctorIconSlug(name: str) -> str {
-    std.text.lower(std.text.trim(name)).replace(" ", "-")
+    std.text.lower(doctorTrimOutput(name)).replace(" ", "-")
 }
 
 priv fn doctorAppearanceFailure(message: str, code: u8) -> Option<DoctorFinding> {
@@ -67,16 +67,24 @@ priv fn checkDoctorAppearance(text: Option<str>, icons: bool, env: Vec<str>,
             class: .Unverified, area: "appearance", message: "configs/omarchy/appearance.json is unreadable.",
         })
     }
-    let .Declared(name) = manifest else { return .None }
-    if !icons { return .None }
+    if manifest is .Missing || !icons { return .None }
 
-    let wanted = doctorIconSlug(name)
     let listed = runDoctorCommand(.IconsList, env, runner)
-    if !appearanceCommandOk(listed) || listed.stdoutCapped {
+    if listed.stdoutCapped {
+        return doctorCappedOutput("appearance", "Omarchy icon list output was truncated.", listed.code)
+    }
+    if !appearanceCommandOk(listed) {
         return doctorAppearanceFailure("`omarchy icons list` failed.", listed.code)
     }
+    let wanted = if manifest is .Declared(name) { doctorIconSlug(name) } else { "" }
     let offered = for line in listed.stdout.split("\n") {
-        if !std.text.trim(line).is_empty() && doctorIconSlug(line) == wanted { break true }
+        let trimmed = doctorTrimOutput(line)
+        if trimmed.is_empty() { continue }
+        if manifest is .NotAString {
+            return .Some(DoctorFinding { class: .Broken, area: "appearance",
+                message: "Appearance icon set check failed.", evidence: "iconSet" })
+        }
+        if doctorIconSlug(trimmed) == wanted { break true }
     } else { false }
     if !offered {
         return .Some(DoctorFinding {
@@ -86,7 +94,10 @@ priv fn checkDoctorAppearance(text: Option<str>, icons: bool, env: Vec<str>,
     }
 
     let current = runDoctorCommand(.IconsCurrent, env, runner)
-    if !appearanceCommandOk(current) || current.stdoutCapped {
+    if current.stdoutCapped {
+        return doctorCappedOutput("appearance", "Omarchy current icon output was truncated.", current.code)
+    }
+    if !appearanceCommandOk(current) {
         return doctorAppearanceFailure("`omarchy icons current` failed.", current.code)
     }
     if doctorIconSlug(current.stdout) != wanted {
