@@ -1,0 +1,140 @@
+namespace haoshoku_fleet
+
+pub enum T3ServiceFile { Unit, Path, Loopback, Tailscale, Sandbox, BrowserSandbox }
+
+/// Supply exact bytes for a local-only definition. Omission leaves a file
+/// alone. An edit with no content removes an existing managed drop-in.
+pub struct T3ServiceEdit { file: T3ServiceFile, content: Option<Vec<u8>> }
+
+pub enum T3ServiceListener { Loopback, Missing, Unverified }
+
+/// Reconcile an earlier attempt, prepare the CLI and apply the local service
+/// plan under the same home lock. Supply the verified stable release and
+/// an explicit service environment with compatible Node.js. The planner
+/// verifies preflight and supplies local-only definitions, or returns None
+/// to refuse setup. Keep exposure, pairing and success reporting outside
+/// these callbacks. Readiness runs only after a proven loopback listener.
+/// Run as the owner of the trusted home. The CLI stage and service files must
+/// share a filesystem. Use the same service environment on each invocation.
+pub fn prepareT3Service(home: str, env: Vec<str>, latest: str,
+    runner: (Vec<str>, haoshoku_runtime.Options) -> haoshoku_runtime.Outcome,
+    plan: PreparedT3Cli -> Option<Vec<T3ServiceEdit>>, listener: PreparedT3Cli -> T3ServiceListener,
+    ready: PreparedT3Cli -> bool) -> T3CliPreparation needs { std.sys.Fs } {
+    prepareCliTransaction(home, env, latest, .None, { => true }, runner, true, { cli, check =>
+        match check {
+            .Plan => .Plan(plan(cli)),
+            .Listener => .Allowed(listener(cli) is .Loopback),
+            .Ready => .Allowed(ready(cli)),
+        }
+    })
+}
+
+@derive(Copy, Eq)
+priv struct ServiceState { installed: bool, enabled: bool, active: bool }
+
+priv const NO_SERVICE: ServiceState = ServiceState { installed: false, enabled: false, active: false }
+priv const READY_SERVICE: ServiceState = ServiceState { installed: true, enabled: true, active: true }
+priv const SERVICE_GUIDANCE: str =
+    "T3 service preparation held. Check the local service definition, manager state and listener before retrying."
+
+priv fn serviceCommand(args: Vec<str>, env: Vec<str>,
+    runner: (Vec<str>, haoshoku_runtime.Options) -> haoshoku_runtime.Outcome) -> haoshoku_runtime.Outcome {
+    let argv: Vec<str> = ["systemctl", "--user"]
+    for arg in args { argv.push(arg.clone()) }
+    runner(argv, haoshoku_runtime.Options { env: .Some(env.clone()), timeoutMs: 5000,
+        ignoreInput: true, stdout: .Quiet, stderr: .Quiet })
+}
+
+priv fn serviceState(unit: str, env: Vec<str>,
+    runner: (Vec<str>, haoshoku_runtime.Options) -> haoshoku_runtime.Outcome)
+    -> ServiceState fails { std.sys.IoError } {
+    let out = serviceCommand(["show", "--property=LoadState,UnitFileState,ActiveState,FragmentPath",
+        "t3code.service"], env, runner)
+    if out.signal != 0 || out.timedOut || out.stdoutCapped || out.stderrCapped ||
+        !out.stderr.trim().is_empty() || out.stdout.len() > 4096 || out.code > 1 {
+        fail std.sys.io(.Invalid, "")
+    }
+    let names = ["LoadState", "UnitFileState", "ActiveState", "FragmentPath"]
+    let props: Vec<Option<str>> = [.None, .None, .None, .None]
+    for line in out.stdout.trim().split("\n") {
+        let end = line.find("=") catch { std.NotFound { .. } => fail std.sys.io(.Invalid, "") }
+        let name = line[0..end].clone()
+        let matched = false
+        for i in 0..names.len() {
+            if name == names[i] {
+                if props[i].is_some() { fail std.sys.io(.Invalid, "") }
+                props[i] = .Some(line[end+1..line.len()].clone())
+                matched = true
+            }
+        }
+        if !matched { fail std.sys.io(.Invalid, "") }
+    }
+    let load = props[0].clone() ?? ""
+    let file = props[1].clone() ?? ""
+    let active = props[2].clone() ?? ""
+    let fragment = props[3].clone() ?? ""
+    if load == "not-found" && active == "inactive" && file.is_empty() && fragment.is_empty() {
+        return NO_SERVICE
+    }
+    if out.code != 0 || load != "loaded" || fragment != unit ||
+        (file != "enabled" && file != "disabled") || (active != "active" && active != "inactive") {
+        fail std.sys.io(.Invalid, "")
+    }
+    ServiceState { installed: true, enabled: file == "enabled", active: active == "active" }
+}
+
+priv fn changeService(action: str, env: Vec<str>,
+    runner: (Vec<str>, haoshoku_runtime.Options) -> haoshoku_runtime.Outcome) fails { std.sys.IoError } {
+    let argv: Vec<str> = if action == "daemon-reload" { [action.clone()] } else { [action.clone(), "t3code.service"] }
+    if !fleetProbeSucceeded(serviceCommand(argv, env, runner)) { fail std.sys.io(.Other(1), "") }
+}
+
+priv fn matchServiceState(unit: str, want: ServiceState, env: Vec<str>,
+    runner: (Vec<str>, haoshoku_runtime.Options) -> haoshoku_runtime.Outcome) fails { std.sys.IoError } {
+    let current = serviceState(unit, env, runner)?
+    if current.installed != want.installed { fail std.sys.io(.WouldBlock, "") }
+    if current.enabled != want.enabled {
+        changeService(if want.enabled { "enable" } else { "disable" }, env, runner)?
+    }
+    let enabled = serviceState(unit, env, runner)?
+    if enabled.installed != want.installed || enabled.enabled != want.enabled {
+        fail std.sys.io(.WouldBlock, "")
+    }
+    if enabled.active != want.active {
+        changeService(if want.active { "start" } else { "stop" }, env, runner)?
+    }
+    if serviceState(unit, env, runner)? != want { fail std.sys.io(.WouldBlock, "") }
+}
+
+priv fn quiesceService(unit: str, disable: bool, env: Vec<str>,
+    runner: (Vec<str>, haoshoku_runtime.Options) -> haoshoku_runtime.Outcome) fails { std.sys.IoError } {
+    let current = serviceState(unit, env, runner)?
+    if current.active { changeService("stop", env, runner)? }
+    if disable && current.enabled { changeService("disable", env, runner)? }
+    let confirmed = serviceState(unit, env, runner)?
+    if confirmed.active || (disable && confirmed.enabled) { fail std.sys.io(.WouldBlock, "") }
+}
+
+priv fn applyLocalService(paths: CliPaths, before: CliLive, cli: PreparedT3Cli,
+    runner: (Vec<str>, haoshoku_runtime.Options) -> haoshoku_runtime.Outcome,
+    accept: (PreparedT3Cli, CliCheck) -> CliCheckResult) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let candidate = cliLive(paths)?
+    let .Plan(.Some(edits)) = accept(cli, .Plan) else { return false }
+    verifyServiceCli(paths, candidate)?
+    let unit = serviceUnit(paths)
+    checkServiceParents(paths, false)?
+    let prior = serviceState(unit, cli.env, runner)?
+    if prior.installed != (serviceFileId(unit)? != "-") { fail std.sys.io(.Invalid, "") }
+    let needsRestart = prior != READY_SERVICE || before.alias != candidate.alias || before.package != candidate.package
+    let staged = stageServiceEdits(paths, edits, prior, before, candidate, needsRestart)?
+    if staged {
+        quiesceService(unit, false, cli.env, runner)?
+        publishServiceEdits(paths)?
+        changeService("daemon-reload", cli.env, runner)?
+        matchServiceState(unit, READY_SERVICE, cli.env, runner)?
+    }
+    if !(accept(cli, .Listener) is .Allowed(true)) { return false }
+    if !(accept(cli, .Ready) is .Allowed(true)) { return false }
+    verifyServiceCli(paths, candidate)?
+    serviceState(unit, cli.env, runner)? == READY_SERVICE
+}
