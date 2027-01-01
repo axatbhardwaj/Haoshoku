@@ -125,3 +125,21 @@ test "catalog uses last decoded key and the final value's type" {
     let .Remote(url) = rows[0].source else { assert false; return }
     assert url == "https://example.invalid/new"
 }
+
+test "shipped plugin catalog loads from the native workspace" {
+    provide { std.sys.Host } {
+        let catalog = loadPluginCatalog(.Root("..")) catch {
+            PluginCatalogError { message } => {
+                std.sys.Stdio.write_err_bytes_no_sigpipe("$message\n") ?? ()
+                fail PluginCatalogError { message }
+            },
+        }
+        for plugin in catalog {
+            if plugin.id == "jankeesvw.meeting-recorder" && plugin.source is .Local(path) {
+                assert !path.is_empty()
+                return
+            }
+        }
+        assert false
+    }
+}
