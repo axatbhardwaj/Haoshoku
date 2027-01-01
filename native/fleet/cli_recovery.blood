@@ -1,6 +1,7 @@
 namespace haoshoku_fleet
 
-priv fn recoverCli(paths: CliPaths) needs { std.sys.Fs } fails { std.sys.IoError } {
+priv fn recoverCli(paths: CliPaths, service: bool, env: Vec<str>,
+    runner: (Vec<str>, haoshoku_runtime.Options) -> haoshoku_runtime.Outcome) needs { std.sys.Fs } fails { std.sys.IoError } {
     checkCliLayout(paths)?
     if !checkCliStage(paths)? { return }
     let state = paths.state
@@ -15,6 +16,8 @@ priv fn recoverCli(paths: CliPaths) needs { std.sys.Fs } fails { std.sys.IoError
     if (pending && (accepted || discard)) || (accepted && discard) {
         fail std.sys.io(.Invalid, "")
     }
+    let phase = if pending { "pending" } else if accepted { "accepted" } else if discard { "discard" } else { "" }
+    serviceBeforeCliRecovery(paths, phase, service, env, runner)?
     let receipt = ""
     if pending {
         let j = readCliJournal("$state/pending")?
@@ -44,6 +47,8 @@ priv fn recoverCli(paths: CliPaths) needs { std.sys.Fs } fails { std.sys.IoError
         let _ = readCliJournal("$state/discard")?
         receipt = "$state/discard"
     }
+
+    if service { restorePriorService(paths, env, runner)? }
 
     // Only a committed receipt can authorize deleting saved live entries.
     if cliId("$state/old-alias")? != "-" || cliId("$state/old-package")? != "-" {
