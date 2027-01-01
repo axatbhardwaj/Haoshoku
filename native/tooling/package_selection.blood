@@ -1,0 +1,76 @@
+namespace haoshoku_tooling
+
+pub struct ArchPackageNames {
+    valid: Vec<str>,
+    invalid: Vec<str>,
+}
+
+// Keep JavaScript's package-list trim semantics, including BOM and excluding NEXT LINE.
+priv fn trimArchPackageText(text: str) -> str {
+    let start = text.len()
+    let end: u64 = 0
+    let i: u64 = 0
+    while i < text.len() {
+        let ch = std.text.decode_char(text, i)
+        if ch.c != 0xfeff && (ch.c == 0x85 || !std.text.is_whitespace(ch.c)) {
+            if start == text.len() { start = i }
+            end = i + ch.len
+        }
+        i += ch.len
+    }
+    if end == 0 { "" } else { text[start..end].clone() }
+}
+
+priv fn isArchBunPackage(name: str) -> bool {
+    name == "bun" || name == "bun-bin"
+}
+
+priv fn validArchPackageName(name: str) -> bool {
+    if name.is_empty() || name.starts_with("-") || name.starts_with(".") { return false }
+    for i in 0..name.len() {
+        let byte = name.byte(i)
+        if !std.text.is_ascii_alnum(byte) && byte != 64 && byte != 46 && byte != 95 &&
+            byte != 43 && byte != 45 { return false }
+    }
+    true
+}
+
+pub fn normalizeArchPackageNames(packages: Vec<str>) -> ArchPackageNames {
+    let seen: Set<str> = Set.new()
+    let names = ArchPackageNames { valid: [], invalid: [] }
+    for raw in packages {
+        let name = trimArchPackageText(raw)
+        if !seen.insert(name.clone()) { continue }
+        if validArchPackageName(name) { names.valid.push(name) }
+        else { names.invalid.push(name) }
+    }
+    names
+}
+
+/// Path under the caller's source or packaged asset root.
+pub fn archPackageListPath(root: str, deviceType: str) -> str {
+    let list = if haoshoku_shared.isEngineeringWorker(deviceType) {
+        "common/paru_applist_iobox.txt"
+    } else { "common/paru_applist.txt" }
+    std.path.join(root, list)
+}
+
+/// Call this with the text from a caller-owned reader, or use readArchPackageList.
+pub fn selectArchPackages(content: str, isOmarchy: bool) -> Vec<str> {
+    let retired: Vec<str> = ["claude-desktop", "openai-codex-desktop", "codex-desktop",
+        "chatgpt", "antigravity", "antigravity-ide", "antigravity-bin"]
+    let packages: Vec<str> = []
+    for line in content.split("\n") {
+        let name = trimArchPackageText(line)
+        if name.is_empty() || name.starts_with("#") || isArchBunPackage(name) ||
+            retired.contains(name) { continue }
+        if isOmarchy && (name == "nautilus" || name == "yaru-icon-theme") { continue }
+        packages.push(name)
+    }
+    packages
+}
+
+pub fn readArchPackageList(root: str, deviceType: str, isOmarchy: bool) -> Vec<str>
+    needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    selectArchPackages(std.sys.Fs.read_text(archPackageListPath(root, deviceType))?, isOmarchy)
+}
