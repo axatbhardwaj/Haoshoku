@@ -19,7 +19,7 @@ for name in ['/run/tailscale/tailscaled.sock', '/var/run/tailscale/tailscaled.so
 assert not any(key in os.environ for key in ['T3CODE_HOME', 'OP_SERVICE_ACCOUNT_TOKEN', 'SSH_AUTH_SOCK', 'GH_TOKEN', 'GITHUB_TOKEN', 'NPM_TOKEN'])
 for name in ['git', 'node', 'npm', 'bun', 'python3', 'lua', 'jq', 'curl', 'ssh']:
     assert shutil.which(name), name
-assert subprocess.check_output(['bun', '--version'], text=True).strip() == '1.4.2'
+assert subprocess.check_output(['bun', '--version'], text=True).strip() == '1.5.0'
 print('RUNTIME ISOLATION PASS: nonroot, no capabilities, read-only root, loopback only, owned 0700 scratch', flush=True)
 PY
 
