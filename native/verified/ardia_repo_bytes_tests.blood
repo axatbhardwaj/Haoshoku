@@ -9,7 +9,7 @@ priv fn repoRawCase(prefix: Vec<u8>, fault: str, expected: str)
     let f = repoFixture(tmp.path(), "")?
     let conf = f.input.pacmanConf.clone()
     std.sys.Fs.write(conf, prefix)?
-    f.input.allowDbRefresh = true
+    f.input.allowDbRefresh = fault != "synced"
     if fault == "failed" { f.install.code = 1 }
     let current = prefix.clone()
     if fault == "changed" { current[2] = 232 }
@@ -69,6 +69,15 @@ test "ardiaRepo preserves NUL in comments before appending or finding a section"
         let comment: Vec<u8> = [35, 0, 10]
         repoRawCase(comment, "", "key key setup -Syu")?
         let section = "[ardia-nightly]\n"
+        for i in 0..section.len() { comment.push(section.byte(i)) }
+        repoRawCase(comment, "synced", "sync key key -S")?
+    }
+}
+
+test "ardiaRepo finds a synced section after a Latin-1 comment without refresh consent" {
+    provide { std.sys.Host } {
+        let comment: Vec<u8> = [35, 32, 233, 10]
+        let section = "[ardia]\n"
         for i in 0..section.len() { comment.push(section.byte(i)) }
         repoRawCase(comment, "synced", "sync key key -S")?
     }
