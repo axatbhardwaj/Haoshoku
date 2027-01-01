@@ -25,7 +25,7 @@ priv fn swapFixture(root: str, target: str, fault: str, file: str)
     assert completed(haoshoku_runtime.execute(args))
 }
 
-priv fn signedCase(fault: str, reason: str, count: u64)
+priv fn signedCase(fault: str, reason: str, count: u64, proxies: Option<Vec<str>> = .None)
     needs { std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Net,
         std.sys.Poll, std.sys.Signals } fails { std.sys.IoError, std.Malformed } {
     let src = std.r#test.TempDir.new()?
@@ -62,6 +62,13 @@ priv fn signedCase(fault: str, reason: str, count: u64)
     let verified = false
     let release = acquire(root, "arm64", true, key) { argv, opts =>
         assert opts.cwd == root && opts.timeoutMs == 60000 && opts.ignoreInput
+        if proxies is .Some(entries) {
+            let expected: Vec<str> = ["PATH=/usr/bin:/bin", "LC_ALL=C", "HOME=$root"]
+            if argv[0] == "/usr/bin/curl" {
+                for entry in entries { expected.push(entry.clone()) }
+            }
+            assert opts.env == .Some(expected)
+        }
         if argv[0] == "/usr/bin/openssl" {
             assert requests.len() == (if channel == "dev" { 4 } else { 3 }) && !verified && fault != "length"
             let result = haoshoku_runtime.execute(argv, opts)
@@ -195,4 +202,26 @@ test "refuse substitution link-release.tar.gz" {
 
 test "refuse substitution link-final" {
     provide { std.sys.Host } { signedCase("link-final", "io-error", 4)? }
+}
+
+test "only curl receives HTTPS proxy and bypass settings during signed downloads" {
+    provide { std.sys.Host } {
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("CURL_CA_BUNDLE", "/fixture/ca")
+            std.sys.Env.Test.set("SSL_CERT_FILE", "/fixture/cert")
+            std.sys.Env.Test.set("SSL_CERT_DIR", "/fixture/certs")
+            std.sys.Env.Test.set("ALL_PROXY", "http://other.invalid")
+            std.sys.Env.Test.set("HTTPS_PROXY_EXTRA", "unrelated")
+            signedCase("", "verified", 4, .Some([]))?
+
+            std.sys.Env.Test.set("HTTPS_PROXY", "http://upper.invalid")
+            std.sys.Env.Test.set("https_proxy", "http://lower.invalid")
+            std.sys.Env.Test.set("NO_PROXY", "example.invalid,localhost")
+            std.sys.Env.Test.set("no_proxy", "")
+            signedCase("fallback", "verified", 5, .Some([
+                "HTTPS_PROXY=http://upper.invalid", "https_proxy=http://lower.invalid",
+                "NO_PROXY=example.invalid,localhost", "no_proxy=",
+            ]))?
+        }
+    }
 }
