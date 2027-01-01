@@ -1,9 +1,21 @@
 namespace haoshoku_desktop
 
-priv fn checkDesktopCompanion(asset: str, companion: str)
+priv fn presentDesktopCompanion(path: str, allowRefusal: bool) -> Option<haoshoku_files.SettingPath>
     needs { std.sys.Fs } fails { std.sys.IoError } {
-    let left = haoshoku_files.inspectPresentSettingPath(asset)?
-    let right = haoshoku_files.inspectPresentSettingPath(companion)?
+    haoshoku_files.inspectPresentSettingPath(path) catch {
+        std.sys.IoError { kind, path: failed } => {
+            if allowRefusal && (kind is .Denied || kind is .NotPermitted || kind is .Invalid || kind is .NotDir || kind is .NotFound) {
+                return .None
+            }
+            fail std.sys.io(kind, failed)
+        }
+    }
+}
+
+priv fn checkDesktopCompanion(asset: str, companion: str, allowRefusal: bool = false)
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let left = presentDesktopCompanion(asset, allowRefusal)?
+    let right = presentDesktopCompanion(companion, allowRefusal)?
     let alias = match (left, right) {
         (.Some(a), .Some(b)) => haoshoku_files.sameSettingDestination(a, b),
         (.Some(a), .None) => a.target == haoshoku_files.physicalSettingEntry(companion)?,
@@ -29,48 +41,82 @@ priv enum DesktopAssetCopy { Changed, Unchanged, ReadOnly }
 
 priv fn copyDesktopAssetWithInfo(source: str, dest: str, info: str -> ()) -> DesktopAssetCopy
     needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
-    let result = copyDesktopAsset(source, dest, info)?
-    if result is .ReadOnly { info(desktopReadOnlyMessage(dest)) }
+    let notice = ""
+    let result = copyDesktopAsset(source, dest, info, { message => notice = message.clone() })?
+    if !notice.is_empty() { info(notice) }
     result
 }
 
-priv fn copyDesktopAsset(source: str, dest: str, info: str -> ()) -> DesktopAssetCopy
+priv fn copyDesktopAsset(source: str, dest: str, info: str -> (), skipped: str -> ()) -> DesktopAssetCopy
     needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
     let shipped = haoshoku_files.followSettingPath(source)?
     if !(shipped.kind is .File) { fail std.sys.io(.Invalid, source) }
-    let directory = haoshoku_files.settingParent(dest)?
-    std.sys.Fs.make_dir_all(directory)?
-    let path = haoshoku_files.inspectSettingPath(dest)?
-    if path.state is .Live(_) {
-        let .Some(before) = haoshoku_files.readSetting(path)? else { return .ReadOnly }
-        let after = haoshoku_files.readSettingFile(std.sys.Fs.resolve(source)?, shipped)?
-        if before == after {
-            info("${std.path.file_name(dest) ?? dest.clone()} unchanged — skipping")
-            return .Unchanged
+    let bytes = haoshoku_files.readSettingFile(std.sys.Fs.resolve(source)?, shipped)?
+    std.sys.Fs.make_dir_all(haoshoku_files.settingParent(dest)?)?
+    let physical = haoshoku_files.physicalSettingEntry(dest)?
+    let newAsset: Option<haoshoku_files.SettingLocation> = .None
+    let options = haoshoku_files.SettingOptions { publication: .SwapOrInPlaceForLink }
+    let outcome = haoshoku_files.updateSetting(dest, options) { input =>
+        if input.location.kind is .Live { .Some(bytes.clone()) }
+        else { newAsset = .Some(input.location.clone()); .None }
+    }?
+    // Shipped assets have an exact initial mode, even under a restrictive umask.
+    if newAsset is .Some(location) {
+        let path = haoshoku_files.inspectSettingPath(dest)?
+        let kind: haoshoku_files.SettingKind = match path.state {
+            .Absent => .Absent,
+            .BrokenLink(_) => .MissingTarget,
+            .Live(_) => .Live,
         }
-        if !haoshoku_files.settingWritable(path)? { return .ReadOnly }
+        if kind != location.kind || path.target != location.target {
+            skipped(desktopSettingNotice(dest, .ChangedSinceRead { target: path.target, backup: .None }))
+            return .ReadOnly
+        }
+        let publication: haoshoku_files.SettingDestination = if path.state is .BrokenLink(_) { .CreateLinkedTarget } else { .Target }
+        haoshoku_files.publishSettingBytes(path, b"", bytes, .Some(haoshoku_files.settingMode(shipped)), publication)?
+        return .Changed
     }
-    deployDesktopAsset(source, path, directory, info)?
+    match outcome {
+        .Written { target, backup, splitHardLinks } => {
+            if backup is .Some(saved) {
+                let message = desktopBackupMessage(dest, saved)
+                if target == physical { info(message) }
+                else { info("$message. Updated linked setting $dest at $target.") }
+            }
+            if splitHardLinks { info(desktopHardLinkWarning(dest)) }
+            .Changed
+        },
+        .Unchanged => {
+            info("${std.path.file_name(dest) ?? dest.clone()} unchanged — skipping")
+            .Unchanged
+        },
+        _ => { skipped(desktopSettingNotice(dest, outcome)); .ReadOnly },
+    }
 }
 
-priv fn deployDesktopAsset(source: str, path: haoshoku_files.SettingPath, directory: str, info: str -> ()) -> DesktopAssetCopy
-    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
-    if path.entry is .Some(entry) && entry.kind is .Symlink {
-        return if copyLinkedDesktopAsset(source, path, info)? { .Changed } else { .Unchanged }
+priv fn desktopSettingNotice(path: str, result: haoshoku_files.SettingResult) -> str {
+    match result {
+        .Denied { .. } => desktopReadOnlyMessage(path),
+        .Refused(refusal) => {
+            let reason = match refusal.reason {
+                .BrokenChain => "its link chain has no target",
+                .Loop => "its link chain loops",
+                .InaccessibleFolder => "its folder cannot be opened",
+                .NotRegularFile => "the target is not a regular file",
+                .BackupAlias => "it aliases a backup",
+            }
+            "Skipped $path because $reason (${refusal.path})."
+        },
+        .ChangedSinceRead { backup, .. } => {
+            let message = "Skipped $path because it changed during setup."
+            if backup is .Some(saved) { "$message Backup saved to $saved." } else { message }
+        },
+        .WriteFailed { target, backup, .. } => {
+            let message = "Could not finish writing $path at $target."
+            if backup is .Some(saved) { "$message Backup saved to $saved." } else { message }
+        },
+        _ => "",
     }
-    let shared = haoshoku_files.settingHasHardLinks(path)
-    let dest = path.requested.clone()
-    let backupDest = dest.clone()
-    let changed = haoshoku_files.guardedCopyFileWithBackup(source, path.target, haoshoku_files.CopyOptions { atomic: true },
-        { backup =>
-            let name = std.path.file_name(backup) ?? backup.clone()
-            info(desktopBackupMessage(backupDest, std.path.join(directory, name)))
-        }) {
-        _ => haoshoku_files.verifySettingPath(path)?
-    }?
-    if changed && shared { info(desktopHardLinkWarning(dest)) }
-    if !changed { info("${std.path.file_name(dest) ?? dest.clone()} unchanged — skipping") }
-    if changed { .Changed } else { .Unchanged }
 }
 
 priv fn captureTerminalPreference(path: haoshoku_files.SettingPath, before: [u8]) -> haoshoku_files.SettingPath
