@@ -1,0 +1,20 @@
+namespace haoshoku_shared
+
+pub const OMARCHY_PATH: str = "/usr/share/omarchy"
+
+/// Pass the caller's captured environment, or its explicit replacement.
+pub fn omarchyEnv(env: Vec<str>) -> Vec<str> {
+    let entries: Vec<str> = []
+    for entry in env {
+        if !entry.starts_with("OMARCHY_PATH=") { entries.push(entry.clone()) }
+    }
+    entries.push("OMARCHY_PATH=$OMARCHY_PATH")
+    entries
+}
+
+pub fn runOmarchy(argv: Vec<str>, env: Vec<str>, cwd: str,
+    runner: (Vec<str>, haoshoku_runtime.Options) -> haoshoku_runtime.Outcome) -> haoshoku_runtime.Outcome {
+    runner(argv, haoshoku_runtime.Options {
+        env: .Some(omarchyEnv(env)), cwd: cwd.clone(), ignoreInput: true,
+    })
+}
