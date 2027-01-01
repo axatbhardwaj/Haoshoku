@@ -144,6 +144,10 @@ priv fn paritySetup(home: str, mode: str, root: bool, mut events: Vec<str>)
         if mode == "desktop-held" || mode == "masked" { .None }
         else { .Some(DebianT3Desktop { baseDir: "$home/.t3", serviceLoaded: debianExists(debianServiceUnit(home)) }) }
     }, { _ => parityEvent(home, "operator"); false }, { _, _ => parityEvent(home, "https"); mode != "https-fails" },
+        { path =>
+            try { .Ok(parityBackup(path, mode)?) }
+            catch { std.sys.IoError { kind, path } => .Err(std.sys.io(kind, path)) }
+        },
         { message =>
             assert !message.contains("SYNTHETIC_PRIVATE")
             if message.starts_with("Backed up T3") { parityEvent(home, message) }
