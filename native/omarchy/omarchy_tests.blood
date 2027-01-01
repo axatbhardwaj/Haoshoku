@@ -1,0 +1,156 @@
+namespace haoshoku_omarchy
+
+priv const INVENTORY: str = r#"[
+    {"id":"omarchy.tray","enabled":true,"clonedFrom":"","kinds":["bar"]},
+    "local.widget",
+    {"id":"xzat.tray","enabled":false,"clonedFrom":"omarchy.tray"},
+    {"id":"xzat.agents","enabled":true,"clonedFrom":"omarchy.agents"},
+    {"id":"io.github.nodrej.speech-orb","enabled":true},
+    {"id":"local.unknown","clonedFrom":null}
+]"#
+
+test "snapshot preserves installed ids in list order including plain entries" {
+    let .Ready(snapshot) = parsePluginSnapshot(INVENTORY) else { assert false; return }
+    assert [entry.id.clone() for entry in snapshot.entries] == [
+        "omarchy.tray", "local.widget", "xzat.tray", "xzat.agents",
+        "io.github.nodrej.speech-orb", "local.unknown",
+    ]
+}
+
+test "snapshot distinguishes enabled disabled and absent state" {
+    let .Ready(snapshot) = parsePluginSnapshot(INVENTORY) else { assert false; return }
+    assert snapshot.entries[0].enabled == .Some(true)
+    assert snapshot.entries[1].enabled == .None
+    assert snapshot.entries[2].enabled == .Some(false)
+    assert snapshot.entries[4].enabled == .Some(true)
+    assert snapshot.entries[5].enabled == .None
+}
+
+test "only enabled clones map to their source while inactive state is retained" {
+    let .Ready(snapshot) = parsePluginSnapshot(INVENTORY) else { assert false; return }
+    assert snapshot.entries[0].clonedFrom == .None
+    assert snapshot.entries[2].clonedFrom == .Some("omarchy.tray")
+    assert snapshot.entries[5].clonedFrom == .None
+    assert snapshot.activeClones.lookup("xzat.tray") == .None
+    assert snapshot.activeClones.lookup("xzat.agents") == .Some("omarchy.agents")
+    assert snapshot.activeClones.len() == 1
+}
+
+test "malformed output and non-array JSON never yield a partial inventory" {
+    for input in ["", "{ nope", "[", "[] []", r#"[{"id":"omarchy.tray"},]"#,
+        r#"[{"id":"omarchy.tray","extra":01}]"#, r#"[{"id":"omarchy.tray","extra":"\q"}]"#] {
+        assert parsePluginSnapshot(input) is .Unavailable(.InvalidJson)
+    }
+    for input in ["null", "{}", "42"] {
+        assert parsePluginSnapshot(input) is .Unavailable(.NotArray)
+    }
+}
+
+test "an actual first-party plugin record confirms the shell scan" {
+    for input in ["[]", r#"["omarchy.tray"]"#,
+        r#"[{"id":"other.plugin","firstParty":true}]"#] {
+        assert parsePluginSnapshot(input) is .Unavailable(.NoFirstParty)
+    }
+    assert parsePluginSnapshot(r#"[{"id":"omarchy.tray"}]"#) is .Ready(_)
+}
+
+test "unsafe rows and ambiguous state refuse the entire inventory" {
+    for row in [
+        "null", "{}", r#"{"id":42}"#, r#""--enable""#, r#""../widget""#,
+        r#"{"id":"other.widget","enabled":"false"}"#,
+        r#"{"id":"other.widget","enabled":true,"clonedFrom":"../widget"}"#,
+        r#"{"id":"other.widget","clonedFrom":1}"#,
+        r#"{"id":"other.widget","id":"other.alt"}"#,
+        r#"{"id":"other.widget","enabled":true,"enabled":false}"#,
+        r#"{"id":"other.widget","clonedFrom":null,"clonedFrom":"omarchy.tray"}"#,
+        r#"{"id":"omarchy.tray","enabled":false}"#,
+        r#"{"id":"other.\u0000widget"}"#,
+        r#"{"id":"other.\ufffdwidget"}"#,
+    ] {
+        let input = "[{\"id\":\"omarchy.tray\",\"enabled\":true},$row]"
+        assert parsePluginSnapshot(input) is .Unavailable(.InvalidEntry)
+    }
+}
+
+test "reader issues one literal argv command with the Shared environment" {
+    let calls: u64 = 0
+    let snapshot = readPluginSnapshot(["PATH=/fixture", "OMARCHY_PATH=/shim", "HOME=/fake"], "/fake") { argv, opts =>
+        calls += 1
+        assert argv == ["omarchy", "plugin", "list", "--json"]
+        assert opts.cwd == "/fake" && opts.ignoreInput
+        assert opts.env == .Some(["PATH=/fixture", "HOME=/fake", "OMARCHY_PATH=/usr/share/omarchy"])
+        assert opts.stdout is .Capture && opts.stderr is .Capture
+        haoshoku_runtime.Outcome { code: 0, stdout: INVENTORY }
+    }
+    assert calls == 1 && snapshot is .Ready(_)
+}
+
+test "a failed read never retries or exposes inventory" {
+    let calls: u64 = 0
+    let failure = readPluginSnapshot([], "") { argv, _ =>
+        calls += 1
+        assert argv == ["omarchy", "plugin", "list", "--json"]
+        haoshoku_runtime.Outcome { code: 9, stdout: INVENTORY, stderr: "private details" }
+    }
+    assert calls == 1 && failure is .Unavailable(.CommandFailed(9))
+}
+
+test "interrupted or capped reads never retry or expose inventory" {
+    let calls: u64 = 0
+    let outcomes: Vec<haoshoku_runtime.Outcome> = [
+        haoshoku_runtime.Outcome { code: 0, stdout: INVENTORY, signal: 9 },
+        haoshoku_runtime.Outcome { code: 0, stdout: INVENTORY, timedOut: true },
+        haoshoku_runtime.Outcome { code: 0, stdout: INVENTORY, stdoutCapped: true },
+    ]
+    for outcome in outcomes {
+        let incomplete = readPluginSnapshot([], "") { argv, _ =>
+            calls += 1
+            assert argv == ["omarchy", "plugin", "list", "--json"]
+            outcome.clone()
+        }
+        assert incomplete is .Unavailable(.IncompleteOutput)
+    }
+    assert calls == 3
+}
+
+test "a successful command can still return an unavailable snapshot" {
+    let calls: u64 = 0
+    let invalid = readPluginSnapshot([], "") { argv, _ =>
+        calls += 1
+        assert argv == ["omarchy", "plugin", "list", "--json"]
+        haoshoku_runtime.Outcome { code: 0, stdout: "[]" }
+    }
+    assert calls == 1 && invalid is .Unavailable(.NoFirstParty)
+}
+
+priv fn fixtureCommand(path: str, script: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Truncate)?
+    defer std.sys.Fs.close(move fd)?
+    std.sys.Fs.write_all(fd, script)?
+    std.sys.set_file_mode(fd, 0o700)?
+}
+
+test "Runtime executes only the fake Omarchy and rejects lossy decoding" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let dir = tmp.path()
+        let path = tmp.join("omarchy")?
+        let header = r#"#!/bin/sh
+[ "$#" -eq 3 ] && [ "$1" = plugin ] && [ "$2" = list ] && [ "$3" = --json ] || exit 91
+[ "$OMARCHY_PATH" = /usr/share/omarchy ] && [ "$PWD" = "$HOME" ] || exit 92
+"#
+        let env: Vec<str> = ["PATH=$dir", "HOME=$dir", "OMARCHY_PATH=/untrusted"]
+        let good = r#"printf '%s\n' '[{"id":"omarchy.tray","description":"Résumé"}]'
+"#
+        fixtureCommand(path, "$header$good")?
+        let accepted = readPluginSnapshot(env, dir) { argv, opts => haoshoku_runtime.execute(argv, opts) }
+        assert accepted is .Ready(_)
+
+        let bad = r#"printf '[{"id":"omarchy.tray","description":"\377"}]\n'
+"#
+        fixtureCommand(path, "$header$bad")?
+        let refused = readPluginSnapshot(env, dir) { argv, opts => haoshoku_runtime.execute(argv, opts) }
+        assert refused is .Unavailable(.InvalidJson)
+    }
+}
