@@ -1,0 +1,18 @@
+Package {
+    name: "haoshoku_fleet"
+    caps: [.Process, .Clock, .Stdio, .Env, .Fs, .Net, .Tty]
+    ffi: Ffi {}
+    deps: [
+        Dep { name: "haoshoku_shared", caps: [.Process, .Clock, .Stdio, .Env, .Fs, .Net, .Tty] },
+        Dep {
+            name: "haoshoku_runtime"
+            caps: [.Process, .Clock, .Stdio, .Env, .Fs, .Net, .Tty]
+            allow_ffi: true
+        },
+        Dep {
+            name: "haoshoku_tooling"
+            caps: [.Process, .Clock, .Stdio, .Env, .Fs, .Net, .Tty]
+            allow_ffi: true
+        }
+    ]
+}
