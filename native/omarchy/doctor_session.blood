@@ -75,8 +75,11 @@ priv fn doctorMonitorFinding(env: Vec<str>, readHome: str -> Option<str>,
     }
 
     let result = runDoctorCommand(.MonitorService, env, runner)
+    if result.stdoutCapped {
+        return doctorCappedOutput("monitors", "Monitor service output was truncated.", result.code)
+    }
     // is-active deliberately exits nonzero for recognized inactive states.
-    let state = if result.stdoutCapped { "" } else { doctorTrimOutput(result.stdout) }
+    let state = doctorTrimOutput(result.stdout)
     let finding = match state {
         "inactive" | "failed" => DoctorFinding {
             class: .Broken, area: "monitors",
@@ -107,7 +110,10 @@ priv fn doctorConfigErrorFinding(env: Vec<str>,
     }
 
     let result = runDoctorCommand(.ConfigErrors, env, runner)
-    if result.code != 0 || result.stdoutCapped {
+    if result.stdoutCapped {
+        return doctorCappedOutput("hyprland", "Hyprland config error output was truncated.", result.code)
+    }
+    if result.code != 0 {
         return .Some(DoctorFinding {
             class: .Unverified, area: "hyprland", message: "hyprctl could not reach Hyprland (stale session?).",
             evidence: "exit ${result.code}",
