@@ -20,7 +20,9 @@ test "Bash deploys the asset and appends exactly once to fresh and existing star
         defer temp.close()?
         let root = temp.path()
         desktopFixture("$root/configs/bash/haoshoku.bash", BASH_FIXTURE)?
-        std.sys.Fs.write("$root/mode-reference", b"reference\n")?
+        let reference = std.path.OsPath.from_str("$root/mode-reference")
+        let fd = std.sys.Fs.open_mode_os(reference, .CreateNew, 0o666)?
+        std.sys.Fs.close(move fd)?
         let freshMode = std.sys.Fs.lstat("$root/mode-reference")?.mode.to_u32() & 0o777
         let variants: Vec<Vec<u8>> = [[], [255, 13, 10, 128], b"personal\r\n"]
         for index in 0..variants.len() {
@@ -95,8 +97,8 @@ test "Bash recognizes a commented-out source statement as the baseline does" {
     provide { std.sys.Host } { checkBashSourceMatch("# disabled: ", "\r\n")? }
 }
 
-test "Bash preserves linked startup and managed fragment entries and their target modes" {
-    provide { std.sys.Host } {
+test "Bash upgrades linked settings and keeps legacy and collision backups beside the link" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed } {
         let temp = std.r#test.TempDir.new()?
         defer temp.close()?
         let root = temp.path()
@@ -104,27 +106,66 @@ test "Bash preserves linked startup and managed fragment entries and their targe
         let config = "$root/config-home"
         let fragment = "$root/profile/fragment"
         let startup = "$root/profile/startup"
+        let link = "$config/haoshoku/bashrc"
+        let stamp = std.sys.Clock.wall().ns / 1000000
+        let backup = "${link}.bak.$stamp"
+        let capture = "${link}.haoshoku-first-capture"
         desktopFixture("$root/configs/bash/haoshoku.bash", BASH_FIXTURE)?
         desktopFixture(startup, "# personal\n", 0o600)?
         desktopFixture(fragment, "old fragment\n", 0o640)?
         std.sys.Fs.make_dir_all("$config/haoshoku")?
         std.sys.Fs.make_dir_all(home)?
         std.sys.Fs.symlink("../config-home", "$home/.config")?
-        std.sys.Fs.symlink("../../profile/fragment", "$config/haoshoku/bashrc")?
+        std.sys.Fs.symlink("../../profile/fragment", link)?
         std.sys.Fs.symlink("../profile/startup", "$home/.bashrc")?
+        desktopFixture("${link}.orig", "legacy personal fragment\n", 0o600)?
+        desktopFixture(backup, "first collision\n")?
+        std.sys.Fs.symlink("absent", "${backup}.1")?
 
         let first = configureBash(home, root)?
         assert first.changed && first.bashrcChanged
         assert std.sys.Fs.read_link("$home/.config")? == "../config-home"
-        assert std.sys.Fs.read_link("$config/haoshoku/bashrc")? == "../../profile/fragment"
+        assert std.sys.Fs.read_link(link)? == "../../profile/fragment"
         assert std.sys.Fs.read_link("$home/.bashrc")? == "../profile/startup"
         assert std.sys.Fs.read_text(startup)? == "# personal\n$BASH_STARTUP"
         assert std.sys.Fs.read_text(fragment)? == BASH_FIXTURE
         assert std.sys.Fs.lstat(startup)?.mode.to_u32() & 0o777 == 0o600
         assert std.sys.Fs.lstat(fragment)?.mode.to_u32() & 0o777 == 0o640
-        assert std.sys.Fs.read_text("${fragment}.haoshoku-first-capture")? == "old fragment\n"
+        assert std.sys.Fs.read_text("${link}.orig")? == "legacy personal fragment\n"
+        assert std.sys.Fs.read_text(capture)? == "legacy personal fragment\n"
+        assert std.sys.Fs.lstat(capture)?.mode.to_u32() & 0o777 == 0o640
+        assert std.sys.Fs.read_text("${link}.bak")? == "old fragment\n"
+        assert std.sys.Fs.read_text(backup)? == "first collision\n"
+        assert std.sys.Fs.read_link("${backup}.1")? == "absent"
+        assert std.sys.Fs.read_text("${backup}.2")? == "old fragment\n"
+        assert std.sys.Fs.list("$root/profile")?.len() == 2
+        let fragmentId = std.sys.Fs.lstat(fragment)?.inode
         let second = configureBash(home, root)?
         assert !second.changed && !second.bashrcChanged
+        assert std.sys.Fs.lstat(fragment)?.inode == fragmentId
+        assert std.sys.Fs.list("$config/haoshoku")?.len() == 7
+    }
+}
+
+test "Bash preserves the linked fragment and startup if a legacy original cannot be read safely" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close()?
+        let root = temp.path()
+        let home = "$root/home"
+        let fragment = "$home/.config/haoshoku/bashrc"
+        let target = "$root/fragment"
+        desktopFixture("$root/configs/bash/haoshoku.bash", BASH_FIXTURE)?
+        desktopFixture(target, "previous fragment\n", 0o640)?
+        desktopFixture("$home/.bashrc", "personal startup\n", 0o600)?
+        std.sys.Fs.make_dir_all("${fragment}.orig")?
+        std.sys.Fs.symlink(target, fragment)?
+        let refused = try configureBash(home, root)
+        assert refused.is_err()
+        assert std.sys.Fs.read_link(fragment)? == target
+        assert std.sys.Fs.read_text(target)? == "previous fragment\n"
+        assert std.sys.Fs.read_text("$home/.bashrc")? == "personal startup\n"
+        assert std.sys.Fs.list("$home/.config/haoshoku")?.len() == 2
     }
 }
 
