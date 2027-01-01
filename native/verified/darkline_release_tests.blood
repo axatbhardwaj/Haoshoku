@@ -76,7 +76,9 @@ test "curlrc redirect configuration is ignored with a real offline file" {
         let opts = releaseOptions(root)
         let control = haoshoku_runtime.execute(["/usr/bin/curl", "--silent", url.clone()], opts)
         assert completed(control) && control.stdout == "bodymarker"
-        let status = fetchBody(root, "/never-requested", "output") { argv, options =>
+        let output = createPrivate("$root/output")?
+        defer std.sys.Fs.close(move output)?
+        let status = fetchBody(root, "/never-requested", "output", output) { argv, options =>
             assert argv[1] == "-q" && argv[3] == "=https" && argv[4] == "--max-redirs" && argv[5] == "0"
             let probe = argv.slice(0, 11)
             probe[3] = "=file"
