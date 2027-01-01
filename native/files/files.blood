@@ -189,20 +189,25 @@ priv fn readBackupSource(path: str) -> (Vec<u8>, u32)
 priv fn backups(dest: str, previous: Vec<u8>, mode: u32, stamp: i64) -> str
     needs { std.sys.Fs } fails { std.sys.IoError } {
     let capture = "${dest}.haoshoku-first-capture"
-    if entryId(capture)?.is_none() {
+    let captured: Option<std.sys.Stat> = if entryId(capture)?.is_none() {
         let orig = "${dest}.orig"
         if fileTarget(orig)?.is_some() {
             let (bytes, origMode) = readBackupSource(orig)?
-            let _ = reserve(capture, bytes, mode & origMode)?
-        } else {
-            let _ = reserve(capture, previous, mode)?
-        }
+            reserve(capture, bytes, mode & origMode)?
+        } else { reserve(capture, previous, mode)? }
+    } else { .None }
+    errdefer {
+        if captured is .Some(owned) { removeOwned(std.path.OsPath.from_str(capture), owned) }
     }
-    let _ = reserve("${dest}.bak", previous, mode)?
+    let first = "${dest}.bak"
+    let savedFirst = reserve(first, previous, mode)?
+    errdefer {
+        if savedFirst is .Some(owned) { removeOwned(std.path.OsPath.from_str(first), owned) }
+    }
     let base = "${dest}.bak.$stamp"
     let slot = base.clone()
     let suffix: u64 = 0
-    while !reserve(slot, previous, mode)? {
+    while reserve(slot, previous, mode)?.is_none() {
         suffix += 1
         slot = "${base}.$suffix"
     }
@@ -210,17 +215,16 @@ priv fn backups(dest: str, previous: Vec<u8>, mode: u32, stamp: i64) -> str
 }
 
 /// Only EEXIST from exclusive creation means a different writer won.
-priv fn reserve(path: str, bytes: Vec<u8>, mode: u32) -> bool
+priv fn reserve(path: str, bytes: Vec<u8>, mode: u32) -> Option<std.sys.Stat>
     needs { std.sys.Fs } fails { std.sys.IoError } {
     let name = std.path.OsPath.from_str(path)
     let fd = std.sys.Fs.open_mode_os(name, .CreateNew, 0o600) catch {
         std.sys.IoError { kind, .. } => {
-            if kind is .Exists { return false }
+            if kind is .Exists { return .None }
             fail std.sys.IoError { kind: kind, path: path.clone() }
         }
     }
-    let _ = writeOwned(name, move fd, bytes, mode)?
-    true
+    .Some(writeOwned(name, move fd, bytes, mode)?)
 }
 
 priv fn writeAndClose(move fd: std.os.Fd, bytes: [u8], mode: u32)
