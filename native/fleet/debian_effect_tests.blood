@@ -109,6 +109,7 @@ test "debianDropIn replaces managed links and preserves the user's files and per
         assert report.dropIns == ["axstack-path.conf", "axstack-tailscale.conf", "axstack-loopback.conf", "removed axstack-sandbox.conf"]
         assert std.sys.Fs.read_link("$unit.d")? == actual
         assert std.sys.Fs.read_text("$actual/personal.conf")? == "old path"
+        assert std.sys.Fs.lstat(path)?.file_id() != std.sys.Fs.lstat("$actual/personal.conf")?.file_id()
         assert std.sys.Fs.read_text(target)? == "old bind"
         assert std.sys.Fs.lstat("$actual/axstack-loopback.conf")?.kind is .File
         assert std.sys.Fs.lstat("$actual/axstack-tailscale.conf")?.kind is .File
@@ -156,6 +157,15 @@ test "debianDropIn replaces managed links and preserves the user's files and per
         for name in fresh.dropIns {
             assert std.sys.Fs.lstat("$freshDir/$name")?.mode.to_u32() & 0o777 == newMode
         }
+        parityServiceRecord(root, r#"{"protocol":4,"activeVersion":"0.1.4"}"#)?
+        for (name, mode) in [("axstack-path.conf", 0o600u32), ("axstack-sandbox.conf", 0o400u32)] {
+            std.sys.write_text("$freshDir/$name", "prior generated text")?
+            setCliMode("$freshDir/$name", mode)?
+        }
+        let replacement: Vec<str> = []
+        assert paritySetup(root, "normal", true, mut replacement) is .Ready
+        assert std.sys.Fs.lstat("$freshDir/axstack-path.conf")?.mode.to_u32() & 0o777 == 0o600
+        assert std.sys.Fs.lstat("$freshDir/axstack-sandbox.conf")?.mode.to_u32() & 0o777 == 0o400
     }
 }
 
@@ -185,11 +195,32 @@ test "debianDropIn preserves every drop-in when any required backup fails" {
             assert std.sys.Fs.read_text(unit)? == "existing service"
             let saved = "$dir/axstack-path.conf.fixture-backup"
             if mode == "backup-later-fails" {
+                assert reason.contains("axstack-loopback.conf")
                 assert events.len() == 10 && events[9] == "Backed up T3 service drop-in to $saved"
                 assert std.sys.Fs.read_text(saved)? == "prior path"
             } else {
                 assert events.len() == 9 && !std.sys.Fs.exists(saved)?
             }
+        }
+    }
+}
+
+test "debianDropIn holds on broken link chains and loops" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        for target in ["missing", "hop"] {
+            let home = tmp.join(target)?
+            parityHome(home)?
+            let dir = "${debianServiceUnit(home)}.d"
+            std.sys.Fs.make_dir_all(dir)?
+            std.sys.Fs.symlink("hop", "$dir/axstack-loopback.conf")?
+            std.sys.Fs.symlink(target, "$dir/hop")?
+            let events: Vec<str> = []
+            let .Held(report, _) = paritySetup(home, "normal", true, mut events) else { assert false; return }
+            assert report.dropIns.is_empty() && !events.contains("install")
+            assert std.sys.Fs.read_link("$dir/axstack-loopback.conf")? == "hop"
+            assert std.sys.Fs.read_link("$dir/hop")? == target
         }
     }
 }
