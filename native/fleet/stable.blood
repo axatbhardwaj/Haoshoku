@@ -1,0 +1,123 @@
+namespace haoshoku_fleet
+
+pub enum InstalledT3Version { Absent, Verified(str), Refused }
+
+priv const REGISTRY_T3_LATEST: str = "https://registry.npmjs.org/t3/latest"
+priv const REGISTRY_BODY_LIMIT: u64 = 65536
+
+/// Return the npm stable release after a bounded request to the exact registry URL.
+pub fn latestT3Stable(curl: str, env: Option<Vec<str>>,
+    runner: (Vec<str>, haoshoku_runtime.Options) -> haoshoku_runtime.Outcome) -> Option<str>
+    needs { std.sys.Env, std.sys.Fs } {
+    let file = std.fs_ops.TempFile.create("haoshoku-t3-registry") catch {
+        std.sys.IoError { .. } => return .None,
+    }
+    defer std.fs_ops.TempFile.remove(move file)
+    let path = file.path()
+    // The file preserves response bytes, and curl's stdout carries only the status.
+    // The rate limit bounds writes even on curl versions without streaming size enforcement.
+    let outcome = haoshoku_shared.runCurl(curl, ["--silent", "--show-error", "--fail",
+        "--proto", "=https", "--proto-redir", "=https", "--max-redirs", "0",
+        "--max-time", "10", "--max-filesize", "$REGISTRY_BODY_LIMIT", "--limit-rate", "64K",
+        "--output", path.clone(), "--write-out", "%{http_code}", "--url", REGISTRY_T3_LATEST],
+        haoshoku_runtime.Options {
+            env: env.clone(), timeoutMs: 10000, ignoreInput: true, stdout: .Quiet, stderr: .Quiet,
+        }, runner)
+    if !fleetProbeSucceeded(outcome) { return .None }
+    let status = outcome.stdout
+    if status.len() != 3 || status.byte(0) != 50 ||
+        !std.text.is_ascii_digit(status.byte(1)) || !std.text.is_ascii_digit(status.byte(2)) { return .None }
+    let body = readFleetText(path, REGISTRY_BODY_LIMIT) catch {
+        std.sys.IoError { .. } => return .None,
+        std.Malformed { .. } => return .None,
+    }
+    let .Some(text) = body else { return .None }
+    registryVersion(text) catch { std.json.Bad { .. } => .None }
+}
+
+priv fn readFleetText(path: str, limit: u64) -> Option<str>
+    needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let stat = std.sys.Fs.lstat(path)?
+    if !(stat.kind is .File) || stat.len > limit { return .None }
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
+    defer std.sys.Fs.close(move fd)?
+    let opened = std.sys.Fs.stat_fd(fd)?
+    if !(opened.kind is .File) || opened.file_id() != stat.file_id() { return .None }
+    let bytes = std.bytes.Bytes.new()
+    while bytes.len() <= limit {
+        let remaining = limit + 1 - bytes.len()
+        if std.sys.Fs.read_some_max(fd, mut bytes, remaining)? == 0 { break }
+    }
+    if bytes.len() > limit { return .None }
+    .Some(std.text.from_utf8(bytes.into_vec())?)
+}
+
+priv fn registryVersion(body: str) -> Option<str> fails { std.json.Bad } {
+    let docs = std.json.Cursor.new(body)
+    let .Some(doc) = docs.next_doc()? else { return .None }
+    if !docs.at_end() || doc.kind()? != .Object { return .None }
+    let .Some(version) = fleetJsonString(doc, "version")? else { return .None }
+    if canonicalStableT3(version) { .Some(version) } else { .None }
+}
+
+priv fn fleetJsonString(doc: std.json.Cursor, name: str, nested: Option<str> = .None)
+    -> Option<str> fails { std.json.Bad } {
+    let fields = doc
+    let seen = false
+    let value: Option<str> = .None
+    while fields.next_field()? is .Some(field) {
+        if field.key_eq(name) {
+            if seen { return .None }
+            seen = true
+            value = if nested.is_some() && field.value.kind()? == .Object {
+                fleetJsonString(field.value, nested ?? "")?
+            } else {
+                .Some(field.value.as_str()?)
+            }
+        }
+    }
+    value
+}
+
+priv fn canonicalStableT3(version: str) -> bool {
+    haoshoku_shared.meetsT3Floor(version) && haoshoku_shared.parseT3Version(version) == .Some(version.clone())
+}
+
+priv fn t3Core(version: str) -> Option<Vec<u64>> {
+    let end = std.num.min(version.find("+") ?? version.len(), version.find("-") ?? version.len())
+    let core: Vec<u64> = []
+    for part in version[0..end].clone().split(".") {
+        let n = part.parse_u64() catch {
+            std.Overflow { .. } => return .None,
+            std.Malformed { .. } => return .None,
+        }
+        core.push(n)
+    }
+    .Some(core)
+}
+
+/// Accept a reported stable or nightly at or below a verified stable ceiling.
+/// Below-floor versions may still be identified to plan a migration.
+pub fn t3VersionAtMost(output: str, ceiling: str) -> Option<str> {
+    if !canonicalStableT3(ceiling) { return .None }
+    let .Some(version) = haoshoku_shared.parseT3Version(output) else { return .None }
+    let .Some(actual) = t3Core(version) else { return .None }
+    let .Some(limit) = t3Core(ceiling) else { return .None }
+    // A prerelease with the same core precedes stable. Build metadata never orders releases.
+    for i in 0..3 {
+        if actual[i] > limit[i] { return .None }
+        if actual[i] < limit[i] { return .Some(version) }
+    }
+    .Some(version)
+}
+
+/// Inspect both version and resolution evidence before authorizing migration.
+pub fn installedT3Version(resolved: Option<str>, output: Option<str>, ceiling: str) -> InstalledT3Version {
+    if !canonicalStableT3(ceiling) { return .Refused }
+    if resolved.is_none() && output.is_none() { return .Absent }
+    let .Some(path) = resolved else { return .Refused }
+    let .Some(text) = output else { return .Refused }
+    if path.is_empty() { return .Refused }
+    let .Some(version) = t3VersionAtMost(text, ceiling) else { return .Refused }
+    .Verified(version)
+}
