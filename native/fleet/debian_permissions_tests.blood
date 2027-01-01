@@ -1,36 +1,48 @@
 namespace haoshoku_fleet
 
-test "debianPermissions stops before backup when changed drop-ins cannot be written or read" {
+priv fn checkDebianAccessFailure(mode: u32, action: str) needs { std.sys.Fs, std.sys.Env, std.sys.Clock }
+    fails { std.sys.IoError, std.Malformed } {
+    let tmp = std.r#test.TempDir.new()?
+    defer tmp.close()?
+    let home = tmp.join("user")?
+    parityHome(home)?
+    let unit = debianServiceUnit(home)
+    let dir = "$unit.d"
+    let loopback = "$dir/axstack-loopback.conf"
+    std.sys.Fs.make_dir_all(dir)?
+    std.sys.write_text(unit, "existing service")?
+    parityServiceRecord(home, r#"{"protocol":4,"activeVersion":"0.1.4"}"#)?
+    std.sys.write_text("$dir/axstack-path.conf", "prior path")?
+    std.sys.write_text(loopback, "SYNTHETIC_PRIVATE")?
+    let fd = std.sys.Fs.open(loopback, .ReadNonBlockNoFollow)?
+    defer std.sys.Fs.close(move fd)?
+    std.sys.set_file_mode(fd, mode)?
+    let identity = std.sys.Fs.stat_fd(fd)?.file_id()
+    let events: Vec<str> = []
+    let result = paritySetup(home, "normal", false, mut events)
+    let after = std.sys.Fs.lstat(loopback)?
+    std.sys.set_file_mode(fd, 0o600)?
+    assert after.file_id() == identity && after.mode.to_u32() & 0o777 == mode
+    assert std.sys.Fs.read_text(loopback)? == "SYNTHETIC_PRIVATE"
+    assert std.sys.Fs.read_text("$dir/axstack-path.conf")? == "prior path"
+    assert std.sys.Fs.list(dir)?.len() == 2
+    let .Held(report, reason) = result else { assert false; return }
+    assert reason.contains(action) && reason.contains("axstack-loopback.conf")
+    assert std.text.ascii_lower_str(reason).contains("permission denied")
+    assert !reason.contains(home) && !reason.contains("SYNTHETIC_PRIVATE")
+    assert report.dropIns.is_empty() && report.commands.len() == 1
+    assert events.len() == 9 && std.sys.Fs.read_text(unit)? == "existing service"
+}
+
+test "debianPermissions leaves every original intact when a changed 0444 drop-in cannot be written" {
     provide { std.sys.Host } {
-        let tmp = std.r#test.TempDir.new()?
-        defer tmp.close()?
-        for (label, mode, action) in [("readonly", 0o444u32, "write"), ("unreadable", 0o000u32, "read")] {
-            let home = tmp.join(label)?
-            parityHome(home)?
-            let unit = debianServiceUnit(home)
-            let dir = "$unit.d"
-            let loopback = "$dir/axstack-loopback.conf"
-            std.sys.Fs.make_dir_all(dir)?
-            std.sys.write_text(unit, "existing service")?
-            parityServiceRecord(home, r#"{"protocol":4,"activeVersion":"0.1.4"}"#)?
-            std.sys.write_text("$dir/axstack-path.conf", "prior path")?
-            std.sys.write_text(loopback, "SYNTHETIC_PRIVATE")?
-            setCliMode(loopback, mode)?
-            let identity = std.sys.Fs.lstat(loopback)?.file_id()
-            let events: Vec<str> = []
-            let result = paritySetup(home, "normal", false, mut events)
-            let after = std.sys.Fs.lstat(loopback)?
-            setCliMode(loopback, 0o600)?
-            assert after.file_id() == identity && after.mode.to_u32() & 0o777 == mode
-            assert std.sys.Fs.read_text(loopback)? == "SYNTHETIC_PRIVATE"
-            assert std.sys.Fs.read_text("$dir/axstack-path.conf")? == "prior path"
-            assert std.sys.Fs.list(dir)?.len() == 2
-            let .Held(report, reason) = result else { assert false; return }
-            assert reason.contains(action) && reason.contains("axstack-loopback.conf") && reason.contains("ermission denied")
-            assert !reason.contains(home) && !reason.contains("SYNTHETIC_PRIVATE")
-            assert report.dropIns.is_empty() && report.commands.len() == 1
-            assert events.len() == 9 && std.sys.Fs.read_text(unit)? == "existing service"
-        }
+        checkDebianAccessFailure(0o444, "write")?
+    }
+}
+
+test "debianPermissions names an unreadable 0000 drop-in without changing files" {
+    provide { std.sys.Host } {
+        checkDebianAccessFailure(0o000, "read")?
     }
 }
 
