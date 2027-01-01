@@ -35,9 +35,12 @@ priv fn prepareFleetSshDirectory(path: str, home: str)
 /// Read-only. Fragment, key cache and then the config with the Include.
 priv fn planFleetSsh(ssh: str, fleet: haoshoku_shared.Fleet, own: str, report: str) -> FleetSshPlan
     needs { std.sys.Fs, std.sys.Process } fails { FleetSshFailed } {
-    let step = FLEET_SSH_CONFIG_STEP.clone()
+    let step = FLEET_SSH_KEYS_STEP.clone()
     let plan = FleetSshPlan { files: [], warnings: [] }
     try {
+        // The report needs no file, so judge it first, even when the key cache is skipped or cannot be read yet.
+        let _ = fleetSshKeys(fleet, own, report, "")?
+        step = FLEET_SSH_CONFIG_STEP.clone()
         // Files behind a directory that needs its private mode to be searchable wait for that.
         for path in [ssh.clone(), "$ssh/config.d"] {
             if (fleetSshDirectoryMode(path)? ?? 0o700) & 0o100 == 0 { return plan }
@@ -98,11 +101,14 @@ priv fn publishFleetSsh(home: str, fleet: haoshoku_shared.Fleet, own: str, repor
         for file in plan.files {
             step = file.step.clone()
             if fleetSshChanged(file) {
-                writeFleetSshFile(file) catch {
+                let split = writeFleetSshFile(file) catch {
                     std.sys.IoError { kind, .. } => fail FleetSshProblem { message: "Cannot write ${file.path}: ${kind.message()}" },
                     FleetSshProblem { message } => fail FleetSshProblem { message },
                 }
                 written.push(file.path.clone())
+                if split {
+                    warn("${file.path} had another name. That name still holds the old content and is no longer linked to this file.")
+                }
             } else { setFleetSshMode(file.target, 0o600)? }
         }
         return
@@ -120,7 +126,8 @@ priv fn fleetSshChanged(file: FleetSshFile) -> bool {
 }
 
 /// Write the file completely or not at all. User text is compared with what was read just before.
-priv fn writeFleetSshFile(file: FleetSshFile) needs { std.sys.Fs } fails { FleetSshProblem, std.sys.IoError } {
+/// Returns whether the replaced file had another name, which a rename leaves with the old content.
+priv fn writeFleetSshFile(file: FleetSshFile) -> bool needs { std.sys.Fs } fails { FleetSshProblem, std.sys.IoError } {
     let (name, fd) = std.sys.AtomicFile.create(file.target, 0o600)?.into_parts()
     errdefer dropFleetSshStage(name)
     defer std.sys.Fs.close(move fd)?
@@ -132,7 +139,9 @@ priv fn writeFleetSshFile(file: FleetSshFile) needs { std.sys.Fs } fails { Fleet
             fail FleetSshProblem { message: "${file.path} changed after setup read it, so it was left alone" }
         }
     }
+    let names = if fleetSshEntry(file.target)? is .Some(stat) { stat.nlink } else { 0 }
     std.sys.Fs.rename_os(name, std.path.OsPath.from_str(file.target))?
+    names > 1
 }
 
 priv fn dropFleetSshStage(name: std.path.OsPath) needs { std.sys.Fs } { std.sys.Fs.remove_os(name) ?? () }
