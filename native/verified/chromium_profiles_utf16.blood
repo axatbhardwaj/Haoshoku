@@ -1,0 +1,45 @@
+namespace haoshoku_verified
+
+// JSON.parse keeps isolated UTF-16 code units. Blood strings are Unicode
+// scalars, so carry those escapes through the profile edit as marked hex.
+// Check syntax first, then choose a marker absent even from decoded keys.
+priv fn surrogateAt(text: str, i: u64) -> u8 {
+    if i + 6 > text.len() || text.byte(i) != 92 || text.byte(i + 1) != 117 ||
+        std.text.ascii_lower(text.byte(i + 2)) != 100 { return 0 }
+    let c = std.text.ascii_lower(text.byte(i + 3))
+    if (c >= 56 && c <= 57) || c == 97 || c == 98 { return 1 }
+    if c >= 99 && c <= 102 { return 2 }
+    0
+}
+
+priv fn preserveSurrogates(input: BrowserConfig, parsed: std.json.Value) -> (std.json.Value, str) {
+    // A literal NUL never occurs in serialized JSON.
+    let .Text(text) = input else { return (parsed.clone(), "\u{0}") }
+    if !text.contains("\\ud") && !text.contains("\\uD") { return (parsed.clone(), "\u{0}") }
+    let decoded = std.json.encode(parsed)
+    let marker = "\u{e000}!"
+    while decoded.contains(marker) { marker = "\u{e000}$marker" }
+    let pieces: Vec<str> = []
+    let i: u64 = 0
+    let start: u64 = 0
+    while i < text.len() {
+        if text.byte(i) != 92 { i += 1; continue }
+        let kind = surrogateAt(text, i)
+        if kind == 0 { i += 2; continue }
+        if kind == 1 && surrogateAt(text, i + 6) == 2 { i += 12; continue }
+        pieces.push(text[start..i].clone())
+        pieces.push(marker.clone())
+        let hex = text[i + 2..i + 6].clone()
+        let lower = std.text.ascii_lower_str(hex)
+        pieces.push(lower.clone())
+        i += 6
+        start = i
+    }
+    if pieces.is_empty() { return (parsed.clone(), "\u{0}") }
+    pieces.push(text[start..text.len()].clone())
+    let modified = std.text.join(pieces, "").into_bytes()
+    let root = std.json.decode_value_bytes(modified.view_of(), std.json.MAX_VALUE_DEPTH) catch {
+        std.json.Bad { .. } => return (parsed.clone(), "\u{0}")
+    }
+    (root, marker)
+}
