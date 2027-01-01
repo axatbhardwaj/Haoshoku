@@ -10,14 +10,14 @@ priv fn installParuInTemporaryDirectory(temporaryRoot: str, options: haoshoku_ru
     let (pid, nonce) = std.sys.Fs.temp_seed("haoshoku-paru")
     let build = std.os.temp_name(temporaryRoot, "haoshoku-paru", pid, nonce)
     std.sys.Fs.create_dir_mode(build, 0o700) catch {
-        _ => {
+        std.sys.IoError { .. } => {
             warn("Could not create a temporary build directory for paru.")
             return false
         },
     }
     defer {
         std.sys.Fs.remove_tree(build) catch {
-            _ => warn("Could not clean up the temporary paru build directory.")
+            std.sys.IoError { .. } => warn("Could not clean up the temporary paru build directory.")
         }
     }
 
