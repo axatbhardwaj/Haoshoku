@@ -1,0 +1,141 @@
+namespace haoshoku_tooling
+
+pub struct GitSetup {
+    home: str,
+    options: haoshoku_runtime.Options,
+    stageRoot: str = "",
+}
+
+@derive(Copy, Eq)
+pub enum GitLogLevel { Info, Warning, Error }
+
+pub enum GitSetupResult { Configured(GitAgent), Cancelled }
+
+priv struct GitProfile {
+    name: str,
+    directory: str,
+    filename: str,
+    legacyDirectory: str,
+    legacyFilename: str,
+}
+
+priv const GIT_PERSONAL: GitProfile = GitProfile {
+    name: "personal", directory: "dev", filename: ".gitconfig.dev",
+    legacyDirectory: "personal", legacyFilename: ".gitconfig.personal",
+}
+priv const GIT_WORK: GitProfile = GitProfile {
+    name: "work", directory: "Work", filename: ".gitconfig.work",
+    legacyDirectory: "work", legacyFilename: ".gitconfig.work",
+}
+
+priv struct GitIdentity { email: str, username: str, githubUser: str }
+
+// None ends the text question group. Blank replies finish the group but do
+// not replace an existing profile, matching the original prompt behavior.
+priv fn readGitIdentity(name: str, ask: str -> Option<str>) -> Option<GitIdentity> {
+    let .Some(email) = ask("Enter $name email") else { return .None }
+    let .Some(username) = ask("Enter $name username") else { return .None }
+    let .Some(githubUser) = ask("Enter GitHub username for $name") else { return .None }
+    for value in [email.clone(), username.clone(), githubUser.clone()] {
+        if value.is_empty() || value.contains("\x00") { return .None }
+    }
+    .Some(GitIdentity { email, username, githubUser })
+}
+
+priv fn gitConfigValue(value: str, quoted: bool = false) -> str {
+    let escaped = value.replace("\\", "\\\\").replace("\"", "\\\"")
+        .replace("\n", "\\n").replace("\t", "\\t").replace("\x08", "\\b")
+    if quoted || escaped != value || value.contains("#") || value.contains(";") || value.trim() != value {
+        "\"$escaped\""
+    } else { escaped }
+}
+
+priv fn gitSshKeyArgument(path: str) -> str {
+    let portable = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_./-"
+    let index: u64 = 0
+    while index < path.len() {
+        let end = index + std.text.decode_char(path, index).len
+        if !portable.contains(path[index..end]) { return std.os.shell_quote(path) }
+        index = end
+    }
+    path.clone()
+}
+
+priv fn gitProfileText(identity: GitIdentity, key: str, signing: bool) -> str {
+    let email = gitConfigValue(identity.email)
+    let name = gitConfigValue(identity.username)
+    let github = gitConfigValue(identity.githubUser, true)
+    let user = "[user]\n    email = $email\n    name = $name"
+    let signingKey = if signing { "\n    signingkey = ${gitConfigValue(key)}" } else { "" }
+    let githubSection = "\n\n[github]\n    user = $github\n"
+    if !signing { return "$user$githubSection" }
+    let command = gitConfigValue("ssh -i ${gitSshKeyArgument(key)}", true)
+    "$user$signingKey$githubSection\n[commit]\n    gpgsign = true\n\n[gpg]\n    format = ssh\n\n[core]\n    sshCommand = $command\n"
+}
+
+priv fn createGitProfile(profile: GitProfile, home: str, sshDir: str, options: haoshoku_runtime.Options,
+    ask: str -> Option<str>, run: (Vec<str>, haoshoku_runtime.Options) -> haoshoku_runtime.Outcome,
+    log: (GitLogLevel, str) -> ()) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let name = profile.name
+    let dir = std.path.join(home, profile.directory)
+    let path = std.path.join(dir, profile.filename)
+    log(.Info, "--- Setting up $name Git profile ---")
+    ensureGitDir(dir, 0o777)?
+    let .Some(identity) = readGitIdentity(name, ask) else {
+        log(.Error, "Missing information. Skipping profile creation.")
+        return
+    }
+
+    requireGitDir(dir)?
+    let _ = gitEntry(path, .File)?
+    requireGitDir(sshDir)?
+    let key = "$sshDir/${name}_key"
+    let signing = prepareGitKey(key, name, identity.email, options, run, log)?
+    requireGitDir(dir)?
+    writeGitProfile(path, gitProfileText(identity, key, signing))?
+    log(.Info, "Created $path")
+}
+
+priv fn gitInclude(profile: GitProfile) -> str {
+    let directory = profile.directory
+    "[includeIf \"gitdir:~/$directory/\"]\n    path = ~/$directory/${profile.filename}\n"
+}
+
+/// Setup owns the outer confirmation. Return agent data so it can also
+/// forward a newly started agent to subsequent commands in the same run.
+pub fn configureGit(input: GitSetup, confirmWork: (str, bool) -> haoshoku_runtime.Confirmation,
+    ask: str -> Option<str>, run: (Vec<str>, haoshoku_runtime.Options) -> haoshoku_runtime.Outcome,
+    log: (GitLogLevel, str) -> ()) -> GitSetupResult
+    needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { std.sys.IoError } {
+    log(.Info, "Configuring Git...")
+    let home = resolveGitDir(input.home)?
+    let stage = gitStageRoot(input.stageRoot, home)?
+    let workExists = migrateGitWork(home, log)?
+    warnLegacyGitProfile(home, GIT_PERSONAL, log)?
+    warnLegacyGitProfile(home, GIT_WORK, log)?
+    let sshDir = std.path.join(home, ".ssh")
+    ensureGitDir(sshDir, 0o700)?
+
+    let agent = startGitAgent(input.options, run, log)
+    let options = agent.commandOptions(input.options)
+    let includeWork = match confirmWork("Do you want to create a work Git profile?", true) {
+        .Accepted => {
+            createGitProfile(GIT_WORK, home, sshDir, options, ask, run, log)?
+            true
+        },
+        .Declined => workExists,
+        .Cancelled => return .Cancelled,
+    }
+    createGitProfile(GIT_PERSONAL, home, sshDir, options, ask, run, log)?
+
+    let personal = gitInclude(GIT_PERSONAL)
+    let global = if includeWork { "$personal${gitInclude(GIT_WORK)}" } else { personal }
+    let path = std.path.join(home, ".gitconfig")
+    if deployGitGlobal(path, stage, global)? {
+        log(.Info, "Created global git config at $path")
+    } else {
+        log(.Info, "Global git config at $path already up to date — left untouched.")
+    }
+    log(.Warning, "ACTION REQUIRED: Copy the contents of the .pub files in ~/.ssh and add them to your GitHub accounts.")
+    .Configured(agent)
+}
