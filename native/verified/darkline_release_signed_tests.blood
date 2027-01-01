@@ -14,6 +14,17 @@ priv fn signFixture(dir: str, data: str) -> str
     std.sys.Fs.read_text("$dir/public")?
 }
 
+priv fn swapFixture(root: str, target: str, fault: str, file: str)
+    needs { std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Net,
+        std.sys.Poll, std.sys.Signals } {
+    let path = "$root/$file"
+    assert completed(haoshoku_runtime.execute(["/usr/bin/mv", path.clone(), target.clone()]))
+    let args: Vec<str> = if fault == "replace" { ["/usr/bin/cp"] } else { ["/usr/bin/ln", "-s"] }
+    args.push(target.clone())
+    args.push(path.clone())
+    assert completed(haoshoku_runtime.execute(args))
+}
+
 priv fn signedCase(fault: str, reason: str, count: u64)
     needs { std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Net,
         std.sys.Poll, std.sys.Signals } fails { std.sys.IoError, std.Malformed } {
@@ -46,7 +57,8 @@ priv fn signedCase(fault: str, reason: str, count: u64)
     if fault == "length" { std.sys.write_text("$dir/signature", "x".repeat(65))? }
     let base = "https://anoma.ly/release/darkline"
     let requests: Vec<str> = []
-    let channel = if fault == "fallback" { "dev" } else { "stable" }
+    let channel = if fault == "fallback" || fault == "link-dev.json" { "dev" } else { "stable" }
+    let target = "$dir/target"
     let verified = false
     let release = acquire(root, "arm64", true, key) { argv, opts =>
         assert opts.cwd == root && opts.timeoutMs == 60000 && opts.ignoreInput
@@ -54,12 +66,16 @@ priv fn signedCase(fault: str, reason: str, count: u64)
             assert requests.len() == (if channel == "dev" { 4 } else { 3 }) && !verified && fault != "length"
             let result = haoshoku_runtime.execute(argv, opts)
             verified = completed(result)
+            if fault == "link-key.pem" { swapFixture(root, target, fault, "key.pem") }
+            if fault == "link-signature" { swapFixture(root, target, fault, "SHA256SUMS.sig") }
+            if fault == "link-sums" || fault == "replace" { swapFixture(root, target, fault, "SHA256SUMS") }
             if fault == "verify-output" { result.stdout = "unknown" }
             return result
         }
         if argv[0] == "/usr/bin/sha256sum" {
-            assert verified && requests.len() == count
+            assert verified && (requests.len() == count || fault.starts_with("link-") || fault == "replace")
             let result = haoshoku_runtime.execute(argv, opts)
+            if fault == "link-final" { swapFixture(root, target, fault, "release.tar.gz") }
             if fault == "hash-output" { result.stdout.push("trailing") }
             return result
         }
@@ -83,8 +99,17 @@ priv fn signedCase(fault: str, reason: str, count: u64)
         assert info.kind is .File && info.len == 0 && (info.mode & 0o7777) == 0o600
         let copied = haoshoku_runtime.execute(["/usr/bin/cp", "$dir/$source", path], opts)
         assert completed(copied)
+        if fault == "link-$output" { swapFixture(root, target, fault, output) }
         let status = if fault == source { "302" } else if fault == "missing-$source" { "404" } else { "200" }
         haoshoku_runtime.Outcome { code: 0, stdout: status }
+    }
+    if fault.starts_with("link-") || fault == "replace" {
+        let original = if fault == "link-key.pem" { "public" }
+            else if fault == "link-signature" { "signature" }
+            else if fault == "link-final" || fault == "link-release.tar.gz" { "archive" }
+            else if fault.ends_with(".json") { "manifest" } else { "sums" }
+        assert std.sys.Fs.read(target)? == std.sys.Fs.read("$dir/$original")?
+        assert !release.ok && release.tarball.is_empty() && release.channel.is_empty()
     }
     assert requests.len() == count
     assert release.reason == reason
@@ -134,4 +159,40 @@ test "duplicate signed rows are malformed and distinct matches are ambiguous" {
         signedCase("duplicate", "invalid-checksums", 3)?
         signedCase("ambiguous", "ambiguous-release-artifact", 3)?
     }
+}
+
+test "refuse substitution link-stable.json" {
+    provide { std.sys.Host } { signedCase("link-stable.json", "io-error", 1)? }
+}
+
+test "refuse substitution link-dev.json" {
+    provide { std.sys.Host } { signedCase("link-dev.json", "io-error", 2)? }
+}
+
+test "refuse substitution link-SHA256SUMS" {
+    provide { std.sys.Host } { signedCase("link-SHA256SUMS", "io-error", 2)? }
+}
+
+test "refuse substitution link-sums" {
+    provide { std.sys.Host } { signedCase("link-sums", "io-error", 3)? }
+}
+
+test "refuse substitution link-signature" {
+    provide { std.sys.Host } { signedCase("link-signature", "io-error", 3)? }
+}
+
+test "refuse substitution link-key.pem" {
+    provide { std.sys.Host } { signedCase("link-key.pem", "io-error", 3)? }
+}
+
+test "refuse substitution replace" {
+    provide { std.sys.Host } { signedCase("replace", "io-error", 3)? }
+}
+
+test "refuse substitution link-release.tar.gz" {
+    provide { std.sys.Host } { signedCase("link-release.tar.gz", "io-error", 4)? }
+}
+
+test "refuse substitution link-final" {
+    provide { std.sys.Host } { signedCase("link-final", "io-error", 4)? }
 }
