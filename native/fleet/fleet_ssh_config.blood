@@ -52,29 +52,84 @@ priv fn fleetSshIncludeLine(bytes: Vec<u8>, start: u64, end: u64) -> bool {
 priv fn fleetSshBlank(byte: u8) -> bool { byte == 32 || byte == 9 }
 
 /// True only for text this library could have written for the same tailnet, including
-/// hosts since removed from the manifest. Protects files that a managed link points to.
+/// hosts since removed from the manifest. Any other line belongs to the user.
 priv fn ownedFleetSshBlocks(text: str, tailnet: str) -> bool {
     if text.is_empty() { return true }
     if !text.ends_with("\n") { return false }
     for block in text[0..text.len() - 1].clone().split("\n\n") {
         let lines = block.split("\n")
-        if lines.len() < 4 || !lines[0].starts_with("Host ") { return false }
-        let name = lines[0][5..lines[0].len()].clone()
-        let last = lines[lines.len() - 1].clone()
-        if name.is_empty() || lines[1] != "  HostName $name.$tailnet" || !lines[2].starts_with("  User ") {
-            return false
-        }
-        if last != "  StrictHostKeyChecking yes" && last != "  StrictHostKeyChecking accept-new" { return false }
+        if lines.len() < 4 { return false }
+        let name = fleetSshValue(lines[0], "Host ")
+        if name.is_empty() || lines[1] != "  HostName $name.$tailnet" { return false }
+        if fleetSshValue(lines[2], "  User ").is_empty() { return false }
+        let policy = std.text.join(lines.slice(3, lines.len()), "\n")
+        if policy == "  UserKnownHostsFile ~/.ssh/known_hosts_fleet\n  StrictHostKeyChecking yes" { continue }
+        let identified = lines.len() == 5 && !fleetSshValue(lines[3], "  IdentityFile ~/.ssh/").is_empty()
+        if lines.len() != 4 && !identified { return false }
+        if lines[lines.len() - 1] != "  StrictHostKeyChecking accept-new" { return false }
     }
     true
+}
+
+/// The single word after a prefix, or nothing.
+priv fn fleetSshValue(line: str, prefix: str) -> str {
+    if !line.starts_with(prefix) { return "" }
+    let value = line[prefix.len()..line.len()].clone()
+    for i in 0..value.len() {
+        if value.byte(i) <= 32 { return "" }
+    }
+    value
 }
 
 priv fn ownedFleetSshCache(text: str, tailnet: str) -> bool {
     for line in text.split("\n") {
         if line.is_empty() { continue }
-        let comma = line.find(",") ?? 0
-        let name = line[0..comma].clone()
-        if name.is_empty() || !line.starts_with("$name,$name.$tailnet ") { return false }
+        let name = line[0..line.find(",") ?? 0].clone()
+        let prefix = "$name,$name.$tailnet "
+        if name.is_empty() || !line.starts_with(prefix) { return false }
+        if !validFleetSshKey(line[prefix.len()..line.len()].clone()) { return false }
     }
     true
+}
+
+// Client keywords from ssh_config(5), with older names that OpenSSH still reads.
+priv const SSH_CLIENT_KEYWORDS: str = r#" addkeystoagent addressfamily batchmode bindaddress bindinterface
+ canonicaldomains canonicalizefallbacklocal canonicalizehostname canonicalizemaxdots canonicalizepermittedcnames
+ casignaturealgorithms certificatefile challengeresponseauthentication channeltimeout checkhostip cipher ciphers
+ clearallforwardings compression connectionattempts connecttimeout controlmaster controlpath controlpersist
+ dsaauthentication dynamicforward enableescapecommandline enablesshkeysign escapechar exitonforwardfailure
+ fingerprinthash forkafterauthentication forwardagent forwardx11 forwardx11timeout forwardx11trusted gatewayports
+ globalknownhostsfile gssapiauthentication gssapidelegatecredentials hashknownhosts host hostbasedacceptedalgorithms
+ hostbasedauthentication hostbasedkeytypes hostkeyalgorithms hostkeyalias hostname identitiesonly identityagent
+ identityfile ignoreunknown include ipqos kbdinteractiveauthentication kbdinteractivedevices kexalgorithms
+ knownhostscommand localcommand localforward loglevel logverbose macs match nohostauthenticationforlocalhost
+ numberofpasswordprompts obscurekeystroketiming passwordauthentication permitlocalcommand permitremoteopen
+ pkcs11provider port preferredauthentications protocol proxycommand proxyjump proxyusefdpass
+ pubkeyacceptedalgorithms pubkeyacceptedkeytypes pubkeyauthentication refuseconnection rekeylimit remotecommand
+ remoteforward requesttty requiredrsasize revokedhostkeys rsaauthentication securitykeyprovider sendenv
+ serveralivecountmax serveraliveinterval sessiontype setenv skeyauthentication stdinnull streamlocalbindmask
+ streamlocalbindunlink stricthostkeychecking syslogfacility tag tcpkeepalive tunnel tunneldevice updatehostkeys
+ usekeychain useprivilegedport user userknownhostsfile useroaming verifyhostkeydns versionaddendum visualhostkey
+ warnweakcrypto xauthlocation "#
+
+/// A linked config must read as client configuration on every line. Without any
+/// setting the file says nothing about itself, so its name must be the managed one.
+priv fn clientFleetSshConfig(bytes: Vec<u8>, named: bool) -> bool {
+    let known = SSH_CLIENT_KEYWORDS.replace("\n", "")
+    let settings = false
+    let start: u64 = 0
+    while start < bytes.len() {
+        let end = std.bytes.find_byte(bytes, start, bytes.len(), 10)
+        let from = start
+        start = end + 1
+        while from < end && (fleetSshBlank(bytes[from]) || bytes[from] == 13) { from += 1 }
+        if from == end || bytes[from] == 35 { continue }
+        let first = from
+        while from < end && std.text.is_ascii_alnum(bytes[from]) { from += 1 }
+        let word = std.text.ascii_lower_str(std.text.from_utf8_lossy(bytes.view_of()[first..from]))
+        if word.is_empty() || !known.contains(" $word ") { return false }
+        if from == end || !(fleetSshBlank(bytes[from]) || bytes[from] == 61 || bytes[from] == 34) { return false }
+        settings = true
+    }
+    settings || named
 }
