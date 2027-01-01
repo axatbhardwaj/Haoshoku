@@ -99,18 +99,9 @@ priv fn publishArdia(dir: str, old: Option<std.sys.Stat>, text: [u8]) -> bool
     let pending = std.sys.Fs.lstat(temp)?
     if !(pending.kind is .File) || pending.file_id() != owned.file_id() ||
         (pending.mode.to_u32() & 0o777) != mode { fail std.sys.io(.Invalid, path) }
+    // A concurrent writer can still race the final check and rename.
     if inspectArdia(dir, false)? != old { return false }
-    if old.is_none() {
-        // A first run must not overwrite a file created after the last check.
-        std.sys.Fs.link_os(name, std.path.OsPath.from_str(path)) catch {
-            std.sys.IoError { kind, .. } => {
-                if kind is .Exists { return false }
-                fail std.sys.io(kind, path)
-            }
-        }
-    } else {
-        std.sys.Fs.rename(temp, path)?
-    }
+    std.sys.Fs.rename(temp, path)?
     true
 }
 
