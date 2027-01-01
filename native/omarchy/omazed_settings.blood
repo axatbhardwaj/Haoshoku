@@ -144,13 +144,17 @@ priv fn discardOmazedStage(name: std.path.OsPath, owned: std.sys.Stat) needs { s
 }
 
 priv fn finishOmazedPublication(directory: OmazedDirectory, destination: str, temporary: str,
-    staged: std.sys.Stat, old: Option<OmazedEntry>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    staged: std.sys.Stat, old: Option<OmazedEntry>, warn: str -> ())
+    needs { std.sys.Fs } fails { std.sys.IoError } {
     checkOmazedDestination(directory, destination, old)?
     if !sameOmazedMeta(staged, std.sys.Fs.lstat(temporary)?) {
         fail std.sys.io(.WouldBlock, temporary)
     }
-    if old.is_some() {
+    if old is .Some(expected) {
+        let entry = std.sys.Fs.lstat(destination)?
+        if !sameOmazedMeta(expected.stat, entry) { fail std.sys.io(.WouldBlock, destination) }
         std.sys.Fs.rename(temporary, destination)?
+        warnHardLinkReplacement(destination, entry, warn)
     } else {
         // Publish the closed file without overwriting an entry that won the race.
         std.sys.Fs.link_os(std.path.OsPath.from_str(temporary), std.path.OsPath.from_str(destination))?
@@ -158,7 +162,8 @@ priv fn finishOmazedPublication(directory: OmazedDirectory, destination: str, te
 }
 
 priv fn publishOmazedFile(directory: OmazedDirectory, name: str, old: Option<OmazedEntry>,
-    bytes: Vec<u8>, mode: u32) -> OmazedEntry needs { std.sys.Fs } fails { std.sys.IoError } {
+    bytes: Vec<u8>, mode: u32, warn: str -> ()) -> OmazedEntry
+    needs { std.sys.Fs } fails { std.sys.IoError } {
     checkOmazedDirectory(directory)?
     let destination = std.path.join(directory.resolved, name)
     let stage = std.sys.AtomicFile.create(destination, 0o600)?
@@ -179,11 +184,11 @@ priv fn publishOmazedFile(directory: OmazedDirectory, name: str, old: Option<Oma
         omazedPermissions(staged) != mode || staged.len != bytes.len() {
         fail std.sys.io(.WouldBlock, temporary)
     }
-    finishOmazedPublication(directory, destination, temporary, staged, old)?
+    finishOmazedPublication(directory, destination, temporary, staged, old, warn)?
     OmazedEntry { stat: staged, file: .Some(OmazedFile { stat: staged, bytes: bytes.clone() }) }
 }
 
-priv fn backupOmazedSettings(directory: OmazedDirectory, file: OmazedFile, stamp: i64)
+priv fn backupOmazedSettings(directory: OmazedDirectory, file: OmazedFile, stamp: i64) -> str
     needs { std.sys.Fs } fails { std.sys.IoError } {
     let base = "$OMAZED_SETTINGS.bak.$stamp"
     let suffix: u64 = 0
@@ -192,20 +197,20 @@ priv fn backupOmazedSettings(directory: OmazedDirectory, file: OmazedFile, stamp
         let name = "$base$tail"
         let path = std.path.join(directory.resolved, name)
         if omazedStat(path)?.is_none() {
-            let _ = publishOmazedFile(directory, name, .None, file.bytes, omazedPermissions(file.stat)) catch {
+            let _ = publishOmazedFile(directory, name, .None, file.bytes, omazedPermissions(file.stat), { _ => () }) catch {
                 std.sys.IoError { kind, path: label } => {
                     if !(kind is .Exists) { fail std.sys.io(kind, label) }
                     suffix += 1
                     continue
                 },
             }
-            return
+            return path
         }
         suffix += 1
     }
 }
 
-priv fn selectOmazedSettings(zed: str, timestamp: Option<i64>) -> Option<OmazedEdit>
+priv fn selectOmazedSettings(zed: str, timestamp: Option<i64>, onBackup: str -> (), warn: str -> ()) -> Option<OmazedEdit>
     needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, std.Malformed, OmazedJsoncError } {
     let directory = openOmazedDirectory(zed)?
     let path = std.path.join(directory.resolved, OMAZED_SETTINGS)
@@ -216,14 +221,16 @@ priv fn selectOmazedSettings(zed: str, timestamp: Option<i64>) -> Option<OmazedE
     if edited == originalText { return .None }
     let mode: u32 = if file is .Some(existing) {
         let stamp = timestamp ?? (std.sys.Clock.wall().ns / 1000000)
-        backupOmazedSettings(directory, existing, stamp)?
+        let backup = backupOmazedSettings(directory, existing, stamp)?
+        onBackup(backup)
         omazedPermissions(existing.stat)
     } else { 0o600 }
-    let applied = publishOmazedFile(directory, OMAZED_SETTINGS, original, std.bytes.of_str(edited), mode)?
+    let applied = publishOmazedFile(directory, OMAZED_SETTINGS, original, std.bytes.of_str(edited), mode, warn)?
     .Some(OmazedEdit { directory: directory, original: original, applied: applied })
 }
 
-priv fn restoreOmazedLink(directory: OmazedDirectory, destination: str, link: str, current: Option<OmazedEntry>)
+priv fn restoreOmazedLink(directory: OmazedDirectory, destination: str, link: str, current: Option<OmazedEntry>,
+    warn: str -> ())
     needs { std.sys.Fs } fails { std.sys.IoError } {
     // Recreate the link beside its destination so relative targets keep the
     // same meaning. The regular reservation provides a unique sibling name.
@@ -247,19 +254,19 @@ priv fn restoreOmazedLink(directory: OmazedDirectory, destination: str, link: st
     if !(staged.kind is .Symlink) || std.sys.Fs.read_link(pending)? != link {
         fail std.sys.io(.WouldBlock, pending)
     }
-    finishOmazedPublication(directory, destination, pending, staged, current)?
+    finishOmazedPublication(directory, destination, pending, staged, current, warn)?
 }
 
-priv fn rollbackOmazedSettings(edit: OmazedEdit) needs { std.sys.Fs } fails { std.sys.IoError } {
+priv fn rollbackOmazedSettings(edit: OmazedEdit, warn: str -> ()) needs { std.sys.Fs } fails { std.sys.IoError } {
     let current: Option<OmazedEntry> = .Some(edit.applied.clone())
     let directory = edit.directory
     let path = std.path.join(directory.resolved, OMAZED_SETTINGS)
     checkOmazedDestination(directory, path, current)?
     if edit.original is .Some(old) {
         if old.link is .Some(link) {
-            restoreOmazedLink(directory, path, link, current)?
+            restoreOmazedLink(directory, path, link, current, warn)?
         } else if old.file is .Some(file) {
-            let _ = publishOmazedFile(directory, OMAZED_SETTINGS, current, file.bytes, omazedPermissions(file.stat))?
+            let _ = publishOmazedFile(directory, OMAZED_SETTINGS, current, file.bytes, omazedPermissions(file.stat), warn)?
         }
     } else {
         std.sys.Fs.remove(path)?
