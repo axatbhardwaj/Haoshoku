@@ -1,0 +1,169 @@
+namespace haoshoku_shared
+
+/// Packaged resolves from the executable. Root takes an asset directory, Fixture takes JSON text.
+pub enum FleetSource { Packaged, Root(str), Fixture(str) }
+pub struct FleetError { message: str }
+pub struct Fleet { name: str, tailnet: str, hosts: Vec<Host> }
+pub struct Host {
+    hostname: str, role: str, os: haoshoku_arguments.Os, deviceType: Option<str>,
+    sshUser: str, transport: str, identityFile: Option<str>,
+}
+
+priv fn invalidFleet(field: str) -> FleetError {
+    FleetError { message: "Invalid fleet manifest: $field" }
+}
+
+priv fn dnsLabel(label: str) -> bool {
+    if label.is_empty() || label.len() > 63 || label.starts_with("-") || label.ends_with("-") { return false }
+    for i in 0..label.len() {
+        let c = label.byte(i)
+        if !std.text.is_ascii_alnum(c) && c != 45 { return false }
+    }
+    true
+}
+
+priv fn dnsSuffix(name: str) -> bool {
+    let labels = name.split(".")
+    if labels.len() < 2 { return false }
+    for label in labels {
+        if !dnsLabel(label) { return false }
+    }
+    let last = labels[labels.len() - 1]
+    for i in 0..last.len() {
+        if std.text.is_ascii_alpha(last.byte(i)) { return true }
+    }
+    false
+}
+
+priv fn validUser(user: str) -> bool {
+    if user.is_empty() || !(std.text.is_ascii_alpha(user.byte(0)) || user.byte(0) == 95) { return false }
+    for i in 1..user.len() {
+        let c = user.byte(i)
+        if c == 36 { return i + 1 == user.len() }
+        if !std.text.is_ascii_alnum(c) && c != 95 && c != 45 { return false }
+    }
+    true
+}
+
+priv fn validIdentity(file: str) -> bool {
+    if file.is_empty() || file == "." || file == ".." { return false }
+    for i in 0..file.len() {
+        let c = file.byte(i)
+        if !std.text.is_ascii_alnum(c) && c != 95 && c != 45 && c != 46 { return false }
+    }
+    true
+}
+
+priv fn checkFields(value: std.json.Cursor, allowed: Vec<str>, label: str)
+    fails { FleetError, std.json.Bad } {
+    if value.kind()? != .Object { fail invalidFleet("$label must be an object") }
+    let fields = value
+    let seen: Vec<str> = []
+    while fields.next_field()? is .Some(field) {
+        let known = for key in allowed {
+            if field.key_eq(key) {
+                if seen.contains(key) { fail invalidFleet(key) }
+                seen.push(key.clone())
+                break true
+            }
+        } else { false }
+        if !known { fail invalidFleet("$label has an unsupported field") }
+    }
+}
+
+priv fn fleetString(object: std.json.Cursor, key: str) -> str fails { FleetError, std.json.Bad } {
+    let .Some(value) = object.get_field(key)? else { fail invalidFleet(key) }
+    if value.kind()? != .Str { fail invalidFleet(key) }
+    value.as_str()?
+}
+
+priv fn parseHost(row: std.json.Cursor) -> Host fails { FleetError, std.json.Bad } {
+    checkFields(row, ["hostname", "role", "os", "deviceType", "sshUser", "transport", "identityFile"], "host")?
+    let hostname = fleetString(row, "hostname")?
+    if !dnsLabel(hostname) { fail invalidFleet("hostname") }
+    let role = fleetString(row, "role")?
+    if role != "control" && role != "access" && role != "worker" { fail invalidFleet("role") }
+    let os: haoshoku_arguments.Os = match fleetString(row, "os")? {
+        "arch" => .Arch,
+        "debian" => .Debian,
+        _ => fail invalidFleet("os"),
+    }
+    let deviceType: Option<str> = .None
+    if os == .Arch {
+        let device = fleetString(row, "deviceType")?
+        for known in DEVICE_TYPES {
+            if device == known { deviceType = .Some(device.clone()) }
+        }
+        if deviceType.is_none() { fail invalidFleet("deviceType") }
+    } else if row.get_field("deviceType")?.is_some() { fail invalidFleet("deviceType") }
+    let sshUser = fleetString(row, "sshUser")?
+    if !validUser(sshUser) { fail invalidFleet("sshUser") }
+    let transport = fleetString(row, "transport")?
+    if transport != "tailscale" && transport != "openssh" { fail invalidFleet("transport") }
+    let identityFile: Option<str> = .None
+    if row.get_field("identityFile")?.is_some() {
+        let file = fleetString(row, "identityFile")?
+        if transport != "openssh" || !validIdentity(file) { fail invalidFleet("identityFile") }
+        identityFile = .Some(file)
+    }
+    Host { hostname, role, os, deviceType, sshUser, transport, identityFile }
+}
+
+priv fn parseFleet(text: str) -> Fleet fails { FleetError, std.json.Bad } {
+    let docs = std.json.Cursor.new(text)
+    let .Some(root) = docs.next_doc()? else { fail invalidFleet("JSON") }
+    if !docs.at_end() { fail invalidFleet("JSON") }
+    checkFields(root, ["name", "tailnet", "hosts"], "root")?
+    let name = fleetString(root, "name")?
+    if trimT3(name).is_empty() { fail invalidFleet("name") }
+    let tailnet = fleetString(root, "tailnet")?
+    if !dnsSuffix(tailnet) { fail invalidFleet("tailnet") }
+    let .Some(array) = root.get_field("hosts")? else { fail invalidFleet("hosts") }
+    if array.kind()? != .Array { fail invalidFleet("hosts") }
+    let rows = array
+    let hosts: Vec<Host> = []
+    let names: Map<str, bool> = Map.new()
+    while rows.next_elem()? is .Some(row) {
+        let host = parseHost(row)?
+        let key = std.text.ascii_lower_str(host.hostname)
+        if names.get(key) ?? false { fail invalidFleet("duplicate hostname") }
+        names.insert(key, true)
+        hosts.push(host)
+    }
+    Fleet { name, tailnet, hosts }
+}
+
+priv fn fleetText(source: FleetSource) -> str needs { std.sys.Fs, std.sys.Process }
+    fails { std.sys.IoError, std.Malformed } {
+    let root = match source {
+        .Packaged => haoshoku_files.projectRoot()?,
+        .Root(path) => path.clone(),
+        .Fixture(text) => return text.clone(),
+    }
+    std.sys.Fs.read_text(std.path.join(root, "configs/fleet.json"))?
+}
+
+pub fn loadFleet(source: FleetSource = .Packaged) -> Fleet
+    needs { std.sys.Fs, std.sys.Process } fails { FleetError } {
+    let text = fleetText(source) catch {
+        std.sys.IoError { .. } => fail invalidFleet("cannot read configs/fleet.json"),
+        std.Malformed { .. } => fail invalidFleet("UTF-8"),
+    }
+    parseFleet(text) catch {
+        std.json.Bad { .. } => fail invalidFleet("JSON"),
+        FleetError { message } => fail FleetError { message },
+    }
+}
+
+pub fn lookupHost(fleet: Fleet, hostname: str) -> Option<Host> {
+    for host in fleet.hosts {
+        if host.hostname == hostname { return .Some(host.clone()) }
+    }
+    .None
+}
+
+pub fn getArchFleetHost(fleet: Fleet, hostname: str, os: haoshoku_arguments.Os) -> Option<Host> {
+    if os != .Arch { return .None }
+    let .Some(host) = lookupHost(fleet, hostname) else { return .None }
+    if host.os == .Arch { .Some(host) } else { .None }
+}
