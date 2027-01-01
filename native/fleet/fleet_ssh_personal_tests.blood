@@ -43,6 +43,9 @@ test "fleetSshPersonal files behind managed names are never rewritten" {
             (keys.clone(), "", "# mine\n$SSH_OLD_KEYS"),
             (keys.clone(), "", "iobook,iobook.lab.t1 # mine\n"),
             (keys.clone(), "dotfiles/authorized_keys", ""),
+            // Fleet-style text in a neighbouring file still belongs to that file.
+            (keys.clone(), ".ssh/known_hosts", SSH_OLD_KEYS.clone()),
+            (blocks.clone(), ".ssh/config.d/other", SSH_OLD_BLOCK.clone()),
         ]
         let touched = ""
         for i in 0..cases.len() {
