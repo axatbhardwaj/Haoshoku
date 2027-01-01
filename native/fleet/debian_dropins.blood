@@ -77,7 +77,7 @@ priv fn configureDebianDropIns(home: str, uid: u64,
         for edit in edits {
             let path = "$dir/${edit.name}"
             if edit.bytes is .Some(bytes) {
-                let regular: Option<std.sys.Stat> = if edit.entry is .Some(entry) && entry.kind is .File { .Some(entry.clone()) } else { .None }
+                let regular: Option<std.sys.Stat> = if edit.entry is .Some(entry) && entry.kind is .File { .Some(entry) } else { .None }
                 let mode: Option<u32> = if regular is .Some(entry) { .Some(entry.mode.to_u32() & 0o777) } else { .None }
                 publishDebianDropIn(path, bytes, mode)?
                 changed.push(edit.name.clone())
