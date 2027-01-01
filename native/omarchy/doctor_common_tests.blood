@@ -128,6 +128,8 @@ priv fn assertDoctorIconCap(capList: bool) {
     assert calls == expected
     let findings = result.report.findings
     assert findings.len() == 1 && findings[0].area == "appearance" && doctorExitCode(findings) == 1
+    let probe = if capList { "Omarchy icon list" } else { "Omarchy current icon" }
+    assert findings[0].message == "$probe output was too long to read fully."
     assert findings[0].evidence == (if capList { "exit 0" } else { "exit 7" })
     assert !formatDoctorReport(result.report).contains("Papercraft")
 }

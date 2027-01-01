@@ -178,6 +178,8 @@ priv fn assertDoctorSessionCap(capMonitor: bool) {
     })
     assert calls == [MONITOR_ARGV, ERRORS_ARGV] && findings.len() == (if capMonitor { 1 } else { 2 })
     let fault = findings[findings.len() - 1]
+    let probe = if capMonitor { "Monitor service" } else { "Hyprland config error" }
+    assert fault.message == "$probe output was too long to read fully."
     assert fault.area == (if capMonitor { "monitors" } else { "hyprland" })
     assert doctorExitCode(findings) == 1 && fault.class is .Broken && fault.evidence == "exit 0"
 }

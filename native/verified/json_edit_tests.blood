@@ -1,0 +1,22 @@
+namespace haoshoku_verified
+
+test "json edit replaces only the last decoded root key" {
+    let prefix = " \t{\"k\":1, \"nested\":{\"k\":2}, \"\\u006b\" \r\n:  "
+    let suffix = " \t,\"text\":\"\\\"k\\\": }\", \"a\":[{\"k\":3}]} \n"
+    for old in ["false", "null", "-0.013E+4", "\"a\\\"b\"", "[1,{\"k\":2}]", "{\"k\":true}"] {
+        assert editJsonField("$prefix$old$suffix", "k", "[42]")? == "$prefix[42]$suffix"
+    }
+}
+
+test "json edit inserts after the last value or opening brace" {
+    assert editJsonField(" \n{ \t} ", "a\"b", "1")? == " \n{\"a\\\"b\":1 \t} "
+    let prefix = "{\"a\":1,\"a\":\"é\",\"k2\": [\"k\",{\"k\":5}]"
+    assert editJsonField("$prefix\r\n}\n", "k", "false")? == "$prefix,\"k\":false\r\n}\n"
+}
+
+test "json edit handles the full validated browser depth" {
+    let open = "[".repeat(255)
+    let close = "]".repeat(255)
+    let source = "{\"x\":$open null $close,\"k\":0}"
+    assert editJsonField(source, "k", "true")? == "{\"x\":$open null $close,\"k\":true}"
+}

@@ -1,0 +1,142 @@
+namespace haoshoku_desktop
+
+test "Ghostty plain first run creates its empty capture with the process umask" {
+    provide { std.sys.Host } {
+        withDesktopFixture(.Ghostty) { fixture =>
+            let mode = modeUnderUmask("${fixture.root}/mode-reference")?
+            configureGhostty(fixture.home, fixture.root)?
+            assertDesktopFile(fixture.capture, "", mode)?
+            assertStableGhosttyRerun(fixture)?
+        }?
+    }
+}
+
+test "Ghostty creates a missing config target beside an existing preference" {
+    provide { std.sys.Host } {
+        withDesktopFixture(.Ghostty) { fixture =>
+            desktopFixture("${fixture.home}/$PARITY_PREFERENCE", GHOSTTY_PREFERENCE, 0o600)?
+            std.sys.Fs.make_dir_all("${fixture.home}/.config/ghostty")?
+            std.sys.Fs.make_dir_all("${fixture.home}/dots")?
+            std.sys.Fs.symlink("../../dots/config", fixture.config)?
+            configureGhostty(fixture.home, fixture.root)?
+            assert std.sys.Fs.read_link(fixture.config)? == "../../dots/config"
+            assertDesktopFile("${fixture.home}/dots/config", GHOSTTY_FIXTURE, 0o644)?
+            assertDesktopFile("${fixture.home}/$PARITY_CAPTURE", GHOSTTY_PREFERENCE, 0o600)?
+            assert std.sys.Fs.list("${fixture.home}/.config")?.len() == 3
+            assert std.sys.Fs.list("${fixture.home}/.config/ghostty")?.len() == 1
+            assertStableGhosttyRerun(fixture)?
+        }?
+    }
+}
+
+test "Ghostty keeps regular preference modes and reports the actual collision backup" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed } {
+        withDesktopFixture(.Ghostty) { fixture =>
+            let modes: Vec<u32> = [0o600, 0o640]
+            for mode in modes {
+                let home = "${fixture.root}/home-$mode"
+                let preference = "$home/$PARITY_PREFERENCE"
+                let stamp = std.sys.Clock.wall().ns / 1000000
+                let backup = "${preference}.bak.$stamp"
+                let config = "$home/$PARITY_CONFIG"
+                desktopFixture(config, PARITY_OLD_CONFIG, mode)?
+                desktopFixture(preference, PARITY_PERSONAL, mode)?
+                desktopFixture("$home/$PARITY_CAPTURE", PARITY_SAVED, 0o600)?
+                desktopFixture(backup, "first collision\n", 0o600)?
+                desktopFixture("${backup}.1", "second collision\n", 0o600)?
+                let notes: Vec<str> = []
+                configureGhosttyWithInfo(home, fixture.root, "", { message => notes.push(message.clone()) })?
+                let first = parityTree(home)?
+                let rerun: Vec<str> = []
+                configureGhosttyWithInfo(home, fixture.root, "", { message => rerun.push(message.clone()) })?
+                let chosen = "${backup}.2"
+                let configBackup = "${config}.bak.$stamp"
+                assert notes.contains("Backed up existing config to $configBackup")
+                assert notes.contains("Backed up existing xdg-terminals.list to $chosen")
+                assert notes.contains("Set Ghostty as the XDG terminal default.")
+                assert !rerun.contains("Backed up existing xdg-terminals.list to $chosen")
+                assert !rerun.contains("Set Ghostty as the XDG terminal default.")
+                assert std.sys.Fs.read_text(backup)? == "first collision\n"
+                assert std.sys.Fs.read_text("${backup}.1")? == "second collision\n"
+                assertDesktopFile(chosen, PARITY_PERSONAL, mode)?
+                assertDesktopFile("${preference}.bak", PARITY_PERSONAL, mode)?
+                assertDesktopFile(preference, GHOSTTY_PREFERENCE, mode)?
+                assert std.sys.Fs.read_text("$home/$PARITY_CAPTURE")? == PARITY_SAVED
+                assertDesktopFile(config, GHOSTTY_FIXTURE, mode)?
+                assertDesktopFile(configBackup, PARITY_OLD_CONFIG, mode)?
+                assert parityTree(home)?.identities == first.identities
+            }
+        }?
+    }
+}
+
+test "Ghostty creates no backup when the current choice is already captured or selected" {
+    provide { std.sys.Host } {
+        withDesktopFixture(.Ghostty) { fixture =>
+            for selected in [false, true] {
+                let home = "${fixture.root}/home-$selected"
+                let preference = "$home/$PARITY_PREFERENCE"
+                let capture = "$home/$PARITY_CAPTURE"
+                let original = if selected { GHOSTTY_PREFERENCE } else { PARITY_PERSONAL }
+                let saved = if selected { PARITY_SAVED } else { PARITY_PERSONAL }
+                desktopFixture(preference, original, 0o640)?
+                desktopFixture(capture, saved, 0o600)?
+                let preferenceId = std.sys.Fs.lstat(preference)?.inode
+                configureGhostty(home, fixture.root)?
+                let selectedId = std.sys.Fs.lstat(preference)?.inode
+                assert (selectedId == preferenceId) == selected
+                configureGhostty(home, fixture.root)?
+                assert std.sys.Fs.lstat(preference)?.inode == selectedId
+                assert std.sys.Fs.read_text(preference)? == GHOSTTY_PREFERENCE
+                assert std.sys.Fs.read_text(capture)? == saved
+                assert std.sys.Fs.list("$home/.config")?.len() == 3
+            }
+        }?
+    }
+}
+
+test "Ghostty leaves the linked preference alone when backup creation is denied" {
+    provide { std.sys.Host } {
+        withDesktopFixture(.Ghostty) { fixture =>
+            let dir = "${fixture.home}/.config"
+            let target = "${fixture.home}/dots/preference"
+            desktopFixture("${fixture.home}/$PARITY_CONFIG", GHOSTTY_FIXTURE)?
+            desktopFixture("${fixture.home}/$PARITY_CAPTURE", PARITY_SAVED, 0o600)?
+            desktopFixture(target, PARITY_PERSONAL, 0o640)?
+            std.sys.Fs.symlink("../dots/preference", fixture.preference)?
+            let fd = std.sys.Fs.open(dir, .Read)?
+            defer std.sys.Fs.close(move fd)?
+            std.sys.set_file_mode(fd, 0o500)?
+            let failure: Option<std.sys.IoKind> = try { configureGhostty(fixture.home, fixture.root)?; .None } catch {
+                std.sys.IoError { kind, .. } => .Some(kind)
+            }
+            std.sys.set_file_mode(fd, 0o700)?
+            assert failure is .Some(.Denied)
+            assert std.sys.Fs.read_link(fixture.preference)? == "../dots/preference"
+            assert std.sys.Fs.read_text(target)? == PARITY_PERSONAL
+            assert std.sys.Fs.read_text("${fixture.home}/$PARITY_CAPTURE")? == PARITY_SAVED
+            assert std.sys.Fs.list(dir)?.len() == 3
+        }?
+    }
+}
+
+test "Desktop refuses a dangling link chain and a non-file target with their reasons" {
+    provide { std.sys.Host } {
+        withDesktopFixture(.Both) { fixture =>
+            std.sys.Fs.make_dir_all("${fixture.home}/.config/haoshoku")?
+            std.sys.Fs.make_dir_all("${fixture.home}/.config/ghostty")?
+            std.sys.Fs.make_dir_all("${fixture.home}/dots/directory")?
+            std.sys.Fs.symlink("dots/absent", "${fixture.home}/second-link")?
+            std.sys.Fs.symlink("../../second-link", fixture.fragment)?
+            std.sys.Fs.symlink("../../dots/directory", fixture.config)?
+            let before = parityTree(fixture.home)?
+            let chain = try configureBash(fixture.home, fixture.root)
+            let nonFile = try configureGhostty(fixture.home, fixture.root)
+            assert chain is .Err(std.sys.IoError { kind: .Invalid, path }) &&
+                path.contains(fixture.fragment) && path.contains("link chain")
+            assert nonFile is .Err(std.sys.IoError { kind: .Invalid, path }) &&
+                path.contains(fixture.config) && path.contains("regular file")
+            assertSameParityTree(fixture.home, before)?
+        }?
+    }
+}
