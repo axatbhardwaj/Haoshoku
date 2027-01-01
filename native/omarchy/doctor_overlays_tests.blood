@@ -190,3 +190,14 @@ test "doctor overlay ignores a BOM and whitespace-only lines" {
     assert found.len() == 1 && found[0].class == .SchemaDrift
     assert doctorExitCode(found) == 0
 }
+
+test "doctor overlay removes the extra loader even when method text matches" {
+    let repo = "x.require(\"hypr.haoshoku.mine\")\n"
+    let deployed = "$repo\nrequire(\"hypr.haoshoku.mine\")\n"
+    let found: Vec<DoctorFinding> = []
+    checkDoctorOverlay("bindings.lua", repo, .Some(deployed), "", { _, _ => true }, mut found)
+    // The JS doctor removes the first matching text and also reports broken drift.
+    assert doctorExitCode(found) == 0
+    assert found.len() == 1 && found[0].class == .Personal
+    assert found[0].evidence == r#"require("hypr.haoshoku.mine")"#
+}
