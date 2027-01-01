@@ -168,7 +168,7 @@ test "appearance preserves a read-only template and still applies the theme back
     }
 }
 
-test "appearance updates the previous pin through a template link and saves its old bytes" {
+test "appearance refreshes a linked template in place in an unwritable directory" {
     provide { std.sys.Host, std.os.Libc } {
         let temp = std.r#test.TempDir.new()?
         defer temp.close()?
@@ -177,20 +177,25 @@ test "appearance updates the previous pin through a template link and saves its 
         let source = "$theme/themed/hyprland.lua.tpl"
         let directory = "$home/.config/omarchy/themed"
         let dest = "$directory/hyprland.lua.tpl"
-        let target = "$home/pinned-template"
+        let targetDir = "$home/templates"
+        let target = "$targetDir/pinned-template"
         seedAppearanceTheme(theme, true)?
-        appearanceFixtureWrite(source, "old pin")?
-        appearanceFixtureWrite(target, "old pin")?
+        appearanceFixtureWrite(source, "old pin with a longer tail")?
+        appearanceFixtureWrite(target, "old pin with a longer tail")?
         let alias = "$home/alias"
         std.sys.Fs.link_os(std.path.OsPath.from_str(target), std.path.OsPath.from_str(alias))?
-        let oldTarget = std.sys.Fs.lstat(target)?
         let fd = std.sys.Fs.open(target, .Read)?
         defer std.sys.Fs.close(move fd)?
         std.sys.set_file_mode(fd, 0o640)?
+        let oldTarget = std.sys.Fs.lstat(target)?
+        let folder = std.sys.Fs.open(targetDir, .Read)?
+        defer std.sys.Fs.close(move folder)?
+        std.sys.set_file_mode(folder, 0o500)?
         std.sys.Fs.make_dir_all(directory)?
-        std.sys.Fs.symlink("../../../pinned-template", "$directory/next")?
+        std.sys.Fs.symlink("../../../templates/pinned-template", "$directory/next")?
         std.sys.Fs.symlink("next", dest)?
         let originalLink = std.sys.Fs.lstat(dest)?
+        let middleLink = std.sys.Fs.lstat("$directory/next")?
         let notices: Vec<str> = []
         let result = configureOmarchyAppearance(appearanceRequest(home), { argv, _ =>
             if argv[1] == "checkout" {
@@ -198,19 +203,64 @@ test "appearance updates the previous pin through a template link and saves its 
             }
             haoshoku_runtime.Outcome { code: 0, stdout: if argv[1] == "remote" { TEST_ORIGIN } else { "" } }
         }, { _, _ => false }, { _ => () }, { message => notices.push(message.clone()) })
+        std.sys.set_file_mode(folder, 0o700)?
         assert result.status is .Configured && std.sys.Fs.read_text(dest)? == "new pin"
         assert sameAppearanceEntry(originalLink, std.sys.Fs.lstat(dest)?)
-        assert std.sys.Fs.read_link(dest)? == "next" && std.sys.Fs.read_link("$directory/next")? == "../../../pinned-template"
-        assert (std.sys.Fs.lstat(target)?.mode.to_u32() & 0o777) == 0o640
-        assert !sameAppearanceEntry(oldTarget, std.sys.Fs.lstat(target)?)
-        assert sameAppearanceEntry(oldTarget, std.sys.Fs.lstat(alias)?) && std.sys.Fs.read_text(alias)? == "old pin"
-        let backups = [entry.name.clone() for entry in std.sys.Fs.list(home)? if entry.name.starts_with("pinned-template.bak.")]
-        assert backups.len() == 1
-        let backup = "$home/${backups[0]}"
-        assert std.sys.Fs.read_text(backup)? == "old pin" && (std.sys.Fs.lstat(backup)?.mode.to_u32() & 0o777) == 0o640
-        assert notices.len() == 2 && notices[0].contains(dest) && notices[0].contains(target) && notices[0].contains(backup)
-        assert notices[1].contains(target) && notices[1].contains("still holds the old content and is no longer linked to this file")
+        assert sameAppearanceEntry(middleLink, std.sys.Fs.lstat("$directory/next")?)
+        assert std.sys.Fs.read_link(dest)? == "next"
+        assert std.sys.Fs.read_link("$directory/next")? == "../../../templates/pinned-template"
+        let current = std.sys.Fs.lstat(target)?
+        assert sameAppearanceEntry(oldTarget, current) && current.mode == oldTarget.mode && current.nlink == 2
+        assert sameAppearanceEntry(current, std.sys.Fs.lstat(alias)?) && std.sys.Fs.read_text(alias)? == "new pin"
+        assert std.sys.Fs.list(targetDir)?.len() == 1 && std.sys.Fs.list(directory)?.len() == 2
+        assert notices.is_empty()
         installAppearanceTemplate(theme, "$home/.config/omarchy", .None, { _ => assert false })?
+        assert std.sys.Fs.lstat(target)?.modified.ns == current.modified.ns
+    }
+}
+
+test "appearance preserves a write-only linked template and still applies all appearance commands" {
+    provide { std.sys.Host, std.os.Libc } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close()?
+        let home = temp.path()
+        let theme = appearanceThemePath(home)
+        let source = "$theme/themed/hyprland.lua.tpl"
+        let directory = "$home/.config/omarchy/themed"
+        let dest = "$directory/hyprland.lua.tpl"
+        let target = "$home/personal"
+        seedAppearanceTheme(theme, true)?
+        appearanceFixtureWrite(source, "old pin")?
+        appearanceFixtureWrite(target, "old pin")?
+        let fd = std.sys.Fs.open(target, .Read)?
+        defer std.sys.Fs.close(move fd)?
+        std.sys.set_file_mode(fd, 0o200)?
+        assert settingsFileWritable(target)
+        let unreadable: Option<str> = try std.sys.Fs.read_text(target)
+        assert unreadable.is_none()
+        std.sys.Fs.make_dir_all(directory)?
+        std.sys.Fs.symlink(target, dest)?
+        let entry = std.sys.Fs.lstat(dest)?
+        let before = std.sys.Fs.lstat(target)?
+        let warnings: Vec<str> = []
+        let applied: Vec<Vec<str>> = []
+        let result = configureOmarchyAppearance(appearanceRequest(home, ",\"iconSet\":\"Papercraft\""), { argv, _ =>
+            if argv[0] == "omarchy" { applied.push(argv.clone()) }
+            if argv[1] == "checkout" { appearanceFixtureWrite(source, "new pin") catch { _ => assert false } }
+            let output = if argv[1] == "remote" { TEST_ORIGIN }
+                else if argv == ["omarchy", "icons", "list"] { "Papercraft\n" } else { "" }
+            haoshoku_runtime.Outcome { code: 0, stdout: output }
+        }, { _, _ => true }, { _ => () }, { message => warnings.push(message.clone()) })
+        assert result.status is .Configured
+        assert applied == [["omarchy", "icons", "list"], ["omarchy", "theme", "set", "elysian"],
+            ["omarchy", "theme", "bg", "set", "$theme/backgrounds/$TEST_BACKGROUND"], ["omarchy", "font", "set", TEST_FONT],
+            ["omarchy", "icons", "current"], ["omarchy", "icons", "set", "Papercraft"]]
+        assert warnings.len() == 1 && warnings[0].contains(dest) && warnings[0].contains(target)
+        assert std.sys.Fs.read_exact_at(fd, 0, before.len)? == std.bytes.of_str("old pin")
+        let after = std.sys.Fs.lstat(target)?
+        assert sameAppearanceEntry(before, after) && before.mode == after.mode && before.modified.ns == after.modified.ns
+        assert sameAppearanceEntry(entry, std.sys.Fs.lstat(dest)?)
+        assert std.sys.Fs.list(home)?.len() == 2 && std.sys.Fs.list(directory)?.len() == 1
     }
 }
 
