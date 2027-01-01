@@ -1,0 +1,101 @@
+namespace haoshoku_fleet
+
+/// Words of a saved command up to its comment. Quotes group a name and cannot touch other text.
+priv fn ufwWords(line: str) -> Vec<str> fails { UfwRefusal } {
+    let text = line.trim()
+    let words: Vec<str> = []
+    let at: u64 = 0
+    while at < text.len() {
+        let mark = text.byte(at)
+        let quoted = mark == '\'' || mark == '"'
+        let start = if quoted { at + 1 } else { at }
+        let end = std.text.skip_bytes(text, start, { b => if quoted { b != mark } else { !std.text.is_ascii_space(b) && b != '\'' && b != '"' } })
+        if quoted && end == text.len() { fail UfwRefusal { reason: "unclear quoting" } }
+        let word = text[start..end].clone()
+        at = if quoted { end + 1 } else { end }
+        if at < text.len() && !std.text.is_ascii_space(text.byte(at)) { fail UfwRefusal { reason: "unclear quoting" } }
+        if word == "comment" { break }
+        words.push(word)
+        at = std.text.skip_bytes(text, at, { b => std.text.is_ascii_space(b) })
+    }
+    words
+}
+
+/// The word at a position, or an empty text after the end.
+priv fn ufwWord(words: Vec<str>, at: u64) -> str { words.get_cloned(at) ?? "" }
+
+priv fn ufwInterfaceName(name: str) -> bool {
+    if name.is_empty() || name.len() > 15 || name == "." || name == ".." { return false }
+    for c in name.chars() {
+        if c > 127 || !(std.text.is_ascii_alnum(c.to_u8()) || "_-.+,=%@".contains(std.text.from_scalar(c))) { return false }
+    }
+    true
+}
+
+/// Whether one saved rule lets SSH in from outside the tailnet.
+priv fn ufwSavedRule(line: str, mut profiles: FirewallProfiles, lookup: str -> Option<str>) -> bool fails { UfwRefusal } {
+    let words = ufwWords(line)?
+    let routed = ufwWord(words, 1) == "route"
+    let at: u64 = if routed { 2 } else { 1 }
+    let action = ufwWord(words, at)
+    if ufwWord(words, 0) != "ufw" || !ufwOneOf(action, ["allow", "limit", "deny", "reject"]) { fail UfwRefusal { reason: "unknown command" } }
+    at += 1
+    if routed || action == "deny" || action == "reject" || ufwWord(words, at) == "out" { return false }
+    let interface = ""
+    if ufwWord(words, at) == "in" {
+        at += 1
+        if ufwWord(words, at) == "on" {
+            interface = ufwWord(words, at + 1)
+            if !ufwInterfaceName(interface) { fail UfwRefusal { reason: "invalid interface name" } }
+            at += 2
+        }
+    }
+    if ufwOneOf(ufwWord(words, at), ["log", "log-all"]) { at += 1 }
+    let public = interface != "tailscale0"
+    if at == words.len() && !interface.is_empty() { return public }
+    let first = ufwWord(words, at)
+    if first.is_empty() { fail UfwRefusal { reason: "missing destination" } }
+    if ufwOneOf(first, ["from", "to", "proto"]) { return ufwFullRule(words, at, public, mut profiles, lookup)? }
+    if at + 1 != words.len() { fail UfwRefusal { reason: "unknown words" } }
+    ufwOpensSsh(first, true, mut profiles, lookup)? && public
+}
+
+/// The from, to and proto parts, each at most once and in any order.
+priv fn ufwFullRule(words: Vec<str>, start: u64, public: bool, mut profiles: FirewallProfiles, lookup: str -> Option<str>) -> bool fails { UfwRefusal } {
+    let at = start
+    let seen: Vec<str> = []
+    let protocol = "any"
+    let port = "any"
+    let (profile, app, ports, ipv6) = (false, false, false, false)
+    while at < words.len() {
+        let part = words[at].clone()
+        if !ufwOneOf(part, ["from", "to", "proto"]) || seen.contains(part) { fail UfwRefusal { reason: "unknown or repeated words" } }
+        seen.push(part.clone())
+        let value = ufwWord(words, at + 1)
+        at += 2
+        if part == "proto" {
+            protocol = value
+            continue
+        }
+        let bits = ufwAddressBits(value)?
+        if value != "any" && bits == 0 { fail UfwRefusal { reason: "invalid address" } }
+        ipv6 = ipv6 || bits == 128
+        let kind = ufwWord(words, at)
+        if kind != "port" && kind != "app" { continue }
+        let name = ufwWord(words, at + 1)
+        at += 2
+        if name.is_empty() { fail UfwRefusal { reason: "missing port or profile" } }
+        if kind == "app" { app = true } else if name != "any" {
+            if name.contains("/") || ufwPorts(name)?.is_none() { fail UfwRefusal { reason: "invalid port" } }
+            ports = true
+        }
+        if part == "to" {
+            port = name
+            profile = kind == "app"
+        }
+    }
+    if app && protocol != "any" { fail UfwRefusal { reason: "a profile cannot have a protocol" } }
+    if !ufwProtocol(protocol, ipv6, ports)? || (profile && !public) { return false }
+    let open = if profile { ufwProfile(port, mut profiles, lookup)? } else { ufwOpensSsh(port, false, mut profiles, lookup)? }
+    open && public
+}
