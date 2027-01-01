@@ -1,0 +1,38 @@
+namespace haoshoku_verified
+
+test "Brave policies skip absent Brave Origin even with a theme" {
+    assert planBraveManagedPolicies(false, .Some("12,34,56")).is_empty()
+}
+
+test "Brave policies keep the two named files and exact JSON bytes" {
+    let files = planBraveManagedPolicies(true, .Some("12,34,56\n"))
+    assert files.len() == 2
+    assert files[0].filename == "no-default-hijack.json"
+    assert files[0].content == "{\n\t\"DefaultBrowserSettingEnabled\": false\n}\n"
+    assert files[1].filename == "color.json"
+    assert files[1].content == "{\"BrowserThemeColor\": \"#0c2238\", \"BrowserColorScheme\": \"device\"}\n"
+}
+
+priv fn plannedColor(theme: Option<str>) -> str {
+    let files = planBraveManagedPolicies(true, theme)
+    files[1].content.clone()
+}
+
+test "Brave policies use neutral grey for missing or unreadable themes" {
+    assert plannedColor(.None) == "{\"BrowserThemeColor\": \"#1c2027\", \"BrowserColorScheme\": \"device\"}\n"
+}
+
+test "Brave policies trim each decimal channel and pad lowercase hex" {
+    let zeros = "0".repeat(128)
+    let theme = "\u{feff}0\t, \r\n${zeros}010\u{a0},\u{2028}255 \n"
+    assert plannedColor(.Some(theme)) == "{\"BrowserThemeColor\": \"#000aff\", \"BrowserColorScheme\": \"device\"}\n"
+}
+
+test "Brave policies reject malformed and overflowing channels as a whole" {
+    let huge = "9".repeat(128)
+    for theme in ["", "1,2", "1,2,3,4", "1,,3", ",2,3", "1,2,", "1, ,3",
+        "256,2,3", "1,0256,3", "1,2,256", "1,$huge,3", "1,2,-1", "+1,2,3",
+        "1,0x2,3", "1.0,2,3", "1,2e0,3", "1,2,3x", "1,2,３", "1,2,3\u{85}", "1,2 3,4"] {
+        assert plannedColor(.Some(theme.clone())) == "{\"BrowserThemeColor\": \"#1c2027\", \"BrowserColorScheme\": \"device\"}\n"
+    }
+}

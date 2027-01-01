@@ -1,0 +1,56 @@
+namespace haoshoku_verified
+
+pub struct BravePolicy { filename: str, content: str }
+
+priv fn themeChannel(text: str) -> Option<u64> {
+    let value: u64 = 0
+    let seenDigit = false
+    let trailingSpace = false
+    let i: u64 = 0
+    while i < text.len() {
+        let ch = std.text.decode_char(text, i)
+        // ECMAScript trim includes BOM and excludes NEXT LINE.
+        if ch.c == 0xfeff || (ch.c != 0x85 && std.text.is_whitespace(ch.c)) {
+            trailingSpace = seenDigit
+        } else {
+            let digit = text.byte(i)
+            if trailingSpace || !std.text.is_ascii_digit(digit) { return .None }
+            seenDigit = true
+            value = value * 10 + (digit - 48).to_u64()
+            if value > 255 { return .None }
+        }
+        i += ch.len
+    }
+    if seenDigit { .Some(value) } else { .None }
+}
+
+priv fn braveThemeColor(theme: str) -> Option<str> {
+    let channels = theme.split(",")
+    if channels.len() != 3 { return .None }
+    let hex = "0123456789abcdef"
+    let color = "#"
+    for channel in channels {
+        let .Some(value) = themeChannel(channel) else { return .None }
+        let high = value / 16
+        let low = value % 16
+        color.push(hex[high..high + 1])
+        color.push(hex[low..low + 1])
+    }
+    .Some(color)
+}
+
+/// Pass None for a missing or unreadable chromium.theme. Only Brave gets files.
+pub fn planBraveManagedPolicies(installed: bool, theme: Option<str>) -> Vec<BravePolicy> {
+    if !installed { return [] }
+    let color = braveThemeColor(theme ?? "") ?? "#1c2027"
+    [
+        BravePolicy {
+            filename: "no-default-hijack.json"
+            content: "{\n\t\"DefaultBrowserSettingEnabled\": false\n}\n"
+        },
+        BravePolicy {
+            filename: "color.json"
+            content: "{\"BrowserThemeColor\": \"$color\", \"BrowserColorScheme\": \"device\"}\n"
+        }
+    ]
+}
