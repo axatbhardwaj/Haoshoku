@@ -1,0 +1,126 @@
+namespace haoshoku_verified
+
+priv fn ardiaCertOnly(validity: str) -> str {
+    "${ardiaPub(validity, "cC")}${ardiaFpr(ARDIA_KEY_PIN)}"
+}
+
+test "ardiaLookup never trusts or imports a key that cannot sign" {
+    provide { std.sys.Host } {
+        // Downloaded, whether the local key is absent or already certified.
+        for local in ["", ardiaCertOnly("f"), ardiaCertOnly("u")] {
+            let (result, steps, left) = trustArdia(ArdiaFake {
+                local: local.clone(), signed: ardiaListing("f"), shown: ardiaCertOnly("-"),
+            })?
+            assert !result.ok && !result.changed && result.reason == "fingerprint"
+            assert steps == "GPGDir list curl show" && left == 0
+        }
+        // A fresh key with a signing subkey repairs the local copy.
+        let fresh = "${ardiaPub("-", "cSC")}${ardiaFpr(ARDIA_KEY_PIN)}"
+        let (result, _, _) = trustArdia(ArdiaFake {
+            local: ardiaCertOnly("f"), signed: ardiaListing("f"), shown: fresh,
+        })?
+        assert result.ok && result.changed && result.reason == "signed"
+        let (still, _, _) = trustArdia(ArdiaFake {
+            signed: ardiaCertOnly("f"), shown: ardiaListing("-"),
+        })?
+        assert !still.ok && still.reason == "untrusted"
+    }
+}
+
+priv fn refusesArdiaLookup(move fake: ArdiaFake)
+    needs { std.sys.Fs, std.sys.Env, std.test.Asserts } fails { std.sys.IoError } {
+    fake.signed = ardiaListing("f")
+    fake.shown = ardiaListing("-")
+    let (result, steps, left) = trustArdia(move fake)?
+    assert !result.ok && !result.changed && result.reason == "keyring"
+    assert steps == "GPGDir list" && left == 0
+}
+
+// Statuses recorded from gpg 2.4.9 against deliberately broken keyrings.
+test "ardiaLookup stops when gpg exits 2 for anything but an absent key" {
+    provide { std.sys.Host } {
+        let failed = "[GNUPG:] FAILURE gpg-exit 33554433\n"
+        for report in ["", "[GNUPG:] ERROR add_keyblock_resource 33587281\n",
+            "[GNUPG:] ERROR add_keyblock_resource 33587201\n$ARDIA_ABSENT",
+            "[GNUPG:] ERROR keydb_search 33554445\n$ARDIA_ABSENT",
+            "[GNUPG:] ERROR keylist.getkey 14\n$failed",
+            "[GNUPG:] ERROR keylist.getkey 134250577\n$failed",
+            "[GNUPG:] FAILURE option-parser 33554433\n", failed.clone(),
+            "${ardiaListing("-")}$ARDIA_ABSENT"] {
+            refusesArdiaLookup(ArdiaFake {
+                step: "list", failure: .Some(.{ code: 2, stdout: report.clone() }),
+            })?
+        }
+    }
+}
+
+// gpg reports an unreadable or truncated pubring.gpg as an absent key.
+test "ardiaLookup accepts absence only from a keyring it can read in full" {
+    provide { std.sys.Host } {
+        let ring = ardiaRing()
+        let broken: Vec<haoshoku_runtime.Outcome> = [
+            .{ code: 0 }, .{ code: 0, stdout: "tru::1:1700000000:0:3:1:5\n" },
+            .{ code: 2, stdout: ring.clone() }, .{ code: 0, signal: 15, stdout: ring.clone() },
+            .{ code: 0, timedOut: true, stdout: ring.clone() },
+            .{ code: 0, stdoutCapped: true, stdout: ring.clone() },
+            .{ code: 0, stdout: "$ring[GNUPG:] ERROR keydb_search 33554445\n" },
+            .{ code: 0, stdout: "$ring${ardiaListing("-")}" }]
+        for outcome in broken {
+            refusesArdiaLookup(ArdiaFake { ring: .Some(outcome.clone()) })?
+        }
+    }
+}
+
+// One complete key is not enough when another part of the listing is broken.
+test "ardiaLookup needs a complete fingerprint for every key in the full listing" {
+    provide { std.sys.Host } {
+        let ring = ardiaRing()
+        let pub = ardiaPub("u")
+        let own = ardiaFpr("2222222222222222222222222222222222222222")
+        let other = ardiaFpr("1111111111111111111111111111111111111111")
+        let notHex = ardiaFpr("GGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGG")
+        let cut = ring[0..ring.len() - 1].clone()
+        for report in ["pub:\n", pub.clone(), "$pub${ardiaFpr("")}", "$pub${ardiaFpr("2222")}",
+            "$pub$notHex", "$pub$ARDIA_SUB$own", "$own$pub", "$pub$ring", "$ring$pub",
+            "$ring$pub$ARDIA_SUB$other", "$ring$ARDIA_SUB", "$ring$own", "$ring$other", "$ring$ring", "${ring}sec:-\n", cut,
+            "$ring[GNUPG:] FAILURE gpg-exit 33554433\n", "$ring[GNUPG:] NODATA 1\n"] {
+            refusesArdiaLookup(ArdiaFake { ring: .Some(.{ code: 0, stdout: report.clone() }) })?
+        }
+    }
+}
+
+// gpg reports KEYEXPIRED for any expired key it reads, even on success.
+const ARDIA_NOTICES: str = "[GNUPG:] KEY_CONSIDERED 3333333333333333333333333333333333333333 0\n[GNUPG:] KEYEXPIRED 1577923200\n"
+
+test "ardiaLookup accepts a full listing of many keys in any state" {
+    provide { std.sys.Host } {
+        let listing = "tru::1:1700000000:0:3:1:5\n${ardiaRing()}$ARDIA_UID$ARDIA_NOTICES"
+        let count: u64 = 3
+        for validity in ["r", "e", "i", "n", "-", "f"] {
+            let digits = "$count".repeat(40)
+            let sub = ardiaFpr("$count".repeat(39).concat("A"))
+            listing = "$listing${ardiaPub(validity, "cC")}rvk:::1::::::$digits:80:\n"
+            listing = "$listing${ardiaFpr(digits)}${ARDIA_UID}uat:-::::1::HASH::1 99:\n$ARDIA_SUB$sub"
+            count += 1
+        }
+        let (result, steps, left) = trustArdia(ArdiaFake {
+            ring: .Some(.{ code: 0, stdout: listing }), signed: ardiaListing("f"),
+            shown: ardiaListing("-"),
+        })?
+        assert result.ok && result.changed && result.reason == "signed"
+        assert steps == "GPGDir list curl show add sign list" && left == 0
+    }
+}
+
+test "ardiaLookup stops on an ambiguous or contradictory local report" {
+    provide { std.sys.Host } {
+        let good = ardiaListing("f")
+        for local in ["$good$good", "$good${ardiaRing()}", ardiaRing(), ardiaPub("f"),
+            "${good}sec:-\n", "$good$ARDIA_SUB", good[0..good.len() - 1].clone(),
+            "$good[GNUPG:] ERROR keydb_search 33554445\n", "$good[GNUPG:] NODATA 1\n"] {
+            refusesArdiaLookup(ArdiaFake { local: local.clone() })?
+        }
+        let (result, steps, _) = trustArdia(ArdiaFake { local: "$ARDIA_NOTICES$good" })?
+        assert result.ok && !result.changed && steps == "GPGDir list"
+    }
+}
