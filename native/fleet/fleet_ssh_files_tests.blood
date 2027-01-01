@@ -102,11 +102,13 @@ test "fleetSshLinks keep pointing to their updated dotfiles" {
             defer tmp.close()?
             let home = tmp.path()
             for path in ["$home/.ssh", "$home/.ssh/config.d", "$home/dotfiles"] { sshDirectory(path, 0o755)? }
-            sshFile("$home/dotfiles/ssh-file", old, 0o640)?
-            let link = if name.contains("/") { "../../dotfiles/ssh-file" } else { "../dotfiles/ssh-file" }
+            // Only the name can identify an empty file.
+            let file = if old == "" { fleetSshLeaf(name) } else { "ssh-file" }
+            sshFile("$home/dotfiles/$file", old, 0o640)?
+            let link = if name.contains("/") { "../../dotfiles/$file" } else { "../dotfiles/$file" }
             std.sys.Fs.symlink(link, "$home/.ssh/$name")?
             assert setUpSsh(home).outcome is .Configured
-            assert std.sys.Fs.read_link("$home/.ssh/$name")? == link && sshMode("$home/dotfiles/ssh-file")? == 0o640
+            assert std.sys.Fs.read_link("$home/.ssh/$name")? == link && sshMode("$home/dotfiles/$file")? == 0o640
             checkSshFiles("$home/.ssh", if name == "config" { old } else { "" })?
             assert std.sys.Fs.list("$home/dotfiles")?.len() == 1
             let before = sshTree(home, true)?
@@ -166,9 +168,9 @@ priv fn unsafeSsh(kind: str, home: str, outside: str) needs { std.sys.Fs } fails
         "fragment linked to an empty sibling" => { sshFile("$ssh/config.d/mine", "", 0o600)?; std.sys.Fs.symlink("mine", blocks)? }
         _ => {
             assert kind == "two names for one file"
-            sshFile("$home/dotfiles/a", "", 0o600)?
+            sshFile("$home/dotfiles/a", SSH_OLD_BLOCK, 0o600)?
+            std.sys.Fs.symlink("$home/dotfiles/a", "$ssh/config")?
             std.sys.Fs.symlink("$home/dotfiles/a", blocks)?
-            std.sys.Fs.symlink("$home/dotfiles/a", keys)?
         }
     }
 }
@@ -192,9 +194,8 @@ test "fleetSshUnsafe layouts are refused before enabling or changing anything" {
             let before = sshTree(tmp.path(), true)?
             let run = setUpSsh(home)
             let failure = sshFailure(run)
-            let keys = kind.contains("cache") || kind.contains("two names")
-            assert failure.step == (if keys { "Fleet SSH key refresh" } else { "Fleet SSH config" })
-            assert failure.message.contains(home) || kind.contains("two names")
+            assert failure.step == (if kind.contains("cache") { "Fleet SSH key refresh" } else { "Fleet SSH config" })
+            assert failure.message.contains(home)
             assert run.trace == [SSH_STATUS.clone()] && sshTree(tmp.path(), true)? == before
         }
         assert sshFailure(setUpSsh("relative/home")).message.contains("absolute")
