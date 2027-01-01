@@ -1,0 +1,145 @@
+namespace haoshoku_verified
+
+test "safeAbsolutePath allows only the desktop command alphabet" {
+    assert isSafeUnquotedExecPath("/tmp/App_1.2-rc+1@dev")
+    assert isSafeUnquotedExecPath("//")
+    for value in ["", "/", "relative", "/a b", "/a\nb", "/a\t", "/a%", "/[1]",
+        "/a\u{24}", "/é", "/a\\b", "/a\"", "/a\u{0}"] {
+        assert !isSafeUnquotedExecPath(value)
+    }
+}
+
+priv fn launcherFixture(data: str, original: str) -> str
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let dir = "$data/applications"
+    std.sys.Fs.make_dir_all(dir)?
+    let path = "$dir/anomaly.darkline.desktop"
+    let fd = std.sys.Fs.open(path, .Truncate)?
+    defer std.sys.Fs.close(move fd)?
+    std.sys.Fs.write_all(fd, original)?
+    std.sys.set_file_mode(fd, 0o640)?
+    path
+}
+
+test "firstExecOnly preserves suffixes, line endings, other entries and permissions" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let home = tmp.join("home")?
+        let missing = fixDarklineDesktopExec(home, "")
+        assert missing.ok && !missing.changed && missing.reason == "missing"
+        assert !std.sys.Fs.exists(home)?
+        let data = "$home/.local/share"
+        let prefix = "[Desktop Entry]\r\nName=é\n Exec=skip\n"
+        for tail in ["", "\r", "\n", "\r\n", " %F\r\n", "\t--arg=\"é\"\r\r\n",
+            " \rfoo", "\r\n[Desktop Action Other]\r\nExec=\"/other\"\r\n"] {
+            let path = launcherFixture(data, "${prefix}Exec=\"/app\"$tail")?
+            let outcome = fixDarklineDesktopExec(home, "")
+            assert outcome.ok && outcome.changed && outcome.reason == "unquoted"
+            assert std.sys.Fs.read_text(path)? == "${prefix}Exec=/app$tail"
+            let info = std.sys.Fs.stat(path)?
+            assert (info.mode & 0o7777) == 0o640
+            let again = fixDarklineDesktopExec(home, "")
+            assert again.ok && !again.changed && again.reason == "unchanged"
+            assert std.sys.Fs.stat(path)?.inode == info.inode
+        }
+    }
+}
+
+test "firstExecOnly never skips an unsafe or malformed first command" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let home = tmp.join("home")?
+        let data = tmp.join("external")?
+        for command in ["", "app", "\"/app", "\"/app\"foo", "\"/app\"\"", "\"/app\"\r\r",
+            "\"/app\"\r x", "\"/My App\" %F", "\"/app[1]\"", "\"/a\u{24}viewer\"", "\"/\""] {
+            let original = "Exec=$command\nExec=\"/safe\"\n"
+            let path = launcherFixture(data, original)?
+            let result = fixDarklineDesktopExec(home, data)
+            assert result.ok && !result.changed && result.reason == "unchanged"
+            assert std.sys.Fs.read_text(path)? == original
+        }
+    }
+}
+
+test "linkedHome trusts home and ancestors above external data only" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let real = tmp.join("real")?
+        let link = tmp.join("link")?
+        std.sys.Fs.symlink(real, link)?
+        let path = launcherFixture("$real/.local/share", "Exec=\"/safe\"")?
+        assert fixDarklineDesktopExec(link, "").changed
+        assert std.sys.Fs.read_text(path)? == "Exec=/safe"
+        let outside = launcherFixture("$real/data", "Exec=\"/app\"")?
+        assert fixDarklineDesktopExec(tmp.join("home")?, "$link/data").changed
+        assert std.sys.Fs.read_text(outside)? == "Exec=/app"
+    }
+}
+
+test "unsafeTarget rejects links below home, linked data and linked launchers" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let home = tmp.join("home")?
+        let data = tmp.join("data")?
+        let original = "Exec=\"/safe\""
+        let path = launcherFixture("$data/share", original)?
+        std.sys.Fs.make_dir_all(home)?
+        std.sys.Fs.symlink(data, "$home/.local")?
+        std.sys.Fs.symlink("$data/share", "$home/link")?
+        std.sys.Fs.symlink("$data/share/applications", "$home/applications")?
+        for root in ["", "$home/link", home.clone()] {
+            let result = fixDarklineDesktopExec(home, root)
+            assert !result.ok && !result.changed && result.reason == "unsafe-target"
+        }
+        let external = tmp.join("external")?
+        std.sys.Fs.symlink("$data/share", external)?
+        assert !fixDarklineDesktopExec(home, external).ok
+        std.sys.Fs.make_dir_all("$data/applications")?
+        let dest = "$data/applications/anomaly.darkline.desktop"
+        std.sys.Fs.symlink(path, dest)?
+        assert !fixDarklineDesktopExec(home, data).ok
+        assert std.sys.Fs.read_text(path)? == original
+        std.sys.Fs.remove(dest)?
+        std.sys.Fs.make_dir_all(dest)?
+        assert !fixDarklineDesktopExec(home, data).ok
+        assert !fixDarklineDesktopExec("relative", data).ok
+        assert !fixDarklineDesktopExec(home, "relative").ok
+    }
+}
+
+test "atomicFailure discards staged bytes if the launcher was replaced" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let data = tmp.join("data")?
+        let path = launcherFixture(data, "Exec=\"/safe\"")?
+        let old = std.sys.Fs.stat(path)?
+        std.sys.Fs.rename(path, "$data/previous")?
+        let _ = launcherFixture(data, "user bytes\r\n")?
+        let current = std.sys.Fs.stat(path)?
+        let result = publishLauncher(data, data, path, old, "Exec=/safe") ?? false
+        assert !result
+        assert std.sys.Fs.list("$data/applications")?.len() == 1
+        assert std.sys.Fs.stat(path)?.inode == current.inode
+        assert std.sys.Fs.read_text(path)? == "user bytes\r\n"
+        assert std.sys.Fs.read_text("$data/previous")? == "Exec=\"/safe\""
+    }
+}
+
+test "invalid UTF-8 leaves original launcher bytes intact" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let data = tmp.join("data")?
+        let path = launcherFixture(data, "")?
+        let bytes: Vec<u8> = [69, 120, 101, 99, 61, 34, 47, 97, 34, 10, 255]
+        std.sys.Fs.write(path, bytes)?
+        let result = fixDarklineDesktopExec(data, data)
+        assert !result.ok && !result.changed
+        assert std.sys.Fs.read(path)? == bytes
+    }
+}
