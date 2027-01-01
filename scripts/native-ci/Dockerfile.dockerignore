@@ -3,8 +3,11 @@
 !native/**
 !package.json
 !scripts/native-ci/Dockerfile
+!scripts/native-ci/caller.blood
 !scripts/native-ci/install-toolchain.sh
+!scripts/native-ci/regressions.sh
 !scripts/native-ci/run-suite.sh
+!scripts/native-ci/suite.py
 !scripts/native-ci/test.sh
 **/.git
 **/.env*
