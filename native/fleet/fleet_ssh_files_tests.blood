@@ -177,7 +177,9 @@ priv fn sshOutcome(entries: Vec<(str, str, u32)>) -> str needs { std.sys.Env, st
     for _ in 0..2 {
         let run = setUpSsh(home)
         if run.outcome is .Failed(failure) {
-            let clean = failure.message.contains(home) && run.trace == ["status", "debug", "status"] && sshTree(parent)? == before
+            // The message names exactly the broken path, not one below it.
+            let broken = "$home/${names[0]} ".replace("/ ", " ")
+            let clean = failure.message.replace(". ", " ").contains(broken) && run.trace == ["status", "debug", "status"] && sshTree(parent)? == before
             return if clean { failure.step.clone() } else { "wrong failure" }
         }
         skipped = [name.clone() for name in SSH_MANAGED if std.text.join(run.warnings, "\n").contains("Skipped $ssh/$name: ")]
@@ -199,7 +201,6 @@ priv fn sshOutcome(entries: Vec<(str, str, u32)>) -> str needs { std.sys.Env, st
     std.text.join(skipped, " ")
 }
 
-/// Labels of layouts with another outcome than expected.
 priv fn otherSshOutcomes(cases: Vec<(str, Vec<(str, str, u32)>)>, expected: str) -> str
     needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError, haoshoku_shared.FleetError } {
     let others = ""
@@ -285,7 +286,7 @@ test "fleetSshUnsafe layouts that fail today still fail before any change" {
     provide { std.sys.Host } {
         let cases: Vec<(str, Vec<(str, str, u32)>)> = [
             ("dangling ssh", [(".ssh", "-> ~/missing", 0)]),
-            ("ssh is a file", [(".ssh", "mine", 0o600)]),
+            ("ssh is a file", [(".ssh", "mine", 0o600)]), ("fragments are a file", [(".ssh/config.d", "mine", 0o600)]),
             ("dangling fragments", [(".ssh/config.d", "-> missing", 0)]),
             ("config is a directory", [(".ssh/config/", "", 0o700)]),
             ("dangling config", [(".ssh/config", "-> missing", 0)]),
@@ -369,8 +370,7 @@ test "fleetSshWrites stop at the first failure, name what is done and finish on 
                 assert failure.step == (if stop == 0 { "Fleet SSH key refresh" } else { "Fleet SSH config" }) && run.warnings.is_empty()
                 let done = if stop == 0 { "No SSH file was written" } else { "Already written: ${std.text.join(paths.slice(0, stop), ", ")}" }
                 let reason = if edited { "${paths[2]} changed after setup read it" } else { "Cannot write ${paths[stop]}: " }
-                assert failure.message.contains(reason)
-                assert failure.message.contains("$done. Running setup again finishes the job. ")
+                assert failure.message.contains(reason) && failure.message.contains("$done. Running setup again finishes the job. ")
                 assert sshAdvice(failure) == (if on { "" } else { "on" })
                 let written = [SSH_KEYS.clone(), fleetSshBlocks(sshFleet()?, "io")]
                 for i in 0..3 {
