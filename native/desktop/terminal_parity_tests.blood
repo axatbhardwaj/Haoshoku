@@ -49,6 +49,26 @@ priv fn parityTree(home: str) -> ParityTree needs { std.sys.Fs } fails { std.sys
     ParityTree { files: files, identities: identities }
 }
 
+priv fn assertSameParityTree(path: str, expected: ParityTree)
+    needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let actual = parityTree(path)?
+    assert actual.files == expected.files && actual.identities == expected.identities
+}
+
+priv fn assertRefusalWithoutWrites(path: str, refused: () -> bool)
+    needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let before = parityTree(path)?
+    assert refused()
+    assertSameParityTree(path, before)?
+}
+
+priv fn assertStableGhosttyRerun(fixture: DesktopFixturePaths)
+    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, std.Malformed } {
+    let before = parityTree(fixture.home)?
+    configureGhostty(fixture.home, fixture.root)?
+    assertSameParityTree(fixture.home, before)?
+}
+
 priv fn modeUnderUmask(reference: str) -> u32 needs { std.sys.Fs } fails { std.sys.IoError } {
     let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(reference), .CreateNew, 0o666)?
     defer std.sys.Fs.close(move fd)?
@@ -81,127 +101,123 @@ priv fn runParityCall(home: str, root: str, bash: bool) -> ParityResult
 
 priv fn checkParityLink(scenario: ParityLinkCase, missingParent: bool)
     needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { std.sys.IoError, std.Malformed } {
-    let temp = std.r#test.TempDir.new()?
-    defer temp.close()?
-    let root = temp.path()
-    let home = "$root/home"
-    let freshMode = modeUnderUmask("$root/mode-reference")?
-    let oldMode = 0o640 & freshMode
-    let bash = scenario is .Startup || scenario is .Fragment
-    let hasCapture = scenario is .CaptureEmpty || scenario is .CaptureExisting || scenario is .CaptureLive
-    let hasPreference = scenario is .CaptureExisting || scenario is .CaptureLive
-    let target = if missingParent { "absent/missing" } else { "dots/target" }
-    let subject = match scenario {
-        .Startup => PARITY_RC,
-        .Fragment => PARITY_FRAGMENT,
-        .Config => PARITY_CONFIG,
-        .Preference => PARITY_PREFERENCE,
-        .PreferenceLive => PARITY_PREFERENCE,
-        _ => PARITY_CAPTURE,
-    }
-    let link = match scenario {
-        .Startup => target.clone(),
-        .Fragment => "../../$target",
-        .Config => "../../$target",
-        _ => "../$target",
-    }
-    let entry = "$home/$subject"
-    std.sys.Fs.make_dir_all("$home/dots")?
-    let directory = std.path.parent(entry) catch { _ => fail std.sys.io(.Invalid, entry) }
-    std.sys.Fs.make_dir_all(directory)?
-    desktopFixture("$root/configs/bash/haoshoku.bash", BASH_FIXTURE)?
-    desktopFixture("$root/configs/ghostty/config", GHOSTTY_FIXTURE)?
-
-    let before: Vec<str> = [parityLink(subject, link)]
-    if hasCapture {
-        desktopFixture("$home/$PARITY_CONFIG", PARITY_OLD_CONFIG, oldMode)?
-        before.push(parityFile(PARITY_CONFIG, oldMode, PARITY_OLD_CONFIG))
-    }
-    if hasPreference {
-        desktopFixture("$home/$PARITY_PREFERENCE", PARITY_PERSONAL, oldMode)?
-        before.push(parityFile(PARITY_PREFERENCE, oldMode, PARITY_PERSONAL))
-    }
-    if scenario is .CaptureLive || scenario is .PreferenceLive {
-        let personal = if scenario is .CaptureLive { PARITY_SAVED } else { PARITY_PERSONAL }
-        desktopFixture("$home/$target", personal, oldMode)?
-        before.push(parityFile(target, oldMode, personal))
-    }
-    std.sys.Fs.symlink(link, entry)?
-    before.sort()
-    assert parityTree(home)?.files == before
-
-    let first = runParityCall(home, root, bash)
-    let afterFirst = parityTree(home)?
-    let second = runParityCall(home, root, bash)
-    let afterSecond = parityTree(home)?
-    assert !std.sys.Fs.exists("$home/absent")?
-
-    let expected: Vec<str> = []
-    let expectedResult: ParityResult = if bash {
-        expected.push(parityLink(subject, link))
-        if scenario is .Startup {
-            expected.push(parityFile(PARITY_FRAGMENT, 0o644, BASH_FIXTURE))
+    withDesktopFixture(.Both) { fixture =>
+        let freshMode = modeUnderUmask("${fixture.root}/mode-reference")?
+        let oldMode = 0o640 & freshMode
+        let bash = scenario is .Startup || scenario is .Fragment
+        let hasCapture = scenario is .CaptureEmpty || scenario is .CaptureExisting || scenario is .CaptureLive
+        let hasPreference = scenario is .CaptureExisting || scenario is .CaptureLive
+        let target = if missingParent { "absent/missing" } else { "dots/target" }
+        let subject = match scenario {
+            .Startup => PARITY_RC,
+            .Fragment => PARITY_FRAGMENT,
+            .Config => PARITY_CONFIG,
+            .Preference => PARITY_PREFERENCE,
+            .PreferenceLive => PARITY_PREFERENCE,
+            _ => PARITY_CAPTURE,
         }
-        if !missingParent {
-            if scenario is .Startup {
-                expected.push(parityFile(target, freshMode, BASH_STARTUP))
-            } else {
-                expected.push(parityFile(target, 0o644, BASH_FIXTURE))
-                expected.push(parityFile(PARITY_RC, freshMode, BASH_STARTUP))
-            }
+        let link = match scenario {
+            .Startup => target.clone(),
+            .Fragment => "../../$target",
+            .Config => "../../$target",
+            _ => "../$target",
         }
-        if missingParent { .NotFound } else { .BashChanged }
-    } else if scenario is .Config && missingParent {
-        expected.push(parityLink(subject, link))
-        .NotFound
-    } else {
-        if scenario is .Config {
-            expected.push(parityLink(subject, link))
-            expected.push(parityFile(target, 0o644, GHOSTTY_FIXTURE))
-        } else {
-            // Preserve an existing config mode under the Captain's permission rule.
-            let configMode = if hasCapture { oldMode } else { 0o644 }
-            expected.push(parityFile(PARITY_CONFIG, configMode, GHOSTTY_FIXTURE))
-        }
-        let stamp = std.sys.Clock.wall().ns / 1000000
+        let entry = "${fixture.home}/$subject"
+        std.sys.Fs.make_dir_all("${fixture.home}/dots")?
+        let directory = std.path.parent(entry) catch { _ => fail std.sys.io(.Invalid, entry) }
+        std.sys.Fs.make_dir_all(directory)?
+
+        let before: Vec<str> = [parityLink(subject, link)]
         if hasCapture {
-            expected.push(parityLink(subject, link))
-            expected.push(parityFile("${PARITY_CONFIG}.bak", oldMode, PARITY_OLD_CONFIG))
-            expected.push(parityFile("${PARITY_CONFIG}.bak.$stamp", oldMode, PARITY_OLD_CONFIG))
-            expected.push(parityFile("${PARITY_CONFIG}.haoshoku-first-capture", oldMode, PARITY_OLD_CONFIG))
+            desktopFixture("${fixture.home}/$PARITY_CONFIG", PARITY_OLD_CONFIG, oldMode)?
+            before.push(parityFile(PARITY_CONFIG, oldMode, PARITY_OLD_CONFIG))
         }
-        if hasCapture && !(scenario is .CaptureLive) {
-            if hasPreference {
-                expected.push(parityFile(PARITY_PREFERENCE, oldMode, PARITY_PERSONAL))
-            }
-            .Exists
-        } else {
-            // A regular preference keeps its mode. A replacement for a link uses the mask.
-            let preferenceMode = if hasPreference { oldMode } else { freshMode }
-            expected.push(parityFile(PARITY_PREFERENCE, preferenceMode, GHOSTTY_PREFERENCE))
-            match scenario {
-                .CaptureLive => {
-                    expected.push(parityFile(target, oldMode, PARITY_SAVED))
-                    expected.push(parityFile("${PARITY_PREFERENCE}.bak", oldMode, PARITY_PERSONAL))
-                    expected.push(parityFile("${PARITY_PREFERENCE}.bak.$stamp", oldMode, PARITY_PERSONAL))
-                },
-                .PreferenceLive => {
-                    expected.push(parityFile(PARITY_CAPTURE, oldMode, PARITY_PERSONAL))
-                    expected.push(parityFile(target, oldMode, PARITY_PERSONAL))
-                },
-                _ => expected.push(parityFile(PARITY_CAPTURE, freshMode, "")),
-            }
-            .GhosttyDone
+        if hasPreference {
+            desktopFixture("${fixture.home}/$PARITY_PREFERENCE", PARITY_PERSONAL, oldMode)?
+            before.push(parityFile(PARITY_PREFERENCE, oldMode, PARITY_PERSONAL))
         }
-    }
+        if scenario is .CaptureLive || scenario is .PreferenceLive {
+            let personal = if scenario is .CaptureLive { PARITY_SAVED } else { PARITY_PERSONAL }
+            desktopFixture("${fixture.home}/$target", personal, oldMode)?
+            before.push(parityFile(target, oldMode, personal))
+        }
+        std.sys.Fs.symlink(link, entry)?
+        before.sort()
+        assert parityTree(fixture.home)?.files == before
 
-    assert first == expectedResult
-    let repeated: ParityResult = if expectedResult is .BashChanged { .BashUnchanged } else { expectedResult }
-    assert second == repeated
-    expected.sort()
-    assert afterFirst.files == expected
-    assert afterSecond.files == expected
-    assert afterSecond.identities == afterFirst.identities
+        let first = runParityCall(fixture.home, fixture.root, bash)
+        let afterFirst = parityTree(fixture.home)?
+        let second = runParityCall(fixture.home, fixture.root, bash)
+        let afterSecond = parityTree(fixture.home)?
+        assert !std.sys.Fs.exists("${fixture.home}/absent")?
+
+        let expected: Vec<str> = []
+        let expectedResult: ParityResult = if bash {
+            expected.push(parityLink(subject, link))
+            if scenario is .Startup {
+                expected.push(parityFile(PARITY_FRAGMENT, 0o644, BASH_FIXTURE))
+            }
+            if !missingParent {
+                if scenario is .Startup {
+                    expected.push(parityFile(target, freshMode, BASH_STARTUP))
+                } else {
+                    expected.push(parityFile(target, 0o644, BASH_FIXTURE))
+                    expected.push(parityFile(PARITY_RC, freshMode, BASH_STARTUP))
+                }
+            }
+            if missingParent { .NotFound } else { .BashChanged }
+        } else if scenario is .Config && missingParent {
+            expected.push(parityLink(subject, link))
+            .NotFound
+        } else {
+            if scenario is .Config {
+                expected.push(parityLink(subject, link))
+                expected.push(parityFile(target, 0o644, GHOSTTY_FIXTURE))
+            } else {
+                // Preserve an existing config mode under the Captain's permission rule.
+                let configMode = if hasCapture { oldMode } else { 0o644 }
+                expected.push(parityFile(PARITY_CONFIG, configMode, GHOSTTY_FIXTURE))
+            }
+            let stamp = std.sys.Clock.wall().ns / 1000000
+            if hasCapture {
+                expected.push(parityLink(subject, link))
+                expected.push(parityFile("${PARITY_CONFIG}.bak", oldMode, PARITY_OLD_CONFIG))
+                expected.push(parityFile("${PARITY_CONFIG}.bak.$stamp", oldMode, PARITY_OLD_CONFIG))
+                expected.push(parityFile("${PARITY_CONFIG}.haoshoku-first-capture", oldMode, PARITY_OLD_CONFIG))
+            }
+            if hasCapture && !(scenario is .CaptureLive) {
+                if hasPreference {
+                    expected.push(parityFile(PARITY_PREFERENCE, oldMode, PARITY_PERSONAL))
+                }
+                .Exists
+            } else {
+                // A regular preference keeps its mode. A replacement for a link uses the mask.
+                let preferenceMode = if hasPreference { oldMode } else { freshMode }
+                expected.push(parityFile(PARITY_PREFERENCE, preferenceMode, GHOSTTY_PREFERENCE))
+                match scenario {
+                    .CaptureLive => {
+                        expected.push(parityFile(target, oldMode, PARITY_SAVED))
+                        expected.push(parityFile("${PARITY_PREFERENCE}.bak", oldMode, PARITY_PERSONAL))
+                        expected.push(parityFile("${PARITY_PREFERENCE}.bak.$stamp", oldMode, PARITY_PERSONAL))
+                    },
+                    .PreferenceLive => {
+                        expected.push(parityFile(PARITY_CAPTURE, oldMode, PARITY_PERSONAL))
+                        expected.push(parityFile(target, oldMode, PARITY_PERSONAL))
+                    },
+                    _ => expected.push(parityFile(PARITY_CAPTURE, freshMode, "")),
+                }
+                .GhosttyDone
+            }
+        }
+
+        assert first == expectedResult
+        let repeated: ParityResult = if expectedResult is .BashChanged { .BashUnchanged } else { expectedResult }
+        assert second == repeated
+        expected.sort()
+        assert afterFirst.files == expected
+        assert afterSecond.files == expected
+        assert afterSecond.identities == afterFirst.identities
+    }?
 }
 
 test "Bash parity through a broken startup link" {
