@@ -41,7 +41,7 @@ priv fn checkLiveDesktopChain(role: ParityLinkCase)
                 desktopFixture(target, original, oldMode)?
                 std.sys.Fs.link_os(std.path.OsPath.from_str(target), std.path.OsPath.from_str(alias))?
                 let requested = "$home/$subject"
-                std.sys.Fs.make_dir_all(desktopParent(requested)?)?
+                std.sys.Fs.make_dir_all(haoshoku_files.settingParent(requested)?)?
                 let links: Vec<str> = [requested.clone(), "$home/dots/link1"]
                 if count == 3 { links.push("$home/dots/link2") }
                 let destinations: Vec<str> = []
