@@ -131,7 +131,7 @@ test "assistant fake installs preserve the complete home and literal prefix on f
         let results: Vec<AssistantInstallResult> = [.Installed, .AlreadyInstalled]
         let installedHome = ""
         for expected in results {
-            let claude = installClaude(opts, { name => assistantFixtureWhich(root, home, true, name) },
+            let claude = installClaude(home, opts, { name => assistantFixtureWhich(root, home, true, name) },
                 { argv, options => haoshoku_runtime.execute(argv, options) }, { _ => () }, { _ => assert false })
             let codex = installCodex(.Debian, home, opts, { name => assistantFixtureWhich(root, home, true, name) },
                 { =>
@@ -173,7 +173,7 @@ test "assistant existing custom Claude and off-PATH Codex links leave the comple
         std.sys.Fs.symlink("$root/stubs/assistant", "$home/.local/bin/codex")?
         let before = assistantHomeSnapshot(home, [])
         let opts = assistantFixtureOptions(root, home, false)
-        assert installClaude(opts, { name => assistantFixtureWhich(root, home, false, name) },
+        assert installClaude(home, opts, { name => assistantFixtureWhich(root, home, false, name) },
             { argv, options => haoshoku_runtime.execute(argv, options) }, { _ => () }, { _ => () }) is .AlreadyInstalled
         assert installCodex(.Debian, home, opts, { name => assistantFixtureWhich(root, home, false, name) },
             { => assert false; .None }, { argv, options => haoshoku_runtime.execute(argv, options) },
@@ -195,7 +195,7 @@ test "assistant keeps local Claude outside PATH without calling the installer" {
         let before = assistantHomeSnapshot(home, [])
         let opts = assistantFixtureOptions(root, home, false)
         let ran = false
-        let result = installClaude(opts, { name => assistantFixtureWhich(root, home, false, name) },
+        let result = installClaude(home, opts, { name => assistantFixtureWhich(root, home, false, name) },
             { _, _ => ran = true; haoshoku_runtime.Outcome { code: 1 } }, { _ => () }, { _ => () })
         assert !ran
         assert result is .AlreadyInstalled && assistantHomeSnapshot(home, []) == before
