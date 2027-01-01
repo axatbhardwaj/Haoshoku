@@ -1,0 +1,178 @@
+namespace haoshoku_fleet
+
+priv struct FailedStartManager {
+    loaded: bool,
+    enabled: bool,
+    activity: str,
+    block: str,
+    starts: Vec<str> = [],
+    effects: Vec<str> = [],
+}
+
+priv fn failedStartCommand(home: str, argv: Vec<str>, mut manager: FailedStartManager)
+    -> haoshoku_runtime.Outcome needs { std.sys.Fs } {
+    let candidate = "candidate executable"
+    let prefix = "$home/.local"
+    let alias = "$prefix/bin/t3"
+    let unit = debianTestUnit(home)
+    if argv[0] == "$home/tools/npm" {
+        if argv.len() == 2 { return debianTestOutcome(0, "10.0.0") }
+        assert argv[4] == "install" && argv[5] == "t3@latest"
+        cliNpmFixture(argv[3], "0.1.4", "bin/t3.mjs", candidate) ?? assert false
+        return debianTestOutcome(0)
+    }
+    if argv.len() == 2 {
+        assert argv[1] == "--version"
+        let executable = std.sys.Fs.read_text(argv[0]) ?? ""
+        return debianTestOutcome(0, if executable == candidate { "0.1.4" } else { "0.0.99" })
+    }
+    assert argv[0] == "systemctl" && argv[1] == "--user"
+    if argv[2] == "show" {
+        let load = if manager.loaded { "loaded" } else { "not-found" }
+        let file = if manager.loaded { if manager.enabled { "enabled" } else { "disabled" } } else { "" }
+        let fragment = if !manager.loaded { "" } else if manager.activity == "failed" && manager.block == "foreign" {
+            "$home/unrelated.service"
+        } else { unit.clone() }
+        return debianTestOutcome(0, "LoadState=$load\nUnitFileState=$file\nActiveState=${manager.activity}\nFragmentPath=$fragment\n")
+    }
+    let action = argv[2]
+    manager.effects.push(action.clone())
+    if action == "daemon-reload" {
+        manager.loaded = std.sys.Fs.exists(unit) ?? false
+    } else {
+        assert argv[3] == "t3code.service"
+        if action == "enable" {
+            manager.enabled = true
+        } else if action == "disable" {
+            manager.enabled = false
+        } else if action == "stop" {
+            if manager.activity == "failed" {
+                assert (std.sys.Fs.read_text(alias) ?? "") == candidate
+                if manager.block == "stop-error" { return debianTestOutcome(1) }
+                if manager.block == "unsafe-readback" { manager.activity = "activating" }
+            } else {
+                manager.activity = "inactive"
+            }
+        } else if action == "reset-failed" {
+            assert manager.activity == "failed"
+            assert (std.sys.Fs.read_text(alias) ?? "") == candidate
+            manager.activity = "inactive"
+        } else if action == "start" {
+            let bytes = std.sys.Fs.read_text(alias) ?? ""
+            let definition = std.sys.Fs.read_text(unit) ?? ""
+            manager.starts.push(bytes.clone())
+            if bytes == candidate {
+                assert definition == "candidate unit"
+                manager.activity = "failed"
+                return debianTestOutcome(1)
+            }
+            assert bytes == "prior executable" && definition == "prior unit"
+            manager.activity = "active"
+        } else { assert false }
+    }
+    debianTestOutcome(0)
+}
+
+priv fn checkFailedStart(home: str, prior: bool, enabled: bool, block: str)
+    needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let _ = cliFakeNpm(home)?
+    let prefix = "$home/.local"
+    let alias = "$prefix/bin/t3"
+    let journal = "$prefix/.haoshoku-t3-install"
+    let unit = debianTestUnit(home)
+    std.sys.Fs.make_dir_all("$unit.d")?
+    std.sys.write_text("$unit.d/personal.conf", "personal")?
+    if prior {
+        cliNpmFixture(prefix, "0.0.99", "bin/t3.js", "prior executable")?
+        std.sys.write_text(unit, "prior unit")?
+        setCliMode(unit, 0o640)?
+    }
+    let manager = FailedStartManager { loaded: prior, enabled,
+        activity: if block == "initial-failed" { "failed" } else if prior { "active" } else { "inactive" },
+        block: block.clone() }
+    let env: Vec<str> = ["HOME=$home", "PATH=$prefix/bin:$home/tools", "PRIVATE=SYNTHETIC"]
+    let result = prepareT3Service(home, env, "0.1.4", { argv, opts =>
+        assert opts.env == .Some(env.clone()) && opts.ignoreInput
+        assert opts.stdout is .Quiet && opts.stderr is .Quiet
+        if argv[0] == "systemctl" { assert opts.timeoutMs == 5000 }
+        failedStartCommand(home, argv, mut manager)
+    }, { _ => .Some([T3ServiceEdit { file: .Unit, content: .Some(std.bytes.of_str("candidate unit")) }]) },
+        { _ => assert false; .Unverified }, { _ => assert false; false })
+    assert result is .Held
+    if block == "initial-failed" {
+        assert manager.effects.is_empty() && manager.starts.is_empty()
+        assert std.sys.Fs.read_text(unit)? == "prior unit"
+        assert std.sys.Fs.read_text(alias)? == "prior executable"
+        assert cliEntry(journal)?.is_none()
+        return
+    }
+
+    if !block.is_empty() {
+        assert manager.starts == ["candidate executable"]
+        assert !manager.effects.contains("reset-failed")
+        if block == "foreign" { assert manager.effects == ["stop", "daemon-reload", "enable", "start"] }
+        assert cliEntry("$journal/pending")?.is_some()
+        assert cliEntry("$journal/service/pending")?.is_some()
+        assert std.sys.Fs.read_text("$journal/service/old-0")? == "prior unit"
+        assert std.sys.Fs.read_text("$journal/old-package/bin/t3.js")? == "prior executable"
+        assert std.sys.Fs.read_text(unit)? == "candidate unit"
+        assert std.sys.Fs.read_text(alias)? == "candidate executable"
+        manager.block = ""
+        manager.activity = "failed"
+        // Invalid latest refuses further changes after reconciling the old attempt.
+        let retry = prepareT3Service(home, env, "recovery-only", { argv, _ =>
+            assert argv[0] == "systemctl"
+            failedStartCommand(home, argv, mut manager)
+        }, { _ => assert false; .None }, { _ => assert false; .Unverified }, { _ => assert false; false })
+        assert retry is .Held
+    }
+
+    if prior {
+        assert manager.starts == ["candidate executable", "prior executable"]
+        assert manager.activity == "active" && manager.enabled == enabled
+        assert std.sys.Fs.read_text(unit)? == "prior unit"
+        assert std.sys.Fs.lstat(unit)?.mode.to_u32() & 0o777 == 0o640
+        assert std.sys.Fs.read_text(alias)? == "prior executable"
+        assert std.sys.Fs.read_link(alias)? == "../lib/node_modules/t3/bin/t3.js"
+    } else {
+        assert manager.starts == ["candidate executable"]
+        assert manager.activity == "inactive" && !manager.loaded && !manager.enabled
+        assert cliEntry(unit)?.is_none() && cliEntry(alias)?.is_none()
+    }
+    assert std.sys.Fs.read_text("$unit.d/personal.conf")? == "personal"
+    assert cliEntry(journal)?.is_none() && cliEntry("$journal-owner")?.is_none()
+}
+
+test "debianRecovery restores after a failed candidate start with a prior running service" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        checkFailedStart(tmp.join("home")?, true, true, "")?
+    }
+}
+
+test "debianRecovery restores after a failed candidate start on a fresh install" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        checkFailedStart(tmp.join("home")?, false, false, "")?
+    }
+}
+
+test "debianRecovery retains both receipts if quiescence cannot be verified and retries safely" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        for fault in ["stop-error", "unsafe-readback", "foreign"] {
+            checkFailedStart(tmp.join(fault)?, true, false, fault)?
+        }
+    }
+}
+
+test "debianRecovery refuses an initial failed service outside a joined rollback" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        checkFailedStart(tmp.join("home")?, true, true, "initial-failed")?
+    }
+}
