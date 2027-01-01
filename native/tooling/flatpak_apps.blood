@@ -1,0 +1,73 @@
+namespace haoshoku_tooling
+
+// The packaged list contains application IDs, one per line.
+priv fn validFlatpakAppId(app: str) -> bool {
+    if app.len() > 255 { return false }
+    let parts = app.split(".")
+    if parts.len() < 3 { return false }
+    for i in 0..parts.len() {
+        let part = parts[i]
+        if part.is_empty() { return false }
+        let first = part.byte(0)
+        if !std.text.is_ascii_alpha(first) && first != 95 { return false }
+        for j in 1..part.len() {
+            let byte = part.byte(j)
+            if !std.text.is_ascii_alnum(byte) && byte != 95 && (byte != 45 || i + 1 != parts.len()) {
+                return false
+            }
+        }
+    }
+    true
+}
+
+/// The reader returns None only for a missing list. Other read failures propagate.
+pub fn installFlatpakApps(assetRoot: str, options: haoshoku_runtime.Options,
+    commandExists: (str) -> bool, reader: str -> Option<str> fails E,
+    runner: (Vec<str>, haoshoku_runtime.Options) -> haoshoku_runtime.Outcome,
+    info: (str) -> (), warn: (str) -> ()) fails E {
+    if !commandExists("flatpak") {
+        info("Installing Flatpak...")
+        if !archCommandSucceeded(runner(["sudo", "-n", "pacman", "-S", "flatpak", "--noconfirm"], options)) {
+            warn("Could not install Flatpak.")
+        }
+    }
+
+    if commandExists("flatpak") {
+        info("Setting up Flatpak remotes...")
+        if !archCommandSucceeded(runner(["flatpak", "remote-add", "--user", "--if-not-exists", "flathub",
+            "https://dl.flathub.org/repo/flathub.flatpakrepo"], options)) {
+            warn("Could not add the Flathub remote; continuing.")
+        }
+        if !archCommandSucceeded(runner(["flatpak", "update", "--user", "-y"], options)) {
+            warn("Could not update Flatpak apps; continuing.")
+        }
+    } else {
+        warn("Flatpak not found. Skipping remote setup.")
+    }
+
+    let path = std.path.join(assetRoot, "common/flatpacks_arch.txt")
+    let content = match reader(path)? {
+        .Some(text) => text,
+        .None => { warn("Package file not found at $path"); return },
+    }
+    let failed: Vec<str> = []
+    for line in content.split("\n") {
+        let app = trimArchPackageText(line)
+        if app.is_empty() || app.starts_with("#") { continue }
+        if !validFlatpakAppId(app) {
+            warn("Invalid Flatpak app ID; skipping.")
+            continue
+        }
+        if archCommandSucceeded(runner(["flatpak", "install", "--user", "-y", "flathub", app.clone()], options)) {
+            info("Installed $app")
+        } else {
+            warn("Failed to install $app, continuing...")
+            failed.push(app)
+        }
+    }
+    if !failed.is_empty() {
+        let count = failed.len()
+        let names = std.text.join(failed, "\n  ")
+        warn("$count package(s) failed to install:\n  $names")
+    }
+}
