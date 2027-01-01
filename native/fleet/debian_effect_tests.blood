@@ -122,6 +122,20 @@ test "debianDropIn replaces managed links and preserves the user's files and per
         assert std.sys.Fs.lstat(target)?.mode.to_u32() & 0o777 == 0o600
         assert std.sys.Fs.lstat("$actual/axstack-loopback.conf")?.mode.to_u32() & 0o777 == newMode
         assert std.sys.Fs.lstat("$actual/axstack-tailscale.conf")?.mode.to_u32() & 0o777 == newMode
+        let backups: Vec<(str, str, u32)> = [
+            ("axstack-path.conf", "old path", 0o640),
+            ("axstack-loopback.conf", "old bind", 0o600),
+            ("axstack-sandbox.conf", "old bind", 0o600),
+        ]
+        for i in 0..backups.len() {
+            let (name, bytes, mode) = backups[i]
+            let saved = "$unit.d/$name.fixture-backup"
+            assert events[9 + i] == "Backed up T3 service drop-in to $saved"
+            assert !saved.ends_with(".conf") && std.sys.Fs.read_text(saved)? == bytes
+            assert std.sys.Fs.lstat(saved)?.mode.to_u32() & 0o777 == mode
+        }
+        assert events[12] == "hard-link-warning" && events[13] == "daemon-reload"
+        assert std.sys.Fs.list(actual)?.len() == 9
         assert std.sys.Fs.read_text(unit)? == "existing service"
         for (file, bytes) in [(op, "private op"), (settings, "private settings"), (token, "SYNTHETIC_PRIVATE")] {
             assert std.sys.Fs.read_text(file)? == bytes
@@ -141,6 +155,41 @@ test "debianDropIn replaces managed links and preserves the user's files and per
         assert fresh.dropIns.len() == 5 && std.sys.Fs.list(freshDir)?.len() == 5
         for name in fresh.dropIns {
             assert std.sys.Fs.lstat("$freshDir/$name")?.mode.to_u32() & 0o777 == newMode
+        }
+    }
+}
+
+test "debianDropIn preserves every drop-in when any required backup fails" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        for mode in ["backup-first-fails", "backup-later-fails"] {
+            let home = tmp.join(mode)?
+            parityHome(home)?
+            let unit = debianServiceUnit(home)
+            let dir = "$unit.d"
+            std.sys.Fs.make_dir_all(dir)?
+            std.sys.write_text(unit, "existing service")?
+            parityServiceRecord(home, r#"{"protocol":4,"activeVersion":"0.1.4"}"#)?
+            std.sys.write_text("$dir/axstack-path.conf", "prior path")?
+            std.sys.write_text("$dir/axstack-loopback.conf", "prior bind")?
+            std.sys.write_text("$dir/axstack-sandbox.conf", "prior sandbox")?
+            let events: Vec<str> = []
+            let .Held(report, reason) = paritySetup(home, mode, false, mut events) else { assert false; return }
+            assert report.dropIns.is_empty() && report.commands.len() == 1
+            assert reason.contains("back up") && !reason.contains("SYNTHETIC_PRIVATE")
+            assert std.sys.Fs.read_text("$dir/axstack-path.conf")? == "prior path"
+            assert std.sys.Fs.read_text("$dir/axstack-loopback.conf")? == "prior bind"
+            assert std.sys.Fs.read_text("$dir/axstack-sandbox.conf")? == "prior sandbox"
+            assert !std.sys.Fs.exists("$dir/axstack-tailscale.conf")?
+            assert std.sys.Fs.read_text(unit)? == "existing service"
+            let saved = "$dir/axstack-path.conf.fixture-backup"
+            if mode == "backup-later-fails" {
+                assert events.len() == 10 && events[9] == "Backed up T3 service drop-in to $saved"
+                assert std.sys.Fs.read_text(saved)? == "prior path"
+            } else {
+                assert events.len() == 9 && !std.sys.Fs.exists(saved)?
+            }
         }
     }
 }
