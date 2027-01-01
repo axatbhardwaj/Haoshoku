@@ -168,3 +168,10 @@ test "assistant Claude uses the fixed curl flags and Bash sink and reports failu
         assert trace.probes == ["claude", "/fixture/.local/bin/claude"] && trace.commands == [argv.clone()]
     }
 }
+
+test "assistant preserves an existing Debian Node when npm is missing" {
+    let trace = codexTrace(.Debian, ["node"], true, true, [])
+    assert trace.commands.is_empty()
+    assert trace.result is .NpmUnavailable && trace.nodeReads == 0
+    assert trace.errors.len() == 1 && trace.errors[0].contains("npm")
+}
