@@ -72,3 +72,17 @@ test "profile plan migrates exact ordered legacy and repairs invalid registries"
         assert planChromiumProfiles(input, input).bytes == .Some("{\n$FLUX_FIELD}\n")
     }
 }
+
+test "profile plan formats session numbers and unrelated exponents like JS" {
+    let source = BrowserConfig.Text("{\"other\":[1e20,1e21,1e-6,1e-7,-0,1e400,1.5,-1.23e-5]}")
+    let numbers = "\t\"other\": [\n\t\t100000000000000000000,\n\t\t1e+21,\n\t\t0.000001,\n\t\t1e-7,\n\t\t0,\n\t\tnull,\n\t\t1.5,\n\t\t-0.0000123\n\t],\n"
+    assert (planChromiumProfiles(.Missing, source).bytes ?? "") == "{\n$numbers$FLUX_FIELD}\n"
+    let rejected = planChromiumProfiles(.Text("{\"claudeSessionName\":1e20}"), .Missing)
+    assert rejected.warning.contains("value 100000000000000000000;")
+}
+
+test "profile plan preserves lone escaped surrogates and decoded pairs" {
+    let source = BrowserConfig.Text("{\"other\":[\"\\ud800\",\"\\ud800\\udc00\",\"\\\\ud800\",\"\\udfff\"]}")
+    let values = "\t\"other\": [\n\t\t\"\\ud800\",\n\t\t\"𐀀\",\n\t\t\"\\\\ud800\",\n\t\t\"\\udfff\"\n\t],\n"
+    assert (planChromiumProfiles(.Missing, source).bytes ?? "") == "{\n$values$FLUX_FIELD}\n"
+}
