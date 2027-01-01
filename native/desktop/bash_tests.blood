@@ -169,6 +169,43 @@ test "Bash preserves the linked fragment and startup if a legacy original cannot
     }
 }
 
+test "Bash makes a first capture beside a linked fragment without earlier backups" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close()?
+        let root = temp.path()
+        let home = "$root/home"
+        let link = "$root/config/haoshoku/bashrc"
+        let target = "$root/dots/fragment"
+        let rc = "$home/.bashrc"
+        let original: Vec<u8> = [255, 0, 10]
+        desktopFixture("$root/configs/bash/haoshoku.bash", BASH_FIXTURE)?
+        desktopFixture(target, original, 0o641)?
+        desktopFixture(rc, "personal startup\n", 0o600)?
+        std.sys.Fs.make_dir_all("$root/config/haoshoku")?
+        std.sys.Fs.symlink("../config", "$home/.config")?
+        std.sys.Fs.symlink("../../dots/fragment", link)?
+
+        let first = configureBash(home, root)?
+        assert first.changed && first.bashrcChanged
+        let stamp = std.sys.Clock.wall().ns / 1000000
+        assert std.sys.Fs.read("${link}.haoshoku-first-capture")? == original
+        assert std.sys.Fs.read("${link}.bak")? == original
+        assert std.sys.Fs.read("${link}.bak.$stamp")? == original
+        assert std.sys.Fs.read_text(target)? == BASH_FIXTURE
+        assert std.sys.Fs.lstat(target)?.mode.to_u32() & 0o777 == 0o641
+        assert std.sys.Fs.read_text(rc)? == "personal startup\n$BASH_STARTUP"
+        assert std.sys.Fs.read_link(link)? == "../../dots/fragment"
+        assert std.sys.Fs.read_link("$home/.config")? == "../config"
+        let targetId = std.sys.Fs.lstat(target)?.inode
+        let second = configureBash(home, root)?
+        assert !second.changed && !second.bashrcChanged
+        assert std.sys.Fs.lstat(target)?.inode == targetId
+        assert std.sys.Fs.list("$root/config/haoshoku")?.len() == 4
+        assert std.sys.Fs.list("$root/dots")?.len() == 1
+    }
+}
+
 test "Bash leaves startup alone when the fragment source or destination fails" {
     provide { std.sys.Host } {
         let temp = std.r#test.TempDir.new()?
@@ -208,6 +245,7 @@ test "Bash does not replace a dangling startup link" {
         assert refused.is_err()
         assert std.sys.Fs.read_link("$home/.bashrc")? == "missing-startup"
         assert !std.sys.Fs.exists("$home/missing-startup")?
+        assert !std.sys.Fs.exists("$home/.config")?
     }
 }
 

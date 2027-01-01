@@ -93,7 +93,7 @@ priv fn desktopBytes(path: DesktopPath) -> Vec<u8> needs { std.sys.Fs } fails { 
 priv fn checkDesktopCompanion(asset: str, companion: str)
     needs { std.sys.Fs } fails { std.sys.IoError } {
     if desktopEntry(companion)?.is_none() { return }
-    let target = std.sys.Fs.resolve(companion)?
+    let target = inspectDesktopPath(companion)?.target
     if desktopEntry(asset)?.is_some() && std.sys.Fs.resolve(asset)? == target {
         fail std.sys.io(.Invalid, asset)
     }
@@ -155,15 +155,19 @@ priv fn publishDesktopBytes(path: DesktopPath, before: [u8], after: [u8], preser
     std.sys.Fs.rename(temporary, path.target)?
 }
 
-priv fn captureTerminalPreference(path: DesktopPath, before: [u8])
-    needs { std.sys.Fs } fails { std.sys.IoError } {
-    let capture = inspectDesktopPath("${path.requested}.haoshoku-first-capture")?
+priv fn verifyIndependentTerminalCapture(path: DesktopPath, capture: DesktopPath) fails { std.sys.IoError } {
     let alias = if capture.file is .Some(saved) && path.file is .Some(live) {
         sameDesktopEntry(saved, live)
     } else { false }
     if capture.target == path.target || alias {
         fail std.sys.io(.Invalid, capture.requested)
     }
+}
+
+priv fn captureTerminalPreference(path: DesktopPath, before: [u8])
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let capture = inspectDesktopPath("${path.requested}.haoshoku-first-capture")?
+    verifyIndependentTerminalCapture(path, capture)?
     if capture.file.is_some() { return }
 
     verifyDesktopPath(path)?

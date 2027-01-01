@@ -19,8 +19,13 @@ pub fn configureGhostty(home: str, projectRoot: str, xdgConfigHome: str = "")
     let paths = resolveGhosttyPaths(home, xdgConfigHome)
     let source = std.path.join(projectRoot, "configs/ghostty/config")
     let config = std.path.join(paths.configDir, "config")
-    checkDesktopCompanion(config, paths.xdgTerminalPreference)?
-    checkDesktopCompanion(config, "${paths.xdgTerminalPreference}.haoshoku-first-capture")?
+    let preference = paths.xdgTerminalPreference
+    let capture = "${preference}.haoshoku-first-capture"
+    checkDesktopCompanion(config, preference)?
+    checkDesktopCompanion(config, capture)?
+    if desktopEntry(preference)?.is_some() && desktopEntry(capture)?.is_some() {
+        verifyIndependentTerminalCapture(inspectDesktopPath(preference)?, inspectDesktopPath(capture)?)?
+    }
     let _ = copyDesktopAsset(source, config)?
-    let _ = configureXdgTerminalPreference(paths.xdgTerminalPreference, "com.mitchellh.ghostty.desktop")?
+    let _ = configureXdgTerminalPreference(preference, "com.mitchellh.ghostty.desktop")?
 }
