@@ -49,17 +49,18 @@ pub fn parseT3Version(text: str) -> Option<str> {
     .Some(version)
 }
 
-// Bun 1.3.14 orders overflowing 20-digit components as zero, but
-// components longer than 20 digits still rank above zero.
-priv fn positiveT3Component(part: str) -> bool {
-    part.len() > 20 || (part.parse_u64() ?? 0) > 0
-}
-
 pub fn meetsT3Floor(text: str) -> bool {
     let .Some(version) = parseT3Version(text) else { return false }
     let core = version[0..version.find("+") ?? version.len()].clone()
     if core.contains("-") { return false }
-    // A stable version meets 0.1.0 exactly when major or minor is positive.
     let parts = core.split(".")
-    positiveT3Component(parts[0]) || positiveT3Component(parts[1])
+    // Bun 1.5.0 throws on overflow even when an earlier component wins.
+    for part in parts {
+        let _ = part.parse_u64() catch {
+            std.Overflow { .. } => return false,
+            std.Malformed { .. } => return false,
+        }
+    }
+    // With canonical digits, any nonzero major or minor reaches 0.1.0.
+    parts[0] != "0" || parts[1] != "0"
 }
