@@ -1,0 +1,56 @@
+namespace haoshoku_fleet
+
+test "cliDebianAbsoluteAlias reuses a first install with the original PATH and refuses a shadowing CLI" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let home = tmp.join("user")?
+        let npm = cliFakeNpm(home)?
+        setCliMode(home, 0o755)?
+        let alias = "$home/.local/bin/t3"
+        let env: Vec<str> = ["HOME=$home", "PATH=$home/tools", "PRIVATE=SYNTHETIC"]
+        let installs: u64 = 0
+        let reuses: u64 = 0
+        assert cliEntry("$home/.local")?.is_none()
+        for pass in 0..2 {
+            let result = prepareT3Cli(home, env, "0.1.4", { argv, opts =>
+                assert opts.env == .Some(env.clone())
+                if pass == 1 {
+                    reuses += 1
+                    assert argv == [alias.clone(), "--version"]
+                    haoshoku_runtime.Outcome { code: 0, stdout: "t3 v0.1.4" }
+                } else if argv[0] == npm && argv.len() > 2 {
+                    installs += 1
+                    cliNpmFixture(argv[3], "0.1.4", "bin/t3.mjs", "installed CLI") ?? assert false
+                    haoshoku_runtime.Outcome { code: 0 }
+                } else {
+                    let version = if argv[0] == npm { "10.0.0" } else { "0.1.4" }
+                    haoshoku_runtime.Outcome { code: 0, stdout: version }
+                }
+            }, { cli => cli.executable == alias && cli.version == "0.1.4" && cli.env == env })
+            assert result is .Accepted
+            assert std.sys.Fs.read_text(alias)? == "installed CLI"
+        }
+        assert installs == 1 && reuses == 1
+
+        let target = std.sys.Fs.resolve(alias)?
+        setCliMode(target, 0o644)?
+        let unavailable = prepareT3Cli(home, env, "0.1.4", { _, _ =>
+            assert false
+            haoshoku_runtime.Outcome { code: 127 }
+        }, { _ => assert false; false })
+        assert unavailable is .Held
+        assert std.sys.Fs.read_text(alias)? == "installed CLI"
+        setCliMode(target, 0o751)?
+
+        let other = "$home/tools/t3"
+        fakeCliFile(other, "unmanaged CLI")?
+        let result = prepareT3Cli(home, env, "0.1.4", { _, _ =>
+            assert false
+            haoshoku_runtime.Outcome { code: 127 }
+        }, { _ => assert false; false })
+        assert result is .Held
+        assert std.sys.Fs.read_text(other)? == "unmanaged CLI"
+        assert std.sys.Fs.read_text(alias)? == "installed CLI"
+    }
+}
