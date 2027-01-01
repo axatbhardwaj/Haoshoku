@@ -1,0 +1,25 @@
+namespace haoshoku_desktop
+
+pub struct GhosttyPaths {
+    pub configDir: str,
+    pub xdgTerminalPreference: str,
+}
+
+pub fn resolveGhosttyPaths(home: str, xdgConfigHome: str = "") -> GhosttyPaths {
+    let root = if xdgConfigHome.is_empty() { std.path.join(home, ".config") }
+        else { xdgConfigHome.clone() }
+    GhosttyPaths {
+        configDir: std.path.join(root, "ghostty"),
+        xdgTerminalPreference: std.path.join(root, "xdg-terminals.list"),
+    }
+}
+
+pub fn configureGhostty(home: str, projectRoot: str, xdgConfigHome: str = "")
+    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let paths = resolveGhosttyPaths(home, xdgConfigHome)
+    let source = std.path.join(projectRoot, "configs/ghostty/config")
+    let config = std.path.join(paths.configDir, "config")
+    checkDesktopCompanion(config, paths.xdgTerminalPreference)?
+    let _ = copyDesktopAsset(source, config)?
+    let _ = configureXdgTerminalPreference(paths.xdgTerminalPreference, "com.mitchellh.ghostty.desktop")?
+}
