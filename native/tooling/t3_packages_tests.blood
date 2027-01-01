@@ -86,9 +86,9 @@ test "arch packages check the stable floor both before skipping and after each i
                 expected.push(aurProbe.clone())
                 expected.push(aurBatch.clone())
                 if mode != "fresh" { expected.push(["pacman", "-Qq"]) }
-                if mode == "retry" { expected.push(aurSingle.clone()) }
+                if mode == "retry" { expected.push(aurSingle) }
             }
-            expected.push(versionQuery.clone())
+            expected.push(versionQuery)
             assert commands == expected
             assert result.installed == (if usable && mode != "existing" { ["t3code-bin"] } else { [] })
             assert result.skipped == (if usable && mode == "existing" { ["t3code-bin"] } else { [] })
