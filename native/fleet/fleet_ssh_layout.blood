@@ -22,7 +22,8 @@ priv struct FleetSshFile {
 }
 /// Files in the order of writing. The key cache comes first, because only the old fragment can prove a
 /// cache of a renamed network. The Include comes last, so it never names a missing fragment.
-priv struct FleetSshPlan { files: Vec<FleetSshFile>, warnings: Vec<str> }
+/// ReadOnly is the warning for a config that needs the Include but that this user cannot write, or empty.
+priv struct FleetSshPlan { files: Vec<FleetSshFile>, warnings: Vec<str>, readOnly: str = "" }
 
 priv fn fleetSshEntry(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } fails { std.sys.IoError } {
     let stat = std.sys.Fs.lstat(path) catch {
@@ -94,6 +95,29 @@ priv fn readFleetSshFile(path: str, step: str) -> FleetSshFile
     if !(stat.kind is .File) { fail FleetSshProblem { message: "${file.target} is not a regular file" } }
     file.original = .Some(FleetSshContent { id: fleetSshId(stat, file.target)?, bytes: std.sys.Fs.read_exact_at(fd, 0, stat.len)? })
     file
+}
+
+/// Whether this user can write the file itself. A writable folder would still allow replacing it. Opening
+/// changes nothing. A read-only mount and a file protected from changes count as well.
+priv fn fleetSshWritable(path: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .ReadWriteNoFollow) catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is .Denied || kind is .NotPermitted { return false }
+            if kind is .Other(code) && code == std.os.EROFS { return false }
+            fail std.sys.io(kind, path)
+        },
+    }
+    std.sys.Fs.close(move fd)?
+    true
+}
+
+/// What the user has to do about a config that setup may not write. Names the file behind a link.
+priv fn readOnlyFleetSshConfig(file: FleetSshFile, held: Option<str>) -> str {
+    let advice = "Make Include $FLEET_SSH_FRAGMENT its first line by hand and keep no other copy of that line"
+    let skipped = "Skipped ${file.path}: it is read-only for this user, so it was left alone"
+    let note = held.clone() ?? "$skipped. $advice, then retry haoshoku --fleet-ssh."
+    if file.target != file.path { note.push(" The file behind it is ${file.target}.") }
+    "$note Fleet SSH is not finished and the generated files are not in use until then."
 }
 
 priv fn fleetSshBytes(file: FleetSshFile) -> Option<Vec<u8>> {
