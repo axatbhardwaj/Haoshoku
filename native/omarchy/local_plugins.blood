@@ -1,0 +1,180 @@
+namespace haoshoku_omarchy
+
+pub enum LocalPluginStatus { Linked, AlreadyLinked, Preserved }
+
+priv const SUPERWHISPER_COMMAND: str = "haoshoku-meeting-superwhisper"
+
+priv fn localEntry(path: str) -> Option<std.sys.Stat>
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let entry = try std.sys.Fs.lstat(path)
+    match entry {
+        .Ok(stat) => .Some(stat),
+        .Err(std.sys.IoError { kind: .NotFound, .. }) => .None,
+        .Err(error) => fail error,
+    }
+}
+
+priv fn pinnedPath(dir: std.os.Fd) -> str {
+    "/proc/self/fd/${dir.borrow().raw_fd()}"
+}
+
+// Walk from the root with a pinned parent at every step. A linked directory
+// in the user's configuration must never redirect a write.
+priv fn openPluginDir(home: str, relative: str) -> std.os.Fd
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !home.starts_with("/") || home == "/" || home.contains("\u{0}") ||
+        std.path.normalize(home) != home {
+        fail std.sys.io(.Invalid, home)
+    }
+    let parts = "$home/.config/$relative".split("/")
+    let root = std.sys.Fs.open("/", .ReadNonBlockNoFollow)?
+    defer std.sys.Fs.close_quiet(move root)
+    openPluginChild(root, parts, 1)?
+}
+
+priv fn openPluginChild(parent: std.os.Fd, parts: Vec<str>, index: u64) -> std.os.Fd
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = "${pinnedPath(parent)}/${parts[index]}"
+    std.sys.Fs.create_dir_mode(path, 0o700) catch {
+        std.sys.IoError { kind, .. } => {
+            if !(kind is .Exists) { fail std.sys.io(kind, path) }
+        }
+    }
+    if !(std.sys.Fs.lstat(path)?.kind is .Dir) { fail std.sys.io(.NotDir, path) }
+    let child = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
+    if index + 1 == parts.len() { return move child }
+    defer std.sys.Fs.close_quiet(move child)
+    openPluginChild(child, parts, index + 1)?
+}
+
+priv fn samePluginEntry(path: str, original: std.sys.Stat) -> bool
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let .Some(current) = localEntry(path)? else { return false }
+    current.kind == original.kind && current.file_id() == original.file_id() &&
+        current.mode == original.mode && current.nlink == original.nlink
+}
+
+priv fn removePluginStage(path: str, owned: std.sys.Stat) needs { std.sys.Fs } {
+    if samePluginEntry(path, owned) ?? false { std.sys.Fs.remove(path) ?? () }
+}
+
+/// Keep personal entries in place so the caller can still rescan and enable them.
+pub fn ensureLocalPlugin(home: str, id: str, localPath: str) -> LocalPluginStatus
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !validPluginId(id) { fail std.sys.io(.Invalid, id) }
+    if !localPath.starts_with("/") || localPath.contains("\u{0}") {
+        fail std.sys.io(.Invalid, localPath)
+    }
+    let source = std.path.OsPath.from_str(localPath)
+    if !(std.sys.Fs.stat_follow_os(source)?.kind is .Dir) {
+        fail std.sys.io(.NotDir, localPath)
+    }
+    let dir = openPluginDir(home, "omarchy/plugins")?
+    defer std.sys.Fs.close_quiet(move dir)
+    std.sys.Fs.lock(dir, .ExclusiveNonBlocking)?
+    let folder = pinnedPath(dir)
+    let path = "$folder/$id"
+    let .Some(previous) = localEntry(path)? else {
+        std.sys.Fs.symlink(localPath, path)?
+        return .Linked
+    }
+    if !(previous.kind is .Symlink) { return .Preserved }
+    if std.sys.Fs.read_link(path)? == localPath { return .AlreadyLinked }
+    replacePluginLink(folder, path, id, localPath, previous)?
+    .Linked
+}
+
+priv fn replacePluginLink(folder: str, path: str, id: str, target: str, original: std.sys.Stat)
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    for slot in 0..64 {
+        let temp = "$folder/.haoshoku-plugin-$id.$slot"
+        let staged = try std.sys.Fs.symlink(target, temp)
+        if staged is .Err(std.sys.IoError { kind: .Exists, .. }) { continue }
+        staged?
+        let owned = std.sys.Fs.lstat(temp)?
+        defer removePluginStage(temp, owned)
+        if !samePluginEntry(path, original)? || !samePluginEntry(temp, owned)? ||
+            std.sys.Fs.read_link(temp)? != target {
+            fail std.sys.io(.WouldBlock, path)
+        }
+        // A failed repair leaves the original link in place.
+        std.sys.Fs.rename(temp, path)?
+        return
+    }
+    fail std.sys.io(.Exists, path)
+}
+
+priv fn readRecorderConfig(path: str, expected: std.sys.Stat) -> str
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !(expected.kind is .File) || expected.nlink != 1 { fail std.sys.io(.Invalid, path) }
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let opened = std.sys.Fs.stat_fd(fd)?
+    if opened.file_id() != expected.file_id() { fail std.sys.io(.WouldBlock, path) }
+    let contents = std.sys.Fs.read_regular_bounded_fd(fd, expected.len)?
+    contents.to_str() catch { std.Malformed { .. } => fail std.sys.io(.Invalid, path) }
+}
+
+/// Return true only when the legacy action was appended.
+pub fn ensureMeetingRecorderSuperwhisperAction(home: str) -> bool
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let dir = openPluginDir(home, "omarchy-meeting-recorder")?
+    defer std.sys.Fs.close_quiet(move dir)
+    std.sys.Fs.lock(dir, .ExclusiveNonBlocking)?
+    let path = "${pinnedPath(dir)}/config.toml"
+    let previous = localEntry(path)?
+    let text = if previous is .Some(entry) { readRecorderConfig(path, entry)? } else { "" }
+    if text.contains(SUPERWHISPER_COMMAND) { return false }
+    let separator = if text.is_empty() || text.ends_with("\n\n") { "" }
+        else if text.ends_with("\n") { "\n" } else { "\n\n" }
+    let action = "[[action]]\nname = \"Transcribe with Superwhisper\"\ncommand = \"$SUPERWHISPER_COMMAND\"\n"
+    let mode = if previous is .Some(entry) { entry.mode.to_u32() & 0o7777 } else { 0o600 }
+    let bytes = "$text$separator$action"
+    publishRecorderConfig(path, bytes, mode, previous, text)?
+    true
+}
+
+priv fn writeRecorderStage(move fd: std.os.Fd, bytes: str, mode: u32)
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    defer std.sys.Fs.close(move fd)?
+    std.sys.Fs.write_all(fd, bytes)?
+    std.sys.set_file_mode(fd, mode)?
+}
+
+priv fn publishRecorderConfig(path: str, bytes: str, mode: u32, previous: Option<std.sys.Stat>,
+    original: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let stage = std.sys.AtomicFile.create(path, 0o600)?
+    let (name, fd) = stage.into_parts()
+    let temp = name.to_str() ?? ""
+    let owned = std.sys.Fs.stat_fd(fd) catch {
+        std.sys.IoError { kind, .. } => {
+            std.sys.Fs.close_quiet(move fd)
+            fail std.sys.io(kind, path)
+        }
+    }
+    // Chmod changes the stage's mode, so verify ownership with the intended mode.
+    let identity = owned.file_id()
+    defer {
+        let current = localEntry(temp) ?? .None
+        if current is .Some(entry) {
+            if entry.kind is .File && entry.file_id() == identity {
+                std.sys.Fs.remove(temp) ?? ()
+            }
+        }
+    }
+    writeRecorderStage(move fd, bytes, mode)?
+    let current = std.sys.Fs.lstat(temp)?
+    if current.file_id() != identity || current.mode.to_u32() & 0o7777 != mode {
+        fail std.sys.io(.WouldBlock, path)
+    }
+    if previous is .Some(entry) {
+        if !samePluginEntry(path, entry)? || readRecorderConfig(path, entry)? != original {
+            fail std.sys.io(.WouldBlock, path)
+        }
+        std.sys.Fs.rename(temp, path)?
+    } else {
+        let _ = std.sys.Fs.copy_file_with(temp, path, std.sys.CopyOptions {
+            overwrite: .FailIfExists
+        })?
+    }
+}
