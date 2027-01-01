@@ -174,7 +174,14 @@ priv fn backups(dest: str, previous: Vec<u8>, mode: u32, stamp: i64) -> str
     if entryId(capture)?.is_none() {
         let orig = "${dest}.orig"
         if fileTarget(orig)?.is_some() {
-            let _ = reserve(capture, std.sys.Fs.read(orig)?, mode)?
+            // Read the bytes and their mode from the same file.
+            let (bytes, origMode) = {
+                let fd = std.sys.Fs.open(orig, .ReadNonBlock)?
+                defer std.sys.Fs.close(move fd)?
+                let contents = std.sys.Fs.read_regular_bounded_fd(fd, std.u64.MAX)?
+                (contents.into_vec(), std.sys.Fs.stat_fd(fd)?.mode.to_u32())
+            }
+            let _ = reserve(capture, bytes, mode & origMode)?
         } else {
             let _ = reserve(capture, previous, mode)?
         }
