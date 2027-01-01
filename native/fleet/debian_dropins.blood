@@ -1,0 +1,43 @@
+namespace haoshoku_fleet
+
+priv fn debianServiceUnit(home: str) -> str { "$home/.config/systemd/user/t3code.service" }
+
+priv fn debianExists(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        let _ = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?
+        true
+    } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn debianDropIn(dir: str, name: str, content: str, mut changed: Vec<str>)
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = "$dir/$name"
+    let bytes = std.bytes.of_str(content)
+    if readDebianFile(path)? == .Some(bytes.clone()) { return }
+    std.sys.Fs.make_dir_all(dir)?
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .Truncate, 0o666)?
+    defer std.sys.Fs.close(move fd)?
+    std.sys.Fs.write_all(fd, bytes)?
+    changed.push(name.clone())
+}
+
+priv fn configureDebianDropIns(home: str, uid: u64, mut changed: Vec<str>)
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let dir = "${debianServiceUnit(home)}.d"
+    debianDropIn(dir, "axstack-path.conf",
+        "[Service]\nEnvironment=\"PATH=%h/.local/bin:%h/.bun/bin:%h/.grok/bin:/usr/local/bin:/usr/bin:/bin\"\n", mut changed)?
+    debianDropIn(dir, "axstack-tailscale.conf", "[Service]\nEnvironment=T3CODE_TAILSCALE_SERVE=true\n", mut changed)?
+    debianDropIn(dir, "axstack-loopback.conf", "[Service]\nEnvironment=\"T3CODE_HOST=127.0.0.1\"\n", mut changed)?
+    let sandbox: Vec<(str, str)> = [
+        ("axstack-sandbox.conf", "[Service]\nEnvironment=IS_SANDBOX=1\n"),
+        ("browser-sandbox.conf", "[Service]\nEnvironment=T3CODE_SERVER_BROWSER_SANDBOX=0\n"),
+    ]
+    for (name, content) in sandbox {
+        let path = "$dir/$name"
+        if uid == 0 { debianDropIn(dir, name, content, mut changed)? }
+        else if debianExists(path) {
+            std.sys.Fs.remove(path)?
+            changed.push("removed $name")
+        }
+    }
+}
