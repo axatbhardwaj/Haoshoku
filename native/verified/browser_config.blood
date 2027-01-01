@@ -19,7 +19,13 @@ priv fn browserRead(snapshot: BrowserConfig) -> BrowserRead {
         .Text(text) => {
             let bytes = text.clone().into_bytes()
             let root = std.json.decode_value_bytes(bytes.view_of(), std.json.MAX_VALUE_DEPTH) catch {
-                std.json.Bad { .. } => return .Invalid("Malformed ~/.haoshoku.json")
+                std.json.Bad { expected, .. } => {
+                    let limit = std.json.MAX_VALUE_DEPTH
+                    if expected == "at most $limit levels of nesting" {
+                        return .Invalid("~/.haoshoku.json exceeds the JSON nesting limit (expected $expected)")
+                    }
+                    return .Invalid("Malformed ~/.haoshoku.json")
+                }
             }
             if !root.is_object() { return .Invalid("~/.haoshoku.json must contain an object") }
             .Valid(root)
