@@ -98,7 +98,8 @@ pub struct OmarchyCapabilities {
 
 pub fn omarchyWhich(binary: str, path: str) -> bool needs { std.sys.Env, std.sys.Fs } {
     for dir in path.split(":") {
-        if !dir.is_empty() && haoshoku_runtime.commandExists("$dir/$binary") { return true }
+        if !dir.starts_with("/") { continue }
+        if haoshoku_runtime.commandExists(std.path.join(dir, binary)) { return true }
     }
     false
 }
