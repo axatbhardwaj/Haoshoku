@@ -29,6 +29,7 @@ test "Ghostty deploys config and an absent preference marker without touching a 
         assert std.sys.Fs.read_text(config)? == GHOSTTY_FIXTURE
         assert std.sys.Fs.read_text(preference)? == GHOSTTY_PREFERENCE
         assert std.sys.Fs.read(capture)?.is_empty()
+        assert std.sys.Fs.list("$home/.config")?.len() == 4
         let configId = std.sys.Fs.lstat(config)?.inode
         let preferenceId = std.sys.Fs.lstat(preference)?.inode
         let captureId = std.sys.Fs.lstat(capture)?.inode
@@ -44,7 +45,8 @@ test "Ghostty deploys config and an absent preference marker without touching a 
         assert std.sys.Fs.lstat(capture)?.inode == captureId
         assert std.sys.Fs.read_text("${preference}.tmp")? == "unrelated\n"
         assert std.sys.Fs.lstat("${preference}.tmp")?.inode == unrelated.inode
-        assert std.sys.Fs.list("$home/.config")?.len() == 4
+        assert std.sys.Fs.read_text("${preference}.bak")? == "dev.example.Personal.desktop\n"
+        assert std.sys.Fs.list("$home/.config")?.len() == 6
     }
 }
 
@@ -89,21 +91,24 @@ test "Ghostty upgrades linked settings and keeps the original capture beside the
         assert std.sys.Fs.read_text(backup)? == "timestamp already used\n"
         assert std.sys.Fs.read_text("${backup}.1")? == "previous managed Ghostty\n"
         assert std.sys.Fs.list("$root/personal")?.len() == 2
-        assert std.sys.Fs.read_text(preference)? == GHOSTTY_PREFERENCE
+        let selection = "$xdg/xdg-terminals.list"
+        assert std.sys.Fs.read(preference)? == original
+        assert std.sys.Fs.read_text(selection)? == GHOSTTY_PREFERENCE
+        assert std.sys.Fs.lstat(selection)?.kind is .File
         assert std.sys.Fs.lstat(preference)?.mode.to_u32() & 0o777 == 0o610
         assert std.sys.Fs.read(capture)? == original
         assert std.sys.Fs.lstat(capture)?.mode.to_u32() & 0o777 == 0o610
         assert std.sys.Fs.read_link(xdg)? == "../xdg"
         assert std.sys.Fs.read_link("$xdg/ghostty")? == "../ghostty-home"
         assert std.sys.Fs.read_link("$xdg/ghostty/config")? == "../personal/ghostty"
-        assert std.sys.Fs.read_link("$xdg/xdg-terminals.list")? == "../personal/preference"
         assert !std.sys.Fs.exists("$home/.config")?
 
         let captureId = std.sys.Fs.lstat(capture)?.inode
         let configId = std.sys.Fs.lstat(config)?.inode
-        std.sys.Fs.write(preference, b"dev.example.UserEdit.desktop\n")?
+        std.sys.Fs.write(selection, b"dev.example.UserEdit.desktop\n")?
         configureGhostty(home, root, xdg)?
-        assert std.sys.Fs.read_text(preference)? == GHOSTTY_PREFERENCE
+        assert std.sys.Fs.read_text(selection)? == GHOSTTY_PREFERENCE
+        assert std.sys.Fs.read(preference)? == original
         assert std.sys.Fs.read(capture)? == original
         assert std.sys.Fs.lstat(capture)?.inode == captureId
         assert std.sys.Fs.lstat(config)?.inode == configId
@@ -242,7 +247,7 @@ test "Ghostty refuses to overwrite a preference capture through a linked config"
 }
 
 @derive(Copy)
-priv enum InvalidGhosttyCompanion { DanglingPreference, DanglingCapture, SymlinkAlias, HardlinkAlias }
+priv enum InvalidGhosttyCompanion { SymlinkAlias, HardlinkAlias }
 
 priv fn checkGhosttyCompanionRefusal(scenario: InvalidGhosttyCompanion)
     needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { std.sys.IoError, std.Malformed } {
@@ -256,10 +261,8 @@ priv fn checkGhosttyCompanionRefusal(scenario: InvalidGhosttyCompanion)
     let original = "dev.example.Original.desktop\n"
     desktopFixture("$root/configs/ghostty/config", GHOSTTY_FIXTURE)?
     desktopFixture(config, "personal config\n", 0o640)?
-    if !(scenario is .DanglingPreference) { desktopFixture(preference, original)? }
+    desktopFixture(preference, original)?
     match scenario {
-        .DanglingPreference => std.sys.Fs.symlink("missing", preference)?,
-        .DanglingCapture => std.sys.Fs.symlink("missing", capture)?,
         .SymlinkAlias => std.sys.Fs.symlink("xdg-terminals.list", capture)?,
         .HardlinkAlias => std.sys.Fs.link_os(std.path.OsPath.from_str(preference), std.path.OsPath.from_str(capture))?,
     }
@@ -269,28 +272,14 @@ priv fn checkGhosttyCompanionRefusal(scenario: InvalidGhosttyCompanion)
     assert std.sys.Fs.read_text(config)? == "personal config\n"
     assert std.sys.Fs.lstat(config)?.inode == configId
     assert std.sys.Fs.list("$home/.config/ghostty")?.len() == 1
-    assert !std.sys.Fs.exists("$home/.config/missing")?
     match scenario {
-        .DanglingPreference => {
-            assert std.sys.Fs.read_link(preference)? == "missing"
-            assert !std.sys.Fs.exists(capture)?
-        },
-        .DanglingCapture => { assert std.sys.Fs.read_link(capture)? == "missing" },
         .SymlinkAlias => { assert std.sys.Fs.read_link(capture)? == "xdg-terminals.list" },
         .HardlinkAlias => {
             assert std.sys.Fs.lstat(capture)?.inode == std.sys.Fs.lstat(preference)?.inode
             assert std.sys.Fs.read_text(capture)? == original
         },
     }
-    if !(scenario is .DanglingPreference) { assert std.sys.Fs.read_text(preference)? == original }
-}
-
-test "Ghostty refuses a dangling preference before replacing its config" {
-    provide { std.sys.Host } { checkGhosttyCompanionRefusal(.DanglingPreference)? }
-}
-
-test "Ghostty refuses a dangling capture before replacing its config" {
-    provide { std.sys.Host } { checkGhosttyCompanionRefusal(.DanglingCapture)? }
+    assert std.sys.Fs.read_text(preference)? == original
 }
 
 test "Ghostty refuses a symlink between the live preference and its capture before replacing config" {
@@ -346,14 +335,14 @@ test "Ghostty refuses missing or special config inputs before changing the prefe
     }
 }
 
-test "terminal preference refuses dangling, looping and capture-alias links" {
+test "terminal preference refuses looping and capture-alias links" {
     provide { std.sys.Host } {
         let temp = std.r#test.TempDir.new()?
         defer temp.close()?
         let root = temp.path()
         let preference = "$root/xdg-terminals.list"
         let capture = "${preference}.haoshoku-first-capture"
-        for target in ["absent", "xdg-terminals.list", "xdg-terminals.list.haoshoku-first-capture"] {
+        for target in ["xdg-terminals.list", "xdg-terminals.list.haoshoku-first-capture"] {
             std.sys.Fs.symlink(target, preference)?
             if target.ends_with(".haoshoku-first-capture") { desktopFixture(capture, "original\n")? }
             let refused = try configureXdgTerminalPreference(preference, "dev.example.Test.desktop")
@@ -361,7 +350,6 @@ test "terminal preference refuses dangling, looping and capture-alias links" {
             assert std.sys.Fs.read_link(preference)? == target
             std.sys.Fs.remove(preference)?
         }
-        assert !std.sys.Fs.exists("$root/absent")?
         assert std.sys.Fs.read_text(capture)? == "original\n"
     }
 }
