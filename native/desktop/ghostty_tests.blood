@@ -111,6 +111,82 @@ test "Ghostty upgrades linked settings and keeps the original capture beside the
     }
 }
 
+@derive(Copy)
+priv enum LinkedGhosttyHistory { None, StaleBackup, DanglingOriginal }
+
+priv fn checkGhosttyFirstLinkedConfig(absolute: bool, history: LinkedGhosttyHistory)
+    needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { std.sys.IoError, std.Malformed } {
+    let temp = std.r#test.TempDir.new()?
+    defer temp.close()?
+    let root = temp.path()
+    let home = "$root/home"
+    let target = "$root/dots/ghostty"
+    let configDirectory = "$root/settings/ghostty"
+    let config = "$configDirectory/config"
+    let link = if absolute { target.clone() } else { "../../dots/ghostty" }
+    let original: Vec<u8> = [255, 13, 10, 128]
+    desktopFixture("$root/configs/ghostty/config", GHOSTTY_FIXTURE)?
+    desktopFixture(target, original, 0o641)?
+    std.sys.Fs.make_dir_all(configDirectory)?
+    std.sys.Fs.make_dir_all(home)?
+    std.sys.Fs.symlink("../settings", "$home/.config")?
+    std.sys.Fs.symlink(link, config)?
+    if history is .StaleBackup { desktopFixture("${config}.bak", "earlier backup\n")? }
+    if history is .DanglingOriginal { std.sys.Fs.symlink("missing", "${config}.orig")? }
+
+    configureGhostty(home, root)?
+    let capture = "${config}.haoshoku-first-capture"
+    let stamp = std.sys.Clock.wall().ns / 1000000
+    assert std.sys.Fs.read(capture)? == original
+    assert std.sys.Fs.read("${config}.bak.$stamp")? == original
+    assert std.sys.Fs.lstat(capture)?.mode.to_u32() & 0o777 == 0o640
+    if history is .StaleBackup {
+        assert std.sys.Fs.read_text("${config}.bak")? == "earlier backup\n"
+    } else {
+        assert std.sys.Fs.read("${config}.bak")? == original
+    }
+    if history is .DanglingOriginal {
+        assert std.sys.Fs.read_link("${config}.orig")? == "missing"
+        assert !std.sys.Fs.exists("$configDirectory/missing")?
+    }
+    assert std.sys.Fs.read_text(target)? == GHOSTTY_FIXTURE
+    assert std.sys.Fs.lstat(target)?.mode.to_u32() & 0o777 == 0o641
+    assert std.sys.Fs.read_link(config)? == link
+    assert std.sys.Fs.read_link("$home/.config")? == "../settings"
+    assert std.sys.Fs.read_text("$home/.config/xdg-terminals.list")? == GHOSTTY_PREFERENCE
+    let targetId = std.sys.Fs.lstat(target)?.inode
+    let captureId = std.sys.Fs.lstat(capture)?.inode
+    configureGhostty(home, root)?
+    assert std.sys.Fs.lstat(target)?.inode == targetId
+    assert std.sys.Fs.lstat(capture)?.inode == captureId
+    assert std.sys.Fs.list(configDirectory)?.len() == (if history is .DanglingOriginal { 5 } else { 4 })
+    assert std.sys.Fs.list("$root/dots")?.len() == 1
+}
+
+test "Ghostty captures a relatively linked config with no older backup" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed } {
+        checkGhosttyFirstLinkedConfig(false, .None)?
+    }
+}
+
+test "Ghostty captures an absolutely linked config with no older backup" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed } {
+        checkGhosttyFirstLinkedConfig(true, .None)?
+    }
+}
+
+test "Ghostty captures live linked config bytes in the presence of only a stale backup" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed } {
+        checkGhosttyFirstLinkedConfig(false, .StaleBackup)?
+    }
+}
+
+test "Ghostty captures live linked config bytes when a legacy original is dangling" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed } {
+        checkGhosttyFirstLinkedConfig(false, .DanglingOriginal)?
+    }
+}
+
 test "Ghostty selects the terminal while preserving an independent linked first capture" {
     provide { std.sys.Host } {
         let temp = std.r#test.TempDir.new()?
@@ -163,6 +239,66 @@ test "Ghostty refuses to overwrite a preference capture through a linked config"
         assert std.sys.Fs.read_link(config)? == saved
         assert std.sys.Fs.read_link(capture)? == saved
     }
+}
+
+@derive(Copy)
+priv enum InvalidGhosttyCompanion { DanglingPreference, DanglingCapture, SymlinkAlias, HardlinkAlias }
+
+priv fn checkGhosttyCompanionRefusal(scenario: InvalidGhosttyCompanion)
+    needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { std.sys.IoError, std.Malformed } {
+    let temp = std.r#test.TempDir.new()?
+    defer temp.close()?
+    let root = temp.path()
+    let home = "$root/home"
+    let config = "$home/.config/ghostty/config"
+    let preference = "$home/.config/xdg-terminals.list"
+    let capture = "${preference}.haoshoku-first-capture"
+    let original = "dev.example.Original.desktop\n"
+    desktopFixture("$root/configs/ghostty/config", GHOSTTY_FIXTURE)?
+    desktopFixture(config, "personal config\n", 0o640)?
+    if !(scenario is .DanglingPreference) { desktopFixture(preference, original)? }
+    match scenario {
+        .DanglingPreference => std.sys.Fs.symlink("missing", preference)?,
+        .DanglingCapture => std.sys.Fs.symlink("missing", capture)?,
+        .SymlinkAlias => std.sys.Fs.symlink("xdg-terminals.list", capture)?,
+        .HardlinkAlias => std.sys.Fs.link_os(std.path.OsPath.from_str(preference), std.path.OsPath.from_str(capture))?,
+    }
+    let configId = std.sys.Fs.lstat(config)?.inode
+    let refused = try configureGhostty(home, root)
+    assert refused.is_err()
+    assert std.sys.Fs.read_text(config)? == "personal config\n"
+    assert std.sys.Fs.lstat(config)?.inode == configId
+    assert std.sys.Fs.list("$home/.config/ghostty")?.len() == 1
+    assert !std.sys.Fs.exists("$home/.config/missing")?
+    match scenario {
+        .DanglingPreference => {
+            assert std.sys.Fs.read_link(preference)? == "missing"
+            assert !std.sys.Fs.exists(capture)?
+        },
+        .DanglingCapture => { assert std.sys.Fs.read_link(capture)? == "missing" },
+        .SymlinkAlias => { assert std.sys.Fs.read_link(capture)? == "xdg-terminals.list" },
+        .HardlinkAlias => {
+            assert std.sys.Fs.lstat(capture)?.inode == std.sys.Fs.lstat(preference)?.inode
+            assert std.sys.Fs.read_text(capture)? == original
+        },
+    }
+    if !(scenario is .DanglingPreference) { assert std.sys.Fs.read_text(preference)? == original }
+}
+
+test "Ghostty refuses a dangling preference before replacing its config" {
+    provide { std.sys.Host } { checkGhosttyCompanionRefusal(.DanglingPreference)? }
+}
+
+test "Ghostty refuses a dangling capture before replacing its config" {
+    provide { std.sys.Host } { checkGhosttyCompanionRefusal(.DanglingCapture)? }
+}
+
+test "Ghostty refuses a symlink between the live preference and its capture before replacing config" {
+    provide { std.sys.Host } { checkGhosttyCompanionRefusal(.SymlinkAlias)? }
+}
+
+test "Ghostty refuses a hard link between the live preference and its capture before replacing config" {
+    provide { std.sys.Host } { checkGhosttyCompanionRefusal(.HardlinkAlias)? }
 }
 
 test "Ghostty leaves an already selected preference inode alone and still captures it" {
