@@ -340,15 +340,20 @@ test "omazed skips unwritable settings before backup setup or hook installation"
     provide { std.sys.Host, std.os.Libc } {
         let temp = std.r#test.TempDir.new()?
         defer temp.close()?
-        for label in ["direct", "linked"] {
+        for label in ["direct", "linked", "unreadable-direct", "unreadable-linked"] {
+            let linked = label.ends_with("linked")
+            let mode: u32 = if label.starts_with("unreadable") { 0o000 } else { 0o464 }
             let root = "${temp.path()}/$label"
             let fixture = omazedFixture(root)
-            let target = if label == "linked" { "$root/target.json" } else { fixture.settings.clone() }
+            let target = if linked { "$root/target.json" } else { fixture.settings.clone() }
             let old = "{\"theme\":\"old\"}\n"
-            writeOmazedFixture(target, old, 0o464)?
+            writeOmazedFixture(target, old)?
+            let fd = std.sys.Fs.open(target, .Read)?
+            defer std.sys.Fs.close(move fd)?
+            std.sys.set_file_mode(fd, mode)?
             writeOmazedFixture(fixture.legacy, "legacy")?
             writeOmazedFixture("${fixture.assets}/$OMAZED_TEST_HOOK", OMAZED_TEST_HOOK_BODY)?
-            if label == "linked" {
+            if linked {
                 std.sys.Fs.symlink("target.json", "$root/next.json")?
                 std.sys.Fs.symlink("$root/next.json", fixture.settings)?
             }
@@ -361,7 +366,8 @@ test "omazed skips unwritable settings before backup setup or hook installation"
                 calls += 1
                 haoshoku_runtime.Outcome { code: 0 }
             }, omazedTool, { m => infos.push(m.clone()) }, { m => warnings.push(m.clone()) })?
-            assert std.sys.Fs.read_text(fixture.settings)? == old && sameOmazedMeta(entry, std.sys.Fs.lstat(fixture.settings)?)
+            assert std.sys.Fs.read_exact_at(fd, 0, before.len)? == std.bytes.of_str(old)
+            assert sameOmazedMeta(entry, std.sys.Fs.lstat(fixture.settings)?)
             assert sameOmazedMeta(before, std.sys.Fs.lstat(target)?)
             assert !result.configured && !result.retiredLegacyTheme && calls == 0 && infos.is_empty()
             assert warnings.len() == 1 && warnings[0].contains("read-only") &&
