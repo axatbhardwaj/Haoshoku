@@ -1,0 +1,182 @@
+namespace haoshoku_omarchy
+
+priv const RECORDER_TOML: str = ".config/omarchy-meeting-recorder/config.toml"
+priv const RECORDER_ACTION: str = "[[action]]\nname = \"Transcribe with Superwhisper\"\ncommand = \"haoshoku-meeting-superwhisper\"\n"
+priv const PLUGIN_DIR: str = ".config/omarchy/plugins"
+
+test "Meeting Recorder creates private settings and leaves the second run untouched" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close()?
+        let home = temp.path()
+        let config = temp.join(RECORDER_TOML)?
+        assert ensureMeetingRecorderSuperwhisperAction(home)?
+        assert std.sys.Fs.read_text(config)? == RECORDER_ACTION
+        let first = std.sys.Fs.lstat(config)?
+        assert first.mode & 0o777 == 0o600
+        assert !ensureMeetingRecorderSuperwhisperAction(home)?
+        assert std.sys.Fs.lstat(config)?.inode == first.inode
+        assert std.sys.Fs.read_text(config)? == RECORDER_ACTION
+    }
+}
+
+test "Meeting Recorder appends the exact action and preserves bytes and mode" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close()?
+        let home = temp.path()
+        let config = temp.join(RECORDER_TOML)?
+        std.sys.Fs.make_dir_all("$home/.config/omarchy-meeting-recorder")?
+        let personal = "# Café settings\r\n[[action]]\nname = \"Personal\"\ncommand = \"custom-action\""
+        for (original, separator) in [("", ""), (personal.clone(), "\n\n"),
+            ("$personal\n", "\n"), ("$personal\n\n", "")] {
+            fixtureCommand(config, original)?
+            assert ensureMeetingRecorderSuperwhisperAction(home)?
+            assert std.sys.Fs.read_text(config)? == "$original$separator$RECORDER_ACTION"
+            assert std.sys.Fs.lstat(config)?.mode & 0o777 == 0o700
+        }
+
+        let configured = "$personal\n\n[[action]]\ncommand = 'haoshoku-meeting-superwhisper'\n"
+        fixtureCommand(config, configured)?
+        assert !ensureMeetingRecorderSuperwhisperAction(home)?
+        assert std.sys.Fs.read_text(config)? == configured
+    }
+}
+
+test "Meeting Recorder refuses malformed bytes and a linked settings file" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close()?
+        let home = temp.path()
+        let config = temp.join(RECORDER_TOML)?
+        let personal = temp.join("personal.toml")?
+        std.sys.Fs.make_dir_all("$home/.config/omarchy-meeting-recorder")?
+        let malformed: Vec<u8> = [0xff, 0x0a]
+        std.sys.Fs.write(config, malformed)?
+        let refused = try ensureMeetingRecorderSuperwhisperAction(home)
+        assert refused.is_err()
+        assert std.sys.Fs.read(config)? == malformed
+
+        std.sys.Fs.remove(config)?
+        fixtureCommand(personal, "personal")?
+        std.sys.Fs.symlink(personal, config)?
+        let linked = try ensureMeetingRecorderSuperwhisperAction(home)
+        assert linked.is_err()
+        assert std.sys.Fs.read_link(config)? == personal
+        assert std.sys.Fs.read_text(personal)? == "personal"
+    }
+}
+
+test "local plugin creates a link, keeps a correct link and repairs a stale link" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close()?
+        let home = temp.join("home")?
+        let source = temp.join("package")?
+        let dest = "$home/$PLUGIN_DIR/local.widget"
+        std.sys.Fs.make_dir_all(source)?
+        assert ensureLocalPlugin(home, "local.widget", source)? is .Linked
+        assert std.sys.Fs.exists(dest)?
+        assert std.sys.Fs.read_link(dest)? == source
+        let first = std.sys.Fs.lstat(dest)?
+        assert ensureLocalPlugin(home, "local.widget", source)? is .AlreadyLinked
+        assert std.sys.Fs.lstat(dest)?.inode == first.inode
+        std.sys.Fs.remove(dest)?
+        std.sys.Fs.symlink("formerly-installed", dest)?
+        assert ensureLocalPlugin(home, "local.widget", source)? is .Linked
+        assert std.sys.Fs.read_link(dest)? == source
+        assert std.sys.Fs.list_lossless("$home/$PLUGIN_DIR")?.entries.len() == 1
+    }
+}
+
+test "local plugin preserves personal files and directories" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close()?
+        let home = temp.path()
+        let source = temp.join("package")?
+        let plugins = temp.join(PLUGIN_DIR)?
+        std.sys.Fs.make_dir_all(source)?
+        std.sys.Fs.make_dir_all("$plugins/local.folder")?
+        fixtureCommand("$plugins/local.folder/widget", "personal widget")?
+        fixtureCommand("$plugins/local.file", "personal file")?
+        assert ensureLocalPlugin(home, "local.folder", source)? is .Preserved
+        assert ensureLocalPlugin(home, "local.file", source)? is .Preserved
+        assert std.sys.Fs.read_text("$plugins/local.folder/widget")? == "personal widget"
+        assert std.sys.Fs.read_text("$plugins/local.file")? == "personal file"
+    }
+}
+
+test "local plugin refuses an absent package and unsafe inputs before touching home" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close()?
+        let home = temp.join("home")?
+        let source = temp.join("package")?
+        let missing = try ensureLocalPlugin(home, "local.widget", source)
+        assert missing is .Err(std.sys.IoError { kind: .NotFound, .. })
+        assert !std.sys.Fs.exists(home)?
+        std.sys.Fs.make_dir_all(source)?
+        let invalid = try ensureLocalPlugin(home, "../outside", source)
+        assert invalid is .Err(std.sys.IoError { kind: .Invalid, .. })
+        assert !std.sys.Fs.exists(home)?
+    }
+}
+
+test "plugin helpers refuse a linked settings directory" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close()?
+        let home = temp.join("home")?
+        let outside = temp.join("personal")?
+        std.sys.Fs.make_dir_all(home)?
+        std.sys.Fs.make_dir_all(outside)?
+        std.sys.Fs.symlink(outside, "$home/.config")?
+        let refused = try ensureMeetingRecorderSuperwhisperAction(home)
+        assert refused.is_err()
+        let result = try ensureLocalPlugin(home, "local.widget", outside)
+        assert result is .Err(std.sys.IoError { kind: .NotDir, .. })
+        assert std.sys.Fs.list_lossless(outside)?.entries.is_empty()
+    }
+}
+
+test "local plugin leaves the stale link and occupied stages intact if repair cannot start" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close()?
+        let home = temp.path()
+        let source = temp.join("package")?
+        let plugins = temp.join(PLUGIN_DIR)?
+        std.sys.Fs.make_dir_all(source)?
+        std.sys.Fs.make_dir_all(plugins)?
+        let stale = "$plugins/local.widget"
+        std.sys.Fs.symlink("formerly-installed", stale)?
+        for slot in 0..64 {
+            std.sys.Fs.write("$plugins/.haoshoku-plugin-local.widget.$slot", b"personal")?
+        }
+        let refused = try ensureLocalPlugin(home, "local.widget", source)
+        assert refused is .Err(std.sys.IoError { kind: .Exists, .. })
+        assert std.sys.Fs.read_link(stale)? == "formerly-installed"
+        for slot in 0..64 {
+            assert std.sys.Fs.read_text("$plugins/.haoshoku-plugin-local.widget.$slot")? == "personal"
+        }
+    }
+}
+
+test "Meeting Recorder publication preserves a competing edit or creation" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close()?
+        let config = temp.join("config.toml")?
+        fixtureCommand(config, "original")?
+        let previous = std.sys.Fs.lstat(config)?
+        fixtureCommand(config, "personal")?
+        let changed = try publishRecorderConfig(config, RECORDER_ACTION, 0o700, .Some(previous), "original")
+        assert changed is .Err(std.sys.IoError { kind: .WouldBlock, .. })
+        assert std.sys.Fs.read_text(config)? == "personal"
+        let appeared = try publishRecorderConfig(config, RECORDER_ACTION, 0o600, .None, "")
+        assert appeared is .Err(std.sys.IoError { kind: .Exists, .. })
+        assert std.sys.Fs.read_text(config)? == "personal"
+        assert std.sys.Fs.list_lossless(temp.path())?.entries.len() == 1
+    }
+}
