@@ -61,6 +61,7 @@ test "doctor appearance findings keep evidence private and stop after failed ava
 test "doctor appearance handles absent optional icons and malformed JSON without commands" {
     let ignored: Vec<Option<str>> = [.None, .Some("{}"), .Some("null"), .Some("[]"),
         .Some(r#"{"iconSet":null}"#), .Some(r#"{"iconSet":""}"#),
+        .Some(r#"{"iconSet":-0}"#), .Some(r#"{"iconSet":1e-999}"#), .Some(r#"{"iconSet":0e999}"#),
         .Some(r#"{"iconSet":true,"iconSet":false}"#), .Some(r#"{"iconSet":0}"#)]
     for input in ignored {
         let result = runOmarchyDoctorCommon("pc", [], { _, _ => true }, doctorVersionOnly, { => input.clone() })
@@ -148,7 +149,7 @@ test "doctor appearance reports non-string icon slug failure" {
 }
 
 priv fn assertDoctorIconType(scenario: str) {
-    for value in ["true", "123", "[]", r#"{"private":true}"#] {
+    for value in ["true", "123", "1e999", "-1e999", "[]", r#"{"private":true}"#] {
         let calls: Vec<Vec<str>> = []
         let result = runOmarchyDoctorCommon("iobox", ["PATH=/fixture"],
             { name, _ => scenario != "missing" || name != "omarchy-icons-list" }, { argv, _ =>
