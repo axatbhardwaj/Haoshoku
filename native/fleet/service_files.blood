@@ -1,0 +1,116 @@
+namespace haoshoku_fleet
+
+priv const SERVICE_FILES: Vec<str> = ["t3code.service", "axstack-path.conf", "axstack-loopback.conf",
+    "axstack-tailscale.conf", "axstack-sandbox.conf", "browser-sandbox.conf"]
+priv const SERVICE_FILE_LIMIT: u64 = 65536
+
+priv fn serviceUnit(paths: CliPaths) -> str { "${paths.root}/.config/systemd/user/t3code.service" }
+
+priv fn serviceFile(unit: str, slot: u64) -> str {
+    if slot == 0 { unit.clone() } else { "$unit.d/${SERVICE_FILES[slot]}" }
+}
+
+priv fn checkServiceParents(paths: CliPaths, create: bool) needs { std.sys.Fs } fails { std.sys.IoError } {
+    checkCliLayout(paths)?
+    let config = "${paths.root}/.config"
+    let unit = serviceUnit(paths)
+    for dir in [config.clone(), "$config/systemd", "$config/systemd/user", "$unit.d"] {
+        if create { ensureCliDirectory(dir)? }
+        else if cliEntry(dir)? is .Some(entry) {
+            if !safeCliDirectory(entry) { fail std.sys.io(.Invalid, "") }
+        }
+    }
+}
+
+priv fn serviceSlot(file: T3ServiceFile) -> u64 {
+    match file {
+        .Unit => 0,
+        .Path => 1,
+        .Loopback => 2,
+        .Tailscale => 3,
+        .Sandbox => 4,
+        .BrowserSandbox => 5,
+    }
+}
+
+priv fn serviceFileId(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let .Some(s) = cliEntry(path)? else { return "-" }
+    if !(s.kind is .File) || s.nlink != 1 || s.len > SERVICE_FILE_LIMIT ||
+        s.mode.to_u32() & 0o7022 != 0 { fail std.sys.io(.Invalid, "") }
+    "${s.dev}:${s.inode}:${s.inode_hi}:${s.mode.to_u32()}:${s.len}:${s.modified.ns}"
+}
+
+priv fn readServiceFile(path: str, identity: str) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
+    defer std.sys.Fs.close(move fd)?
+    let opened = std.sys.Fs.stat_fd(fd)?
+    if !(opened.kind is .File) || opened.file_id() != std.sys.Fs.lstat(path)?.file_id() {
+        fail std.sys.io(.WouldBlock, "")
+    }
+    let bytes = std.bytes.Bytes.new()
+    while bytes.len() <= SERVICE_FILE_LIMIT {
+        if std.sys.Fs.read_some_max(fd, mut bytes, SERVICE_FILE_LIMIT + 1 - bytes.len())? == 0 { break }
+    }
+    if bytes.len() > SERVICE_FILE_LIMIT || serviceFileId(path)? != identity { fail std.sys.io(.WouldBlock, "") }
+    bytes.into_vec()
+}
+
+priv struct ServiceSwap { slot: u64, old: str, next: str }
+
+priv fn stageServiceFile(unit: str, stage: str, slot: u64, content: Option<Vec<u8>>)
+    -> Option<ServiceSwap> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = serviceFile(unit, slot)
+    let old = serviceFileId(path)?
+    let next = if content is .Some(bytes) {
+        if bytes.is_empty() || bytes.len() > SERVICE_FILE_LIMIT { fail std.sys.io(.Invalid, "") }
+        if old != "-" && readServiceFile(path, old)? == bytes { return .None }
+        let mode = if old == "-" { 0o644 } else { std.sys.Fs.lstat(path)?.mode.to_u32() & 0o777 }
+        let staged = "$stage/next-$slot"
+        {
+            let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(staged), .CreateNew, 0o600)?
+            defer std.sys.Fs.close(move fd)?
+            std.sys.Fs.write_all(fd, bytes)?
+            std.sys.set_file_mode(fd, mode)?
+        }
+        serviceFileId(staged)?
+    } else {
+        if slot == 0 { fail std.sys.io(.Invalid, "") }
+        if old == "-" { return .None }
+        "-"
+    }
+    .Some(ServiceSwap { slot, old, next })
+}
+
+@derive(Copy, Eq)
+priv enum ServiceSwapState { Original, Between, Published }
+
+priv fn serviceSwapState(unit: str, stage: str, swap: ServiceSwap) -> ServiceSwapState
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let slot = swap.slot
+    let live = serviceFileId(serviceFile(unit, slot))?
+    let waiting = serviceFileId("$stage/next-$slot")?
+    let saved = serviceFileId("$stage/old-$slot")?
+    if live == swap.old && waiting == swap.next && saved == "-" { return .Original }
+    if live == swap.next && waiting == "-" && saved == swap.old { return .Published }
+    if live == "-" && waiting == swap.next && saved == swap.old { return .Between }
+    fail std.sys.io(.WouldBlock, "")
+}
+
+priv fn publishServiceFile(unit: str, stage: str, swap: ServiceSwap)
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    if serviceSwapState(unit, stage, swap)? != .Original { fail std.sys.io(.WouldBlock, "") }
+    let slot = swap.slot
+    let path = serviceFile(unit, slot)
+    if swap.old != "-" { std.sys.Fs.rename(path, "$stage/old-$slot")? }
+    if swap.next != "-" { std.sys.Fs.rename("$stage/next-$slot", path)? }
+}
+
+priv fn restoreServiceFile(unit: str, stage: str, swap: ServiceSwap)
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let state = serviceSwapState(unit, stage, swap)?
+    if state == .Original { return }
+    let slot = swap.slot
+    let path = serviceFile(unit, slot)
+    if state == .Published && swap.next != "-" { std.sys.Fs.rename(path, "$stage/next-$slot")? }
+    if swap.old != "-" { std.sys.Fs.rename("$stage/old-$slot", path)? }
+}
