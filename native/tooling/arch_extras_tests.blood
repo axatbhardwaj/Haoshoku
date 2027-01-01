@@ -1,0 +1,89 @@
+namespace haoshoku_tooling
+
+priv fn portableGamingArgs() -> Vec<str> {
+    ["sudo", "-n", "pacman", "-S", "--needed", "--noconfirm", "steam", "gamemode",
+        "lib32-gamemode", "gamescope", "mangohud", "lib32-mangohud"]
+}
+
+test "package operations gaming attempts all three and reports each failure" {
+    for failed in [0u64, 1u64, 2u64, 3u64] {
+        let calls: Vec<Vec<str>> = []
+        let probes: Vec<str> = []
+        let result = installGamingPackages(.Some(.Yay), true, packageOperationEnv(),
+            packageOperationOptions(),
+            { name => probes.push(name.clone()); true },
+            { argv, opts =>
+                assertPackageOperationOptions(opts, calls.len() == 2)
+                let code: u8 = if calls.len() == failed { 1 } else { 0 }
+                calls.push(argv.clone())
+                haoshoku_runtime.Outcome { code }
+            }, { _ => () })
+        assert result == (failed == 3)
+        assert calls == [portableGamingArgs(), ["yay", "-S", "--needed", "--noconfirm", "protonup-rs-bin"],
+            ["omarchy-install-gaming-gpu-lib32"]]
+        assert probes == ["omarchy-install-gaming-gpu-lib32"]
+    }
+}
+
+test "package operations gaming skips GPU when off Omarchy or absent" {
+    for omarchy in [false, true] {
+        let calls: Vec<Vec<str>> = []
+        let probes: Vec<str> = []
+        let result = installGamingPackages(.Some(.Paru), omarchy, packageOperationEnv(),
+            packageOperationOptions(),
+            { name => probes.push(name.clone()); false },
+            { argv, opts =>
+                assertPackageOperationOptions(opts)
+                calls.push(argv.clone())
+                haoshoku_runtime.Outcome { code: 0 }
+            }, { _ => () })
+        assert result
+        assert calls == [portableGamingArgs(), ["paru", "-S", "--needed", "--noconfirm", "protonup-rs-bin"]]
+        assert probes == (if omarchy { ["omarchy-install-gaming-gpu-lib32"] } else { [] })
+    }
+}
+
+test "package operations gaming without an AUR helper still tries Omarchy GPU" {
+    let calls: Vec<Vec<str>> = []
+    let result = installGamingPackages(.None, true, packageOperationEnv(), packageOperationOptions(),
+        { _ => true },
+        { argv, _ => calls.push(argv.clone()); haoshoku_runtime.Outcome { code: 0 } }, { _ => () })
+    assert !result
+    assert calls == [portableGamingArgs(), ["omarchy-install-gaming-gpu-lib32"]]
+}
+
+test "package operations font uses either exact local package and declines a reinstall" {
+    for name in ["ttf-jetbrains-mono-nerd", "ttf-jetbrains-mono-nerd-basic"] {
+        let calls: Vec<Vec<str>> = []
+        assert installJetBrainsNerdFont(packageOperationOptions(), { argv, opts =>
+            calls.push(argv.clone())
+            assert opts.ignoreInput && opts.stdout is .Capture && opts.stderr is .Quiet
+            assert opts.env == .Some(packageOperationEnv())
+            haoshoku_runtime.Outcome { code: 0, stdout: "other\n$name\n" }
+        }, { _ => assert false }, { _ => assert false })
+        assert calls == [["pacman", "-Qq"]]
+    }
+}
+
+test "package operations font tries exact install when absent or snapshot fails" {
+    for snapshot in [
+        haoshoku_runtime.Outcome { code: 0, stdout: "ttf-jetbrains-mono-nerd-extras\n" },
+        haoshoku_runtime.Outcome { code: 1, stdout: "ttf-jetbrains-mono-nerd\n" },
+        haoshoku_runtime.Outcome { code: 0, stdout: "ttf-jetbrains-mono-nerd\n", stdoutCapped: true },
+    ] {
+        let calls: Vec<Vec<str>> = []
+        let warnings: Vec<str> = []
+        let result = installJetBrainsNerdFont(packageOperationOptions(), { argv, opts =>
+            calls.push(argv.clone())
+            if calls.len() == 1 { snapshot.clone() }
+            else {
+                assertPackageOperationOptions(opts)
+                haoshoku_runtime.Outcome { code: 1 }
+            }
+        }, { _ => () }, { message => warnings.push(message.clone()) })
+        assert !result
+        assert calls == [["pacman", "-Qq"], ["sudo", "-n", "pacman", "-S", "--needed",
+            "--noconfirm", "ttf-jetbrains-mono-nerd"]]
+        assert warnings.len() == (if snapshot.code == 1 || snapshot.stdoutCapped { 2 } else { 1 })
+    }
+}
