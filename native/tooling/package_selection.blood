@@ -55,7 +55,7 @@ pub fn archPackageListPath(root: str, deviceType: str) -> str {
     std.path.join(root, list)
 }
 
-/// Call this with the text from a caller-owned reader, or use readArchPackageList.
+/// Select the requested entries from caller-supplied list text.
 pub fn selectArchPackages(content: str, isOmarchy: bool) -> Vec<str> {
     let retired: Vec<str> = ["claude-desktop", "openai-codex-desktop", "codex-desktop",
         "chatgpt", "antigravity", "antigravity-ide", "antigravity-bin"]
@@ -70,7 +70,8 @@ pub fn selectArchPackages(content: str, isOmarchy: bool) -> Vec<str> {
     packages
 }
 
-pub fn readArchPackageList(root: str, deviceType: str, isOmarchy: bool) -> Vec<str>
-    needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
-    selectArchPackages(std.sys.Fs.read_text(archPackageListPath(root, deviceType))?, isOmarchy)
+/// The caller owns file access and validation. Reader failures propagate unchanged.
+pub fn readArchPackageList(root: str, deviceType: str, isOmarchy: bool,
+    reader: str -> str fails E) -> Vec<str> fails E {
+    selectArchPackages(reader(archPackageListPath(root, deviceType))?, isOmarchy)
 }
