@@ -1,6 +1,12 @@
 Package {
     name: "haoshoku_desktop"
-    caps: [.Fs, .Process, .Clock]
-    test_caps: [.Env]
-    deps: [Dep { name: "haoshoku_files", caps: [.Fs, .Process, .Clock] }]
+    caps: [.Process, .Clock, .Stdio, .Env, .Fs, .Net, .Tty]
+    ffi: Ffi {}
+    deps: [
+        Dep {
+            name: "haoshoku_runtime"
+            caps: [.Process, .Clock, .Stdio, .Env, .Fs, .Net, .Tty]
+            allow_ffi: true
+        }
+    ]
 }
