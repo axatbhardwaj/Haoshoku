@@ -29,26 +29,10 @@ priv fn checkWarpCompanion(a: str, b: str)
     checkDesktopCompanion(a, b)?
 }
 
-priv fn copyWarpAsset(source: str, dest: str, companions: Vec<str>, info: str -> ())
+priv fn copyWarpAsset(source: str, dest: str, companions: Vec<str>, info: str -> ()) -> DesktopAssetCopy
     needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
     for other in companions { checkWarpCompanion(dest, other)? }
-    let _ = copyDesktopAssetWithInfo(source, dest, info)?
-}
-
-priv fn warpSettingsWritable(file: DesktopPath, existing: std.sys.Stat) -> bool
-    needs { std.sys.Fs } fails { std.sys.IoError } {
-    if desktopMode(existing) & 0o222 == 0 { return false }
-    let access = std.sys.Fs.open(file.target, .WriteOnly) catch {
-        std.sys.IoError { kind, .. } => {
-            if kind is .Denied || kind is .NotPermitted { return false }
-            fail std.sys.io(kind, file.requested)
-        }
-    }
-    defer std.sys.Fs.close(move access)?
-    if !sameDesktopFile(existing, std.sys.Fs.stat_fd(access)?) {
-        fail std.sys.io(.WouldBlock, file.requested)
-    }
-    true
+    copyDesktopAssetWithInfo(source, dest, info)?
 }
 
 priv fn saveWarpSettings(file: DesktopPath, before: [u8], after: str,
@@ -56,6 +40,10 @@ priv fn saveWarpSettings(file: DesktopPath, before: [u8], after: str,
     needs { std.sys.Fs } fails { std.sys.IoError } {
     let linked = file.entry is .Some(entry) && entry.kind is .Symlink
     let requested = file.requested
+    if !desktopSettingWritable(file)? {
+        warn(desktopReadOnlyMessage(requested))
+        return false
+    }
     let backup = inspectDesktopPath(warpBackupName(requested))?
     if sameDesktopDestination(file, backup) ||
         (backup.entry.is_some() && file.physical == backup.target) {
@@ -66,10 +54,6 @@ priv fn saveWarpSettings(file: DesktopPath, before: [u8], after: str,
     let mode: Option<u32> = if file.state is .Live(existing) {
         if std.bytes.cmp(desktopBytes(file)?, before) != .Equal {
             fail std.sys.io(.WouldBlock, requested)
-        }
-        if !linked && !warpSettingsWritable(file, existing)? {
-            warn("Leaving read-only Warp settings unchanged at $requested.")
-            return false
         }
         let current = desktopMode(existing)
         if !before.is_empty() && backup.state is .BrokenLink(_) {
@@ -134,15 +118,17 @@ pub fn configureWarp(home: str, projectRoot: str, info: str -> (), warn: str -> 
     let tabs = std.path.join(source, "tab_configs")
     if desktopEntry(tabs)?.is_some() {
         std.sys.Fs.make_dir_all(paths.tabConfigDir)?
+        let allDeployed = true
         for entry in std.sys.Fs.list(tabs)? {
             if entry.kind is .File && entry.name.ends_with(".toml") && entry.name.len() > 5 {
                 let src = std.path.join(tabs, entry.name)
                 let dest = std.path.join(paths.tabConfigDir, entry.name)
-                copyWarpAsset(src, dest,
+                let result = copyWarpAsset(src, dest,
                     [settings.clone(), backup.clone(), pref.clone(), capture.clone(), paths.themePath.clone()], info)?
+                if result is .ReadOnly { allDeployed = false }
             }
         }
-        info("Deployed Warp tab configs.")
+        if allDeployed { info("Deployed Warp tab configs.") }
     }
     checkWarpCompanion(pref, settings)?
     checkWarpCompanion(pref, backup)?
@@ -153,8 +139,8 @@ pub fn configureWarp(home: str, projectRoot: str, info: str -> (), warn: str -> 
     }
     let theme = std.path.join(source, "themes/elysian.yaml")
     if desktopEntry(theme)?.is_some() {
-        copyWarpAsset(theme, paths.themePath, [settings.clone(), backup, pref, capture], info)?
-        info("Deployed Warp Elysian theme.")
+        let result = copyWarpAsset(theme, paths.themePath, [settings.clone(), backup, pref, capture], info)?
+        if !(result is .ReadOnly) { info("Deployed Warp Elysian theme.") }
     } else {
         warn("Warp Elysian theme source not found at $theme — activating the expected destination anyway.")
     }
