@@ -1,8 +1,6 @@
 namespace haoshoku_fleet
 
 priv const SSH_TAILSCALE_POLICY: str = "  UserKnownHostsFile ~/.ssh/known_hosts_fleet\n  StrictHostKeyChecking yes\n"
-priv const SSH_VPS_BLOCK: str = "Host vps\n  HostName vps.lab.t1\n  User root\n  IdentityFile ~/.ssh/id_fixture\n"
-priv const SSH_SPARE_BLOCK: str = "Host spare\n  HostName spare.lab.t1\n  User guest\n"
 
 priv fn sshTailscaleBlock(name: str, user: str) -> str {
     "Host $name\n  HostName $name.lab.t1\n  User $user\n$SSH_TAILSCALE_POLICY"
@@ -13,8 +11,9 @@ test "fleetSshBlocks writes every other host with its own policy and no self blo
         let fleet = sshFleet()?
         let text = fleetSshBlocks(fleet, "io")
         assert text == std.text.join([sshTailscaleBlock("iobook", "fixture"), sshTailscaleBlock("iobox", "worker"),
-            sshTailscaleBlock("iosatellite", "fixture"), "$SSH_VPS_BLOCK  StrictHostKeyChecking accept-new\n",
-            "$SSH_SPARE_BLOCK  StrictHostKeyChecking accept-new\n"], "\n")
+            sshTailscaleBlock("iosatellite", "fixture"),
+            "Host vps\n  HostName vps.lab.t1\n  User root\n  IdentityFile ~/.ssh/id_fixture\n  StrictHostKeyChecking accept-new\n",
+            "Host spare\n  HostName spare.lab.t1\n  User guest\n  StrictHostKeyChecking accept-new\n"], "\n")
         let other = fleetSshBlocks(fleet, "iobox")
         assert other.starts_with(sshTailscaleBlock("io", "fixture")) && !other.contains("Host iobox\n")
         assert ownedFleetSshBlocks(text, "lab.t1") && ownedFleetSshBlocks(other, "lab.t1")
@@ -41,14 +40,9 @@ test "fleetSshInclude is single and first while other bytes stay in place" {
         assert sshIncluded(before) == "$include$after"
         assert sshIncluded("$include$after") == "$include$after"
     }
-    let raw = std.bytes.Bytes.new()
-    raw.push_str("# caf")
-    raw.push_byte(233)
-    raw.push_byte(0)
-    raw.push_str("\nHost a\n")
-    let bytes = raw.into_vec()
+    let bytes: Vec<u8> = b"# caf\xe9\0\nHost a\n"
     let next = withFleetSshInclude(bytes)
-    assert next.slice(include.len(), next.len()) == bytes
+    assert bytes[5] == 233 && next.slice(include.len(), next.len()) == bytes
 }
 
 test "fleetSshOwnership recognizes generated text for this tailnet only" {
