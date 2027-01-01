@@ -101,12 +101,24 @@ priv fn createPolicyStage(managed: str) -> str needs { std.sys.Fs } fails { std.
 
 // Creation applies the umask, as today, so the mode is final before the swap. The
 // rename replaces a link or a read-only file without touching a linked target.
-// Only an empty folder is removed.
-priv fn publishPolicy(staged: str, path: str, folder: bool, content: str)
-    needs { std.sys.Fs } fails { std.sys.IoError } {
+// An earlier look can be out of date, so a folder is removed only with the call that
+// fails on anything but an empty folder. Returns why an entry was kept, if it was.
+priv fn publishPolicy(staged: str, path: str, folder: bool, content: str) -> Option<str>
+    needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
     writePolicy(staged, content)?
-    if folder { std.sys.Fs.remove(path)? }
+    if folder {
+        std.os.rmdir(path) catch {
+            std.os.Errno { code } => {
+                // Today's CLI deletes this folder and everything in it.
+                if code == std.os.ENOTEMPTY {
+                    return .Some("$path is a folder with files in it. Setup left it alone. Move it and run setup again.")
+                }
+                return .Some("$path changed during setup. Setup left it alone. Run setup again.")
+            }
+        }
+    }
     std.sys.Fs.rename(staged, path)?
+    .None
 }
 
 priv fn writePolicy(path: str, content: str) needs { std.sys.Fs } fails { std.sys.IoError } {
@@ -117,23 +129,20 @@ priv fn writePolicy(path: str, content: str) needs { std.sys.Fs } fails { std.sy
 
 priv struct PendingPolicy { policy: BravePolicy, folder: bool }
 
-// False means a folder with files was kept. The staging folder goes away on every
+// False means an entry was kept with a warning. The staging folder goes away on every
 // return. Only a hard stop can leave it, and the browser does not read it.
 priv fn replacePolicies(managed: str, pending: Vec<PendingPolicy>, report: BravePolicyNotice -> ()) -> bool
-    needs { std.sys.Fs } fails { std.sys.IoError } {
+    needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
     if pending.is_empty() { return true }
     let stage = createPolicyStage(managed)?
     defer { std.sys.Fs.remove_tree(stage) ?? () }
     let complete = true
     for item in pending {
         let name = item.policy.filename.clone()
-        publishPolicy("$stage/$name", "$managed/$name", item.folder, item.policy.content) catch {
-            std.sys.IoError { kind, path } => {
-                if !item.folder || !(kind is .NotEmpty) { fail std.sys.io(kind, path) }
-                // Today's CLI deletes this folder and everything in it.
-                report(.Warning("$managed/$name is a folder with files in it. Setup left it alone. Move it and run setup again."))
-                complete = false
-            }
+        let kept = publishPolicy("$stage/$name", "$managed/$name", item.folder, item.policy.content)?
+        if kept is .Some(reason) {
+            report(.Warning(reason.clone()))
+            complete = false
         }
     }
     complete
@@ -142,7 +151,7 @@ priv fn replacePolicies(managed: str, pending: Vec<PendingPolicy>, report: Brave
 priv fn applyBravePolicies(input: BravePolicyInputs, inspect: str -> Option<PolicyEntry>,
     runner: (Vec<str>, haoshoku_runtime.Options) -> haoshoku_runtime.Outcome,
     report: BravePolicyNotice -> ()) -> bool
-    needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    needs { std.sys.Fs, std.sys.Env, std.os.Libc } fails { std.sys.IoError } {
     if !haoshoku_runtime.commandExists("brave-origin") {
         report(.Info("Brave Origin not found. Skipping managed-policy configuration."))
         return true
