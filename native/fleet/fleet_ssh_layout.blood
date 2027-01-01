@@ -1,0 +1,125 @@
+namespace haoshoku_fleet
+
+priv const FLEET_SSH_CONFIG_STEP: str = "Fleet SSH config"
+priv const FLEET_SSH_KEYS_STEP: str = "Fleet SSH key refresh"
+
+@derive(Eq)
+priv struct FleetSshOriginal { id: std.sys.FileId, mode: u32, bytes: Vec<u8> }
+/// Path is the managed name. Target differs only when that name is a link.
+priv struct FleetSshFile {
+    path: str,
+    target: str,
+    original: Option<FleetSshOriginal>,
+    bytes: Vec<u8> = [],
+    step: str,
+}
+priv struct FleetSshLayout { root: str, ssh: str, fragments: str, missing: Vec<str> }
+priv struct FleetSshPlan { layout: FleetSshLayout, files: Vec<FleetSshFile>, warnings: Vec<str> }
+
+priv fn fleetSshEntry(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let stat = std.sys.Fs.lstat(path) catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is .NotFound { return .None }
+            fail std.sys.io(kind, path)
+        },
+    }
+    .Some(stat)
+}
+
+priv fn fleetSshId(stat: std.sys.Stat, path: str) -> std.sys.FileId fails { std.sys.IoError } {
+    let .Some(id) = stat.file_id() else { fail std.sys.io(.Invalid, path) }
+    id
+}
+
+priv fn resolveFleetSsh(path: str) -> str needs { std.sys.Fs } fails { FleetSshProblem } {
+    std.sys.Fs.resolve(path) catch {
+        std.sys.IoError { .. } => fail FleetSshProblem {
+            message: "Cannot resolve managed symlink $path. Fix or remove the link",
+        },
+    }
+}
+
+/// Every real directory from home down must be writable by its owner alone.
+priv fn checkFleetSshDirectory(root: str, directory: str)
+    needs { std.sys.Fs } fails { FleetSshProblem, std.sys.IoError } {
+    if directory != root && !directory.starts_with("$root/") {
+        fail FleetSshProblem { message: "$directory is outside the home directory. Move the linked files under $root" }
+    }
+    let current = root.clone()
+    for part in directory[root.len()..directory.len()].clone().split("/") {
+        if !part.is_empty() { current = "$current/$part" }
+        let stat = std.sys.Fs.lstat(current)?
+        if !(stat.kind is .Dir) || stat.mode.to_u32() & 0o022 != 0 {
+            fail FleetSshProblem { message: "$current must be a directory that only its owner can write. Check its permissions" }
+        }
+    }
+}
+
+priv fn fleetSshDirectory(root: str, path: str, mut missing: Vec<str>) -> str
+    needs { std.sys.Fs } fails { FleetSshProblem, std.sys.IoError } {
+    if fleetSshEntry(path)?.is_none() {
+        missing.push(path.clone())
+        return path.clone()
+    }
+    let target = resolveFleetSsh(path)?
+    checkFleetSshDirectory(root, target)?
+    target
+}
+
+priv fn fleetSshLayout(home: str) -> FleetSshLayout
+    needs { std.sys.Fs } fails { FleetSshProblem, std.sys.IoError } {
+    if !home.starts_with("/") || home == "/" || std.path.normalize(home) != home {
+        fail FleetSshProblem { message: "The home directory must be an absolute path" }
+    }
+    let root = resolveFleetSsh(home)?
+    checkFleetSshDirectory(root, root)?
+    let missing: Vec<str> = []
+    let ssh = fleetSshDirectory(root, "$root/.ssh", mut missing)?
+    let fragments = fleetSshDirectory(root, "$ssh/config.d", mut missing)?
+    FleetSshLayout { root, ssh, fragments, missing }
+}
+
+/// Read a managed name without changing it. Links must lead to a private file under home.
+priv fn readFleetSshFile(root: str, path: str, step: str) -> FleetSshFile
+    needs { std.sys.Fs } fails { FleetSshProblem, std.sys.IoError } {
+    let .Some(entry) = fleetSshEntry(path)? else {
+        return FleetSshFile { path: path.clone(), target: path.clone(), original: .None, step: step.clone() }
+    }
+    let target = path.clone()
+    if entry.kind is .Symlink {
+        target = resolveFleetSsh(path)?
+        checkFleetSshDirectory(root, std.path.parent(target) ?? "")?
+    }
+    let original = readFleetSshOriginal(target)?
+    FleetSshFile { path: path.clone(), target, original: .Some(original), step: step.clone() }
+}
+
+priv fn readFleetSshOriginal(path: str) -> FleetSshOriginal
+    needs { std.sys.Fs } fails { FleetSshProblem, std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
+    defer std.sys.Fs.close(move fd)?
+    let stat = std.sys.Fs.stat_fd(fd)?
+    let mode = stat.mode.to_u32() & 0o7777
+    if !(stat.kind is .File) || stat.nlink != 1 || mode & 0o022 != 0 {
+        fail FleetSshProblem {
+            message: "$path must be a regular file without other hard links that only its owner can write. Check it before retrying",
+        }
+    }
+    FleetSshOriginal { id: fleetSshId(stat, path)?, mode, bytes: std.sys.Fs.read_exact_at(fd, 0, stat.len)? }
+}
+
+/// The cache and fragment are replaced whole, so a linked one must already be ours.
+priv fn fleetSshManagedText(file: FleetSshFile, layout: FleetSshLayout, owned: str -> bool) -> str
+    fails { FleetSshProblem } {
+    let .Some(original) = file.original.clone() else { return "" }
+    let text = std.text.from_utf8(original.bytes) catch {
+        std.Malformed { .. } => fail FleetSshProblem { message: "${file.path} is not valid text. Move it aside" },
+    }
+    if file.target != file.path && (file.target.starts_with("${layout.ssh}/") ||
+        file.target.starts_with("${layout.fragments}/") || !owned(text)) {
+        fail FleetSshProblem {
+            message: "${file.path} links to ${file.target}, which is not a fleet SSH file. Remove the link",
+        }
+    }
+    text
+}
