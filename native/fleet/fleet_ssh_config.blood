@@ -1,0 +1,110 @@
+namespace haoshoku_fleet
+
+priv const FLEET_SSH_FRAGMENT: str = "config.d/haoshoku-fleet"
+
+/// One block per other fleet host. Tailscale peers use the strict dedicated cache.
+/// OpenSSH hosts keep the ordinary known_hosts file and accept only a first key.
+priv fn fleetSshBlocks(fleet: haoshoku_shared.Fleet, own: str) -> str {
+    let text = ""
+    for host in fleet.hosts {
+        if host.hostname == own { continue }
+        if !text.is_empty() { text.push("\n") }
+        let name = host.hostname
+        text.push("Host $name\n  HostName $name.${fleet.tailnet}\n  User ${host.sshUser}\n")
+        if host.transport == "openssh" {
+            if host.identityFile is .Some(file) { text.push("  IdentityFile ~/.ssh/$file\n") }
+            text.push("  StrictHostKeyChecking accept-new\n")
+        } else {
+            text.push("  UserKnownHostsFile ~/.ssh/known_hosts_fleet\n  StrictHostKeyChecking yes\n")
+        }
+    }
+    text
+}
+
+/// Keep exactly one Include, first in the file, and every other byte in its original order.
+/// The rest of the file may use any encoding or line endings.
+priv fn withFleetSshInclude(existing: Vec<u8>) -> Vec<u8> {
+    let next = std.bytes.Bytes.new()
+    next.push_str("Include $FLEET_SSH_FRAGMENT\n")
+    let start: u64 = 0
+    while start < existing.len() {
+        let newline = std.bytes.find_byte(existing, start, existing.len(), 10)
+        let end = std.num.min(newline + 1, existing.len())
+        if !fleetSshIncludeLine(existing, start, newline) { next.push_bytes(existing.view_of()[start..end]) }
+        start = end
+    }
+    next.into_vec()
+}
+
+priv fn fleetSshIncludeLine(bytes: Vec<u8>, start: u64, end: u64) -> bool {
+    let from = start
+    let to = end
+    if to > from && bytes[to - 1] == 13 { to -= 1 }
+    while from < to && fleetSshBlank(bytes[from]) { from += 1 }
+    while to > from && fleetSshBlank(bytes[to - 1]) { to -= 1 }
+    if to - from < 8 || !fleetSshBlank(bytes[from + 7]) { return false }
+    if !std.bytes.eq_ignore_ascii_case(bytes, from, from + 7, "include") { return false }
+    from += 7
+    while from < to && fleetSshBlank(bytes[from]) { from += 1 }
+    to - from == FLEET_SSH_FRAGMENT.len() && std.bytes.eq_ignore_ascii_case(bytes, from, to, FLEET_SSH_FRAGMENT)
+}
+
+priv fn fleetSshBlank(byte: u8) -> bool { byte == 32 || byte == 9 }
+
+/// True only for text this library could have written for that tailnet, including hosts
+/// since removed from the manifest. Any other line belongs to the user.
+/// Read the values back, validate them as a manifest and compare the generated text.
+priv fn ownedFleetSshBlocks(text: str, tailnet: str) -> bool needs { std.sys.Fs, std.sys.Process } {
+    if text.trim().is_empty() { return true }
+    let rows: Vec<str> = []
+    for block in text.split("\n\n") {
+        let lines = block.split("\n")
+        if lines.len() < 4 { return false }
+        let identity = fleetSshValue(lines[3], "  IdentityFile ~/.ssh/")
+        rows.push(fleetSshRow(fleetSshValue(lines[0], "Host "), fleetSshValue(lines[2], "  User "),
+            lines[3].starts_with("  UserKnownHostsFile "), identity))
+    }
+    let .Some(fleet) = fleetSshRecovered(rows, tailnet) else { return false }
+    fleetSshBlocks(fleet, "") == text
+}
+
+/// The tailnet of a generated fragment, so that a renamed one still refreshes. Our own cache
+/// path in the text tells it from personal blocks that happen to have the same shape.
+priv fn fleetSshTailnet(text: str) -> str {
+    let lines = text.split("\n")
+    if lines.len() < 2 || !text.contains("  UserKnownHostsFile ~/.ssh/known_hosts_fleet\n") { return "" }
+    fleetSshValue(lines[1], "  HostName ${fleetSshValue(lines[0], "Host ")}.")
+}
+
+priv fn ownedFleetSshCache(text: str, tailnet: str) -> bool needs { std.sys.Fs, std.sys.Process } {
+    if text.trim().is_empty() { return true }
+    let names: Vec<str> = []
+    for line in text.split("\n") {
+        if line.is_empty() { continue }
+        let name = line[0..line.find(",") ?? 0].clone()
+        let prefix = "$name,$name.$tailnet "
+        if !line.starts_with(prefix) || !validFleetSshKey(line[prefix.len()..line.len()].clone()) { return false }
+        if !names.contains(name) { names.push(name) }
+    }
+    fleetSshRecovered([fleetSshRow(name, "root", true, "") for name in names], tailnet).is_some()
+}
+
+priv fn fleetSshValue(line: str, prefix: str) -> str {
+    if line.starts_with(prefix) { line[prefix.len()..line.len()].clone() } else { "" }
+}
+
+/// Quotes or escapes in a value cannot pass: the text generated from them would differ.
+priv fn fleetSshRow(name: str, user: str, tailscale: bool, identity: str) -> str {
+    let transport = if tailscale { "tailscale" } else { "openssh" }
+    let file = if identity.is_empty() { "" } else { ",\"identityFile\":\"$identity\"" }
+    "{\"hostname\":\"$name\",\"role\":\"access\",\"os\":\"debian\",\"sshUser\":\"$user\",\"transport\":\"$transport\"$file}"
+}
+
+priv fn fleetSshRecovered(rows: Vec<str>, tailnet: str) -> Option<haoshoku_shared.Fleet>
+    needs { std.sys.Fs, std.sys.Process } {
+    let hosts = std.text.join(rows, ",")
+    let fleet = haoshoku_shared.loadFleet(.Fixture("{\"name\":\"fleet\",\"tailnet\":\"$tailnet\",\"hosts\":[$hosts]}")) catch {
+        haoshoku_shared.FleetError { .. } => return .None,
+    }
+    .Some(fleet)
+}
