@@ -130,6 +130,16 @@ priv fn policyBits(path: str) -> u32 needs { std.sys.Fs } {
     stat.mode.to_u32() & 0o7777
 }
 
+// Another program replaces the empty folder while setup is still staging.
+priv fn policyRace(root: str, fault: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = "$root/etc/brave/policies/managed/no-default-hijack.json"
+    let stat = std.sys.Fs.lstat(path) catch { std.sys.IoError { .. } => return }
+    if !fault.starts_with("race") || !(stat.kind is .Dir) { return }
+    std.sys.Fs.remove(path)?
+    if fault.starts_with("race file") { policyFile(path, "working")? }
+    if fault == "race link" { std.sys.Fs.symlink("$root/other", path)? }
+}
+
 priv layer PolicyFault(root: str, fault: str): std.sys.Fs needs { std.sys.Fs } {
     fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } {
         if fault == "random" && path == "/dev/urandom" { fail std.sys.io(.Denied, path) }
@@ -154,10 +164,12 @@ priv layer PolicyFault(root: str, fault: str): std.sys.Fs needs { std.sys.Fs } {
         }
         std.sys.Fs.write_all(fd, bytes)?
         policySeen(root, "write")
+        policyRace(root, fault)?
     }
     fn rename(r#from: str, to: str) fails { std.sys.IoError } {
         policySeen(root, "before")
-        if fault == "rename" || (fault == "second rename" && to.ends_with("/color.json")) {
+        if fault == "rename" || (fault == "second rename" && to.ends_with("/color.json")) ||
+            (fault == "race file, failed swap" && to.ends_with("/no-default-hijack.json")) {
             fail std.sys.io(.NotPermitted, to)
         }
         std.sys.Fs.rename(r#from, to)?
@@ -486,6 +498,35 @@ test "managed policies keep the working entry when a replacement cannot be prepa
                 assert runPolicies(f)?.ok && std.sys.Fs.read_text(path)? == HIJACK_BYTES
                 assert std.sys.Fs.read_text("${f.root}/other")? == "working"
             }
+        }
+    }
+}
+
+test "managed policies keep what replaces an empty folder during setup" {
+    provide { std.sys.Host, std.os.Libc } {
+        for fault in ["race file, failed swap", "race file", "race link", "race gone"] {
+            let tmp = std.r#test.TempDir.new()?
+            defer tmp.close()?
+            let f = readyPolicies(tmp.path())?
+            chromiumTree(f.root)?
+            policyMode(f.input.chromiumPolicyDirectory, 0o777)?
+            policyFile("${f.root}/other", "working")?
+            let path = "${f.input.policyDirectory}/no-default-hijack.json"
+            std.sys.Fs.remove(path)?
+            std.sys.Fs.make_dir_all(path)?
+            policyFile("${f.input.policyDirectory}/color.json", "old")?
+            f.fault = fault.clone()
+            let run = runPolicies(f)?
+            assert (std.sys.Fs.read_text(path) ?? "gone") == (if fault == "race gone" { "gone" } else { "working" })
+            assert run.ok && run.log == ["warning ROOT/etc/brave/policies/managed/no-default-hijack.json changed during setup. Setup left it alone. Run setup again.",
+                repairLine("chromium"), repairLine("chromium/policies"), repairLine("chromium/policies/managed")]
+            assert std.sys.Fs.read_text("${f.input.policyDirectory}/color.json")? == GREY_BYTES
+            assert policyNames(f)?.len() == (if fault == "race gone" { 1 } else { 2 })
+            f.fault = ""
+            let again = runPolicies(f)?
+            assert again.ok && again.log == [INSTALLED]
+            assert std.sys.Fs.read_text(path)? == HIJACK_BYTES && std.sys.Fs.lstat(path)?.kind is .File
+            assert std.sys.Fs.read_text("${f.root}/other")? == "working"
         }
     }
 }
