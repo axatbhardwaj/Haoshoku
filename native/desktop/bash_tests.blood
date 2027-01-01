@@ -60,6 +60,41 @@ test "Bash deploys the asset and appends exactly once to fresh and existing star
     }
 }
 
+priv fn checkBashSourceMatch(prefix: str, suffix: str)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Env } fails { std.sys.IoError } {
+    let temp = std.r#test.TempDir.new()?
+    defer temp.close()?
+    let root = temp.path()
+    let home = "$root/home"
+    let rc = "$home/.bashrc"
+    let source = "[[ -r \"$$HOME/.config/haoshoku/bashrc\" ]] && source \"$$HOME/.config/haoshoku/bashrc\""
+    let original = std.bytes.Bytes.with_capacity(128)
+    original.push_bytes(b"# Personal bytes: ")
+    original.push_byte(255)
+    original.push_str("\n${prefix}${source}${suffix}")
+    desktopFixture(rc, original.view_of(), 0o640)?
+    desktopFixture("$root/configs/bash/haoshoku.bash", BASH_FIXTURE)?
+    let before = std.sys.Fs.lstat(rc)?
+
+    let result = configureBash(home, root)?
+    assert result.changed && !result.bashrcChanged
+    assert std.sys.Fs.read(rc)? == original.into_vec()
+    assert std.sys.Fs.lstat(rc)?.inode == before.inode
+    assert std.bytes.cmp(std.sys.Fs.read("$home/.config/haoshoku/bashrc")?, BASH_FIXTURE) == .Equal
+}
+
+test "Bash does not append another source statement after an indented match" {
+    provide { std.sys.Host } { checkBashSourceMatch("  \t", "\n")? }
+}
+
+test "Bash does not append another source statement after a match with an inline comment" {
+    provide { std.sys.Host } { checkBashSourceMatch("", " # personal comment")? }
+}
+
+test "Bash recognizes a commented-out source statement as the baseline does" {
+    provide { std.sys.Host } { checkBashSourceMatch("# disabled: ", "\r\n")? }
+}
+
 test "Bash preserves linked startup and managed fragment entries and their target modes" {
     provide { std.sys.Host } {
         let temp = std.r#test.TempDir.new()?
