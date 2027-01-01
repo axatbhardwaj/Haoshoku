@@ -104,6 +104,9 @@ priv fn copyDesktopAsset(source: str, dest: str) -> bool
     if !(desktopFollow(source)?.kind is .File) { fail std.sys.io(.Invalid, source) }
     std.sys.Fs.make_dir_all(desktopParent(dest)?)?
     let path = inspectDesktopPath(dest)?
+    if path.entry is .Some(entry) && entry.kind is .Symlink {
+        return copyLinkedDesktopAsset(source, path)?
+    }
     haoshoku_files.guardedCopyFile(source, path.target, haoshoku_files.CopyOptions { atomic: true }) {
         _ => verifyDesktopPath(path)?
     }?
@@ -155,7 +158,10 @@ priv fn publishDesktopBytes(path: DesktopPath, before: [u8], after: [u8], preser
 priv fn captureTerminalPreference(path: DesktopPath, before: [u8])
     needs { std.sys.Fs } fails { std.sys.IoError } {
     let capture = inspectDesktopPath("${path.requested}.haoshoku-first-capture")?
-    if capture.target == path.target || (capture.entry is .Some(entry) && entry.kind is .Symlink) {
+    let alias = if capture.file is .Some(saved) && path.file is .Some(live) {
+        sameDesktopEntry(saved, live)
+    } else { false }
+    if capture.target == path.target || alias {
         fail std.sys.io(.Invalid, capture.requested)
     }
     if capture.file.is_some() { return }
