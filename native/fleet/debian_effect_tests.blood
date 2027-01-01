@@ -197,7 +197,7 @@ test "debianDropIn preserves every drop-in when any required backup fails" {
             std.sys.Fs.make_dir_all("$fault.orig")?
             std.sys.write_text("$fault.bak", "older backup")?
             let events: Vec<str> = []
-            let .Held(report, reason) = paritySetup(home, mode, false, mut events) else { assert false; return }
+            let .Held(report, reason) = paritySetup(home, "normal", false, mut events) else { assert false; return }
             assert report.dropIns.is_empty() && report.commands.len() == 1
             assert reason.contains("back up") && !reason.contains("SYNTHETIC_PRIVATE")
             assert std.sys.Fs.read_text("$dir/axstack-path.conf")? == "prior path"
@@ -210,8 +210,9 @@ test "debianDropIn preserves every drop-in when any required backup fails" {
             let saved = "$dir/axstack-path.conf.bak"
             if mode == "backup-later-fails" {
                 assert reason.contains("axstack-loopback.conf")
-                assert events.len() == 10 && events[9].starts_with("Backed up T3 service drop-in to $saved.")
-                assert std.sys.Fs.read_text(saved)? == "prior path"
+                let prefix = "Backed up T3 service drop-in to "
+                assert events.len() == 10 && events[9].starts_with("$prefix$saved.")
+                assert std.sys.Fs.read_text(events[9][prefix.len()..events[9].len()].clone())? == "prior path"
             } else {
                 assert events.len() == 9
             }
