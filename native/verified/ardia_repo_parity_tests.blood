@@ -102,15 +102,50 @@ test "ardiaRepo preserves both install and rollback causes without private field
     }
 }
 
-test "ardiaRepo bounds long install diagnostics and excludes terminal escapes" {
+test "ardiaRepo keeps both final causes after masking across the tail cut" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let f = repoFixture(tmp.path(), "")?
+        f.input.allowDbRefresh = true
+        let warnings = "warning\n".repeat(100)
+        let token = "private-value".repeat(50)
+        f.install = haoshoku_runtime.Outcome { code: 1,
+            stderr: "${warnings}token=$token\n\u{1b}[31mdatabase locked\u{1b}[0m" }
+        f.rollback = haoshoku_runtime.Outcome { code: 1, stderr: "${warnings}cannot start bash" }
+        let result = runRepo(mut f, "key key setup -Syu rollback")
+        assert result.rollbackFailed && result.warning.contains("Install: …")
+        assert result.warning.contains("token=[REDACTED]\ndatabase locked")
+        assert !result.warning.contains("private-value") && !result.warning.contains("\u{1b}")
+        assert result.warning.contains("Rollback: …") && result.warning.ends_with("cannot start bash")
+        assert result.warning.len() < 2048
+    }
+}
+
+test "ardiaRepo skips a split UTF-8 character at the start of the retained cause" {
     provide { std.sys.Host } {
         let tmp = std.r#test.TempDir.new()?
         defer tmp.close()?
         let f = repoFixture(tmp.path(), "[ardia]")?
+        let tail = "${"é".repeat(253)} fail"
         f.install.code = 1
-        f.install.stderr = "failed\u{1b}[31m${"é".repeat(16000)}"
+        f.install.stderr = "failed${"é".repeat(16000)}$tail"
         let result = runRepo(mut f, "sync key key -S")
-        assert !result.ok && result.warning.contains("failed")
-        assert !result.warning.contains("\u{1b}") && result.warning.len() < 2048
+        assert !result.ok && result.warning.ends_with("Install: …$tail")
+    }
+}
+
+test "ardiaRepo omits incomplete and oversized command diagnostics" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        for capped in [true, false] {
+            let f = repoFixture(tmp.path(), "[ardia]")?
+            f.install.code = 1
+            f.install.stderrCapped = capped
+            f.install.stderr = if capped { "partial" } else { "x".repeat(65537) }
+            let result = runRepo(mut f, "sync key key -S")
+            assert !result.ok && !result.warning.contains("Install:")
+        }
     }
 }
