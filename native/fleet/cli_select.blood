@@ -1,9 +1,10 @@
 namespace haoshoku_fleet
 
 priv struct ArchCliPaths { stable: str, nightly: str, pacman: str }
+priv struct ShadowedPackage { path: str, version: str }
 priv enum CliSelection {
-    Reuse(str, str, Option<str>),
-    Npm(Vec<str>, Option<str>),
+    Reuse(str, str, Option<ShadowedPackage>),
+    Npm(Vec<str>, Option<ShadowedPackage>),
     Packaged(str, str),
     Hold(str),
 }
@@ -57,17 +58,17 @@ priv fn selectCli(paths: CliPaths, env: Vec<str>, ambient: Vec<str>, latest: str
             return .Hold(CLI_VERSION_GUIDANCE)
         }
         if !validMetadata(entry, version) { return .Hold(CLI_ORIGIN_GUIDANCE) }
-        let warning: Option<str> = if arch is .Some(system) {
-            archNpmShadowWarning(system, alias, version, env, runner)
+        let shadow: Option<ShadowedPackage> = if arch is .Some(system) {
+            shadowedArchPackage(system, env, runner)
         } else { .None }
-        if haoshoku_shared.meetsT3Floor(version) { return .Reuse(alias, version, warning) }
+        if haoshoku_shared.meetsT3Floor(version) { return .Reuse(alias, version, shadow) }
         let previous: Vec<str> = [version]
         if arch is .Some(system) {
             let (valid, nightly) = observedNightly(system, env, latest, runner)?
             if !valid { return .Hold(CLI_VERSION_GUIDANCE) }
             if nightly is .Some(seen) { previous.push(seen.clone()) }
         }
-        return .Npm(previous, warning)
+        return .Npm(previous, shadow)
     }
     if local.origin is .NewerThanStable { return .Hold(CLI_VERSION_GUIDANCE) }
     if local.packageOccupied || (!(local.origin is .Absent) && !nightlyAlias && !packagedAlias) {
@@ -106,19 +107,24 @@ priv fn selectCli(paths: CliPaths, env: Vec<str>, ambient: Vec<str>, latest: str
     .Npm(bounds, .None)
 }
 
-priv fn archNpmShadowWarning(system: ArchCliPaths, alias: str, version: str, env: Vec<str>,
+priv fn shadowedArchPackage(system: ArchCliPaths, env: Vec<str>,
     runner: (Vec<str>, haoshoku_runtime.Options) -> haoshoku_runtime.Outcome)
-    -> Option<str> needs { std.sys.Fs } {
+    -> Option<ShadowedPackage> needs { std.sys.Fs } {
     let stable = system.stable
     if (cliEntry(stable) ?? .None).is_none() { return .None }
     let packaged = if (ownedArchCli(stable, system.pacman, "t3code-bin", env, runner) ?? false) {
         let output = cliProbe([stable.clone(), "--version"], env, runner) ?? ""
         haoshoku_shared.parseT3Version(output) ?? "unknown version"
     } else { "unknown version" }
+    .Some(ShadowedPackage { path: stable.clone(), version: packaged })
+}
+
+priv fn cliShadowWarning(shadow: Option<ShadowedPackage>, alias: str, version: str) -> Option<str> {
+    let .Some(entry) = shadow else { return .None }
     let localPath = if alias.len() <= 256 { std.path.OsPath.from_str(alias).display_safe() }
         else { "~/.local/bin/t3" }
-    let packagedPath = std.path.OsPath.from_str(stable).display_safe()
-    .Some("T3 on PATH is $localPath ($version), shadowing packaged $packagedPath ($packaged). Inspect these installs.")
+    let packagedPath = std.path.OsPath.from_str(entry.path).display_safe()
+    .Some("T3 on PATH is $localPath ($version), shadowing packaged $packagedPath (${entry.version}). Inspect these installs.")
 }
 
 priv fn observedNightly(system: ArchCliPaths, env: Vec<str>, ceiling: str,
