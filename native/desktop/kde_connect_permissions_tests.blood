@@ -1,0 +1,63 @@
+namespace haoshoku_desktop
+
+test "KDE Connect skips read-only changes before QML and still verifies current and independent devices" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close()?
+        let home = temp.path()
+        let root = "$home/.config/kdeconnect"
+        let protectedFile = kdeTestCommands(home, "protected")
+        let currentFile = kdeTestCommands(home, "current")
+        let unreadable = kdeTestCommands(home, "unreadable")
+        let independent = kdeTestCommands(home, "independent")
+        let old = kdeTestIni("{\"{id}\":$KDE_TEST_OLD}", false)
+        let current = kdeTestIni(kdeTestJson("{id}"), true)
+        kdeTestFixture("$root/trusted_devices", "[protected]\n[current]\n[unreadable]\n[independent]\n")?
+        kdeTestFixture(protectedFile, old, 0o444)?
+        kdeTestFixture(currentFile, current, 0o444)?
+        kdeTestFixture(unreadable, old, 0o000)?
+        kdeTestFixture(independent, old, 0o640)?
+        let protectedStat = std.sys.Fs.lstat(protectedFile)?
+        let currentStat = std.sys.Fs.lstat(currentFile)?
+        let unreadableStat = std.sys.Fs.lstat(unreadable)?
+        for pass in 0..2 {
+            let calls: Vec<Vec<str>> = []
+            let warnings: Vec<str> = []
+            let result = configureKdeConnectCommands(home, "/fixture", [], { argv, _ =>
+                calls.push(argv.clone())
+                if argv[0] == "qml6" {
+                    if argv == kdeTestQml("/fixture", "independent") {
+                        std.sys.write_text(independent, current) catch { _ => assert false }
+                        return haoshoku_runtime.Outcome { code: 0 }
+                    }
+                    return haoshoku_runtime.Outcome { code: 65, stderr: "synthetic-private-output" }
+                }
+                haoshoku_runtime.Outcome { code: 0, stdout: "(true,)\n" }
+            }, { _ => () }, { warning => warnings.push(warning.clone()) })?
+            let expected: Vec<Vec<str>> = [kdeTestDbus("current", true), kdeTestDbus("current", false)]
+            if pass == 0 { expected.push(kdeTestQml("/fixture", "independent")) }
+            expected.push(kdeTestDbus("independent", true))
+            expected.push(kdeTestDbus("independent", false))
+            assert calls == expected
+            assert result.failed == ["protected", "unreadable"]
+            assert result.configured == (if pass == 0 { ["independent"] } else { [] })
+            assert result.unchanged == (if pass == 0 { ["current"] } else { ["current", "independent"] })
+            assert warnings == [
+                "KDE Connect command setup failed for protected (KDE Connect commands config is read-only). Existing command config was left untouched.",
+                "KDE Connect command setup failed for unreadable (Could not read KDE Connect commands config). Existing command config was left untouched.",
+            ]
+            assert std.sys.Fs.read_text(protectedFile)? == old
+            assert std.sys.Fs.read_text(currentFile)? == current
+            assert std.sys.Fs.read_text(independent)? == current
+            let protectedNow = std.sys.Fs.lstat(protectedFile)?
+            let currentNow = std.sys.Fs.lstat(currentFile)?
+            let unreadableNow = std.sys.Fs.lstat(unreadable)?
+            assert protectedNow.inode == protectedStat.inode && protectedNow.mode.to_u32() & 0o777 == 0o444
+            assert currentNow.inode == currentStat.inode && currentNow.mode.to_u32() & 0o777 == 0o444
+            assert unreadableNow.inode == unreadableStat.inode && unreadableNow.len == unreadableStat.len
+            assert unreadableNow.mode.to_u32() & 0o777 == 0
+            assert std.sys.Fs.lstat(independent)?.mode.to_u32() & 0o777 == 0o640
+            assert std.sys.Fs.list("$root/protected/kdeconnect_runcommand")?.len() == 1
+        }
+    }
+}

@@ -1,0 +1,187 @@
+namespace haoshoku_desktop
+
+priv const KDE_TEST_TARGET: str = "/usr/bin/hyprctl dispatch 'hl.dsp.dpms({ action = \"disable\" })'"
+priv const KDE_TEST_LOCK: str = r#"{"name":"Lock","command":"omarchy system lock"}"#
+priv const KDE_TEST_OLD: str = r#"{"name":"Screens Off","command":"old-command"}"#
+priv const KDE_TEST_DEVICE: str = "[General]\nfoo=bar\n[Plugins]\nkdeconnect_pingEnabled=true\n"
+
+priv fn kdeTestFixture(path: str, bytes: [u8], mode: u32 = 0o644)
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let parent = std.path.parent(path) catch { _ => fail std.sys.io(.Invalid, path) }
+    std.sys.Fs.make_dir_all(parent)?
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 0o600)?
+    defer std.sys.Fs.close(move fd)?
+    std.sys.Fs.write_all(fd, bytes)?
+    std.sys.set_file_mode(fd, mode)?
+}
+
+priv fn kdeTestIni(json: str, quoted: bool) -> str {
+    let wrapper = "@ByteArray($json)"
+    let value = if quoted { std.json.encode(wrapper) } else { wrapper.replace("\\", "\\\\") }
+    "[General]\ncommands=$value\n"
+}
+
+priv fn kdeTestJson(key: str) -> str {
+    let command = std.json.encode(KDE_TEST_TARGET)
+    "{\"{lock-id}\":$KDE_TEST_LOCK,\"$key\":{\"name\":\"Screens Off\",\"command\":$command}}"
+}
+
+priv fn kdeTestCommands(home: str, id: str) -> str {
+    "$home/.config/kdeconnect/$id/kdeconnect_runcommand/config"
+}
+
+priv fn kdeTestDbus(id: str, set: bool) -> Vec<str> {
+    let prefix: Vec<str> = ["gdbus", "call", "--session", "--dest", "org.kde.kdeconnect",
+        "--object-path", "/modules/kdeconnect/devices/$id", "--method"]
+    if set {
+        prefix.push("org.kde.kdeconnect.device.setPluginEnabled")
+    } else {
+        prefix.push("org.kde.kdeconnect.device.isPluginEnabled")
+    }
+    prefix.push("kdeconnect_runcommand")
+    if set { prefix.push("true") }
+    prefix
+}
+
+priv fn kdeTestQml(project: str, id: str) -> Vec<str> {
+    ["qml6", "$project/src/helpers/kde_connect_commands_writer.qml", "--",
+        id.clone(), "Screens Off", KDE_TEST_TARGET]
+}
+
+test "KDE Connect parses quoted and unquoted ByteArrays without losing JSON values" {
+    let input = r#"{"{id}":{"name":"N","command":"a\\b\t\"é\"","extra":[1,true]},"other":null}"#
+    let expected = std.json.Value.parse(input)?
+    for quoted in [true, false] {
+        let body = kdeTestIni(input, quoted).replace("\n", "\r\n")
+        let config = "# comment\r\n ;another\r\n[Other]\r\ncommands=ignored\r\n$body"
+        assert parseCommandsConfig(config)? == expected
+    }
+    assert parseCommandsConfig("[Other]\ncommands=junk\n")? == std.json.object().finish()
+    assert parseCommandsConfig("[General]\n commands=ignored\n")? == std.json.object().finish()
+    assert SCREENS_OFF_COMMAND.name == "Screens Off"
+    assert SCREENS_OFF_COMMAND.command == KDE_TEST_TARGET
+}
+
+test "KDE Connect refuses malformed INI, wrappers, JSON and duplicate commands keys" {
+    let malformed = "commands config contains a malformed INI line"
+    let wrapper = "commands is not a KDE byte-array value"
+    let invalidJson = "commands contains invalid JSON"
+    let wrongType = "commands is not a JSON object"
+    let duplicate = "duplicate commands keys in [General]"
+    for (config, expected) in [
+        ("[General]\nunknown\n", malformed.clone()),
+        ("[General]\n \n", malformed.clone()),
+        ("[General]\ncommands=garbage\n", wrapper.clone()),
+        ("[General]\ncommands=@ByteArray({)\n", invalidJson),
+        ("[General]\ncommands=@ByteArray({})garbage\n", wrapper.clone()),
+        ("[General]\ncommands=\"@ByteArray({})\n", wrapper.clone()),
+        ("[General]\ncommands=@ByteArray(null)\n", wrongType.clone()),
+        ("[General]\ncommands=@ByteArray([])\n", wrongType.clone()),
+        ("[General]\ncommands=@ByteArray({})\n[General]\ncommands=@ByteArray({})\n", duplicate),
+    ] {
+        let reason = try { let _ = parseCommandsConfig(config)?; "accepted" } catch {
+            KdeConnectError { message } => message,
+        }
+        assert reason == expected
+    }
+}
+
+test "KDE Connect uses the model for add and in-place update and reads back both encodings" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close()?
+        let root = temp.path()
+        let home = "$root/home"
+        let project = "$root/packaged tree"
+        let first = kdeTestCommands(home, "add-1")
+        let second = kdeTestCommands(home, "update_2")
+        let firstOld = kdeTestIni("{\"{lock-id}\":$KDE_TEST_LOCK}", true)
+        let secondOld = kdeTestIni("{\"{lock-id}\":$KDE_TEST_LOCK,\"{custom-id}\":$KDE_TEST_OLD}", true)
+        let firstNew = kdeTestIni(kdeTestJson("{new-id}"), false)
+        let secondNew = kdeTestIni(kdeTestJson("{custom-id}"), true)
+        kdeTestFixture(first, firstOld)?
+        kdeTestFixture(second, secondOld, 0o640)?
+        let base = "$home/.config/kdeconnect"
+        kdeTestFixture("$base/trusted_devices",
+            "[../ignored]\r\n[add-1]\r\nname=Phone\r\n[update_2]\r\n[bad;id]\r\n")?
+        let device = "$base/add-1/config"
+        kdeTestFixture(device, KDE_TEST_DEVICE, 0o600)?
+        let env: Vec<str> = ["PATH=/fixture/tools", "HOME=/old", "HOME=/another", "QT_QPA_PLATFORM=wayland",
+            "XDG_CONFIG_HOME=/old/xdg", "DBUS_SESSION_BUS_ADDRESS=fixture", "HOME_EXTRA=preserve"]
+        let calls: Vec<Vec<str>> = []
+        let messages: Vec<str> = []
+        let hasWriter: bool = true
+        for pass in 0..2 {
+            hasWriter = pass == 0
+            let result = configureKdeConnectCommands(home, project, env, { argv, opts =>
+                calls.push(argv.clone())
+                assert opts.ignoreInput
+                if argv[0] == "qml6" {
+                    assert hasWriter
+                    assert opts.env == .Some(["PATH=/fixture/tools", "DBUS_SESSION_BUS_ADDRESS=fixture",
+                        "HOME_EXTRA=preserve", "HOME=$home", "QT_QPA_PLATFORM=offscreen",
+                        "XDG_CONFIG_HOME=$home/.config"])
+                    let file = if argv[3] == "add-1" { first.clone() } else { second.clone() }
+                    let before = if argv[3] == "add-1" { firstOld.clone() } else { secondOld.clone() }
+                    let after = if argv[3] == "add-1" { firstNew.clone() } else { secondNew.clone() }
+                    let contents = std.sys.Fs.read_text(file) catch {
+                        std.sys.IoError { .. } => { assert false; "" },
+                        std.Malformed { .. } => { assert false; "" },
+                    }
+                    assert contents == before
+                    std.sys.write_text(file, after) catch { _ => assert false }
+                    return haoshoku_runtime.Outcome { code: 0 }
+                }
+                assert opts.env == .Some(env.clone())
+                haoshoku_runtime.Outcome { code: 0, stdout: "(true,)\n" }
+            }, { message => messages.push(message.clone()) }, { _ => assert false })?
+            assert result.failed.is_empty()
+            if pass == 0 {
+                assert calls == [kdeTestQml(project, "add-1"), kdeTestDbus("add-1", true),
+                    kdeTestDbus("add-1", false), kdeTestQml(project, "update_2"),
+                    kdeTestDbus("update_2", true), kdeTestDbus("update_2", false)]
+                assert result.configured == ["add-1", "update_2"] && result.unchanged.is_empty()
+                assert messages == ["Configured KDE Connect Screens Off for add-1.",
+                    "Configured KDE Connect Screens Off for update_2."]
+            } else {
+                assert calls == [kdeTestDbus("add-1", true), kdeTestDbus("add-1", false),
+                    kdeTestDbus("update_2", true), kdeTestDbus("update_2", false)]
+                assert result.unchanged == ["add-1", "update_2"] && result.configured.is_empty()
+                assert messages == ["KDE Connect Screens Off is already configured for add-1.",
+                    "KDE Connect Screens Off is already configured for update_2."]
+            }
+            calls.clear()
+            messages.clear()
+            assert std.sys.Fs.read_text(first)? == firstNew
+            assert std.sys.Fs.read_text(second)? == secondNew
+            assert parseCommandsConfig(std.sys.Fs.read_text(second)?)?.get_view("{lock-id}") ==
+                .Some(std.json.Value.parse(KDE_TEST_LOCK)?)
+            assert std.sys.Fs.read_text(device)? == KDE_TEST_DEVICE
+            assert std.sys.Fs.lstat(device)?.mode.to_u32() & 0o777 == 0o600
+            assert std.sys.Fs.lstat(first)?.mode.to_u32() & 0o777 == 0o644
+            assert std.sys.Fs.lstat(second)?.mode.to_u32() & 0o777 == 0o640
+        }
+    }
+}
+
+test "KDE Connect does nothing without paired devices or with only invalid IDs" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close()?
+        let home = temp.path()
+        let dir = "$home/.config/kdeconnect"
+        for trusted in [false, true] {
+            if trusted {
+                kdeTestFixture("$dir/trusted_devices", "[.dot]\n[../escape]\n[bad;id]\n[é]\n[ spaced ]\n[[x]]\n")?
+            }
+            let warnings: Vec<str> = []
+            let result = configureKdeConnectCommands(home, "/fixture", [], { _, _ =>
+                assert false
+                haoshoku_runtime.Outcome { code: 1 }
+            }, { _ => assert false }, { msg => warnings.push(msg.clone()) })?
+            assert result.configured.is_empty() && result.unchanged.is_empty() && result.failed.is_empty()
+            assert warnings == ["No paired KDE Connect devices found. Pair a phone, then rerun haoshoku --kde-connect-commands."]
+            assert std.sys.Fs.exists(dir)? == trusted
+        }
+    }
+}
