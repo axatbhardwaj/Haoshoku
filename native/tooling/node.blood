@@ -1,0 +1,72 @@
+namespace haoshoku_tooling
+
+pub enum NodeInstallMode { Fleet, SudoAptGet, RootAptGet }
+
+/// T3's Node engine range. Other callers provide their own predicate.
+pub fn isT3NodeVersionSupported(version: Option<str>) -> bool {
+    let .Some(text) = version else { return false }
+    let start: u64 = if text.starts_with("v") { 1 } else { 0 }
+    let parts = text[start..text.len()].clone().split(".")
+    if parts.len() != 3 { return false }
+    let .Some(major) = nodeVersionComponent(parts[0]) else { return false }
+    let .Some(minor) = nodeVersionComponent(parts[1]) else { return false }
+    if nodeVersionComponent(parts[2]).is_none() { return false }
+    match major {
+        22 => minor >= 16,
+        23 => minor >= 11,
+        24 => minor >= 10,
+        _ => major > 24,
+    }
+}
+
+priv fn nodeVersionComponent(part: str) -> Option<u64> {
+    if part.is_empty() { return .None }
+    let value: u64 = 0
+    for i in 0..part.len() {
+        let digit = part.byte(i)
+        if !std.text.is_ascii_digit(digit) { return .None }
+        // The range only compares against values below 25, even for arbitrarily long components.
+        value = std.num.min(25, value * 10 + (digit - 48).to_u64())
+    }
+    .Some(value)
+}
+
+priv fn nodeInstallSucceeded(outcome: haoshoku_runtime.Outcome) -> bool {
+    outcome.code == 0 && outcome.signal == 0 && !outcome.timedOut
+}
+
+/// Ensure the runtime satisfies the caller's policy and return its verified readback.
+pub fn ensureNode24Runtime(mode: NodeInstallMode, options: haoshoku_runtime.Options,
+    readRuntime: () -> Option<str>, isRuntimeSupported: (Option<str>) -> bool,
+    runner: (Vec<str>, haoshoku_runtime.Options) -> haoshoku_runtime.Outcome,
+    installMessage: (Option<str>) -> str, incompatibleMessage: (Option<str>) -> str,
+    info: (str) -> (), error: (str) -> ()) -> Option<str> {
+    let current = readRuntime()
+    if isRuntimeSupported(current) { return current }
+    info(installMessage(current))
+
+    let sink = if mode is .RootAptGet { InstallerSink.BashStdin } else { InstallerSink.SudoBashStdin }
+    let repository = runInstaller("curl", ["-fsSL", "https://deb.nodesource.com/setup_24.x"],
+        sink, options, runner)
+    if !nodeInstallSucceeded(repository) {
+        error("Could not configure the NodeSource Node.js 24 repository.")
+        return .None
+    }
+
+    let apt: Vec<str> = match mode {
+        .Fleet => ["sudo", "apt", "install", "-y", "nodejs"],
+        .SudoAptGet => ["sudo", "apt-get", "install", "-y", "nodejs"],
+        .RootAptGet => ["apt-get", "install", "-y", "nodejs"],
+    }
+    if !nodeInstallSucceeded(runner(apt, options)) {
+        error("Could not install Node.js 24.")
+        return .None
+    }
+
+    let installed = readRuntime()
+    if !isRuntimeSupported(installed) {
+        error(incompatibleMessage(installed))
+        return .None
+    }
+    installed
+}
