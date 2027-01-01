@@ -1,0 +1,200 @@
+namespace haoshoku_omarchy
+
+priv const VERSION_ARGV: Vec<str> = ["omarchy", "version"]
+priv const LIST_ARGV: Vec<str> = ["omarchy", "plugin", "list", "--json"]
+priv const STOCK: str = r#"[{"id":"omarchy.audio","enabled":true}]"#
+priv const FIRST_INSTALL: str = r#"[
+    {"id":"audio","url":"https://example.invalid/audio","disableOnInstall":["omarchy.audio"]},
+    {"id":"plain","url":"https://example.invalid/plain"},
+    {"id":"auth","url":"https://example.invalid/auth","manualAuth":"Sign in"}
+]"#
+
+priv fn v4() -> haoshoku_shared.OmarchyProbe {
+    .Supplied(.Some(haoshoku_runtime.Outcome { code: 0, stdout: "Omarchy 4.1.0" }))
+}
+
+priv fn fixtureRequest(home: str, catalog: str) -> PluginRequest {
+    PluginRequest {
+        home: home.clone(), env: ["PATH=/fixture", "OMARCHY_PATH=/shim", "KEEP=yes"],
+        probe: v4(), catalog: .Fixture(catalog.clone()),
+    }
+}
+
+priv struct PluginTrace {
+    summary: PluginSummary,
+    calls: Vec<Vec<str>>,
+    warnings: Vec<str>,
+    info: Vec<str>,
+}
+
+priv fn reconcileFixture(request: PluginRequest, outcomes: Vec<haoshoku_runtime.Outcome>) -> PluginTrace
+    needs { std.sys.Fs, std.sys.Process } {
+    let calls: Vec<Vec<str>> = []
+    let warnings: Vec<str> = []
+    let info: Vec<str> = []
+    let summary = configureOmarchyPlugins(request, { argv, opts =>
+        assert opts.env == .Some(["PATH=/fixture", "KEEP=yes", "OMARCHY_PATH=/usr/share/omarchy"])
+        if argv != VERSION_ARGV { assert opts.cwd == request.home && opts.ignoreInput }
+        let index = calls.len()
+        calls.push(argv.clone())
+        assert index < outcomes.len()
+        outcomes[index].clone()
+    }, { line => info.push(line.clone()) }, { _ => () }, { line => warnings.push(line.clone()) })
+    PluginTrace { summary, calls, warnings, info }
+}
+
+test "plugin reconciliation gates catalog and inventory on the version" {
+    provide { std.sys.Host } {
+        let home = "/unused-synthetic-home"
+        let request = fixtureRequest(home, "invalid catalog")
+        request.probe = .Unattempted
+        let old = reconcileFixture(request, [haoshoku_runtime.Outcome { code: 0, stdout: "Omarchy 3.9" }])
+        assert old.calls == [VERSION_ARGV]
+        assert old.summary.status is .Refused
+        assert old.summary.message == .Some(haoshoku_shared.OMARCHY_V4_REFUSAL)
+        assert old.warnings == [haoshoku_shared.OMARCHY_V4_REFUSAL]
+        assert !old.summary.snapshotUnavailable && old.summary.manualAuthChecklist.is_empty()
+        let failedProbes: Vec<Option<haoshoku_runtime.Outcome>> = [
+            .None, .Some(haoshoku_runtime.Outcome { code: 1, stdout: "Omarchy 4.1" }),
+        ]
+        for result in failedProbes {
+            request.probe = .Supplied(result.clone())
+            let refused = reconcileFixture(request, [])
+            assert refused.summary.status is .Refused && refused.calls.is_empty()
+        }
+        let invalid = reconcileFixture(fixtureRequest(home, r#"[{"id":"private-marker"}]"#), [])
+        assert invalid.summary.status is .Failed && invalid.calls.is_empty()
+        assert invalid.warnings.len() == 1 && !invalid.warnings[0].contains("private-marker")
+    }
+}
+
+test "plugin reconciliation refuses all effects on unavailable inventory while printing auth" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close()?
+        let home = temp.path()
+        let local = "[{\"id\":\"local\",\"localPath\":\"$home\",\"manualAuth\":\"Pair device\",\"disableOnInstall\":[\"omarchy.audio\"]}]"
+        for outcome in [
+            haoshoku_runtime.Outcome { code: 7, stdout: STOCK, stderr: "private-marker" },
+            haoshoku_runtime.Outcome { code: 0, stdout: STOCK, timedOut: true },
+            haoshoku_runtime.Outcome { code: 0, stdout: "[]" },
+            haoshoku_runtime.Outcome { code: 0, stdout: r#"[{"id":"private-marker","enabled":true}]"# },
+            haoshoku_runtime.Outcome { code: 0, stdout: "null" },
+            haoshoku_runtime.Outcome { code: 0, stdout: "{}" },
+            haoshoku_runtime.Outcome { code: 0, stdout: "[private-marker" },
+        ] {
+            let seen = reconcileFixture(fixtureRequest(home, local), [outcome.clone()])
+            let summary = seen.summary
+            assert summary.snapshotUnavailable && seen.calls == [LIST_ARGV]
+            assert summary.installed.is_empty() && summary.enabled.is_empty() && summary.alreadyReady.is_empty()
+            assert summary.failed.is_empty() && summary.configured.is_empty() && summary.configureFailed.is_empty()
+            assert summary.manualAuthChecklist.len() == 1
+            assert summary.manualAuthChecklist[0].id == "local"
+            assert summary.manualAuthChecklist[0].requirement == "Pair device"
+            assert seen.info == ["Omarchy plugins needing manual auth:", "  - local: Pair device"]
+            assert seen.warnings.len() == 1 && !seen.warnings[0].contains("private-marker")
+            assert std.sys.Fs.list_lossless(home)?.entries.is_empty()
+        }
+    }
+}
+
+test "plugin reconciliation installs only missing entries and displaces enabled targets after add" {
+    provide { std.sys.Host } {
+        let request = fixtureRequest("/unused-synthetic-home", FIRST_INSTALL)
+        let listed = r#"[{"id":"omarchy.audio","enabled":true},{"id":"auth","enabled":true}]"#
+        let ok = haoshoku_runtime.Outcome { code: 0 }
+        let seen = reconcileFixture(request, [haoshoku_runtime.Outcome { code: 0, stdout: listed }, ok.clone(), ok.clone(), ok])
+        assert seen.calls == [
+            LIST_ARGV,
+            ["omarchy", "plugin", "add", "https://example.invalid/audio", "--enable", "--yes"],
+            ["omarchy", "plugin", "disable", "omarchy.audio"],
+            ["omarchy", "plugin", "add", "https://example.invalid/plain", "--enable", "--yes"],
+        ]
+        let summary = seen.summary
+        assert summary.status is .Completed && !summary.snapshotUnavailable
+        assert summary.installed == ["audio", "plain"] && summary.alreadyReady == ["auth"]
+        assert summary.configured == ["audio"] && summary.configureFailed.is_empty()
+        assert summary.enabled.is_empty() && summary.failed.is_empty()
+        assert summary.manualAuthChecklist.len() == 1 && summary.manualAuthChecklist[0].id == "auth"
+        assert seen.info == ["Omarchy plugins needing manual auth:", "  - auth: Sign in"]
+    }
+}
+
+test "plugin reconciliation does not disable missing or inactive targets" {
+    provide { std.sys.Host } {
+        let catalog = r#"[{"id":"audio","url":"https://example.invalid/audio",
+            "disableOnInstall":["omarchy.audio","omarchy.absent","omarchy.unknown"]}]"#
+        let listed = r#"[{"id":"omarchy.audio","enabled":false},"omarchy.unknown"]"#
+        let seen = reconcileFixture(fixtureRequest("/unused-synthetic-home", catalog),
+            [haoshoku_runtime.Outcome { code: 0, stdout: listed }, haoshoku_runtime.Outcome { code: 0 }])
+        assert seen.calls == [LIST_ARGV,
+            ["omarchy", "plugin", "add", "https://example.invalid/audio", "--enable", "--yes"]]
+        assert seen.summary.configured == ["audio"] && seen.summary.configureFailed.is_empty()
+    }
+}
+
+test "plugin reconciliation enables present inactive entries without reinstall or displacement" {
+    provide { std.sys.Host } {
+        let request = fixtureRequest("/unused-synthetic-home", FIRST_INSTALL)
+        let listed = r#"[{"id":"omarchy.audio","enabled":true},{"id":"audio","enabled":false},
+            "plain",{"id":"auth","enabled":true}]"#
+        let ok = haoshoku_runtime.Outcome { code: 0 }
+        let seen = reconcileFixture(request, [haoshoku_runtime.Outcome { code: 0, stdout: listed }, ok.clone(), ok])
+        assert seen.calls == [LIST_ARGV, ["omarchy", "plugin", "enable", "audio"],
+            ["omarchy", "plugin", "enable", "plain"]]
+        assert seen.summary.enabled == ["audio", "plain"] && seen.summary.alreadyReady == ["auth"]
+        assert seen.summary.installed.is_empty() && seen.summary.configured.is_empty()
+    }
+}
+
+test "plugin reconciliation continues after independent add and enable failures" {
+    provide { std.sys.Host } {
+        let request = fixtureRequest("/unused-synthetic-home", FIRST_INSTALL)
+        let listed = r#"[{"id":"omarchy.audio","enabled":true},{"id":"plain","enabled":false}]"#
+        let seen = reconcileFixture(request, [haoshoku_runtime.Outcome { code: 0, stdout: listed },
+            haoshoku_runtime.Outcome { code: 1, stderr: "private-marker" },
+            haoshoku_runtime.Outcome { code: 0, signal: 9, stderr: "private-marker" },
+            haoshoku_runtime.Outcome { code: 0 }])
+        assert seen.calls == [LIST_ARGV,
+            ["omarchy", "plugin", "add", "https://example.invalid/audio", "--enable", "--yes"],
+            ["omarchy", "plugin", "enable", "plain"],
+            ["omarchy", "plugin", "add", "https://example.invalid/auth", "--enable", "--yes"]]
+        assert seen.summary.status is .Completed && seen.summary.installed == ["auth"]
+        assert seen.summary.failed == ["audio", "plain"] && seen.summary.enabled.is_empty()
+        assert seen.summary.configured.is_empty() && seen.summary.configureFailed.is_empty()
+        assert seen.warnings.len() == 2
+        for line in seen.warnings { assert !line.contains("private-marker") }
+    }
+}
+
+test "plugin reconciliation records every displacement failure and leaves recovery to the next inventory" {
+    provide { std.sys.Host } {
+        let catalog = r#"[{"id":"audio","url":"https://example.invalid/audio","bar":{"index":1},
+            "settings":{"ignored":"private-marker"},
+            "disableOnInstall":["omarchy.audio","omarchy.alternate","omarchy.final"]}]"#
+        let snapshot = r#"{"id":"omarchy.audio","enabled":true},{"id":"omarchy.alternate","enabled":true},
+            {"id":"omarchy.final","enabled":true}"#
+        let request = fixtureRequest("/unused-synthetic-home", catalog)
+        let ok = haoshoku_runtime.Outcome { code: 0 }
+        let first = reconcileFixture(request, [haoshoku_runtime.Outcome { code: 0, stdout: "[$snapshot]" },
+            ok.clone(), haoshoku_runtime.Outcome { code: 1, stderr: "private-marker" },
+            haoshoku_runtime.Outcome { code: 0, timedOut: true }, ok])
+        assert first.calls == [LIST_ARGV,
+            ["omarchy", "plugin", "add", "https://example.invalid/audio", "--enable", "--yes"],
+            ["omarchy", "plugin", "disable", "omarchy.audio"],
+            ["omarchy", "plugin", "disable", "omarchy.alternate"],
+            ["omarchy", "plugin", "disable", "omarchy.final"]]
+        assert first.summary.installed == ["audio"] && first.summary.failed.is_empty()
+        assert first.summary.configured.is_empty() && first.summary.configureFailed.len() == 2
+        let failures = first.summary.configureFailed
+        assert [failure.targetId.clone() for failure in failures] == ["omarchy.audio", "omarchy.alternate"]
+        for failure in failures { assert failure.id == "audio" && failure.action is .Disable }
+        assert first.warnings.len() == 2
+        for line in first.warnings { assert !line.contains("private-marker") }
+        let next = reconcileFixture(request, [haoshoku_runtime.Outcome {
+            code: 0, stdout: "[$snapshot,{\"id\":\"audio\",\"enabled\":true}]",
+        }])
+        assert next.calls == [LIST_ARGV] && next.summary.alreadyReady == ["audio"]
+        assert next.summary.configured.is_empty() && next.summary.configureFailed.is_empty()
+    }
+}
