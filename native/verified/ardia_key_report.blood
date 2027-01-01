@@ -33,7 +33,8 @@ priv fn soleArdiaPrimary(report: str) -> Option<ArdiaPrimary> {
             "fpr" => {
                 if primaries == 0 || fields.len() < 10 { return .None }
                 if inPrimary {
-                    if !fingerprint.is_empty() { return .None }
+                    // Empty means not seen yet, so an empty record is refused here.
+                    if !fingerprint.is_empty() || fields[9].is_empty() { return .None }
                     fingerprint = fields[9].clone()
                 }
             },
