@@ -318,13 +318,17 @@ test "omazed replaces a linked settings entry and restores its relative link on 
         assert !failed.configured && std.sys.Fs.read_link(fixture.settings)? == "next.json"
         assert std.sys.Fs.read_text(target)? == old && omazedMode(target)? == 0o640
         assert std.sys.Fs.list(shared)?.len() == 5
-        let succeeded = configureOmazed(omazedRequest(fixture), omazedSetupOk, omazedTool, omazedSilent, omazedUnexpected)?
+        let notices: Vec<str> = []
+        let succeeded = configureOmazed(omazedRequest(fixture), omazedSetupOk, omazedTool,
+            { m => notices.push(m.clone()) }, omazedUnexpected)?
         assert succeeded.configured && std.sys.Fs.lstat(fixture.settings)?.kind is .File
         assert std.sys.Fs.read_text(fixture.settings)?.contains("\"Omazed\"") && omazedMode(fixture.settings)? == 0o640
         assert std.sys.Fs.read_text(target)? == old && omazedMode(target)? == 0o640
         assert std.sys.Fs.lstat("$shared/alias")?.inode == original.inode && std.sys.Fs.lstat(target)?.nlink == 2
         assert std.sys.Fs.read_text("${fixture.settings}.bak.42")? == old
         assert std.sys.Fs.read_text("${fixture.settings}.bak.42.1")? == old
+        assert notices.len() == 1 && notices[0].contains("$shared/settings.json.bak.42.1") &&
+            notices[0].contains(fixture.settings) && notices[0].contains(target)
         let current = std.sys.Fs.lstat(fixture.settings)?
         let rerun = configureOmazed(omazedRequest(fixture), omazedSetupOk, omazedTool, omazedUnexpected, omazedUnexpected)?
         assert rerun.configured && sameOmazedMeta(current, std.sys.Fs.lstat(fixture.settings)?)
@@ -360,44 +364,93 @@ test "omazed skips unwritable settings before backup setup or hook installation"
             assert std.sys.Fs.read_text(fixture.settings)? == old && sameOmazedMeta(entry, std.sys.Fs.lstat(fixture.settings)?)
             assert sameOmazedMeta(before, std.sys.Fs.lstat(target)?)
             assert !result.configured && !result.retiredLegacyTheme && calls == 0 && infos.is_empty()
-            assert warnings.len() == 1 && warnings[0].contains("read-only") && warnings[0].contains(fixture.settings)
+            assert warnings.len() == 1 && warnings[0].contains("read-only") &&
+                warnings[0].contains(fixture.settings) && warnings[0].contains(target)
             assert std.sys.Fs.read_text(fixture.legacy)? == "legacy" && !std.sys.Fs.exists(fixture.hook)?
             assert std.sys.Fs.list("${fixture.home}/.config/zed")?.len() == 2
         }
     }
 }
 
-test "omazed preserves read-only hooks and still retires the legacy theme" {
+test "omazed backs up and replaces changed read-only hooks, including links" {
     provide { std.sys.Host, std.os.Libc } {
         let temp = std.r#test.TempDir.new()?
         defer temp.close()?
         for label in ["direct", "linked"] {
             let root = "${temp.path()}/$label"
             let fixture = omazedFixture(root)
+            let hooks = "${fixture.home}/.config/omarchy/hooks"
+            let directory = "$hooks/theme-set.d"
+            let shared = "$root/hook-parent"
+            if label == "linked" {
+                std.sys.Fs.make_dir_all("$shared/theme-set.d")?
+                std.sys.Fs.make_dir_all("${fixture.home}/.config/omarchy")?
+                std.sys.Fs.symlink(shared, hooks)?
+            }
+            let backupDir = if label == "linked" { shared.clone() } else { hooks.clone() }
+            let backup = "$backupDir/$OMAZED_HOOK.bak.42"
             let target = if label == "linked" { "$root/target" } else { fixture.hook.clone() }
-            let content = if label == "linked" { OMAZED_TEST_HOOK_BODY } else { "old hook" }
-            writeOmazedFixture(target, content, 0o444)?
+            writeOmazedFixture(target, "old hook", 0o440)?
+            writeOmazedFixture(backup, "older backup", 0o600)?
             writeOmazedFixture(fixture.settings, "{\"theme\":\"Omazed\"}", 0o444)?
             writeOmazedFixture(fixture.legacy, "legacy")?
             writeOmazedFixture("${fixture.assets}/$OMAZED_TEST_HOOK", OMAZED_TEST_HOOK_BODY)?
-            let directory = "${fixture.home}/.config/$OMAZED_HOOK_DIR"
             if label == "linked" {
-                std.sys.Fs.make_dir_all(directory)?
-                std.sys.Fs.symlink(target, fixture.hook)?
+                std.sys.Fs.symlink("target", "$root/middle")?
+                std.sys.Fs.symlink("$root/middle", fixture.hook)?
             }
             let before = std.sys.Fs.lstat(target)?
-            let entry = std.sys.Fs.lstat(fixture.hook)?
             let settings = std.sys.Fs.lstat(fixture.settings)?
-            let warnings: Vec<str> = []
-            let result = configureOmazed(omazedRequest(fixture), omazedSetupOk, omazedTool, omazedSilent,
-                { m => warnings.push(m.clone()) })?
-            assert std.sys.Fs.read_text(fixture.hook)? == content && sameOmazedMeta(entry, std.sys.Fs.lstat(fixture.hook)?)
-            assert sameOmazedMeta(before, std.sys.Fs.lstat(target)?)
+            let infos: Vec<str> = []
+            let result = configureOmazed(omazedRequest(fixture), omazedSetupOk, omazedTool, { m =>
+                if m.contains("Backed up") {
+                    assert (std.sys.Fs.read_text(fixture.hook) ?? "") == "old hook"
+                    assert (omazedMode("$backup.1") ?? 0) == 0o440
+                }
+                infos.push(m.clone())
+            }, omazedUnexpected)?
             assert result.configured && result.retiredLegacyTheme && !std.sys.Fs.exists(fixture.legacy)?
-            assert warnings.len() == 1 && warnings[0].contains("read-only") && warnings[0].contains(fixture.hook)
+            assert std.sys.Fs.read_text(fixture.hook)? == OMAZED_TEST_HOOK_BODY && omazedMode(fixture.hook)? == 0o755
+            assert std.sys.Fs.lstat(fixture.hook)?.kind is .File && std.sys.Fs.lstat(fixture.hook)?.inode != before.inode
+            if label == "linked" {
+                assert sameOmazedMeta(before, std.sys.Fs.lstat(target)?) && std.sys.Fs.read_text(target)? == "old hook"
+                assert std.sys.Fs.read_link("$root/middle")? == "target"
+            }
+            assert infos.len() == 2 && infos[0].contains("$backup.1") && infos[1] == "Removed the retired Caelestia Zed theme."
+            if label == "linked" { assert infos[0].contains(fixture.hook) && infos[0].contains(target) }
+            assert std.sys.Fs.read_text(backup)? == "older backup" && std.sys.Fs.read_text("$backup.1")? == "old hook"
+            assert omazedMode("$backup.1")? == 0o440
             assert sameOmazedMeta(settings, std.sys.Fs.lstat(fixture.settings)?) && !std.sys.Fs.exists("${fixture.settings}.bak.42")?
-            assert std.sys.Fs.list(directory)?.len() == 1
+            let current = std.sys.Fs.lstat(fixture.hook)?
+            let rerun = configureOmazed(omazedRequest(fixture), omazedSetupOk, omazedTool, omazedUnexpected, omazedUnexpected)?
+            assert rerun.configured && sameOmazedMeta(current, std.sys.Fs.lstat(fixture.hook)?)
+            assert !std.sys.Fs.exists("$backup.2")? && std.sys.Fs.list(directory)?.len() == 1
         }
+    }
+}
+
+test "omazed leaves the hook intact if the backup cannot be created" {
+    provide { std.sys.Host, std.os.Libc } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close()?
+        let fixture = omazedFixture(temp.path())
+        let hooks = "${fixture.home}/.config/omarchy/hooks"
+        writeOmazedFixture(fixture.hook, "old hook", 0o640)?
+        writeOmazedFixture(fixture.settings, "{\"theme\":\"Omazed\"}")?
+        writeOmazedFixture(fixture.legacy, "legacy")?
+        writeOmazedFixture("${fixture.assets}/$OMAZED_TEST_HOOK", OMAZED_TEST_HOOK_BODY)?
+        let fd = std.sys.Fs.open(hooks, .Read)?
+        defer std.sys.Fs.close(move fd)?
+        std.sys.set_file_mode(fd, 0o500)?
+        defer std.sys.set_file_mode(fd, 0o700)?
+        let before = std.sys.Fs.lstat(fixture.hook)?
+        let warnings: Vec<str> = []
+        let result = configureOmazed(omazedRequest(fixture), omazedSetupOk, omazedTool,
+            { m => assert m == "Removed the retired Caelestia Zed theme." }, { m => warnings.push(m.clone()) })?
+        assert result.configured && result.retiredLegacyTheme
+        assert sameOmazedMeta(before, std.sys.Fs.lstat(fixture.hook)?) && std.sys.Fs.read_text(fixture.hook)? == "old hook"
+        assert warnings.len() == 1 && warnings[0].contains("Could not safely deploy the Zed theme hook")
+        assert std.sys.Fs.list(hooks)?.len() == 1 && std.sys.Fs.list("$hooks/theme-set.d")?.len() == 1
     }
 }
 
@@ -428,22 +481,31 @@ test "omazed keeps a dangling settings link and a colliding backup link safe" {
     }
 }
 
-test "omazed repairs hook mode atomically without chmod through a link" {
+test "omazed repairs the mode of identical hooks without swapping their inode" {
     provide { std.sys.Host, std.os.Libc } {
         let temp = std.r#test.TempDir.new()?
         defer temp.close()?
-        let fixture = omazedFixture(temp.path())
-        writeOmazedFixture("${fixture.assets}/$OMAZED_TEST_HOOK", OMAZED_TEST_HOOK_BODY)?
-        let target = "${temp.path()}/personal-hook"
-        writeOmazedFixture(target, OMAZED_TEST_HOOK_BODY, 0o644)?
-        std.sys.Fs.link_os(std.path.OsPath.from_str(target), std.path.OsPath.from_str("${temp.path()}/alias"))?
-        std.sys.Fs.make_dir_all("${fixture.home}/.config/$OMAZED_HOOK_DIR")?
-        std.sys.Fs.symlink(target, fixture.hook)?
-        let result = configureOmazed(omazedRequest(fixture), omazedSetupOk, omazedTool, omazedUnexpected, omazedUnexpected)?
-        assert result.configured && std.sys.Fs.lstat(fixture.hook)?.kind is .File
-        assert std.sys.Fs.read_text(fixture.hook)? == OMAZED_TEST_HOOK_BODY && omazedMode(fixture.hook)? == 0o755
-        assert std.sys.Fs.read_text(target)? == OMAZED_TEST_HOOK_BODY && omazedMode(target)? == 0o644
-        assert std.sys.Fs.lstat(target)?.nlink == 2
+        for label in ["direct", "linked"] {
+            let root = "${temp.path()}/$label"
+            let fixture = omazedFixture(root)
+            let hooks = "${fixture.home}/.config/omarchy/hooks"
+            let target = if label == "linked" { "$root/target" } else { fixture.hook.clone() }
+            writeOmazedFixture("${fixture.assets}/$OMAZED_TEST_HOOK", OMAZED_TEST_HOOK_BODY)?
+            writeOmazedFixture(fixture.settings, "{\"theme\":\"Omazed\"}")?
+            writeOmazedFixture(target, OMAZED_TEST_HOOK_BODY, 0o444)?
+            std.sys.Fs.link_os(std.path.OsPath.from_str(target), std.path.OsPath.from_str("$root/alias"))?
+            if label == "linked" {
+                std.sys.Fs.make_dir_all("$hooks/theme-set.d")?
+                std.sys.Fs.symlink(target, fixture.hook)?
+            }
+            let entry = std.sys.Fs.lstat(fixture.hook)?
+            let before = std.sys.Fs.lstat(target)?
+            let result = configureOmazed(omazedRequest(fixture), omazedSetupOk, omazedTool, omazedUnexpected, omazedUnexpected)?
+            assert result.configured && std.sys.Fs.lstat(fixture.hook)?.inode == entry.inode
+            assert std.sys.Fs.read_text(fixture.hook)? == OMAZED_TEST_HOOK_BODY && omazedMode(target)? == 0o755
+            assert std.sys.Fs.lstat(target)?.inode == before.inode && std.sys.Fs.lstat(target)?.nlink == 2
+            assert std.sys.Fs.list(hooks)?.len() == 1 && std.sys.Fs.list("$hooks/theme-set.d")?.len() == 1
+        }
     }
 }
 
@@ -527,8 +589,8 @@ test "omazed warns once for each changed hard linked file and keeps its aliases"
                 std.sys.Fs.link_os(std.path.OsPath.from_str(fixture.hook), std.path.OsPath.from_str("$root/hook-$name"))?
             }
             let warnings: Vec<str> = []
-            let result = configureOmazed(omazedRequest(fixture), omazedSetupOk, omazedTool, { _ =>
-                if mode == 0o600 {
+            let result = configureOmazed(omazedRequest(fixture), omazedSetupOk, omazedTool, { message =>
+                if mode == 0o600 && message.starts_with("Backed up Zed settings") {
                     let link = try std.sys.Fs.link_os(std.path.OsPath.from_str(fixture.settings), std.path.OsPath.from_str("$root/settings-alias"))
                     assert link.is_ok()
                 }
