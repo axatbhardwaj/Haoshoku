@@ -477,10 +477,26 @@ cat > "$TD/blocking-hyprctl" <<'EOS'
 #!/usr/bin/env bash
 [ "$*" = "monitors -j" ] || exit 1
 printf W >&"$STARTUP_EVENT_FD"
-IFS= read -r -t 30 -u "$STARTUP_RELEASE_FD"
-exit 1
+exec sleep 30
 EOS
 chmod +x "$TD/blocking-hyprctl"
+
+cat > "$TD/trace-fork" <<'EOS'
+unset BASH_ENV
+set -T
+trap '
+  if [[ $BASHPID == $$ && $BASH_COMMAND == "game=\$!" ]]; then
+    : > "$STARTUP_FORKED"
+    if [[ -n $STARTUP_FORK_SIGNAL ]]; then
+      # The harness releases us once the game has installed handlers.
+      IFS= read -r -t 10 -u "$STARTUP_RELEASE_FD" || exit 98
+      kill -"$STARTUP_FORK_SIGNAL" "$$"
+      [[ -z $game && $pending_signal == "$STARTUP_FORK_SIGNAL" ]] ||
+        exit 99
+    fi
+  fi
+' DEBUG
+EOS
 
 # G follows handler installation. W precedes the blocked lookup.
 # L follows the fake lift, before sudo returns and the game starts.
@@ -500,9 +516,14 @@ def startup_case(game, events, stop=None):
     setting = fixtures / "split_lock"
     sudo_log = fixtures / "sudo.log"
     signal_file = fixtures / "startup.signal"
+    forked_file = fixtures / "startup.forked"
     setting.write_text("1\n")
     sudo_log.write_text("")
     signal_file.write_text("")
+    forked_file.unlink(missing_ok=True)
+    blocked_lift = events == b"L"
+    before_capture = events == b"G"
+    fork_signal = stop.name[3:] if before_capture else ""
     event_read, event_write = os.pipe()
     release_read, release_write = os.pipe()
     env = dict(os.environ, SUDO_LOG=str(sudo_log),
@@ -513,7 +534,10 @@ def startup_case(game, events, stop=None):
                HAOSHOKU_GW_HYPRCTL=str(fixtures / "blocking-hyprctl"),
                STARTUP_EVENT_FD=str(event_write),
                STARTUP_RELEASE_FD=str(release_read),
-               STARTUP_BLOCK_LIFT=str(int(events == b"L")))
+               STARTUP_BLOCK_LIFT=str(int(blocked_lift)),
+               STARTUP_FORKED=str(forked_file),
+               STARTUP_FORK_SIGNAL=fork_signal,
+               BASH_ENV=str(fixtures / "trace-fork"))
     child = subprocess.Popen(
         [script, "place", "--", *game], env=env, start_new_session=True,
         pass_fds=(event_write, release_read),
@@ -529,15 +553,17 @@ def startup_case(game, events, stop=None):
             ready += os.read(event_read, 1)
         if sorted(ready) != sorted(events):
             raise RuntimeError(f"got {ready!r}, expected {events!r}")
-        if stop is not None:
+        if stop is not None and not before_capture:
             child.send_signal(stop)
+        if blocked_lift or before_capture:
             os.write(release_write, b"\n")
         status = child.wait(timeout=10)
         calls = sudo_log.read_text().splitlines()
         writes = [line.rsplit("=", 1)[-1] for line in calls]
         observed_signal = signal_file.read_text()
         final_setting = setting.read_text().strip()
-        return status, observed_signal, writes, final_setting
+        return (status, observed_signal, forked_file.exists(), writes,
+                final_setting)
     finally:
         try:
             os.killpg(child.pid, signal.SIGKILL)
@@ -551,16 +577,22 @@ def startup_case(game, events, stop=None):
 game_with_handlers = [fixtures / "signal-identity"]
 checks = [
     ("TERM while workspace lookup is blocked", game_with_handlers,
-     b"GW", signal.SIGTERM, (42, "TERM", ["0", "1"], "1")),
+     b"GW", signal.SIGTERM, (42, "TERM", True, ["0", "1"], "1")),
     ("INT while workspace lookup is blocked", game_with_handlers,
-     b"GW", signal.SIGINT, (7, "INT", ["0", "1"], "1")),
-    ("TERM before the game PID is recorded", ["/bin/sleep", "300"],
-     b"L", signal.SIGTERM, (143, "", ["0", "1"], "1")),
+     b"GW", signal.SIGINT, (7, "INT", True, ["0", "1"], "1")),
+    ("TERM during the lift cancels launch", ["/bin/true"],
+     b"L", signal.SIGTERM, (143, "", False, ["0", "1"], "1")),
+    ("INT during the lift cancels launch", ["/bin/true"],
+     b"L", signal.SIGINT, (130, "", False, ["0", "1"], "1")),
+    ("TERM after fork and before PID capture", game_with_handlers,
+     b"G", signal.SIGTERM, (42, "TERM", True, ["0", "1"], "1")),
+    ("INT after fork and before PID capture", game_with_handlers,
+     b"G", signal.SIGINT, (7, "INT", True, ["0", "1"], "1")),
     ("game cannot start after the lift", [fixtures / "missing-game"],
-     b"", None, (127, "", ["0", "1"], "1")),
+     b"", None, (127, "", True, ["0", "1"], "1")),
 ]
 failed = False
-print("       Wrapper status, game signal, writes, final setting")
+print("       Status, game signal, forked, writes, final setting")
 for name, game, events, stop, expected in checks:
     try:
         actual = startup_case(game, events, stop)
