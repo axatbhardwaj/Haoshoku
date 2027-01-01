@@ -9,7 +9,10 @@ pub struct ArchPackageBatchResult {
     invalid: Vec<str> = [],
 }
 
+@derive(Copy)
 priv enum ArchPackageState { Installed, Skipped, Failed, Held, Missing }
+
+@derive(Copy)
 priv enum ArchPackageSource { Repository, Aur(AurHelper) }
 
 priv fn archInstallArgv(source: ArchPackageSource, packages: Vec<str>, batch: bool) -> Vec<str> {
