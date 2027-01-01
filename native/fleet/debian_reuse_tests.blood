@@ -1,0 +1,68 @@
+namespace haoshoku_fleet
+
+test "debianRecovery verifies an unchanged active service without resetting it" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let home = tmp.join("user")?
+        let prefix = "$home/.local"
+        let unit = debianTestUnit(home)
+        let alias = "$prefix/bin/t3"
+        cliNpmFixture(prefix, "0.1.4", "bin/t3.js", "existing CLI")?
+        std.sys.Fs.make_dir_all("$unit.d")?
+        std.sys.write_text(unit, "existing service")?
+        std.sys.write_text("$unit.d/personal.conf", "personal")?
+        let original = std.sys.Fs.lstat(unit)?.file_id()
+        let listeners: u64 = 0
+        let readiness: u64 = 0
+        let env: Vec<str> = ["HOME=$home", "PATH=$prefix/bin"]
+        let result = prepareT3Service(home, env, "0.1.4", { argv, opts =>
+            assert opts.env == .Some(env.clone()) && opts.timeoutMs == 5000 && opts.ignoreInput
+            assert opts.stdout is .Quiet && opts.stderr is .Quiet
+            if argv[0] == alias {
+                assert argv == [alias.clone(), "--version"]
+                debianTestOutcome(0, "0.1.4")
+            } else {
+                assert argv[0] == "systemctl" && argv[1] == "--user" && argv[2] == "show"
+                debianTestOutcome(0, debianTestProperties(unit, true, true, true))
+            }
+        }, { _ =>
+            .Some([T3ServiceEdit { file: .Unit, content: .Some(std.bytes.of_str("existing service")) }])
+        }, { _ =>
+            listeners += 1
+            .Loopback
+        }, { _ =>
+            readiness += 1
+            true
+        })
+        assert result is .Accepted && listeners == 1 && readiness == 1
+        assert std.sys.Fs.lstat(unit)?.file_id() == original
+        assert std.sys.Fs.read_text("$unit.d/personal.conf")? == "personal"
+        assert cliEntry("$prefix/.haoshoku-t3-install")?.is_none()
+    }
+}
+
+test "debianRecovery holds before service changes when the unit is an untrusted link" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let home = tmp.join("user")?
+        let prefix = "$home/.local"
+        let unit = debianTestUnit(home)
+        let outside = tmp.join("personal")?
+        cliNpmFixture(prefix, "0.1.4", "bin/t3.js", "existing CLI")?
+        std.sys.Fs.make_dir_all("$unit.d")?
+        std.sys.write_text(outside, "unrelated")?
+        std.sys.Fs.symlink(outside, unit)?
+        let result = prepareT3Service(home, ["HOME=$home", "PATH=$prefix/bin"], "0.1.4", { argv, _ =>
+            if argv[0] == "$prefix/bin/t3" { return debianTestOutcome(0, "0.1.4") }
+            assert argv[0] == "systemctl" && argv[1] == "--user" && argv[2] == "show"
+            debianTestOutcome(0, debianTestProperties(unit, true, true, true))
+        }, { _ => .Some([T3ServiceEdit { file: .Unit, content: .Some(std.bytes.of_str("replacement")) }]) },
+            { _ => assert false; .Unverified }, { _ => assert false; false })
+        assert result is .Held
+        assert std.sys.Fs.read_link(unit)? == outside
+        assert std.sys.Fs.read_text(outside)? == "unrelated"
+        assert std.sys.Fs.read_text("$prefix/bin/t3")? == "existing CLI"
+    }
+}
