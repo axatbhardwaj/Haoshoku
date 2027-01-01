@@ -201,3 +201,37 @@ test "assistant keeps local Claude outside PATH without calling the installer" {
         assert result is .AlreadyInstalled && assistantHomeSnapshot(home, []) == before
     }
 }
+
+test "assistant preserves Bun-installed Codex outside PATH before Debian prerequisites" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let root = tmp.path()
+        let home = tmp.join("existing Bun user")?
+        makeAssistantHome(root, home)
+        let _ = assistantPython(r#"
+import os, sys
+from pathlib import Path
+home = Path(sys.argv[1])
+bin_dir = home / ".bun/bin"
+bin_dir.mkdir(parents=True)
+os.link(home / "custom/bin/bun", bin_dir / "bun")
+(bin_dir / "codex").symlink_to(Path(sys.argv[2]) / "stubs/assistant")
+"#, [home.clone(), root.clone()])
+        let before = assistantHomeSnapshot(home, [])
+        let opts = assistantFixtureOptions(root, home, false)
+        let probes: Vec<str> = []
+        let reads: u64 = 0
+        let result = installCodex(.Debian, home, opts, { name =>
+            probes.push(name.clone())
+            assistantFixtureWhich(root, home, false, name)
+        }, { => reads += 1; .None }, { argv, options => haoshoku_runtime.execute(argv, options) },
+            { _ => () }, { _ => () })
+        assert result is .AlreadyInstalled
+        assert probes == ["codex", "$home/.local/bin/codex", "$home/.bun/bin/codex"] && reads == 0
+        assert assistantHomeSnapshot(home, []) == before
+        for command in ["curl", "apt", "npm", "node", "bun", "bash"] {
+            assert !std.sys.Fs.exists("$root/trace/$command")?
+        }
+    }
+}
