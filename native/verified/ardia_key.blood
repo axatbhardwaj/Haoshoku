@@ -35,16 +35,58 @@ priv fn ardiaKeyring(out: haoshoku_runtime.Outcome) -> Option<str> {
     .Some(dir)
 }
 
-// gpg exits 2 when the key is absent. Any other failure says nothing about trust.
+// Status lines share stdout. gpg escapes newlines in a uid, so none can be forged.
+priv fn ardiaListKeys(keyring: str) -> Vec<str> {
+    ["/usr/bin/gpg", "--homedir", keyring.clone(), "--batch", "--no-auto-check-trustdb",
+        "--status-fd", "1", "--with-colons", "--list-keys"]
+}
+
+// gpg exits 2 for an absent key and for fatal errors. Only this exact status means
+// absent, with no other error beside it.
+priv fn ardiaReportsAbsent(report: str) -> bool {
+    let absent = false
+    for line in report.split("\n") {
+        if line == "[GNUPG:] ERROR keylist.getkey 9" {
+            absent = true
+        } else if !line.is_empty() && !line.starts_with("tru:") &&
+            line != "[GNUPG:] FAILURE gpg-exit 33554433" { return false }
+    }
+    absent
+}
+
+// gpg gives that same status for a pubring.gpg it cannot open. An initialized pacman
+// keyring always holds a master key, so a listing without any key proves nothing.
+priv fn ardiaRingReadable(ring: haoshoku_runtime.Outcome) -> bool {
+    if !ardiaSucceeded(ring) { return false }
+    let keys = false
+    for line in ring.stdout.split("\n") {
+        if line.starts_with("[GNUPG:] ERROR") || line.contains(ARDIA_KEY_PIN) { return false }
+        if line.starts_with("pub:") { keys = true }
+    }
+    keys
+}
+
+// Unreadable covers every failed, ambiguous or contradictory lookup. An unusable
+// local copy is Untrusted, because a fresh download may repair it.
 priv fn ardiaLocalTrust(keyring: str, options: haoshoku_runtime.Options,
     runner: (Vec<str>, haoshoku_runtime.Options) -> haoshoku_runtime.Outcome) -> ArdiaLocalTrust {
-    let out = runner(["/usr/bin/gpg", "--homedir", keyring.clone(), "--batch",
-        "--no-auto-check-trustdb", "--with-colons", "--list-keys", ARDIA_KEY_PIN], options)
-    if !ardiaComplete(out) || (out.code != 0 && out.code != 2) { return .Unreadable }
-    if out.code == 2 { return .Untrusted }
-    let .Some(key) = soleArdiaPrimary(out.stdout) else { return .Untrusted }
-    let trusted = key.fingerprint == ARDIA_KEY_PIN && (key.validity == "f" || key.validity == "u")
-    if trusted { .Trusted } else { .Untrusted }
+    let lookup = ardiaListKeys(keyring)
+    lookup.push(ARDIA_KEY_PIN.clone())
+    let out = runner(lookup, options)
+    if !ardiaComplete(out) { return .Unreadable }
+    if out.code == 2 && ardiaReportsAbsent(out.stdout) &&
+        ardiaRingReadable(runner(ardiaListKeys(keyring), options)) { return .Untrusted }
+    if out.code != 0 { return .Unreadable }
+    let records: Vec<str> = []
+    for line in out.stdout.split("\n") {
+        if line.starts_with("[GNUPG:] ERROR") || line.starts_with("[GNUPG:] FAILURE") {
+            return .Unreadable
+        }
+        if !line.starts_with("[GNUPG:] ") { records.push(line.clone()) }
+    }
+    let .Some(key) = readArdiaPrimary(std.text.join(records, "\n")) else { return .Unreadable }
+    if key.fingerprint != ARDIA_KEY_PIN { return .Unreadable }
+    if key.usable && (key.validity == "f" || key.validity == "u") { .Trusted } else { .Untrusted }
 }
 
 // --proto also limits redirects, so none can leave HTTPS.
