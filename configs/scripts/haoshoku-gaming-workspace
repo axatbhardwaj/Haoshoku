@@ -374,6 +374,16 @@ cmd_place() {
     place_split_lock_restore=1
   fi
 
+  # A stop during startup can cancel before a game exists.
+  if [ -n "$pending_signal" ]; then
+    cleanup_place
+    trap - EXIT TERM INT
+    case "$pending_signal" in
+      INT) return 130 ;;
+      TERM) return 143 ;;
+    esac
+  fi
+
   "$@" &
   game=$!
   if [ -n "$pending_signal" ]; then
