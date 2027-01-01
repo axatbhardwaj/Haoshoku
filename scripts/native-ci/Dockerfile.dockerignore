@@ -1,0 +1,15 @@
+**
+!native/
+!native/**
+!package.json
+!scripts/native-ci/Dockerfile
+!scripts/native-ci/install-toolchain.sh
+!scripts/native-ci/run-suite.sh
+!scripts/native-ci/test.sh
+**/.git
+**/.env*
+**/.npmrc
+**/.netrc
+**/.ssh
+**/*.key
+**/*.pem
