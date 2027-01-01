@@ -17,19 +17,20 @@ test "profile plan refuses broken input even after device repair" {
     }
 }
 
-test "profile plan seeds only Flux and merges into fresh config with tabs and LF" {
+test "profile plan seeds a new file but inserts into the fresh device config" {
     let seed = planChromiumProfiles(.Missing, .Missing)
     assert seed.bytes == .Some("{\n$FLUX_FIELD}\n") && !seed.skipped && seed.warning.is_empty()
-    let fresh = BrowserConfig.Text("{\"deviceType\":\"pc\",\"braveOriginFlags\":{\"extra\":[\"--x\"]},\"other\":null}")
-    let prefix = "{\n\t\"deviceType\": \"pc\",\n\t\"braveOriginFlags\": {\n\t\t\"extra\": [\n\t\t\t\"--x\"\n\t\t]\n\t},\n\t\"other\": null,\n"
-    assert planChromiumProfiles(.Missing, fresh).bytes == .Some("$prefix$FLUX_FIELD}\n")
-    assert planChromiumProfiles(.Text("{\"old\":1}"), fresh).bytes == .Some("$prefix$FLUX_FIELD}\n")
+    let prefix = " \r\n{ \"deviceType\":\"pc\", \"braveOriginFlags\":{\"extra\":[\"--x\"]},\"other\":null"
+    let fresh = BrowserConfig.Text("$prefix \r\n}\t")
+    let expected = "$prefix,\"chromiumProfiles\":[$FLUX_JSON] \r\n}\t"
+    assert planChromiumProfiles(.Missing, fresh).bytes == .Some(expected.clone())
+    assert planChromiumProfiles(.Text("{\"old\":1}"), fresh).bytes == .Some(expected)
 }
 
-test "profile plan uses last decoded keys and JavaScript object order" {
-    let json = "{\"z\":1,\"2\":false,\"1\":true,\"z\":{\"x\":0,\"\\u0078\":1.0},\"claudeSessionName\":3,\"claudeSessionName\":null}"
-    let fields = "\t\"1\": true,\n\t\"2\": false,\n\t\"z\": {\n\t\t\"x\": 1\n\t},\n\t\"claudeSessionName\": null,\n"
-    assert planChromiumProfiles(.Text(json.clone()), .Text(json)).bytes == .Some("{\n$fields$FLUX_FIELD}\n")
+test "profile plan preserves duplicate fields in their original order and spelling" {
+    let fields = "\"z\":1,\"2\":false,\"1\":true,\"z\":{\"x\":0,\"\\u0078\":1.0},\"claudeSessionName\":3,\"claudeSessionName\":null"
+    let input = BrowserConfig.Text("{$fields}")
+    assert planChromiumProfiles(input, input).bytes == .Some("{$fields,\"chromiumProfiles\":[$FLUX_JSON]}")
     let duplicate = BrowserConfig.Text("{\"chromiumProfiles\":[],\"chromiumProfiles\":[$FLUX_JSON]}")
     assert planChromiumProfiles(duplicate, .Missing).bytes.is_none()
 }
@@ -45,7 +46,7 @@ test "profile plan returns rejected session key and JSON value from either read"
     }
     for value in ["null", "\"A1_b-2\""] {
         let input = BrowserConfig.Text("{\"claudeSessionName\":$value}")
-        assert planChromiumProfiles(input, input).bytes == .Some("{\n\t\"claudeSessionName\": $value,\n$FLUX_FIELD}\n")
+        assert planChromiumProfiles(input, input).bytes == .Some("{\"claudeSessionName\":$value,\"chromiumProfiles\":[$FLUX_JSON]}")
     }
 }
 
@@ -69,20 +70,32 @@ test "profile plan migrates exact ordered legacy and repairs invalid registries"
         FLUX_JSON.replace("true", "1"), FLUX_JSON.replace("flux", "f.x"), DEFI_JSON.replace("DP-1", ".DP"),
         DEFI_JSON.replace("chromium-defi", "bad class"), DEFI_JSON.replace("DP-1", "é")] {
         let input = registryText(rows)
-        assert planChromiumProfiles(input, input).bytes == .Some("{\n$FLUX_FIELD}\n")
+        assert planChromiumProfiles(input, input).bytes == .Some("{\"chromiumProfiles\":[$FLUX_JSON]}")
     }
 }
 
-test "profile plan formats session numbers and unrelated exponents like JS" {
-    let source = BrowserConfig.Text("{\"other\":[1e20,1e21,1e-6,1e-7,-0,1e400,1.5,-1.23e-5]}")
-    let numbers = "\t\"other\": [\n\t\t100000000000000000000,\n\t\t1e+21,\n\t\t0.000001,\n\t\t1e-7,\n\t\t0,\n\t\tnull,\n\t\t1.5,\n\t\t-0.0000123\n\t],\n"
-    assert (planChromiumProfiles(.Missing, source).bytes ?? "") == "{\n$numbers$FLUX_FIELD}\n"
+test "profile plan keeps number spellings while formatting rejected sessions like JS" {
+    let numbers = "[1e20,1e21,1e-6,1e-7,-0,1e400,1.5,-1.23e-5]"
+    let source = BrowserConfig.Text("{\"other\":$numbers}")
+    assert planChromiumProfiles(.Missing, source).bytes == .Some("{\"other\":$numbers,\"chromiumProfiles\":[$FLUX_JSON]}")
     let rejected = planChromiumProfiles(.Text("{\"claudeSessionName\":1e20}"), .Missing)
     assert rejected.warning.contains("value 100000000000000000000;")
 }
 
-test "profile plan preserves lone escaped surrogates and decoded pairs" {
-    let source = BrowserConfig.Text("{\"other\":[\"\\ud800\",\"\\ud800\\udc00\",\"\\\\ud800\",\"\\udfff\"]}")
-    let values = "\t\"other\": [\n\t\t\"\\ud800\",\n\t\t\"𐀀\",\n\t\t\"\\\\ud800\",\n\t\t\"\\udfff\"\n\t],\n"
-    assert (planChromiumProfiles(.Missing, source).bytes ?? "") == "{\n$values$FLUX_FIELD}\n"
+test "profile plan preserves escaped surrogate spellings and warns on invalid sessions" {
+    let values = "[\"\\uD800\",\"\\ud800\\udc00\",\"\\\\ud800\",\"\\udfff\"]"
+    let source = BrowserConfig.Text("{\"other\":$values}")
+    assert planChromiumProfiles(.Missing, source).bytes == .Some("{\"other\":$values,\"chromiumProfiles\":[$FLUX_JSON]}")
+    let rejected = planChromiumProfiles(.Text("{\"claudeSessionName\":$values}"), .Missing)
+    assert rejected.warning.contains("value [\"\\ud800\",\"𐀀\",\"\\\\ud800\",\"\\udfff\"];")
+}
+
+test "profile plan replaces only the effective escaped registry in fresh bytes" {
+    let prior = registryText("$FLUX_JSON,$DEFI_JSON")
+    let prefix = "\t{\"chromiumProfiles\":[$FLUX_JSON],\"nested\":{\"chromiumProfiles\":1},\r\n \"\\u0063hromiumProfiles\" :\t"
+    let tail = " ,\"text\":\"\\\"chromiumProfiles\\\":[]\",\"deviceType\":\"laptop\",\"a\":1e400,\"a\":\"\\ud800\"}\r\n"
+    for old in ["false", "[$FLUX_JSON,$DEFI_JSON]", "{\"old\":[\"}\"]}"] {
+        let fresh = BrowserConfig.Text("$prefix$old$tail")
+        assert planChromiumProfiles(prior, fresh).bytes == .Some("$prefix[$FLUX_JSON]$tail")
+    }
 }
