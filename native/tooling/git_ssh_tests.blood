@@ -132,3 +132,23 @@ test "git profiles rejects preexisting linked public key before invoking keygen"
         assert std.sys.Fs.read_text(unrelated)? == "unrelated"
     }
 }
+
+test "git profiles reuses a linked private key without generation or add" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let home = tmp.join("home")?
+        let input = gitTestInput(home, tmp.join("stage")?)?
+        let target = tmp.join("private-fixture")?
+        let key = "$home/.ssh/personal_key"
+        std.sys.Fs.create_dir("$home/.ssh")?
+        std.sys.write_text(target, "key marker")?
+        std.sys.Fs.symlink(target, key)?
+        let commands: Vec<str> = []
+        let _ = configureGit(input, { _, _ => .Declined }, gitTestAnswer,
+            { argv, _ => commands.push(argv[0].clone()); haoshoku_runtime.Outcome { code: 0 } }, gitTestIgnore)?
+        assert commands == ["ssh-agent"]
+        assert std.sys.Fs.read_link(key)? == target && std.sys.Fs.read_text(target)? == "key marker"
+        assert std.sys.Fs.read_text("$home/dev/.gitconfig.dev")?.contains("signingkey = $key")
+    }
+}
