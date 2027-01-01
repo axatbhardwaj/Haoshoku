@@ -129,10 +129,10 @@ test "firewall never reads a comment as part of a rule" {
 }
 
 test "firewall accepts the line forms that UFW writes" {
-    let rows = ["80/tcp                     ALLOW       Anywhere                   (log) # say \"hi\"", "25                         DENY        10.0.0.0/8 on eth0",
+    let rows: Vec<str> = ["80/tcp                     ALLOW       Anywhere                   (log) # say \"hi\"", "25                         DENY        10.0.0.0/8 on eth0",
         "Nginx Full (v6) on eth1    LIMIT       Anywhere (v6)              (log-all)", "2001:db8::5 Nginx Full     REJECT      Nginx Full (v6)", "",
         "22/tcp                     ALLOW OUT   Anywhere on eth0", "", "10.0.0.0/8 22 on eth1      ALLOW FWD   Anywhere on eth0", "2001:db8:1:2:3:4:5:6 80/tcp ALLOW       2001:db8::/32 1024:65535/tcp"]
-    let rules = ["ufw allow log 80/tcp comment 'say \"hi\"'", "ufw deny from 10.0.0.0/8 to any port 25", "ufw limit in on eth1 log-all to any app 'Nginx Full'",
+    let rules: Vec<str> = ["ufw allow log 80/tcp comment 'say \"hi\"'", "ufw deny from 10.0.0.0/8 to any port 25", "ufw limit in on eth1 log-all to any app 'Nginx Full'",
         "ufw reject from any app 'Nginx Full' to 2001:db8::5 app 'Nginx Full'", "ufw allow out on eth0 to any port 22 proto tcp", "ufw allow out log 22/tcp",
         "ufw route allow in on eth0 out on eth1 to 10.0.0.0/8 port 22", "ufw allow from 2001:db8::/32 port 1024:65535 to 2001:db8:1:2:3:4:5:6 port 80 proto tcp",
         "ufw allow 'Nginx Full'", "ufw allow in on eth0 from 10.0.0.1 proto udp", "ufw allow from any app 'Nginx Full' to any port 80"]
