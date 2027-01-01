@@ -39,7 +39,8 @@ priv fn doctorManifestIcon(text: str) -> DoctorIconManifest fails { std.json.Bad
                 },
                 .Null => .Missing,
                 .Bool => if value.as_bool()? { .NotAString } else { .Missing },
-                .Number => if value.as_f64()? == 0.0 { .Missing } else { .NotAString },
+                // A valid JSON number that overflows f64 is truthy in JavaScript.
+                .Number => if (value.as_f64() ?? 1.0) == 0.0 { .Missing } else { .NotAString },
                 _ => .NotAString,
             }
         }
