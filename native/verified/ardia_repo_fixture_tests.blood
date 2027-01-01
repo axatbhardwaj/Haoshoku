@@ -9,6 +9,9 @@ priv struct RepoFixture {
     steps: Vec<str> = [],
     fault: str = "",
     install: haoshoku_runtime.Outcome = haoshoku_runtime.Outcome { code: 0 },
+    rollback: haoshoku_runtime.Outcome = haoshoku_runtime.Outcome { code: 0 },
+    installVisible: bool = false,
+    rollbackVisible: bool = false,
     key: ArdiaFake,
 }
 
@@ -42,27 +45,38 @@ priv fn repoCommand(mut f: RepoFixture, argv: Vec<str>, opts: haoshoku_runtime.O
     } else if argv[0] == "/usr/bin/bash" {
         let hook = "${f.input.projectRoot}/configs/$REPO_HOOK"
         assert env == ["LANG=C", "PACMAN_CONF=$conf"]
-        let offset = "${f.original.len()}"
+        let prefix = if f.fault.starts_with("before") { "# é\n" } else { f.original.clone() }
+        let offset = "${prefix.len()}"
         if argv == ["/usr/bin/bash", hook.clone(), "--setup"] {
+            assert opts.stdout is .Capture && opts.stderr is .Capture
             f.steps.push("setup")
+            if f.fault == "before-capped" { ok.stdoutCapped = true }
             if f.fault == "setup" { return haoshoku_runtime.Outcome { code: 1 } }
-            if f.fault != "missing" { std.sys.write_text(conf, "${f.original}$REPO_BLOCK")? }
+            if f.fault != "missing" { std.sys.write_text(conf, "$prefix$REPO_BLOCK")? }
             if f.fault == "partial" { std.sys.write_text(conf, "${f.original}\n[ardia]\n")? }
             ok.stdout = match f.fault {
                 "competitor" => "",
                 "invalid" => "-1\n",
+                "before-leading" => "0$offset\n",
+                "before-count" => "4\n",
+                "before-short" => "$offset",
                 "wrong" => "1\n",
                 _ => "$offset\n",
             }
         } else {
             assert argv == ["/usr/bin/bash", hook.clone(), "--rollback", offset.clone()]
             f.steps.push("rollback")
-            if (std.sys.Fs.read_text(conf) ?? "") != "${f.original}$REPO_BLOCK" { ok.code = 1 }
-            else { std.sys.write_text(conf, f.original)? }
+            f.rollbackVisible = opts.stdout is .Forward && opts.stderr is .Forward
+            if f.fault == "before-conflict" { std.sys.write_text(conf, "$prefix${REPO_BLOCK}edit")? }
+            ok = f.rollback.clone()
+            if ok.code != 0 || ok.signal != 0 || ok.timedOut { return ok }
+            if (std.sys.Fs.read_text(conf) ?? "") != "$prefix$REPO_BLOCK" { ok.code = 1 }
+            else { std.sys.write_text(conf, prefix)? }
         }
     } else if argv[0] == "/usr/bin/sudo" && argv[2] == "/usr/bin/pacman" {
         assert argv == ["/usr/bin/sudo", "-n", "/usr/bin/pacman", argv[3].clone(),
             "--needed", "--noconfirm", "ardia-bin"]
+        f.installVisible = opts.stdout is .Forward && opts.stderr is .Forward
         f.steps.push(argv[3].clone())
         if f.fault == "edit" { std.sys.write_text(conf, "${f.original}${REPO_BLOCK}edit")? }
         return f.install.clone()
