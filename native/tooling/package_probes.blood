@@ -1,5 +1,6 @@
 namespace haoshoku_tooling
 
+@derive(Copy)
 pub enum AurHelper { Yay, Paru }
 
 pub fn AurHelper.command(helper: AurHelper) -> str {
