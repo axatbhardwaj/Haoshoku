@@ -263,3 +263,133 @@ test "omazed warns on hook failures and still retires the legacy theme" {
         }
     }
 }
+
+test "omazed replaces a linked settings entry and restores its relative link on failure" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close()?
+        let fixture = omazedFixture(temp.path())
+        let shared = "${temp.path()}/dotfiles"
+        let target = "$shared/personal.json"
+        let old = "{\"theme\":\"old\"}\n"
+        writeOmazedFixture(target, old, 0o640)?
+        writeOmazedFixture("${fixture.assets}/$OMAZED_TEST_HOOK", OMAZED_TEST_HOOK_BODY)?
+        std.sys.Fs.make_dir_all("${fixture.home}/.config")?
+        std.sys.Fs.symlink(shared, "${fixture.home}/.config/zed")?
+        std.sys.Fs.symlink("personal.json", fixture.settings)?
+        let failed = configureOmazed(omazedRequest(fixture), { _, _ =>
+            assert (std.sys.Fs.read_text(fixture.settings) ?? "").contains("\"Omazed\"")
+            assert (std.sys.Fs.read_text(target) ?? "") == old
+            assert (try std.sys.Fs.read_link(fixture.settings)).is_err()
+            haoshoku_runtime.Outcome { code: 1 }
+        }, omazedTool, omazedUnexpected, omazedSilent)?
+        assert !failed.configured && std.sys.Fs.read_link(fixture.settings)? == "personal.json"
+        assert std.sys.Fs.read_text(target)? == old && omazedMode(target)? == 0o640
+        assert std.sys.Fs.list(shared)?.len() == 3
+        let succeeded = configureOmazed(omazedRequest(fixture), omazedSetupOk, omazedTool, omazedSilent, omazedUnexpected)?
+        assert succeeded.configured && std.sys.Fs.lstat(fixture.settings)?.kind is .File
+        assert std.sys.Fs.read_text(fixture.settings)?.contains("\"Omazed\"") && omazedMode(fixture.settings)? == 0o640
+        assert std.sys.Fs.read_text(target)? == old && omazedMode(target)? == 0o640
+        assert std.sys.Fs.read_text("${fixture.settings}.bak.42")? == old
+        assert std.sys.Fs.read_text("${fixture.settings}.bak.42.1")? == old
+    }
+}
+
+test "omazed keeps a dangling settings link and a colliding backup link safe" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close()?
+        let fixture = omazedFixture(temp.path())
+        let directory = "${fixture.home}/.config/zed"
+        std.sys.Fs.make_dir_all(directory)?
+        std.sys.Fs.symlink("missing.json", fixture.settings)?
+        let failed = configureOmazed(omazedRequest(fixture), { _, _ =>
+            assert (std.sys.Fs.read_text(fixture.settings) ?? "").contains("\"Omazed\"")
+            haoshoku_runtime.Outcome { code: 1 }
+        }, omazedTool, omazedUnexpected, omazedSilent)?
+        assert !failed.configured && std.sys.Fs.read_link(fixture.settings)? == "missing.json"
+        assert std.sys.Fs.list(directory)?.len() == 1
+
+        std.sys.Fs.remove(fixture.settings)?
+        writeOmazedFixture(fixture.settings, "{\"theme\":\"old\"}")?
+        let backup = "${fixture.settings}.bak.42"
+        std.sys.Fs.symlink("missing.json", backup)?
+        let result = configureOmazed(omazedRequest(fixture), omazedSetupOk, omazedTool, omazedUnexpected, omazedSilent)?
+        assert result.configured && std.sys.Fs.read_link(backup)? == "missing.json"
+        assert std.sys.Fs.read_text("$backup.1")? == "{\"theme\":\"old\"}"
+        assert !std.sys.Fs.exists("$directory/missing.json")?
+    }
+}
+
+test "omazed repairs hook mode atomically without chmod through a link" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close()?
+        let fixture = omazedFixture(temp.path())
+        writeOmazedFixture("${fixture.assets}/$OMAZED_TEST_HOOK", OMAZED_TEST_HOOK_BODY)?
+        let target = "${temp.path()}/personal-hook"
+        writeOmazedFixture(target, OMAZED_TEST_HOOK_BODY, 0o644)?
+        std.sys.Fs.make_dir_all("${fixture.home}/.config/$OMAZED_HOOK_DIR")?
+        std.sys.Fs.symlink(target, fixture.hook)?
+        let result = configureOmazed(omazedRequest(fixture), omazedSetupOk, omazedTool, omazedUnexpected, omazedUnexpected)?
+        assert result.configured && std.sys.Fs.lstat(fixture.hook)?.kind is .File
+        assert std.sys.Fs.read_text(fixture.hook)? == OMAZED_TEST_HOOK_BODY && omazedMode(fixture.hook)? == 0o755
+        assert std.sys.Fs.read_text(target)? == OMAZED_TEST_HOOK_BODY && omazedMode(target)? == 0o644
+    }
+}
+
+test "omazed publication rejects stale destination and cleans the staged file" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close()?
+        let path = "${temp.path()}/$OMAZED_HOOK"
+        writeOmazedFixture(path, "old hook", 0o644)?
+        let directory = openOmazedDirectory(temp.path())?
+        let old = omazedSnapshot(path)?
+        writeOmazedFixture(path, "personal", 0o644)?
+        let refusal = try publishOmazedFile(directory, OMAZED_HOOK, old, std.bytes.of_str("new hook"), 0o755)
+        assert refusal.is_err()
+        assert std.sys.Fs.read_text(path)? == "personal" && omazedMode(path)? == 0o644
+        assert std.sys.Fs.list(temp.path())?.len() == 1
+    }
+}
+
+test "omazed rollback refuses a retargeted ancestor directory" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close()?
+        let fixture = omazedFixture(temp.path())
+        let link = "${fixture.home}/.config/zed"
+        let first = "${temp.path()}/first"
+        let second = "${temp.path()}/second"
+        writeOmazedFixture("$first/settings.json", "{\"theme\":\"old\"}")?
+        writeOmazedFixture("$second/settings.json", "{\"theme\":\"newer\"}")?
+        std.sys.Fs.make_dir_all("${fixture.home}/.config")?
+        std.sys.Fs.symlink(first, link)?
+        let result = configureOmazed(omazedRequest(fixture), { _, _ =>
+            std.sys.Fs.remove(link) catch { _ => assert false }
+            std.sys.Fs.symlink(second, link) catch { _ => assert false }
+            haoshoku_runtime.Outcome { code: 1 }
+        }, omazedTool, omazedUnexpected, omazedSilent)?
+        assert !result.configured
+        assert std.sys.Fs.read_text("$second/settings.json")? == "{\"theme\":\"newer\"}"
+        assert std.sys.Fs.read_text("$first/settings.json")? == "{\"theme\":\"Omazed\"}"
+        assert std.sys.Fs.read_text("$first/settings.json.bak.42")? == "{\"theme\":\"old\"}"
+    }
+}
+
+test "omazed stage write failure leaves the existing hook intact" {
+    provide { std.sim.SimDisk(), std.sys.SimFs } {
+        std.sys.Fs.make_dir_all("/fixture")?
+        let path = "/fixture/$OMAZED_HOOK"
+        std.sys.write_text(path, "old hook")?
+        let directory = openOmazedDirectory("/fixture")?
+        let old = omazedSnapshot(path)?
+        // Allow the old bytes plus a prefix of the attempted update.
+        std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0, short_write_at: 1 })
+        let failure = try publishOmazedFile(directory, OMAZED_HOOK, old, std.bytes.of_str("new hook"), 0o755)
+        assert failure.is_err()
+        assert std.sys.Fs.read_text(path)? == "old hook"
+        assert std.sys.Fs.list("/fixture")?.len() == 1
+    }
+}
