@@ -1,0 +1,269 @@
+namespace haoshoku_verified
+
+// What gpg 2.4 prints on exit 2 when a readable keyring lacks the key.
+const ARDIA_ABSENT: str = "tru::1:1700000000:0:3:1:5\n[GNUPG:] ERROR keylist.getkey 9\n[GNUPG:] FAILURE gpg-exit 33554433\n"
+
+// pacman-key --init leaves a master key, so a readable keyring is never empty.
+priv fn ardiaRing() -> str {
+    "${ardiaPub("u")}${ardiaFpr("2222222222222222222222222222222222222222")}"
+}
+
+// step names the command to disturb, by the argument that identifies it.
+// ring overrides the full keyring listing, which steps does not record.
+priv struct ArdiaFake {
+    local: str = "",
+    ring: Option<haoshoku_runtime.Outcome> = .None,
+    signed: str = "",
+    shown: str = "",
+    step: str = "",
+    failure: Option<haoshoku_runtime.Outcome> = .None,
+    tamper: str = "",
+    file: str = "",
+    steps: Vec<str> = [],
+}
+
+priv fn tamperArdiaFile(kind: str, file: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let dir = std.path.parent(file) ?? "/"
+    match kind {
+        "append" => {
+            let fd = std.sys.Fs.open(file, .Append)?
+            defer std.sys.Fs.close(move fd)?
+            std.sys.Fs.write_all(fd, "extra")?
+        },
+        "edit" => {
+            let fd = std.sys.Fs.open(file, .WriteOnly)?
+            defer std.sys.Fs.close(move fd)?
+            std.sys.Fs.write_all(fd, "FIXTURE")?
+        },
+        "empty" => std.sys.Fs.close(std.sys.Fs.open(file, .Truncate)?)?,
+        "stage" => {
+            std.sys.Fs.rename(dir, "$dir-moved")?
+            std.sys.Fs.symlink("$dir-moved", dir)?
+        },
+        _ => {
+            std.sys.Fs.rename(file, "$file.moved")?
+            if kind == "link" { std.sys.Fs.symlink("$file.moved", file)? }
+            if kind == "copy" { std.sys.write_text(file, "fixture key")? }
+        },
+    }
+}
+
+priv fn runArdiaFake(mut fake: ArdiaFake, argv: Vec<str>, options: haoshoku_runtime.Options)
+    -> haoshoku_runtime.Outcome needs { std.sys.Fs } fails { std.sys.IoError } {
+    let env = options.env ?? []
+    assert options.ignoreInput && options.timeoutMs == 0 && env.contains("LANG=C")
+    let out = haoshoku_runtime.Outcome { code: 0 }
+    let step = ""
+    if argv == ["/usr/bin/pacman-conf", "GPGDir"] {
+        step = "GPGDir"
+        out.stdout = "/fixture/keyring/\n"
+    } else if argv == ["/usr/bin/gpg", "--homedir", "/fixture/keyring/", "--batch",
+        "--no-auto-check-trustdb", "--status-fd", "1", "--with-colons", "--list-keys"] {
+        if fake.ring is .Some(ring) { return ring.clone() }
+        return haoshoku_runtime.Outcome { code: 0, stdout: ardiaRing() }
+    } else if argv == ["/usr/bin/gpg", "--homedir", "/fixture/keyring/", "--batch",
+        "--no-auto-check-trustdb", "--status-fd", "1", "--with-colons", "--list-keys",
+        ARDIA_KEY_PIN] {
+        step = "list"
+        out.stdout = fake.local.clone()
+        if fake.local.is_empty() {
+            out.code = 2
+            out.stdout = ARDIA_ABSENT
+        }
+    } else if argv[0] == "/usr/bin/curl" {
+        step = "curl"
+        fake.file = argv[8].clone()
+        assert argv == ["/usr/bin/curl", "-q", "--proto", "=https", "--max-time", "60", "-fsSL",
+            "-o", fake.file.clone(), "https://ardia.dev/arch/ardia.asc"]
+        let dir = std.sys.Fs.lstat(std.path.parent(fake.file) ?? "")?
+        assert dir.kind is .Dir && (dir.mode & 0o7777) == 0o700
+        assert std.sys.Fs.lstat(fake.file)?.len == 0
+        let fd = std.sys.Fs.open(fake.file, .Truncate)?
+        defer std.sys.Fs.close(move fd)?
+        std.sys.Fs.write_all(fd, "fixture key")?
+    } else if argv == ["/usr/bin/gpg", "--batch", "--show-keys", "--with-colons",
+        "--fingerprint", "--", fake.file.clone()] {
+        step = "show"
+        let home = std.path.parent(fake.file) ?? ""
+        assert env[env.len() - 1] == "GNUPGHOME=$home"
+        out.stdout = fake.shown.clone()
+    } else if argv == ["/usr/bin/sudo", "-n", "/usr/bin/pacman-key", "--add", fake.file.clone()] {
+        step = "add"
+        assert (std.sys.Fs.read_text(fake.file) ?? "") == "fixture key"
+    } else {
+        assert argv == ["/usr/bin/sudo", "-n", "/usr/bin/pacman-key", "--lsign-key", ARDIA_KEY_PIN]
+        step = "sign"
+        fake.local = fake.signed.clone()
+    }
+    fake.steps.push(step.clone())
+    if step == fake.step {
+        if !fake.tamper.is_empty() { tamperArdiaFile(fake.tamper, fake.file)? }
+        if fake.failure is .Some(failure) { return failure.clone() }
+    }
+    out
+}
+
+// Returns the outcome, the commands run and what was left in the scratch base.
+priv fn trustArdia(move fake: ArdiaFake) -> (ArdiaKeyTrust, str, u64)
+    needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    let tmp = std.r#test.TempDir.new()?
+    defer tmp.close()?
+    let result = ensureArdiaSigningKey(tmp.path(), ["LANG=C"]) { argv, options =>
+        runArdiaFake(mut fake, argv, options) catch {
+            std.sys.IoError { .. } => haoshoku_runtime.Outcome { code: 99 }
+        }
+    }
+    (result, std.text.join(fake.steps, " "), std.sys.Fs.list(tmp.path())?.len())
+}
+
+test "ardiaTrust returns at once when the pinned key is already trusted" {
+    provide { std.sys.Host } {
+        for validity in ["f", "u"] {
+            let (result, steps, left) = trustArdia(ArdiaFake { local: ardiaListing(validity) })?
+            assert result.ok && !result.changed && result.reason == "trusted"
+            assert steps == "GPGDir list" && left == 0
+        }
+    }
+}
+
+test "ardiaTrust verifies, adds, signs and rechecks an absent or untrusted key" {
+    provide { std.sys.Host } {
+        let disabled = "${ardiaPub("f", "scESCD")}${ardiaFpr(ARDIA_KEY_PIN)}"
+        for local in ["", ardiaListing("-"), ardiaListing("m"), ardiaListing("r"), disabled] {
+            let (result, steps, left) = trustArdia(ArdiaFake {
+                local: local.clone(), signed: ardiaListing("f"), shown: ardiaListing("-"),
+            })?
+            assert result.ok && result.changed && result.reason == "signed"
+            assert steps == "GPGDir list curl show add sign list" && left == 0
+        }
+    }
+}
+
+test "ardiaTrust refuses every unpinned download before any privileged command" {
+    provide { std.sys.Host } {
+        let good = ardiaListing("-")
+        let pub = ardiaPub("-")
+        let wrong = "$pub${ardiaFpr("B7B4D2851BB44561DD10C03B484742F0A39B0332")}"
+        let lower = "$pub${ardiaFpr("a7b4d2851bb44561dd10c03b484742f0a39b0332")}"
+        for shown in ["", wrong.clone(), "$wrong$ARDIA_SUB${ardiaFpr(ARDIA_KEY_PIN)}", "$good$wrong",
+            "$pub${ardiaFpr("")}${ardiaFpr(ARDIA_KEY_PIN)}", lower, ardiaListing("r"),
+            ardiaListing("d")] {
+            let (result, steps, left) = trustArdia(ArdiaFake {
+                signed: ardiaListing("f"), shown: shown.clone(),
+            })?
+            assert !result.ok && !result.changed && result.reason == "fingerprint"
+            assert steps == "GPGDir list curl show" && left == 0
+        }
+    }
+}
+
+test "ardiaTrust fails closed when any command fails, is cut short or is capped" {
+    provide { std.sys.Host } {
+        let report = ardiaListing("f")
+        let broken: Vec<haoshoku_runtime.Outcome> = [
+            .{ code: 1, stdout: report.clone() }, .{ code: 127 },
+            .{ code: 0, signal: 15, stdout: report.clone() },
+            .{ code: 0, timedOut: true, stdout: report.clone() },
+            .{ code: 0, stdoutCapped: true, stdout: report.clone() },
+            .{ code: 0, stderrCapped: true, stdout: report.clone() }]
+        let cases: Vec<(str, str, str)> = [("GPGDir", "keyring", "GPGDir"),
+            ("list", "keyring", "GPGDir list"), ("curl", "download", "GPGDir list curl"),
+            ("show", "fingerprint", "GPGDir list curl show"),
+            ("add", "import", "GPGDir list curl show add"),
+            ("sign", "sign", "GPGDir list curl show add sign")]
+        for (step, reason, expected) in cases {
+            for failure in broken {
+                let (result, steps, left) = trustArdia(ArdiaFake {
+                    signed: report.clone(), shown: report.clone(), step: step.clone(),
+                    failure: .Some(failure.clone()),
+                })?
+                assert !result.ok && result.reason == reason && steps == expected && left == 0
+                assert result.changed == (step == "add" || step == "sign")
+            }
+        }
+        for keyring in ["", "\n", "relative\n", "/a\n/b\n"] {
+            let (result, steps, _) = trustArdia(ArdiaFake {
+                step: "GPGDir", failure: .Some(.{ code: 0, stdout: keyring.clone() }),
+            })?
+            assert !result.ok && result.reason == "keyring" && steps == "GPGDir"
+        }
+    }
+}
+
+test "ardiaTrust reports a key that stays untrusted after signing" {
+    provide { std.sys.Host } {
+        for signed in ["", ardiaListing("-"), ardiaListing("m"), ardiaListing("r")] {
+            let (result, steps, left) = trustArdia(ArdiaFake {
+                signed: signed.clone(), shown: ardiaListing("-"),
+            })?
+            assert !result.ok && result.changed && result.reason == "untrusted"
+            assert steps == "GPGDir list curl show add sign list" && left == 0
+        }
+    }
+}
+
+test "ardiaFile refuses a key replaced, linked or edited between commands" {
+    provide { std.sys.Host } {
+        let cases: Vec<(str, str)> = [("curl", "GPGDir list curl"),
+            ("show", "GPGDir list curl show"), ("add", "GPGDir list curl show add")]
+        for (step, expected) in cases {
+            for tamper in ["link", "copy", "gone", "empty", "append", "edit", "stage"] {
+                // Bytes added before the download returns are the download.
+                if step == "curl" && (tamper == "append" || tamper == "edit") { continue }
+                let (result, steps, left) = trustArdia(ArdiaFake {
+                    signed: ardiaListing("f"), shown: ardiaListing("-"),
+                    step: step.clone(), tamper: tamper.clone(),
+                })?
+                assert !result.ok && result.reason == "key-file" && steps == expected
+                assert result.changed == (step == "add")
+                // A replaced scratch directory is left alone, never followed.
+                assert left == (if tamper == "stage" { 2u64 } else { 0u64 })
+            }
+        }
+    }
+}
+
+test "ardiaScratch refuses an unusable base and reports failed cleanup" {
+    provide { std.sys.Host } {
+        for base in ["", "relative", "/nonexistent/haoshoku"] {
+            let fake = ArdiaFake {}
+            let result = ensureArdiaSigningKey(base, ["LANG=C"]) { argv, options =>
+                runArdiaFake(mut fake, argv, options) ?? haoshoku_runtime.Outcome { code: 99 }
+            }
+            assert !result.ok && !result.changed && result.reason == "scratch"
+            assert std.text.join(fake.steps, " ") == "GPGDir list"
+        }
+        let (result, _, left) = trustArdia(ArdiaFake {
+            signed: ardiaListing("f"), shown: ardiaListing("-"), step: "sign", tamper: "stage",
+        })?
+        assert !result.ok && result.changed && result.reason == "cleanup" && left == 2
+    }
+}
+
+// curl writes its effective options to the --libcurl file. The policy refuses the
+// file: URL before any transfer, so this opens no socket.
+test "ardiaPolicy keeps real curl on HTTPS whatever .curlrc says about redirects" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let home = tmp.path()
+        std.sys.write_text(tmp.join(".curlrc")?, "proto-redir = \"=http,file\"\n")?
+        std.sys.write_text(tmp.join("body")?, "offline")?
+        let options = haoshoku_runtime.Options { env: .Some(["HOME=$home"]), ignoreInput: true }
+        let args = ardiaDownloadPolicy("$home/out", "file://$home/body")
+        args.push("--libcurl")
+        args.push("$home/dump")
+        let out = haoshoku_shared.runCurl("/usr/bin/curl", args, options) { argv, opts =>
+            haoshoku_runtime.execute(argv, opts)
+        }
+        let dump = std.sys.Fs.read_text("$home/dump")?
+        assert out.code == 1 && !std.sys.Fs.exists("$home/out")?
+        assert dump.contains("CURLOPT_PROTOCOLS_STR, \"https\"") && !dump.contains("REDIR_PROTOCOLS")
+        assert dump.contains("CURLOPT_TIMEOUT_MS, 60000L") && dump.contains("CURLOPT_FAILONERROR, 1L")
+        // Control: without -q the same file does rewrite the redirect protocols.
+        let control: Vec<str> = ["/usr/bin/curl"]
+        for arg in args { control.push(arg.clone()) }
+        assert haoshoku_runtime.execute(control, options).code == 1
+        assert std.sys.Fs.read_text("$home/dump")?.contains("REDIR_PROTOCOLS_STR, \"file,http\"")
+    }
+}

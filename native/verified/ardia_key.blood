@@ -1,0 +1,200 @@
+namespace haoshoku_verified
+
+const ARDIA_KEY_PIN: str = "A7B4D2851BB44561DD10C03B484742F0A39B0332"
+const ARDIA_KEY_URL: str = "https://ardia.dev/arch/ardia.asc"
+
+/// Configure the repository only when ok. changed means an import was attempted,
+/// so pacman's keyring may differ even when a later check failed.
+/// reason: trusted, signed, keyring, scratch, download, key-file, fingerprint,
+/// import, sign, untrusted or cleanup.
+pub struct ArdiaKeyTrust { ok: bool, changed: bool, reason: str }
+
+@derive(Copy)
+priv enum ArdiaLocalTrust { Trusted, Untrusted, Unreadable }
+
+priv struct ArdiaStage { path: str, info: std.sys.Stat }
+
+priv fn ardiaRefusal(reason: str, changed: bool = false) -> ArdiaKeyTrust {
+    ArdiaKeyTrust { ok: false, changed, reason: reason.clone() }
+}
+
+// A capped or interrupted report is never evidence, whatever its exit code.
+priv fn ardiaComplete(out: haoshoku_runtime.Outcome) -> bool {
+    out.signal == 0 && !out.timedOut && !out.stdoutCapped && !out.stderrCapped
+}
+
+priv fn ardiaSucceeded(out: haoshoku_runtime.Outcome) -> bool {
+    out.code == 0 && ardiaComplete(out)
+}
+
+// pacman-conf prints one absolute path and a newline.
+priv fn ardiaKeyring(out: haoshoku_runtime.Outcome) -> Option<str> {
+    if !ardiaSucceeded(out) { return .None }
+    let dir = out.stdout.trim().clone()
+    if !dir.starts_with("/") || dir.contains("\n") || dir.contains("\u{0}") { return .None }
+    .Some(dir)
+}
+
+// Status lines share stdout. gpg escapes newlines in a uid, so none can be forged.
+priv fn ardiaListKeys(keyring: str) -> Vec<str> {
+    ["/usr/bin/gpg", "--homedir", keyring.clone(), "--batch", "--no-auto-check-trustdb",
+        "--status-fd", "1", "--with-colons", "--list-keys"]
+}
+
+// gpg exits 2 for an absent key and for fatal errors. Only this exact status means
+// absent, with no other error beside it.
+priv fn ardiaReportsAbsent(report: str) -> bool {
+    let absent = false
+    for line in report.split("\n") {
+        if line == "[GNUPG:] ERROR keylist.getkey 9" {
+            absent = true
+        } else if !line.is_empty() && !line.starts_with("tru:") &&
+            line != "[GNUPG:] FAILURE gpg-exit 33554433" { return false }
+    }
+    absent
+}
+
+// gpg gives that same status for a pubring.gpg it cannot open. An initialized pacman
+// keyring always holds a master key, so only a complete listing of other keys counts.
+priv fn ardiaRingReadable(ring: haoshoku_runtime.Outcome) -> bool {
+    if !ardiaSucceeded(ring) || ring.stdout.contains(ARDIA_KEY_PIN) { return false }
+    let .Some(records) = ardiaRecords(ring.stdout) else { return false }
+    let .Some(keys) = readArdiaPrimaries(records) else { return false }
+    !keys.is_empty()
+}
+
+// Unreadable covers every failed, ambiguous or contradictory lookup. An unusable
+// local copy is Untrusted, because a fresh download may repair it.
+priv fn ardiaLocalTrust(keyring: str, options: haoshoku_runtime.Options,
+    runner: (Vec<str>, haoshoku_runtime.Options) -> haoshoku_runtime.Outcome) -> ArdiaLocalTrust {
+    let lookup = ardiaListKeys(keyring)
+    lookup.push(ARDIA_KEY_PIN.clone())
+    let out = runner(lookup, options)
+    if !ardiaComplete(out) { return .Unreadable }
+    if out.code == 2 && ardiaReportsAbsent(out.stdout) &&
+        ardiaRingReadable(runner(ardiaListKeys(keyring), options)) { return .Untrusted }
+    if out.code != 0 { return .Unreadable }
+    let .Some(records) = ardiaRecords(out.stdout) else { return .Unreadable }
+    let .Some(key) = readArdiaPrimary(records) else { return .Unreadable }
+    if key.fingerprint != ARDIA_KEY_PIN { return .Unreadable }
+    if key.usable && (key.validity == "f" || key.validity == "u") { .Trusted } else { .Untrusted }
+}
+
+// --proto also limits redirects, so none can leave HTTPS.
+priv fn ardiaDownloadPolicy(file: str, url: str) -> Vec<str> {
+    ["--proto", "=https", "--max-time", "60", "-fsSL", "-o", file.clone(), url.clone()]
+}
+
+priv fn sameArdiaEntry(a: std.sys.Stat, b: std.sys.Stat) -> bool {
+    a.dev == b.dev && a.inode == b.inode && a.inode_hi == b.inode_hi
+}
+
+priv fn createArdiaStage(base: str) -> ArdiaStage
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !base.starts_with("/") || base.contains("\u{0}") { fail std.sys.io(.Invalid, base) }
+    let (pid, seed) = std.sys.Fs.temp_seed("haoshoku-ardia")
+    let path = std.path.join(base, "haoshoku-ardia-$pid-$seed")
+    std.sys.Fs.create_dir_mode(path, 0o700)?
+    let info = std.sys.Fs.lstat(path)?
+    ArdiaStage { path, info }
+}
+
+// Never follow or delete whatever replaced the directory this run created.
+priv fn checkArdiaStage(stage: ArdiaStage) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let now = std.sys.Fs.lstat(stage.path)?
+    if !(now.kind is .Dir) || !sameArdiaEntry(stage.info, now) {
+        fail std.sys.io(.Invalid, stage.path)
+    }
+}
+
+priv fn removeArdiaStage(stage: ArdiaStage) -> bool needs { std.sys.Fs } {
+    try {
+        checkArdiaStage(stage)?
+        std.sys.Fs.remove_tree(stage.path)?
+        true
+    } catch { std.sys.IoError { .. } => false }
+}
+
+// The open descriptor pins the created inode, so its number cannot be reused.
+// Timestamps are too coarse to reveal an edit, so callers compare the bytes.
+priv fn readArdiaFile(stage: ArdiaStage, file: str, fd: std.os.Fd) -> Vec<u8>
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    checkArdiaStage(stage)?
+    let named = std.sys.Fs.lstat(file)?
+    let held = std.sys.Fs.stat_fd(fd)?
+    if !(named.kind is .File) || !sameArdiaEntry(named, held) || held.nlink != 1 || held.len == 0 {
+        fail std.sys.io(.Invalid, file)
+    }
+    std.sys.Fs.read_regular_bounded_nofollow(file, 1048576)?.view_of().to_vec()
+}
+
+priv fn ardiaFileUnchanged(stage: ArdiaStage, file: str, fd: std.os.Fd, downloaded: Vec<u8>) -> bool
+    needs { std.sys.Fs } {
+    let now = readArdiaFile(stage, file, fd) catch { std.sys.IoError { .. } => return false }
+    now == downloaded
+}
+
+priv fn importArdiaKey(stage: ArdiaStage, keyring: str, env: Vec<str>,
+    runner: (Vec<str>, haoshoku_runtime.Options) -> haoshoku_runtime.Outcome) -> ArdiaKeyTrust
+    needs { std.sys.Fs } {
+    let file = std.path.join(stage.path, "ardia.asc")
+    let fd = std.sys.Fs.open(file, .CreateNew) catch {
+        std.sys.IoError { .. } => return ardiaRefusal("scratch")
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let reading = haoshoku_runtime.Options { env: .Some(env.clone()), ignoreInput: true }
+    let showing = haoshoku_runtime.Options {
+        env: .Some(env.clone()), ignoreInput: true, stdout: .Forward, stderr: .Forward,
+    }
+    let fetched = haoshoku_shared.runCurl("/usr/bin/curl", ardiaDownloadPolicy(file, ARDIA_KEY_URL),
+        showing, runner)
+    if !ardiaSucceeded(fetched) { return ardiaRefusal("download") }
+    let downloaded = readArdiaFile(stage, file, fd) catch {
+        std.sys.IoError { .. } => return ardiaRefusal("key-file")
+    }
+
+    // The last GNUPGHOME wins, so inspection never touches the user's keyring.
+    let isolated = env.clone()
+    isolated.push("GNUPGHOME=${stage.path}")
+    let report = runner(["/usr/bin/gpg", "--batch", "--show-keys", "--with-colons",
+        "--fingerprint", "--", file.clone()],
+        haoshoku_runtime.Options { env: .Some(isolated), ignoreInput: true })
+    if !ardiaSucceeded(report) { return ardiaRefusal("fingerprint") }
+    let .Some(key) = soleArdiaPrimary(report.stdout) else { return ardiaRefusal("fingerprint") }
+    if key.fingerprint != ARDIA_KEY_PIN { return ardiaRefusal("fingerprint") }
+
+    if !ardiaFileUnchanged(stage, file, fd, downloaded) { return ardiaRefusal("key-file") }
+    let added = runner(["/usr/bin/sudo", "-n", "/usr/bin/pacman-key", "--add", file.clone()], showing)
+    if !ardiaSucceeded(added) { return ardiaRefusal("import", true) }
+    if !ardiaFileUnchanged(stage, file, fd, downloaded) { return ardiaRefusal("key-file", true) }
+    let signed = runner(["/usr/bin/sudo", "-n", "/usr/bin/pacman-key", "--lsign-key",
+        ARDIA_KEY_PIN], showing)
+    if !ardiaSucceeded(signed) { return ardiaRefusal("sign", true) }
+    if !(ardiaLocalTrust(keyring, reading, runner) is .Trusted) {
+        return ardiaRefusal("untrusted", true)
+    }
+    ArdiaKeyTrust { ok: true, changed: true, reason: "signed" }
+}
+
+/// Call only after refresh consent and binary ownership are settled, because this
+/// can change pacman's keyring. scratchBase is a trusted absolute directory. env is
+/// the complete child environment. Production passes haoshoku_runtime.execute.
+pub fn ensureArdiaSigningKey(scratchBase: str, env: Vec<str>,
+    runner: (Vec<str>, haoshoku_runtime.Options) -> haoshoku_runtime.Outcome) -> ArdiaKeyTrust
+    needs { std.sys.Fs } {
+    let reading = haoshoku_runtime.Options { env: .Some(env.clone()), ignoreInput: true }
+    let .Some(keyring) = ardiaKeyring(runner(["/usr/bin/pacman-conf", "GPGDir"], reading)) else {
+        return ardiaRefusal("keyring")
+    }
+    match ardiaLocalTrust(keyring, reading, runner) {
+        .Trusted => return ArdiaKeyTrust { ok: true, changed: false, reason: "trusted" },
+        .Unreadable => return ardiaRefusal("keyring"),
+        .Untrusted => (),
+    }
+    let stage = createArdiaStage(scratchBase) catch {
+        std.sys.IoError { .. } => return ardiaRefusal("scratch")
+    }
+    let result = importArdiaKey(stage, keyring, env, runner)
+    if !removeArdiaStage(stage) && result.ok { return ardiaRefusal("cleanup", result.changed) }
+    result
+}
