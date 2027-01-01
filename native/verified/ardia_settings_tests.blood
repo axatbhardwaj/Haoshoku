@@ -11,6 +11,28 @@ priv fn ardiaFixture(root: str, original: str, mode: u32 = 0o640) -> str
     path
 }
 
+// Simulate a filesystem that rejects hard links. All other operations use real files.
+priv layer ArdiaWithoutHardLinks: std.sys.Fs needs { std.sys.Fs } {
+    fn link_os(_from: std.path.OsPath, to: std.path.OsPath) fails { std.sys.IoError } {
+        fail std.sys.io(.NotPermitted, to.display_safe())
+    }
+    ..
+}
+
+test "Ardia creates settings without hard link support" {
+    provide { std.sys.Host, ArdiaWithoutHardLinks } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let root = tmp.join("config")?
+        let result = configureArdiaSettings(root, root)
+        assert result.reason == "updated"
+        assert result.ok && result.changed && result.warning.is_empty()
+        assert std.sys.Fs.list("$root/ardia")?.len() == 1
+        assert std.sys.Fs.read_text("$root/ardia/config.json")? ==
+            "{\n  \"settings\": {\n    \"openLinksInLittleArdia\": false\n  }\n}\n"
+    }
+}
+
 test "Ardia creates just the main-window preference under the chosen root" {
     provide { std.sys.Host } {
         let tmp = std.r#test.TempDir.new()?
