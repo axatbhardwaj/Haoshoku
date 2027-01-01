@@ -81,7 +81,7 @@ test "assistant Codex uses available npm and preserves its argument boundaries" 
     for platform in [CodexPlatform.Arch, CodexPlatform.Debian] {
         let trace = codexTrace(platform, ["npm"], false, false, [assistantExit(0)])
         assert trace.result is .Installed
-        assert trace.probes == ["codex", "/fixture/.local/bin/codex", "npm"] && trace.nodeReads == 0
+        assert trace.probes == ["codex", "/fixture/.local/bin/codex", "/fixture/.bun/bin/codex", "npm"] && trace.nodeReads == 0
         assert trace.commands == [npmInstallArgv()] && trace.errors.is_empty()
     }
 }
@@ -90,7 +90,7 @@ test "assistant Codex refuses missing npm on Arch without touching apt" {
     let trace = codexTrace(.Arch, [], true, true, [])
     assert trace.commands.is_empty()
     assert trace.result is .NpmUnavailable
-    assert trace.probes == ["codex", "/fixture/.local/bin/codex", "npm"] && trace.nodeReads == 0
+    assert trace.probes == ["codex", "/fixture/.local/bin/codex", "/fixture/.bun/bin/codex", "npm"] && trace.nodeReads == 0
     assert trace.errors.len() == 1
 }
 
@@ -98,7 +98,8 @@ test "assistant Codex bootstraps fresh Debian and verifies Node and npm" {
     let trace = codexTrace(.Debian, [], true, true, [assistantExit(0), assistantExit(0), assistantExit(0)])
     assert trace.result is .Installed
     assert trace.commands == [nodeSourceArgv(), nodeAptArgv(), npmInstallArgv()]
-    assert trace.probes == ["codex", "/fixture/.local/bin/codex", "npm", "npm"] && trace.nodeReads == 2
+    assert trace.probes == ["codex", "/fixture/.local/bin/codex", "/fixture/.bun/bin/codex", "npm", "node", "npm"]
+    assert trace.nodeReads == 2
     assert trace.errors.is_empty()
 }
 
