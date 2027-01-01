@@ -1,0 +1,162 @@
+namespace haoshoku_fleet
+
+test "cliArchPackaged checks exact ownership before invoking or publishing stable" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        for layout in ["direct", "stable-alias", "absent-nightly", "present-nightly", "owner", "downgrade", "identity", "custom-link"] {
+            let home = tmp.join(layout)?
+            let system = "$home/.bun/bin"
+            let prefix = "$home/.local"
+            let alias = "$prefix/bin/t3"
+            std.sys.Fs.make_dir_all(system)?
+            let stable = "$system/t3"
+            let nightly = "$system/t3-nightly"
+            let pacman = "$system/pacman"
+            fakeCliFile(stable, "packaged stable")?
+            if layout != "direct" {
+                std.sys.Fs.make_dir_all("$prefix/bin")?
+                let link = if layout == "stable-alias" { stable.clone() }
+                    else if layout == "custom-link" { "../../.bun/bin/t3-nightly" } else { nightly.clone() }
+                std.sys.Fs.symlink(link, alias)?
+            }
+            if layout == "present-nightly" || layout == "downgrade" || layout == "custom-link" { fakeCliFile(nightly, "nightly")? }
+            let ambient: Vec<str> = ["PATH=$prefix/bin:$system", "TERM=synthetic"]
+            let auth = layout != "identity"
+            let ownerCalls: u64 = 0
+            let versions: u64 = 0
+            let service: u64 = 0
+            let result = prepareCli(home, ambient, "0.1.5", .Some(ArchCliPaths { stable, nightly, pacman }),
+                { => auth }, { argv, opts =>
+                assert opts.env == .Some(archT3Environment(home, ambient))
+                if argv[0].ends_with("/pacman") {
+                    ownerCalls += 1
+                    assert argv.len() == 3 && argv[1] == "-Qqo"
+                    let owner = if layout == "owner" { "t3code-bin extra" }
+                        else if argv[2].ends_with("/t3-nightly") { "t3code-nightly-bin" } else { "t3code-bin" }
+                    haoshoku_runtime.Outcome { code: 0, stdout: owner }
+                } else {
+                    assert argv[1] == "--version" && ownerCalls > 0
+                    versions += 1
+                    let v = if argv[0].ends_with("/t3-nightly") {
+                        if layout == "downgrade" { "0.1.4-nightly.1" } else { "0.1.2-nightly.1" }
+                    } else { "0.1.3" }
+                    haoshoku_runtime.Outcome { code: 0, stdout: v }
+                }
+            }, { c =>
+                service += 1
+                assert c.version == "0.1.3"
+                assert c.executable == if layout == "direct" { "$system/t3" } else { alias.clone() }
+                true
+            })
+
+            if layout == "owner" || layout == "downgrade" || layout == "identity" || layout == "custom-link" {
+                assert result is .Held && service == 0
+                let preserved = if layout == "custom-link" { "../../.bun/bin/t3-nightly" } else { "$system/t3-nightly" }
+                assert std.sys.Fs.read_link(alias)? == preserved
+                if layout == "owner" || layout == "custom-link" { assert versions == 0 }
+            } else {
+                assert result is .Accepted && service == 1
+                if layout != "direct" { assert std.sys.Fs.read_link(alias)? == "$system/t3" }
+            }
+        }
+    }
+}
+
+test "cliArchShadow holds before invoking either T3 and preserves the ambient executable" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let home = tmp.join("user")?
+        let system = "$home/.bun/bin"
+        let ambient = "$home/ambient"
+        std.sys.Fs.make_dir_all(system)?
+        std.sys.Fs.make_dir_all(ambient)?
+        let stable = "$system/t3"
+        fakeCliFile(stable, "packaged")?
+        fakeCliFile("$ambient/t3", "custom")?
+        let result = prepareCli(home, ["PATH=$ambient"], "0.1.4",
+            .Some(ArchCliPaths { stable: stable.clone(), nightly: "$system/t3-nightly", pacman: "$system/pacman" }),
+            { => true }, { _, _ =>
+                assert false
+                haoshoku_runtime.Outcome { code: 127 }
+            }, { _ => assert false; false })
+        assert result is .Held
+        assert std.sys.Fs.read_text("$ambient/t3")? == "custom"
+        assert !std.sys.Fs.exists("$home/.local")?
+    }
+}
+
+test "cliArchRuntime uses mise and bun without bootstrapping Debian tools" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let home = tmp.join("user")?
+        let prefix = "$home/.local"
+        let shim = "$prefix/share/mise/shims"
+        let bun = "$home/.bun/bin"
+        std.sys.Fs.make_dir_all(shim)?
+        std.sys.Fs.make_dir_all(bun)?
+        fakeCliFile("$shim/node", "node fixture")?
+        fakeCliFile("$bun/npm", "npm fixture")?
+        let env: Vec<str> = ["PATH=$bun", "PRIVATE=SYNTHETIC"]
+        let system = "$home/system"
+        let result = prepareCli(home, env, "0.1.4",
+            .Some(ArchCliPaths { stable: "$system/t3", nightly: "$system/t3-nightly", pacman: "$system/pacman" }),
+            { => true }, { argv, opts =>
+                assert opts.env == .Some(archT3Environment(home, env))
+                if argv[0] == "$shim/node" {
+                    assert argv == ["$shim/node", "--version"]
+                    haoshoku_runtime.Outcome { code: 0, stdout: "v24.10.0" }
+                } else if argv[0] == "$bun/npm" {
+                    if argv.len() == 2 { haoshoku_runtime.Outcome { code: 0, stdout: "10.0.0" } }
+                    else {
+                        cliNpmFixture(argv[3], "0.1.4", "bin/t3.mjs", "installed") ?? assert false
+                        haoshoku_runtime.Outcome { code: 0 }
+                    }
+                } else {
+                    assert argv[0].starts_with("$prefix/") && argv[1] == "--version"
+                    haoshoku_runtime.Outcome { code: 0, stdout: "0.1.4" }
+                }
+            }, { c => c.executable == "$prefix/bin/t3" })
+        assert result is .Accepted
+        assert std.sys.Fs.read_text("$prefix/bin/t3")? == "installed"
+        assert !std.sys.Fs.exists("$prefix/.haoshoku-t3-install")?
+    }
+}
+
+test "cliArchPackagedLink verifies a system link target before executing it" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let home = tmp.join("user")?
+        let system = "$home/.bun/bin"
+        let target = "$home/package/t3"
+        let stable = "$system/t3"
+        std.sys.Fs.make_dir_all(system)?
+        std.sys.Fs.make_dir_all("$home/package")?
+        fakeCliFile(target, "package executable")?
+        std.sys.Fs.symlink(target, stable)?
+        for owner in ["foreign", "t3code-bin"] {
+            let probes: u64 = 0
+            let versions: u64 = 0
+            let result = prepareCli(home, ["PATH=$system"], "0.1.4",
+                .Some(ArchCliPaths { stable: stable.clone(), nightly: "$system/t3-nightly", pacman: "$system/pacman" }),
+                { => true }, { argv, _ =>
+                    if argv[0] == "$system/pacman" {
+                        assert argv[1] == "-Qqo"
+                        probes += 1
+                        assert argv[2] == if probes == 1 { stable.clone() } else { target.clone() }
+                        haoshoku_runtime.Outcome { code: 0, stdout: if probes == 1 { "t3code-bin" } else { owner.clone() } }
+                    } else {
+                        versions += 1
+                        assert probes == 2 && argv == [stable.clone(), "--version"]
+                        haoshoku_runtime.Outcome { code: 0, stdout: "0.1.4" }
+                    }
+                }, { cli => cli.executable == stable })
+            if owner == "foreign" { assert result is .Held && probes == 2 && versions == 0 }
+            else { assert result is .Accepted && versions == 1 }
+            assert std.sys.Fs.read_link(stable)? == target
+        }
+    }
+}

@@ -1,0 +1,66 @@
+namespace haoshoku_fleet
+
+priv fn recoverCli(paths: CliPaths) needs { std.sys.Fs } fails { std.sys.IoError } {
+    checkCliLayout(paths)?
+    if !checkCliStage(paths)? { return }
+    let state = paths.state
+    if cliEntry(state)?.is_none() {
+        std.sys.Fs.remove("$state-owner")?
+        return
+    }
+
+    let pending = cliEntry("$state/pending")?.is_some()
+    let accepted = cliEntry("$state/accepted")?.is_some()
+    let discard = cliEntry("$state/discard")?.is_some()
+    if (pending && (accepted || discard)) || (accepted && discard) {
+        fail std.sys.io(.Invalid, "")
+    }
+    let receipt = ""
+    if pending {
+        let j = readCliJournal("$state/pending")?
+        let stagedPkg = "${cliStageNpm(paths)}/lib/node_modules/t3"
+        if j.newPackage != "-" {
+            // Validate the parent even if npm itself arranged a nested directory.
+            if std.sys.Fs.resolve("${cliStageNpm(paths)}/lib/node_modules")? !=
+                "${cliStageNpm(paths)}/lib/node_modules" {
+                fail std.sys.io(.Invalid, "")
+            }
+        }
+        restoreCliEntry(paths.alias, cliNextAlias(paths), "$state/old-alias", j.oldAlias, j.newAlias)?
+        if j.newPackage != "-" {
+            restoreCliEntry(paths.package, stagedPkg, "$state/old-package", j.oldPackage, j.newPackage)?
+        }
+        std.sys.Fs.rename("$state/pending", "$state/discard")?
+        receipt = "$state/discard"
+    } else if accepted {
+        let j = readCliJournal("$state/accepted")?
+        let live = cliLive(paths)?
+        let pkg = if j.newPackage == "-" { j.oldPackage.clone() } else { j.newPackage.clone() }
+        if live.alias != j.newAlias || live.package != pkg { fail std.sys.io(.WouldBlock, "") }
+        dropCliBackup("$state/old-alias", j.oldAlias)?
+        dropCliBackup("$state/old-package", if j.newPackage == "-" { "-" } else { j.oldPackage.clone() })?
+        receipt = "$state/accepted"
+    } else if discard {
+        let _ = readCliJournal("$state/discard")?
+        receipt = "$state/discard"
+    }
+
+    // Only a committed receipt can authorize deleting saved live entries.
+    if cliId("$state/old-alias")? != "-" || cliId("$state/old-package")? != "-" {
+        fail std.sys.io(.WouldBlock, "")
+    }
+    for child in [cliStageNpm(paths), cliNextAlias(paths)] {
+        if cliEntry(child)?.is_some() { std.sys.Fs.remove_tree(child)? }
+    }
+    if !receipt.is_empty() { std.sys.Fs.remove(receipt)? }
+    if !std.sys.Fs.list_lossless(state)?.entries.is_empty() { fail std.sys.io(.WouldBlock, "") }
+    std.sys.Fs.remove_tree(state)?
+    std.sys.Fs.remove("$state-owner")?
+}
+
+priv fn dropCliBackup(path: str, expected: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let id = cliId(path)?
+    if id == "-" { return }
+    if id != expected { fail std.sys.io(.WouldBlock, "") }
+    std.sys.Fs.remove_tree(path)?
+}

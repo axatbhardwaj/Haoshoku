@@ -1,0 +1,120 @@
+namespace haoshoku_fleet
+
+priv const CLI_LAYOUT_GUIDANCE: str =
+    "Check the home directory and real directories under ~/.local (including bin, lib and lib/node_modules) for owner-only write access. Inspect permissions and relocate links under ~/.local before retrying."
+priv const CLI_ORIGIN_GUIDANCE: str =
+    "Inspect the T3 service PATH and ~/.local npm alias and package. Preserve existing files and select the supported installation before retrying."
+
+priv struct CliPaths {
+    home: str,
+    root: str,
+    prefix: str,
+    alias: str,
+    package: str,
+    state: str,
+}
+
+priv fn cliPaths(home: str) -> CliPaths needs { std.sys.Fs } fails { std.sys.IoError } {
+    if home == "/" || !home.starts_with("/") || std.path.normalize(home) != home ||
+        home.contains(":") || home.contains("\u{0}") {
+        fail std.sys.io(.Invalid, "")
+    }
+    let root = std.sys.Fs.resolve(home)?
+    if root == "/" || !(std.sys.Fs.lstat(root)?.kind is .Dir) { fail std.sys.io(.Invalid, "") }
+    let prefix = "$root/.local"
+    let paths = CliPaths { home: home.clone(), root, prefix: prefix.clone(),
+        alias: "$prefix/bin/t3", package: "$prefix/lib/node_modules/t3",
+        state: "$prefix/.haoshoku-t3-install" }
+    checkCliLayout(paths)?
+    paths
+}
+
+priv fn cliEntry(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let info = std.sys.Fs.lstat(path) catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is .NotFound { return .None }
+            fail std.sys.io(kind, "")
+        }
+    }
+    .Some(info)
+}
+
+priv fn checkCliLayout(paths: CliPaths) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if std.sys.Fs.resolve(paths.home)? != paths.root { fail std.sys.io(.Invalid, "") }
+    if !safeCliDirectory(std.sys.Fs.lstat(paths.root)?) { fail std.sys.io(.Invalid, "") }
+    let prefix = paths.prefix
+    for component in [prefix.clone(), "$prefix/bin", "$prefix/lib", "$prefix/lib/node_modules"] {
+        if cliEntry(component)? is .Some(stat) {
+            if !safeCliDirectory(stat) { fail std.sys.io(.Invalid, "") }
+        }
+    }
+}
+
+priv fn safeCliDirectory(stat: std.sys.Stat) -> bool {
+    stat.kind is .Dir && stat.mode.to_u32() & 0o022 == 0
+}
+
+priv fn ensureCliDirectory(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if cliEntry(path)? is .Some(stat) {
+        if !safeCliDirectory(stat) { fail std.sys.io(.Invalid, "") }
+    } else {
+        std.sys.Fs.create_dir_mode(path, 0o755)?
+    }
+}
+
+priv fn cliLayoutUnchanged(paths: CliPaths, lock: std.os.Fd) -> bool needs { std.sys.Fs } {
+    try {
+        checkCliLayout(paths)?
+        std.sys.Fs.lstat(paths.root)?.file_id() == std.sys.Fs.stat_fd(lock)?.file_id()
+    } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn sameCliParent(path: str, expected: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let parent = std.path.parent(path) ?? ""
+    let other = std.path.parent(expected) ?? ""
+    std.sys.Fs.resolve(parent)? == other
+}
+
+priv fn cliPathValue(env: Vec<str>) -> Option<str> {
+    let value: Option<str> = .None
+    for entry in env {
+        if entry.starts_with("PATH=") {
+            if value.is_some() { return .None }
+            let path = entry[5..entry.len()].clone()
+            for dir in path.split(":") {
+                if !dir.starts_with("/") || dir.contains("\u{0}") { return .None }
+            }
+            value = .Some(path)
+        }
+    }
+    value
+}
+
+priv fn cliExecutable(path: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let info = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?
+    info.kind is .File && info.mode.to_u32() & 0o111 != 0
+}
+
+priv fn findCliOnPath(name: str, path: str, knownDangling: Option<str> = .None)
+    -> Option<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    for dir in path.split(":") {
+        let file = std.path.join(dir, name)
+        let .Some(entry) = cliEntry(file)? else { continue }
+        if knownDangling is .Some(dangling) {
+            if sameCliParent(file, dangling)? { continue }
+        }
+        if cliExecutable(file)? { return .Some(file) }
+        // A T3 file that cannot run still makes its origin ambiguous.
+        if name == "t3" || entry.kind is .Symlink { fail std.sys.io(.Invalid, "") }
+    }
+    .None
+}
+
+priv fn cliProbe(argv: Vec<str>, env: Vec<str>,
+    runner: (Vec<str>, haoshoku_runtime.Options) -> haoshoku_runtime.Outcome,
+    timeout: u64 = 5000) -> Option<str> {
+    let out = runner(argv, haoshoku_runtime.Options { env: .Some(env.clone()), timeoutMs: timeout,
+        ignoreInput: true, stdout: .Quiet, stderr: .Quiet })
+    if !fleetProbeSucceeded(out) || out.stdout.len() > 256 { return .None }
+    .Some(out.stdout.trim())
+}
