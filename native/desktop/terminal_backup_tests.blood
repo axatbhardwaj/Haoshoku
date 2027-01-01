@@ -56,17 +56,20 @@ test "Ghostty keeps regular preference modes and reports the actual collision ba
             let preference = "$home/$PARITY_PREFERENCE"
             let stamp = std.sys.Clock.wall().ns / 1000000
             let backup = "${preference}.bak.$stamp"
-            desktopFixture("$home/$PARITY_CONFIG", GHOSTTY_FIXTURE)?
+            let config = "$home/$PARITY_CONFIG"
+            desktopFixture(config, PARITY_OLD_CONFIG, mode)?
             desktopFixture(preference, PARITY_PERSONAL, mode)?
             desktopFixture("$home/$PARITY_CAPTURE", PARITY_SAVED, 0o600)?
             desktopFixture(backup, "first collision\n", 0o600)?
             desktopFixture("${backup}.1", "second collision\n", 0o600)?
             let notes: Vec<str> = []
-            configureGhostty(home, root, "", { message => notes.push(message.clone()) })?
+            configureGhosttyWithInfo(home, root, "", { message => notes.push(message.clone()) })?
             let first = parityTree(home)?
             let rerun: Vec<str> = []
-            configureGhostty(home, root, "", { message => rerun.push(message.clone()) })?
+            configureGhosttyWithInfo(home, root, "", { message => rerun.push(message.clone()) })?
             let chosen = "${backup}.2"
+            let configBackup = "${config}.bak.$stamp"
+            assert notes.contains("Backed up existing config to $configBackup")
             assert notes.contains("Backed up existing xdg-terminals.list to $chosen")
             assert notes.contains("Set Ghostty as the XDG terminal default.")
             assert !rerun.contains("Backed up existing xdg-terminals.list to $chosen")
@@ -80,6 +83,10 @@ test "Ghostty keeps regular preference modes and reports the actual collision ba
             assert std.sys.Fs.read_text(preference)? == GHOSTTY_PREFERENCE
             assert std.sys.Fs.lstat(preference)?.mode.to_u32() & 0o777 == mode
             assert std.sys.Fs.read_text("$home/$PARITY_CAPTURE")? == PARITY_SAVED
+            assert std.sys.Fs.read_text(config)? == GHOSTTY_FIXTURE
+            assert std.sys.Fs.lstat(config)?.mode.to_u32() & 0o777 == mode
+            assert std.sys.Fs.read_text(configBackup)? == PARITY_OLD_CONFIG
+            assert std.sys.Fs.lstat(configBackup)?.mode.to_u32() & 0o777 == mode
             assert parityTree(home)?.identities == first.identities
         }
     }
@@ -129,18 +136,15 @@ test "Ghostty leaves the linked preference alone when backup creation is denied"
         let fd = std.sys.Fs.open(dir, .Read)?
         defer std.sys.Fs.close(move fd)?
         std.sys.set_file_mode(fd, 0o500)?
-        let blocked = try { configureGhostty(home, root)?; false } catch {
-            std.sys.IoError { kind, .. } => {
-                std.sys.set_file_mode(fd, 0o700)?
-                assert kind is .Denied
-                assert std.sys.Fs.read_link(preference)? == "../dots/preference"
-                assert std.sys.Fs.read_text(target)? == PARITY_PERSONAL
-                assert std.sys.Fs.read_text("$home/$PARITY_CAPTURE")? == PARITY_SAVED
-                assert std.sys.Fs.list(dir)?.len() == 3
-                true
-            }
+        let failure: Option<std.sys.IoKind> = try { configureGhostty(home, root)?; .None } catch {
+            std.sys.IoError { kind, .. } => .Some(kind)
         }
-        assert blocked
+        std.sys.set_file_mode(fd, 0o700)?
+        assert failure is .Some(.Denied)
+        assert std.sys.Fs.read_link(preference)? == "../dots/preference"
+        assert std.sys.Fs.read_text(target)? == PARITY_PERSONAL
+        assert std.sys.Fs.read_text("$home/$PARITY_CAPTURE")? == PARITY_SAVED
+        assert std.sys.Fs.list(dir)?.len() == 3
     }
 }
 
