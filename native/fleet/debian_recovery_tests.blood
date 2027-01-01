@@ -1,0 +1,179 @@
+namespace haoshoku_fleet
+
+priv fn debianTestUnit(home: str) -> str {
+    "$home/.config/systemd/user/t3code.service"
+}
+
+priv fn debianTestOutcome(code: u8, stdout: str = "") -> haoshoku_runtime.Outcome {
+    haoshoku_runtime.Outcome { code, stdout: stdout.clone() }
+}
+
+priv fn debianTestProperties(unit: str, loaded: bool, enabled: bool, active: bool) -> str {
+    let load = if loaded { "loaded" } else { "not-found" }
+    let file = if loaded { if enabled { "enabled" } else { "disabled" } } else { "" }
+    let state = if active { "active" } else { "inactive" }
+    let fragment = if loaded { unit.clone() } else { "" }
+    "LoadState=$load\nUnitFileState=$file\nActiveState=$state\nFragmentPath=$fragment\n"
+}
+
+priv fn debianTestJoin(home: str, prior: str, fault: str)
+    needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let npm = cliFakeNpm(home)?
+    let prefix = "$home/.local"
+    let alias = "$prefix/bin/t3"
+    let unit = debianTestUnit(home)
+    let drop = "$unit.d"
+    let loaded = prior != "missing"
+    let enabled = prior == "active"
+    let active = enabled
+    std.sys.Fs.make_dir_all(drop)?
+    std.sys.write_text("$drop/user.conf", "personal")?
+    if loaded {
+        cliNpmFixture(prefix, "0.0.99", "bin/t3.js", "old executable")?
+        std.sys.write_text(unit, "old service")?
+        setCliMode(unit, 0o640)?
+        std.sys.write_text("$drop/axstack-path.conf", "old PATH")?
+        setCliMode("$drop/axstack-path.conf", 0o600)?
+    }
+    let installs: u64 = 0
+    let listener: u64 = 0
+    let ready: u64 = 0
+    let starts: Vec<str> = []
+    let effects: Vec<str> = []
+    let env: Vec<str> = ["PATH=$prefix/bin:$home/tools", "HOME=$home", "PRIVATE=SYNTHETIC"]
+    let result = prepareT3Service(home, env, "0.1.4", { argv, opts =>
+        assert opts.env == .Some(env.clone()) && opts.ignoreInput
+        assert opts.stdout is .Quiet && opts.stderr is .Quiet
+        if argv[0] == npm {
+            if argv.len() == 2 { return debianTestOutcome(0, "10.0.0") }
+            installs += 1
+            assert argv[4] == "install" && argv[5] == "t3@latest"
+            cliNpmFixture(argv[3], "0.1.4", "bin/t3.mjs", "new executable") ?? assert false
+            return debianTestOutcome(0)
+        }
+        if argv.len() == 2 {
+            assert argv[1] == "--version" && opts.timeoutMs == 5000
+            let bytes = std.sys.Fs.read_text(argv[0]) ?? ""
+            return debianTestOutcome(0, if bytes == "old executable" { "0.0.99" } else { "0.1.4" })
+        }
+        assert argv[0] == "systemctl" && argv[1] == "--user" && opts.timeoutMs == 5000
+        let action = argv[2]
+        if action == "show" {
+            if fault == "unknown" { return debianTestOutcome(1, "PRIVATE=SYNTHETIC") }
+            return debianTestOutcome(0, debianTestProperties(unit, loaded, enabled, active))
+        }
+        effects.push(action.clone())
+        if action == "daemon-reload" {
+            let bytes = std.sys.Fs.read_text(unit) ?? ""
+            loaded = !bytes.is_empty()
+            if fault == "install" && bytes == "new service" { return debianTestOutcome(1) }
+        } else if action == "stop" {
+            active = false
+        } else if action == "enable" {
+            if fault != "enable-lies" { enabled = true }
+        } else if action == "disable" {
+            enabled = false
+        } else if action == "start" {
+            let bytes = std.sys.Fs.read_text(alias) ?? ""
+            starts.push(bytes.clone())
+            let definition = std.sys.Fs.read_text(unit) ?? ""
+            assert (bytes == "old executable" && definition == "old service") ||
+                (bytes == "new executable" && definition == "new service")
+            active = true
+        } else { assert false }
+        debianTestOutcome(0)
+    }, { cli =>
+        assert cli.executable == alias && cli.version == "0.1.4" && cli.env == env
+        let busy = prepareT3Cli(home, env, "0.1.4", { _, _ =>
+            assert false
+            debianTestOutcome(127)
+        }, { _ => assert false; false })
+        assert busy is .Held
+        .Some([
+            T3ServiceEdit { file: .Unit, content: .Some(std.bytes.of_str("new service")) },
+            T3ServiceEdit { file: .Path, content: .Some(std.bytes.of_str("new PATH")) },
+        ])
+    }, { _ =>
+        listener += 1
+        if fault == "listener" { .Missing } else { .Loopback }
+    }, { _ => ready += 1; fault == "none" })
+
+    assert installs == 1
+    assert std.sys.Fs.read_text("$drop/user.conf")? == "personal"
+    assert cliEntry("$prefix/.haoshoku-t3-install")?.is_none()
+    if fault == "none" {
+        assert result is .Accepted && active && enabled
+        assert listener == 1 && ready == 1 && starts == ["new executable"]
+        assert std.sys.Fs.read_text(unit)? == "new service"
+        assert std.sys.Fs.read_text(alias)? == "new executable"
+    } else {
+        let .Held(reason) = result else { assert false; return }
+        assert !reason.contains("SYNTHETIC")
+        if fault == "unknown" { assert effects.is_empty() && starts.is_empty() }
+        if fault == "install" || fault == "unknown" || fault == "enable-lies" {
+            assert listener == 0 && ready == 0 && starts.is_empty()
+        }
+        if fault == "listener" { assert listener == 1 && ready == 0 }
+        if prior == "active" { assert active && enabled && starts == ["new executable", "old executable"] }
+        else { assert !active && !enabled && !starts.contains("old executable") }
+        if prior == "missing" {
+            assert cliEntry(unit)?.is_none() && cliEntry(alias)?.is_none()
+            assert cliEntry("$drop/axstack-path.conf")?.is_none()
+        } else {
+            assert std.sys.Fs.read_text(unit)? == "old service"
+            assert std.sys.Fs.lstat(unit)?.mode.to_u32() & 0o777 == 0o640
+            assert std.sys.Fs.read_text("$drop/axstack-path.conf")? == "old PATH"
+            assert std.sys.Fs.lstat("$drop/axstack-path.conf")?.mode.to_u32() & 0o777 == 0o600
+            assert std.sys.Fs.read_text(alias)? == "old executable"
+            assert std.sys.Fs.read_link(alias)? == "../lib/node_modules/t3/bin/t3.js"
+        }
+    }
+}
+
+test "debianRecovery restores CLI before starting the old active service" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        debianTestJoin(tmp.join("home")?, "active", "readiness")?
+    }
+}
+
+test "debianRecovery clears a failed fresh service and preserves unrelated drop-ins" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        debianTestJoin(tmp.join("home")?, "missing", "install")?
+    }
+}
+
+test "debianRecovery never activates a previously inactive service after listener refusal" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        debianTestJoin(tmp.join("home")?, "inactive", "listener")?
+    }
+}
+
+test "debianRecovery distinguishes unknown manager state from a missing unit" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        debianTestJoin(tmp.join("home")?, "missing", "unknown")?
+    }
+}
+
+test "debianRecovery commits a fresh service after local listener and readiness checks" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        debianTestJoin(tmp.join("home")?, "missing", "none")?
+    }
+}
+
+test "debianRecovery verifies that a successful enable actually enabled the service" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        debianTestJoin(tmp.join("home")?, "missing", "enable-lies")?
+    }
+}
