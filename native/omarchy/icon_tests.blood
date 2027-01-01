@@ -1,7 +1,7 @@
 namespace haoshoku_omarchy
 
 test "appearance icon capability and availability precede all changes" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.os.Libc } {
         let temp = std.r#test.TempDir.new()?
         defer temp.close()?
         let request = appearanceRequest(temp.path(), ",\"iconSet\":\"Papercraft\"")
@@ -22,7 +22,7 @@ test "appearance icon capability and availability precede all changes" {
 priv struct IconCase { requested: str, current: str, set: str }
 
 test "appearance icon normalization preserves punctuation and applies after font" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.os.Libc } {
         let temp = std.r#test.TempDir.new()?
         defer temp.close()?
         let home = temp.path()
