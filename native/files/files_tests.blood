@@ -7,6 +7,72 @@ priv fn fixture(path: str, data: str, mode: u32) needs { std.sys.Fs } fails { st
     std.sys.set_file_mode(fd, mode)?
 }
 
+test "backup reporting identifies the reserved collision path for direct and atomic copies" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let src = tmp.join("source")?
+        fixture(src, "shipped settings", 0o644)?
+        for atomic in [false, true] {
+            let dst = tmp.join(if atomic { "atomic" } else { "direct" })?
+            let slot = "${dst}.bak.42"
+            fixture(dst, "user edits", 0o640)?
+            fixture("${dst}.orig", "original", 0o644)?
+            fixture("${dst}.bak", "legacy", 0o644)?
+            fixture(slot, "occupied", 0o644)?
+            fixture("${slot}.1", "occupied suffix", 0o644)?
+            let reported: Vec<str> = []
+            let options = CopyOptions { atomic: atomic, timestamp: .Some(42) }
+            assert safeCopyFileWithBackup(src, dst, options, { path => reported.push(path.clone()) })?
+            assert std.sys.Fs.read_text("${slot}.2")? == "user edits"
+            assert std.sys.Fs.read_text(dst)? == "shipped settings"
+            assert std.sys.Fs.read_text("${dst}.orig")? == "original"
+            assert std.sys.Fs.read_text("${dst}.haoshoku-first-capture")? == "original"
+            assert std.sys.Fs.read_text("${dst}.bak")? == "legacy"
+            assert std.sys.Fs.read_text(slot)? == "occupied"
+            assert std.sys.Fs.read_text("${slot}.1")? == "occupied suffix"
+            assert reported == ["${slot}.2"]
+        }
+    }
+}
+
+test "backup reporting follows actual reservation even if the staged copy is denied" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let src = tmp.join("source")?
+        let dst = tmp.join("live")?
+        let options = CopyOptions { atomic: true, timestamp: .Some(42) }
+        fixture(src, "shipped settings", 0o644)?
+        let reported: Vec<str> = []
+        assert safeCopyFileWithBackup(src, dst, options, { path => reported.push(path.clone()) })?
+        assert !safeCopyFileWithBackup(src, dst, options, { path => reported.push(path.clone()) })?
+        assert !std.sys.Fs.exists("${dst}.bak.42")?
+
+        fixture(dst, "user edits", 0o640)?
+        let phases: Vec<bool> = []
+        let deniedEarly = try guardedCopyFileWithBackup(src, dst, options,
+            { path => reported.push(path.clone()) }) { staged =>
+            phases.push(staged)
+            fail std.sys.io(.Invalid, dst)
+        }
+        assert deniedEarly.is_err()
+        assert phases == [false]
+        assert !std.sys.Fs.exists("${dst}.bak.42")?
+        assert reported.is_empty()
+        let deniedAfterStaging = try guardedCopyFileWithBackup(src, dst, options,
+            { path => reported.push(path.clone()) }) { staged =>
+            phases.push(staged)
+            if staged { fail std.sys.io(.Invalid, dst) }
+        }
+        assert deniedAfterStaging.is_err()
+        assert phases == [false, false, true]
+        assert std.sys.Fs.read_text(dst)? == "user edits"
+        assert std.sys.Fs.read_text("${dst}.bak.42")? == "user edits"
+        assert reported == ["${dst}.bak.42"]
+    }
+}
+
 test "atomic deploy inherits original and preserves private live edits through collisions" {
     provide { std.sys.Host } {
         let tmp = std.r#test.TempDir.new()?
@@ -90,18 +156,22 @@ test "direct deploy follows a live link while atomic deploy replaces it" {
         fixture(src, "direct", 0o755)?
         fixture(target, "before", 0o644)?
         std.sys.Fs.symlink("target", dst)?
-        assert safeCopyFile(src, dst, CopyOptions { timestamp: .Some(1) })?
+        let reported: Vec<str> = []
+        assert safeCopyFileWithBackup(src, dst, CopyOptions { timestamp: .Some(1) },
+            { path => reported.push(path.clone()) })?
         assert std.sys.Fs.read_link(dst)? == "target"
         assert std.sys.Fs.read_text(target)? == "direct"
         assert std.sys.Fs.read_text("${dst}.bak")? == "before"
         assert (std.sys.Fs.stat("${dst}.bak")?.mode & 0o777) == 0o644
         assert std.sys.Fs.read_text("${dst}.haoshoku-first-capture")? == "before"
         fixture(src, "atomic", 0o600)?
-        assert safeCopyFile(src, dst, CopyOptions { atomic: true, timestamp: .Some(2) })?
+        assert safeCopyFileWithBackup(src, dst, CopyOptions { atomic: true, timestamp: .Some(2) },
+            { path => reported.push(path.clone()) })?
         assert std.sys.Fs.lstat(dst)?.kind is .File
         assert std.sys.Fs.read_text(target)? == "direct"
         assert std.sys.Fs.read_text(dst)? == "atomic"
         assert std.sys.Fs.read_text("${dst}.bak.2")? == "direct"
+        assert reported == ["${dst}.bak.1", "${dst}.bak.2"]
     }
 }
 
