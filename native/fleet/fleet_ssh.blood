@@ -120,15 +120,16 @@ priv fn planFleetSsh(home: str, fleet: haoshoku_shared.Fleet, own: str, report: 
     try {
         let layout = fleetSshLayout(home)?
         let config = readFleetSshFile(layout.root, "${layout.ssh}/config", step)?
-        config.bytes = withFleetSshInclude(if config.original is .Some(old) { old.bytes.clone() } else { [] })
+        config.bytes = withFleetSshInclude(fleetSshConfigBytes(config)?)
         let fragment = readFleetSshFile(layout.root, "${layout.fragments}/haoshoku-fleet", step)?
         let _ = fleetSshManagedText(fragment, layout) { text => ownedFleetSshBlocks(text, fleet.tailnet) }?
+        // Generated blocks also read as client configuration, so this pair can share a file.
+        if config.target == fragment.target {
+            fail FleetSshProblem { message: "${config.path} and ${fragment.path} must not link to the same file" }
+        }
         fragment.bytes = fleetSshBlocks(fleet, own).into_bytes().into_vec()
         step = FLEET_SSH_KEYS_STEP.clone()
         let cache = readFleetSshFile(layout.root, "${layout.ssh}/known_hosts_fleet", step)?
-        if config.target == fragment.target || config.target == cache.target || fragment.target == cache.target {
-            fail FleetSshProblem { message: "Fleet SSH files must not link to the same file" }
-        }
         let cached = fleetSshManagedText(cache, layout) { text => ownedFleetSshCache(text, fleet.tailnet) }?
         let keys = fleetSshKeys(fleet, own, report, cached)?
         cache.bytes = keys.text.into_bytes().into_vec()
