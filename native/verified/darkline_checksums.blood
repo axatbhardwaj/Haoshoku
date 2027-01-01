@@ -1,0 +1,50 @@
+namespace haoshoku_verified
+
+priv struct Artifact { name: str, digest: str }
+
+priv fn validDigest(value: str) -> bool {
+    if value.len() != 64 { return false }
+    for i in 0..64 {
+        if !std.text.is_ascii_hexdigit(value.byte(i)) { return false }
+    }
+    true
+}
+
+priv fn safeBasename(name: str) -> bool {
+    if name.is_empty() || name == "." || name.contains("..") { return false }
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        if !std.text.is_ascii_alnum(c) && c != 43 && c != 45 && c != 46 && c != 95 { return false }
+    }
+    true
+}
+
+priv fn parseChecksums(text: str) -> Option<Vec<Artifact>> {
+    let rows: Vec<Artifact> = []
+    let seen: Map<str, bool> = Map.new()
+    for line in text.replace("\r\n", "\n").split("\n") {
+        if line.is_empty() { continue }
+        let parts = line.split("  ")
+        if parts.len() != 2 || !validDigest(parts[0]) || !safeBasename(parts[1]) { return .None }
+        let name = parts[1]
+        if seen.get(name) ?? false { return .None }
+        seen.insert(name.clone(), true)
+        rows.push(Artifact { name: name.clone(), digest: std.text.ascii_lower_str(parts[0]) })
+    }
+    .Some(rows)
+}
+
+priv fn selectArtifact(rows: Vec<Artifact>, arch: str, cliOnly: bool) -> Option<Artifact> {
+    if arch != "x64" && arch != "arm64" { return .None }
+    let variant = if cliOnly { "-musl" } else { "" }
+    let suffix = "-linux-$arch$variant.tar.gz"
+    let selected: Option<Artifact> = .None
+    for row in rows {
+        let name = row.name
+        if name.starts_with("darkline-") && name.ends_with(suffix) && name.len() > 9 + suffix.len() {
+            if selected.is_some() { return .None }
+            selected = .Some(row.clone())
+        }
+    }
+    selected
+}
