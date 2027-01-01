@@ -151,20 +151,11 @@ priv fn checkFleetSshTarget(file: FleetSshFile, layout: FleetSshLayout, config: 
         for entry in std.sys.Fs.list(directory)? {
             let other = "$directory/${entry.name}"
             if other == file.path || !(std.sys.Fs.lstat(other)?.kind is .Symlink) { continue }
-            if fleetSshLinkTarget(directory, other)? == file.target {
+            // Resolving also names the missing file behind a dangling link. A loop leads nowhere.
+            if (std.sys.Fs.resolve(other) ?? "") == file.target {
                 fail FleetSshProblem { message: "$other and ${file.path} lead to the same file. Remove one link" }
             }
         }
-    }
-}
-
-/// A dangling link still names the file it would share once that file exists.
-priv fn fleetSshLinkTarget(directory: str, link: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
-    std.sys.Fs.resolve(link) catch {
-        std.sys.IoError { .. } => {
-            let target = std.sys.Fs.read_link(link)?
-            std.path.normalize(if target.starts_with("/") { target } else { "$directory/$target" })
-        },
     }
 }
 
