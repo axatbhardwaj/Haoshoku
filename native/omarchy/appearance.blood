@@ -76,7 +76,8 @@ pub fn configureOmarchyAppearance(request: AppearanceRequest,
 
     let config = std.path.join(home, ".config/omarchy")
     let theme = std.path.join("$config/themes", appearance.theme)
-    let result = prepareAppearanceTheme(theme, appearance, env, runner, warn) catch {
+    let previousTemplate: Option<Vec<u8>> = .None
+    let result = prepareAppearanceTheme(theme, appearance, env, runner, warn, mut previousTemplate) catch {
         std.sys.IoError { path, .. } => {
             warn("Could not prepare the Omarchy theme at $path.")
             return AppearanceResult { status: .InstallFailed, themePath: .Some(theme) }
@@ -91,9 +92,9 @@ pub fn configureOmarchyAppearance(request: AppearanceRequest,
         result.status = .BackgroundMissing
         return result
     }
-    installAppearanceTemplate(theme, config) catch {
+    installAppearanceTemplate(theme, config, previousTemplate, warn) catch {
         std.sys.IoError { path, .. } => {
-            warn("Could not install the Omarchy template at $path.")
+            warn("Could not synchronize the Omarchy Hyprland template at $path.")
             result.status = .ApplyFailed
             return result
         },
