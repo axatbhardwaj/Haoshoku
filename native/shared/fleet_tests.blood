@@ -1,0 +1,113 @@
+namespace haoshoku_shared
+
+priv const NODE: str = r#"{"hostname":"Box","role":"access","os":"arch","deviceType":"iosatellite","sshUser":"_A-9$","transport":"tailscale"}"#
+priv const SERVER: str = r#"{"hostname":"srv-1","role":"control","os":"debian","sshUser":"root","transport":"openssh","identityFile":".id-key_0"}"#
+
+priv fn sampleFleet(rows: str) -> str {
+    "{\"name\":\"sample\",\"tailnet\":\"lab.t1\",\"hosts\":[$rows]}"
+}
+
+priv fn refusedManifest(source: FleetSource, reason: str) needs { std.sys.Fs, std.sys.Process } {
+    let _ = loadFleet(source) catch {
+        FleetError { message } => {
+            assert message.contains(reason) && !message.contains("private-marker")
+            return
+        }
+    }
+    assert false
+}
+
+test "packagedFleetExactLookup" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let root = tmp.path()
+        let path = "$root/configs/fleet.json"
+        refusedManifest(.Root(root.clone()), "fleet.json")
+        std.sys.Fs.make_dir_all("$root/configs")?
+        std.sys.write_text(path, sampleFleet("$NODE,$SERVER"))?
+        let fleet = loadFleet(.Root(root.clone()))?
+        assert fleet.name == "sample" && fleet.tailnet == "lab.t1"
+        assert fleet.hosts.len() == 2 && fleet.hosts[0].hostname == "Box"
+        assert (fleet.hosts[1].identityFile ?? "") == ".id-key_0"
+        assert fleet.hosts[1].deviceType.is_none()
+        let .Some(box) = lookupHost(fleet, "Box") else { assert false; return }
+        assert box.role == "access" && isEngineeringWorker(box.deviceType ?? "")
+        for name in ["box", "BOX", " Box", "Box ", "Bo", "Box.lab.t1", "unknown", ""] {
+            assert lookupHost(fleet, name).is_none()
+        }
+        let bytes = sampleFleet("").into_bytes().into_vec()
+        bytes[9] = 255
+        std.sys.Fs.write(path, bytes)?
+        refusedManifest(.Root(root.clone()), "UTF-8")
+    }
+}
+
+test "archMembershipIsIndependent" {
+    provide { std.sys.Host } {
+        let fleet = loadFleet(.Fixture(sampleFleet("$NODE,$SERVER")))?
+        assert lookupHost(fleet, "srv-1").is_some()
+        assert getArchFleetHost(fleet, "srv-1", .Arch).is_none()
+        assert getArchFleetHost(fleet, "Box", .Debian).is_none()
+        assert getArchFleetHost(fleet, "Box", .Unknown).is_none()
+        assert getArchFleetHost(fleet, "Box", .Arch).is_some()
+        assert getArchFleetHost(fleet, "box", .Arch).is_none()
+        assert loadFleet(.Fixture(sampleFleet("")))?.hosts.is_empty()
+        for device in DEVICE_TYPES {
+            for role in ["worker", "access", "control"] {
+                let row = NODE.replace("iosatellite", device).replace("access", role)
+                let entry = loadFleet(.Fixture(sampleFleet(row)))?.hosts
+                assert entry[0].role == role && (entry[0].deviceType ?? "") == device
+            }
+        }
+    }
+}
+
+test "fleetValidatesBeforeLookup" {
+    provide { std.sys.Host } {
+        let data = sampleFleet(NODE)
+        for bad in ["null", "[]", "{}", "{private-marker", "$data{}", "$data private-marker",
+            data.replace("\"sample\"", "null"), data.replace("sample", "  \\t"),
+            data.replace("hosts", "private-marker"), data.replace("[$NODE]", "{}"),
+            data.replace(NODE, "false"), data.replace(NODE, "$NODE,null")] {
+            refusedManifest(.Fixture(bad.clone()), "fleet")
+        }
+        for value in ["lab.t1", "Box", "access", "arch", "iosatellite", "_A-9$", "tailscale"] {
+            refusedManifest(.Fixture(data.replace("\"$value\"", "42")), "fleet")
+        }
+        refusedManifest(.Fixture(sampleFleet(SERVER).replace("\".id-key_0\"", "null")), "identityFile")
+        refusedManifest(.Fixture(data.replace("\"name\"", "\"name\":\"private-marker\",\"name\"")), "name")
+        refusedManifest(.Fixture(data.replace("\"role\"", "\"role\":\"access\",\"r\\u006fle\"")), "role")
+        refusedManifest(.Fixture(data.replace("\"hosts\"", "\"private-marker\":0,\"hosts\"")), "unsupported")
+        refusedManifest(.Fixture(data.replace("\"role\"", "\"private-marker\":0,\"role\"")), "unsupported")
+        for suffix in ["", "one", "lab.", ".net", "lab..net", "a.123", "a.-ts", "a.ts-", "a_1.net", "é.net"] {
+            refusedManifest(.Fixture(data.replace("lab.t1", suffix)), "tailnet")
+        }
+        for name in ["", "-a", "a-", "a.b", "a_b", "é", "0123456789012345678901234567890123456789012345678901234567890123"] {
+            refusedManifest(.Fixture(data.replace("Box", name)), "hostname")
+        }
+        let collision = NODE.replace("Box", "box")
+        refusedManifest(.Fixture(sampleFleet("$NODE,$collision")), "hostname")
+        refusedManifest(.Fixture(sampleFleet("$NODE,$NODE")), "hostname")
+        refusedManifest(.Fixture(data.replace("role", "private-marker")), "host")
+        refusedManifest(.Fixture(data.replace("access", "private-marker")), "role")
+        refusedManifest(.Fixture(data.replace("arch", "linux")), "os")
+        refusedManifest(.Fixture(data.replace("iosatellite", "worker")), "deviceType")
+        refusedManifest(.Fixture(data.replace("\"deviceType\":\"iosatellite\",", "")), "deviceType")
+        refusedManifest(.Fixture(sampleFleet(SERVER).replace("\"role\"", "\"deviceType\":null,\"role\"")), "deviceType")
+        refusedManifest(.Fixture(data.replace("tailscale", "ssh")), "transport")
+        refusedManifest(.Fixture(sampleFleet(SERVER).replace("openssh", "tailscale")), "identityFile")
+        for user in ["", "1a", "-name", r#"a$b"#, "a b", "a.b", "é", "$"] {
+            refusedManifest(.Fixture(data.replace("_A-9$", user)), "sshUser")
+        }
+        for file in ["", ".", "..", "a/b", "a\\\\b", "é", "a b", "~key"] {
+            refusedManifest(.Fixture(sampleFleet(SERVER).replace(".id-key_0", file)), "identityFile")
+        }
+        for ending in ["\\r", "\\n", "\\r\\n"] {
+            for value in ["lab.t1", "Box", "access", "arch", "iosatellite", "_A-9$", "tailscale"] {
+                refusedManifest(.Fixture(data.replace(value, "$value$ending")), "fleet")
+            }
+            refusedManifest(.Fixture(sampleFleet(SERVER).replace(".id-key_0", "id$ending")), "identityFile")
+        }
+    }
+}
