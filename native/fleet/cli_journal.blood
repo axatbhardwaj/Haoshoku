@@ -138,7 +138,7 @@ priv fn checkCliStage(paths: CliPaths) -> bool needs { std.sys.Fs } fails { std.
         stat.mode.to_u32() & 0o022 != 0 { fail std.sys.io(.Invalid, "") }
     let entries = std.sys.Fs.list_lossless(state)?
     if !entries.invalid.is_empty() { fail std.sys.io(.Invalid, "") }
-    let known: Vec<str> = ["npm", "next-alias", "old-alias", "old-package", "pending", "accepted", "discard"]
+    let known: Vec<str> = ["npm", "next-alias", "old-alias", "old-package", "pending", "accepted", "discard", "service", "service-done"]
     for entry in entries.entries {
         if !known.contains(entry.name) {
             fail std.sys.io(.Invalid, "")
