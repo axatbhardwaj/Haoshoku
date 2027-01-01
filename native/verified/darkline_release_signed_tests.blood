@@ -1,0 +1,137 @@
+namespace haoshoku_verified
+
+priv fn signFixture(dir: str, data: str) -> str
+    needs { std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Net,
+        std.sys.Poll, std.sys.Signals } fails { std.sys.IoError, std.Malformed } {
+    let opts = releaseOptions(dir)
+    let tool = "/usr/bin/openssl"
+    assert completed(haoshoku_runtime.execute([tool.clone(), "genpkey", "-algorithm", "ED25519",
+        "-out", "private"], opts))
+    assert completed(haoshoku_runtime.execute([tool.clone(), "pkey", "-in", "private",
+        "-pubout", "-out", "public"], opts))
+    assert completed(haoshoku_runtime.execute([tool.clone(), "pkeyutl", "-sign", "-rawin",
+        "-inkey", "private", "-in", data.clone(), "-out", "signature"], opts))
+    std.sys.Fs.read_text("$dir/public")?
+}
+
+priv fn signedCase(fault: str, reason: str, count: u64)
+    needs { std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Net,
+        std.sys.Poll, std.sys.Signals } fails { std.sys.IoError, std.Malformed } {
+    let src = std.r#test.TempDir.new()?
+    defer src.close()?
+    let tmp = std.r#test.TempDir.new()?
+    defer tmp.close()?
+    let root = tmp.path()
+    let dir = src.path()
+    let a = "1".repeat(64)
+    let b = "2".repeat(64)
+    let digest = "db1e0eaf7b9284d48a7cb7865e2c8ecf9b96bcae6cd803a8932780a11ade4cd6"
+    let name = "darkline-0.0.0-dev-288-linux-arm64-musl.tar.gz"
+    let line = "$digest  $name\r\n"
+    std.sys.write_text("$dir/manifest", fixtureManifest())?
+    std.sys.write_text("$dir/sums", line)?
+    let bytes: Vec<u8> = [31, 139, 8, 0, 255]
+    std.sys.Fs.write("$dir/archive", bytes)?
+    if fault == "digest" { std.sys.write_text("$dir/archive", "wrong")? }
+    if fault == "duplicate" { std.sys.write_text("$dir/sums", "$line$line")? }
+    if fault == "ambiguous" {
+        std.sys.write_text("$dir/sums", "$line$digest  darkline-2-linux-arm64-musl.tar.gz")?
+    }
+    let invalid: Vec<u8> = [255]
+    if fault == "sums-encoding" { std.sys.Fs.write("$dir/sums", invalid)? }
+    if fault == "manifest-encoding" { std.sys.Fs.write("$dir/manifest", invalid)? }
+    let key = signFixture(dir, "sums")?
+    if fault == "key" { key = signingKey() }
+    if fault == "tamper" { std.sys.write_text("$dir/sums", "$line\n")? }
+    if fault == "length" { std.sys.write_text("$dir/signature", "x".repeat(65))? }
+    let base = "https://anoma.ly/release/darkline"
+    let requests: Vec<str> = []
+    let channel = if fault == "fallback" { "dev" } else { "stable" }
+    let verified = false
+    let release = acquire(root, "arm64", true, key) { argv, opts =>
+        assert opts.cwd == root && opts.timeoutMs == 60000 && opts.ignoreInput
+        if argv[0] == "/usr/bin/openssl" {
+            assert requests.len() == (if channel == "dev" { 4 } else { 3 }) && !verified && fault != "length"
+            let result = haoshoku_runtime.execute(argv, opts)
+            verified = completed(result)
+            if fault == "verify-output" { result.stdout = "unknown" }
+            return result
+        }
+        if argv[0] == "/usr/bin/sha256sum" {
+            assert verified && requests.len() == count
+            let result = haoshoku_runtime.execute(argv, opts)
+            if fault == "hash-output" { result.stdout.push("trailing") }
+            return result
+        }
+        assert argv[0] == "/usr/bin/curl" && argv[1] == "-q"
+        let url = argv[13]
+        requests.push(url.clone())
+        if channel == "dev" && requests.len() == 1 {
+            assert url == "$base/cli/stable.json"
+            return haoshoku_runtime.Outcome { code: 0, stdout: "404" }
+        }
+        let source = if url == "$base/cli/$channel.json" { "manifest" }
+            else if url == "$base/files/$a/SHA256SUMS" { "sums" }
+            else if url == "$base/files/$b/SHA256SUMS.sig" { "signature" }
+            else {
+                assert verified && url == "$base/files/$digest/$name"
+                "archive"
+            }
+        let output = argv[10]
+        let path = "$root/$output"
+        let info = std.sys.Fs.lstat(path) catch { std.sys.IoError { .. } => return haoshoku_runtime.Outcome { code: 1 } }
+        assert info.kind is .File && info.len == 0 && (info.mode & 0o7777) == 0o600
+        let copied = haoshoku_runtime.execute(["/usr/bin/cp", "$dir/$source", path], opts)
+        assert completed(copied)
+        let status = if fault == source { "302" } else if fault == "missing-$source" { "404" } else { "200" }
+        haoshoku_runtime.Outcome { code: 0, stdout: status }
+    }
+    assert requests.len() == count
+    assert release.reason == reason
+    if reason == "verified" {
+        assert release.ok && release.channel == channel && release.tarball == "$root/release.tar.gz"
+        assert std.sys.Fs.read(release.tarball)? == bytes
+    } else { assert !release.ok && release.tarball.is_empty() && release.channel.is_empty() }
+}
+
+test "real Ed25519 signs exact bytes before selecting a static arm64 release" {
+    provide { std.sys.Host } {
+        signedCase("", "verified", 4)?
+        signedCase("fallback", "verified", 5)?
+        for fault in ["key", "tamper", "length", "verify-output"] {
+            signedCase(fault, "invalid-signature", 3)?
+        }
+    }
+}
+
+test "verified manifest rejects malformed UTF-8 before parsing" {
+    provide { std.sys.Host } {
+        signedCase("manifest-encoding", "invalid-manifest", 1)?
+        signedCase("sums-encoding", "invalid-checksums", 3)?
+    }
+}
+
+test "real SHA256 checks downloaded bytes and refuses malformed command output" {
+    provide { std.sys.Host } {
+        signedCase("digest", "checksum-mismatch", 4)?
+        signedCase("hash-output", "checksum-mismatch", 4)?
+    }
+}
+
+test "redirects and missing assets stop at the failing download" {
+    provide { std.sys.Host } {
+        for prefix in ["", "missing-"] {
+            signedCase("${prefix}sums", "download-http", 2)?
+            signedCase("${prefix}signature", "download-http", 3)?
+            signedCase("${prefix}archive", "download-http", 4)?
+        }
+    }
+}
+
+
+test "duplicate signed rows are malformed and distinct matches are ambiguous" {
+    provide { std.sys.Host } {
+        signedCase("duplicate", "invalid-checksums", 3)?
+        signedCase("ambiguous", "ambiguous-release-artifact", 3)?
+    }
+}
