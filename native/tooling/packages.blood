@@ -48,7 +48,7 @@ priv fn installArchPackageGroup(packages: Vec<str>, source: ArchPackageSource,
 }
 
 /// Attempt repository then AUR batches and return each category in request order.
-/// Package policy skips Bun here as well as when selecting file entries.
+/// Apply the same exclusions to direct requests and file entries.
 pub fn installArchPackageBatch(packages: Vec<str>, aurHelper: Option<AurHelper>,
     options: haoshoku_runtime.Options, commandExists: (str) -> bool,
     runner: (Vec<str>, haoshoku_runtime.Options) -> haoshoku_runtime.Outcome,
@@ -57,7 +57,7 @@ pub fn installArchPackageBatch(packages: Vec<str>, aurHelper: Option<AurHelper>,
     let status: Map<str, ArchPackageState> = Map.new()
     let needsSnapshot = false
     for name in names.valid {
-        if isArchBunPackage(name) { status.insert(name.clone(), .Skipped) }
+        if excludedArchPackage(name) { status.insert(name.clone(), .Skipped) }
         else { needsSnapshot = true }
     }
     let installed = if needsSnapshot { getInstalledPackages(options, runner, warn) } else { [] }
@@ -65,7 +65,7 @@ pub fn installArchPackageBatch(packages: Vec<str>, aurHelper: Option<AurHelper>,
     let aur: Vec<str> = []
 
     for name in names.valid {
-        if isArchBunPackage(name) { continue }
+        if excludedArchPackage(name) { continue }
         let stable = name == ARCH_STABLE_T3
         if installed.contains(name) {
             let state = if stable && !stableArchT3Installed(aurHelper, options, runner, warn) {
