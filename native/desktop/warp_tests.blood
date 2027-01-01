@@ -152,7 +152,7 @@ test "Warp preserves a settings link target and accepts an independent capture t
     }
 }
 
-test "Warp refuses a settings change without saving a backup and still deploys its earlier steps" {
+test "Warp reports skipped assets accurately and still selects the terminal when settings are ambiguous" {
     provide { std.sys.Host } {
         let temp = std.r#test.TempDir.new()?
         defer temp.close()?
@@ -160,20 +160,30 @@ test "Warp refuses a settings change without saving a backup and still deploys i
         let home = "$root/home"
         let paths = resolveWarpPaths(home)
         let file = paths.settings
+        let tabs = paths.tabConfigDir
         let before = "[appearance.themes]\ntheme = 'first'\ntheme = 'duplicate'\n"
         desktopFixture(file, before)?
+        desktopFixture("$root/configs/warp/tab_configs/one.toml", b"title = 'new'")?
+        desktopFixture("$tabs/one.toml", b"title = 'mine'", 0o400)?
         desktopFixture("$root/configs/warp/themes/elysian.yaml", b"name: Elysian\n")?
+        desktopFixture(paths.themePath, b"name: Mine\n", 0o400)?
+        let notes: Vec<str> = []
         let warns: Vec<str> = []
-        configureWarp(home, root, { _ => () }, { msg => warns.push(msg.clone()) })?
+        configureWarp(home, root, { msg => notes.push(msg.clone()) }, { msg => warns.push(msg.clone()) })?
         assert warns.len() == 1 && warns[0].contains(file)
         assert std.sys.Fs.read_text(file)? == before
         assert !std.sys.Fs.exists("$file.bak")?
-        assert std.sys.Fs.read_text(paths.themePath)? == "name: Elysian\n"
+        assert std.sys.Fs.read_text("$tabs/one.toml")? == "title = 'mine'"
+        assert std.sys.Fs.read_text(paths.themePath)? == "name: Mine\n"
+        assert notes.contains(desktopReadOnlyMessage("$tabs/one.toml"))
+        assert notes.contains(desktopReadOnlyMessage(paths.themePath))
+        assert !notes.contains("Deployed Warp tab configs.")
+        assert !notes.contains("Deployed Warp Elysian theme.")
         assert std.sys.Fs.read_text(paths.xdgTerminalPreference)?.ends_with("dev.warp.Warp.desktop\n")
     }
 }
 
-test "Warp skips a read-only settings file but can replace a link to a read-only target" {
+test "Warp skips read-only settings and links to read-only settings before backing up" {
     provide { std.sys.Host } {
         let temp = std.r#test.TempDir.new()?
         defer temp.close()?
@@ -196,18 +206,11 @@ test "Warp skips a read-only settings file but can replace a link to a read-only
             let identity = std.sys.Fs.lstat(file)?.inode
             let warns: Vec<str> = []
             configureWarp(home, root, { _ => () }, { msg => warns.push(msg.clone()) })?
-            if kind == "linked" {
-                assert warns.is_empty()
-                assert std.sys.Fs.lstat(file)?.kind is .File
-                assert std.sys.Fs.read_text(target)? == WARP_OLD
-                assert desktopMode(std.sys.Fs.lstat(target)?) == 0o400
-                assert desktopMode(std.sys.Fs.lstat("$file.bak")?) == 0o400
-            } else {
-                assert warns.len() == 1 && warns[0].contains("read-only")
-                assert std.sys.Fs.lstat(file)?.inode == identity
-                assert std.sys.Fs.read_text(file)? == WARP_OLD
-                assert !std.sys.Fs.exists("$file.bak")?
-            }
+            assert warns.len() == 1 && warns[0].contains("read-only") && warns[0].contains(file)
+            assert std.sys.Fs.lstat(file)?.inode == identity
+            assert std.sys.Fs.read_text(file)? == WARP_OLD
+            assert !std.sys.Fs.exists("$file.bak")?
+            if kind == "linked" { assert std.sys.Fs.read_link(file)? == target }
             assert std.sys.Fs.read_text(paths.themePath)? == "name: Elysian\n"
         }
     }
