@@ -1,0 +1,92 @@
+namespace haoshoku_tooling
+
+priv const GH_STACK_REPOSITORY: str = "github/gh-stack"
+
+@derive(Copy)
+pub enum GhStackResult { Installed, AlreadyInstalled, MissingGh, Failed }
+
+@derive(Copy, Eq)
+pub enum GhStackLogLevel { Info, Success, Warning }
+
+pub enum GhStackCommandResult {
+    Completed(haoshoku_runtime.Outcome),
+    SpawnFailed(str),
+}
+
+pub fn GhStackResult.standaloneExitCode(result: GhStackResult) -> u8 {
+    match result {
+        .Installed | .AlreadyInstalled => 0,
+        .MissingGh | .Failed => 1,
+    }
+}
+
+pub fn ghStackIsInstalled(output: str) -> bool {
+    // ECMAScript whitespace includes BOM and excludes NEXT LINE.
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < output.len() {
+        let scalar = std.text.decode_char(output, i)
+        if scalar.c == 0xfeff || (scalar.c != 0x85 && std.text.is_whitespace(scalar.c)) {
+            if output[start..i] == GH_STACK_REPOSITORY { return true }
+            start = i + scalar.len
+        }
+        i += scalar.len
+    }
+    output[start..i] == GH_STACK_REPOSITORY
+}
+
+priv fn ghStackFailure(reason: str, unauthenticated: bool, log: (GhStackLogLevel, str) -> (),
+    nextStep: (str, str) -> ()) -> GhStackResult {
+    let message = if unauthenticated { "GitHub CLI is not authenticated" } else { reason }
+    let guidance = if unauthenticated { "Run gh auth login, then haoshoku --gh-stack." }
+        else { "Resolve the GitHub CLI error, then run haoshoku --gh-stack." }
+    log(.Warning, "$message — skipping gh-stack installation and continuing.")
+    nextStep("gh-stack", "$message. $guidance")
+    .Failed
+}
+
+priv fn ghStackProblem(command: GhStackCommandResult) -> Option<(str, bool)> {
+    match command {
+        .SpawnFailed(message) => .Some((message.clone(), false)),
+        .Completed(outcome) => {
+            if outcome.timedOut { return .Some(("timed out", false)) }
+            if outcome.signal != 0 { return .Some(("signal ${outcome.signal}", false)) }
+            if outcome.code != 0 { return .Some(("exit code ${outcome.code}", outcome.code == 4)) }
+            .None
+        },
+    }
+}
+
+/// Check the installed extensions before attempting an unattended installation.
+pub fn installGhStack(options: haoshoku_runtime.Options, commandExists: (str) -> bool,
+    runner: (Vec<str>, haoshoku_runtime.Options) -> GhStackCommandResult,
+    log: (GhStackLogLevel, str) -> (), nextStep: (str, str) -> ()) -> GhStackResult {
+    if !commandExists("gh") {
+        log(.Info, "GitHub CLI (gh) is not on PATH. Skipping gh-stack extension.")
+        nextStep("gh-stack",
+            "GitHub CLI is missing. Install GitHub CLI, then run gh auth login and haoshoku --gh-stack.")
+        return .MissingGh
+    }
+
+    let opts = options.clone()
+    opts.ignoreInput = true
+    opts.stdout = .Capture
+    opts.stderr = .Capture
+    let listed = runner(["gh", "extension", "list"], opts)
+    if ghStackProblem(listed) is .Some((reason, unauthenticated)) {
+        return ghStackFailure("Could not list GitHub CLI extensions ($reason)", unauthenticated, log, nextStep)
+    }
+    if listed is .Completed(outcome) {
+        if outcome.stdoutCapped {
+            return ghStackFailure("Could not list GitHub CLI extensions (output truncated)", false, log, nextStep)
+        }
+        if ghStackIsInstalled(outcome.stdout) { return .AlreadyInstalled }
+    }
+
+    let installed = runner(["gh", "extension", "install", GH_STACK_REPOSITORY], opts)
+    if ghStackProblem(installed) is .Some((reason, unauthenticated)) {
+        return ghStackFailure("GitHub gh-stack extension installation failed ($reason)", unauthenticated, log, nextStep)
+    }
+    log(.Success, "Installed GitHub gh-stack extension.")
+    .Installed
+}

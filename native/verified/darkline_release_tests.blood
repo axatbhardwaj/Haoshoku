@@ -1,0 +1,93 @@
+namespace haoshoku_verified
+
+test "production release pins and stable404Only" {
+    assert signingKey() == "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEAmpUV0EfUHr0MfRWP2jcQznYHtNvpBcGA5i7Mj9r4Qa8=\n-----END PUBLIC KEY-----"
+    provide { std.sys.Host } {
+        for status in ["404", "403", "302", "500", "404\n", "200 ", "200404", "000", ""] {
+            let tmp = std.r#test.TempDir.new()?
+            defer tmp.close()?
+            let urls: Vec<str> = []
+            let result = acquire(tmp.path(), "x64", false, signingKey()) { argv, opts =>
+                let url = argv[argv.len() - 1]
+                urls.push(url.clone())
+                assert opts.timeoutMs == 60000 && opts.ignoreInput && opts.cwd == tmp.path()
+                assert argv == ["/usr/bin/curl", "-q", "--proto", "=https", "--max-redirs", "0",
+                    "--max-time", "60", "--silent", "--output", argv[10].clone(), "--write-out", "%{http_code}", url.clone()]
+                haoshoku_runtime.Outcome { code: 0, stdout: status.clone() }
+            }
+            assert !result.ok && result.tarball.is_empty()
+            let base = "https://anoma.ly/release/darkline/cli"
+            if status == "404" {
+                assert urls == ["$base/stable.json", "$base/dev.json"]
+            } else { assert urls == ["$base/stable.json"] }
+        }
+    }
+}
+
+test "transport failures never qualify for fallback" {
+    provide { std.sys.Host } {
+        for bad in [haoshoku_runtime.Outcome { code: 7 }, haoshoku_runtime.Outcome { code: 0, signal: 9 },
+            haoshoku_runtime.Outcome { code: 0, timedOut: true }, haoshoku_runtime.Outcome { code: 0, stdoutCapped: true }] {
+            let tmp = std.r#test.TempDir.new()?
+            defer tmp.close()?
+            let calls: u64 = 0
+            let result = acquire(tmp.path(), "x64", false, signingKey()) { _, _ =>
+                calls += 1
+                let response = bad.clone()
+                response.stdout = "404"
+                response
+            }
+            assert calls == 1 && !result.ok
+        }
+    }
+}
+
+test "private scratch refuses reuse, links and public directories before curl" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let root = tmp.path()
+        let existing = "$root/stable.json"
+        std.sys.write_text(existing, "original")?
+        let link = "$root/link"
+        std.sys.Fs.symlink(root, link)?
+        let publicDir = "$root/open"
+        std.sys.Fs.make_dir_all(publicDir)?
+        assert haoshoku_runtime.execute(["/usr/bin/chmod", "755", publicDir.clone()]).code == 0
+        for path in [root.clone(), link.clone(), publicDir.clone(), "relative"] {
+            let result = acquire(path, "x64", false, signingKey()) { _, _ =>
+                assert false
+                haoshoku_runtime.Outcome { code: 1 }
+            }
+            assert !result.ok
+        }
+        assert std.sys.Fs.read_text(existing)? == "original"
+    }
+}
+
+test "curlrc redirect configuration is ignored with a real offline file" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let root = tmp.path()
+        let url = "file://$root/input"
+        std.sys.write_text("$root/.curlrc", "location\nmax-redirs = 8\nwrite-out = marker\n")?
+        std.sys.write_text("$root/input", "body")?
+        let opts = releaseOptions(root)
+        let control = haoshoku_runtime.execute(["/usr/bin/curl", "--silent", url.clone()], opts)
+        assert completed(control) && control.stdout == "bodymarker"
+        let output = createPrivate("$root/output")?
+        defer std.sys.Fs.close(move output)?
+        let status = fetchBody(root, "/never-requested", "output", output) { argv, options =>
+            assert argv[1] == "-q" && argv[3] == "=https" && argv[4] == "--max-redirs" && argv[5] == "0"
+            let probe = argv.slice(0, 11)
+            probe[3] = "=file"
+            probe.push(url.clone())
+            let result = haoshoku_runtime.execute(probe, options)
+            assert completed(result) && result.stdout == ""
+            result
+        }?
+        assert status == "failed"
+        assert std.sys.Fs.read_text("$root/output")? == "body"
+    }
+}

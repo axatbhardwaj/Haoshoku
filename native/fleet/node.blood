@@ -1,0 +1,37 @@
+namespace haoshoku_fleet
+
+/// The caller supplies its inherited environment with any explicit overrides.
+pub fn archT3Environment(home: str, env: Vec<str>) -> Vec<str> {
+    let entries: Vec<str> = []
+    for entry in env {
+        if !entry.starts_with("PATH=") { entries.push(entry.clone()) }
+    }
+    entries.push("PATH=$home/.local/bin:$home/.bun/bin:$home/.local/share/mise/shims:/usr/local/bin:/usr/bin:/bin")
+    entries
+}
+
+priv fn fleetProbeSucceeded(outcome: haoshoku_runtime.Outcome) -> bool {
+    outcome.code == 0 && outcome.signal == 0 && !outcome.timedOut && !outcome.stdoutCapped
+}
+
+/// Debian bootstrap. Arch callers use the service environment and never call this.
+pub fn ensureT3NodeRuntime(env: Option<Vec<str>>,
+    probe: (Vec<str>, haoshoku_runtime.Options) -> haoshoku_runtime.Outcome,
+    installer: (Vec<str>, haoshoku_runtime.Options) -> haoshoku_runtime.Outcome,
+    info: (str) -> (), error: (str) -> ()) -> bool {
+    let install = haoshoku_runtime.Options { env: env.clone(), stdout: .Forward, stderr: .Forward }
+    let installed = haoshoku_tooling.ensureNode24Runtime(.Fleet, install, { =>
+        let outcome = probe(["node", "--version"], haoshoku_runtime.Options {
+            env: env.clone(), timeoutMs: 5000, ignoreInput: true, stdout: .Quiet, stderr: .Quiet,
+        })
+        if fleetProbeSucceeded(outcome) { .Some(outcome.stdout.trim()) } else { .None }
+    }, { version => haoshoku_tooling.isT3NodeVersionSupported(version) },
+        installer, { current =>
+            let state = if current.is_some() { "incompatible" } else { "missing" }
+            "Installing a T3 Code-compatible Node.js runtime (current: $state)..."
+        }, { readback =>
+            let state = if readback.is_some() { "remains incompatible" } else { "is still unavailable" }
+            "Node.js $state; T3 Code requires ^22.16, ^23.11, or >=24.10."
+        }, info, error)
+    installed.is_some()
+}

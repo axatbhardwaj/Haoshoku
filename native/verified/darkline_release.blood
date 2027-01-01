@@ -1,0 +1,162 @@
+namespace haoshoku_verified
+
+pub struct DarklineRelease {
+    ok: bool
+    reason: str
+    channel: str = ""
+    tarball: str = ""
+}
+
+priv fn signingKey() -> str {
+    r#"-----BEGIN PUBLIC KEY-----
+MCowBQYDK2VwAyEAmpUV0EfUHr0MfRWP2jcQznYHtNvpBcGA5i7Mj9r4Qa8=
+-----END PUBLIC KEY-----"#
+}
+
+priv fn rejected(reason: str) -> DarklineRelease {
+    DarklineRelease { ok: false, reason: reason.clone() }
+}
+
+priv fn releaseOptions(root: str) -> haoshoku_runtime.Options {
+    haoshoku_runtime.Options {
+        cwd: root.clone(), ignoreInput: true, timeoutMs: 60000,
+        env: .Some(["PATH=/usr/bin:/bin", "LC_ALL=C", "HOME=$root"]),
+    }
+}
+
+priv fn completed(out: haoshoku_runtime.Outcome) -> bool {
+    out.code == 0 && out.signal == 0 && !out.timedOut && !out.stdoutCapped && !out.stderrCapped
+}
+
+// Keep each creation descriptor open until its last use so an unlinked
+// inode cannot be recycled while a command reopens the name.
+priv fn createPrivate(path: str) -> std.os.Fd needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 0o600)?
+}
+
+priv fn sameReleaseFile(expected: std.sys.Stat, actual: std.sys.Stat) -> bool {
+    actual.kind is .File && expected.dev == actual.dev && expected.inode == actual.inode &&
+        expected.inode_hi == actual.inode_hi
+}
+
+priv fn checkedBytes(path: str, original: std.os.Fd, read: bool = false) -> Vec<u8>
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let owned = std.sys.Fs.stat_fd(original)?
+    if !(owned.kind is .File) || !sameReleaseFile(owned, std.sys.Fs.lstat(path)?) {
+        fail std.sys.io(.Invalid, path)
+    }
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
+    defer std.sys.Fs.close(move fd)?
+    let current = std.sys.Fs.stat_fd(fd)?
+    if !sameReleaseFile(owned, current) { fail std.sys.io(.Invalid, path) }
+    if read { return std.sys.Fs.read_exact_at(fd, 0, current.len)? }
+    []
+}
+
+priv fn fetchBody(root: str, path: str, name: str, original: std.os.Fd,
+    runner: (Vec<str>, haoshoku_runtime.Options) -> haoshoku_runtime.Outcome)
+    -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let _ = checkedBytes("$root/$name", original)?
+    let response = haoshoku_shared.runCurl("/usr/bin/curl", [
+        "--proto", "=https", "--max-redirs", "0", "--max-time", "60", "--silent",
+        "--output", name.clone(), "--write-out", "%{http_code}", "https://anoma.ly$path",
+    ], releaseOptions(root), runner)
+    let _ = checkedBytes("$root/$name", original)?
+    if !completed(response) { return "failed" }
+    let status = response.stdout
+    if status == "404" { return "missing" }
+    if status.len() != 3 || status.byte(0) != 50 || !std.text.is_ascii_digit(status.byte(1)) ||
+        !std.text.is_ascii_digit(status.byte(2)) { return "failed" }
+    "ok"
+}
+
+priv fn acquireInto(root: str, arch: str, cliOnly: bool, key: str,
+    runner: (Vec<str>, haoshoku_runtime.Options) -> haoshoku_runtime.Outcome)
+    -> DarklineRelease needs { std.sys.Fs } fails { std.sys.IoError } {
+    if arch != "x64" && arch != "arm64" { return rejected("unsupported-platform") }
+    if !root.starts_with("/") || root.contains("\u{0}") || root.ends_with("/") {
+        return rejected("unsafe-scratch")
+    }
+    let info = std.sys.Fs.lstat(root)?
+    if !(info.kind is .Dir) || (info.mode & 0o7777) != 0o700 || !std.sys.Fs.list(root)?.is_empty() {
+        return rejected("unsafe-scratch")
+    }
+    let channel = ""
+    let manifest = ""
+    for candidate in ["stable", "dev"] {
+        let name = "$candidate.json"
+        let file = createPrivate("$root/$name")?
+        defer std.sys.Fs.close(move file)?
+        let status = fetchBody(root, "/release/darkline/cli/$name", name, file, runner)?
+        if status == "missing" && candidate == "stable" { continue }
+        if status != "ok" { return rejected("manifest-http") }
+        let bytes = checkedBytes("$root/$name", file, true)?
+        manifest = std.text.from_utf8(bytes) catch {
+            std.Malformed { .. } => return rejected("invalid-manifest")
+        }
+        channel = candidate.clone()
+        break
+    }
+    let .Some(paths) = releasePaths(manifest) else { return rejected("invalid-release-url") }
+    let list = createPrivate("$root/SHA256SUMS")?
+    defer std.sys.Fs.close(move list)?
+    if fetchBody(root, paths.sums, "SHA256SUMS", list, runner)? != "ok" {
+        return rejected("download-http")
+    }
+    let sig = createPrivate("$root/SHA256SUMS.sig")?
+    defer std.sys.Fs.close(move sig)?
+    if fetchBody(root, paths.signature, "SHA256SUMS.sig", sig, runner)? != "ok" {
+        return rejected("download-http")
+    }
+    if std.sys.Fs.stat_fd(sig)?.len != 64 { return rejected("invalid-signature") }
+    let publicKey = createPrivate("$root/key.pem")?
+    defer std.sys.Fs.close(move publicKey)?
+    std.sys.Fs.write_all(publicKey, key)?
+    let _ = checkedBytes("$root/key.pem", publicKey)?
+    let _ = checkedBytes("$root/SHA256SUMS", list)?
+    let opts = releaseOptions(root)
+    let verify = runner(["/usr/bin/openssl", "pkeyutl", "-verify", "-rawin", "-pubin",
+        "-inkey", "key.pem", "-sigfile", "SHA256SUMS.sig", "-in", "SHA256SUMS"], opts)
+    if !completed(verify) || verify.stdout != "Signature Verified Successfully\n" {
+        return rejected("invalid-signature")
+    }
+    let _ = checkedBytes("$root/key.pem", publicKey)?
+    let _ = checkedBytes("$root/SHA256SUMS.sig", sig)?
+    let signed = checkedBytes("$root/SHA256SUMS", list, true)?
+    let sums = std.text.from_utf8(signed) catch {
+        std.Malformed { .. } => return rejected("invalid-checksums")
+    }
+    let .Some(rows) = parseChecksums(sums) else { return rejected("invalid-checksums") }
+    let .Some(asset) = selectArtifact(rows, arch, cliOnly) else {
+        return rejected("ambiguous-release-artifact")
+    }
+    let digest = asset.digest
+    let name = asset.name
+    let artifact = createPrivate("$root/release.tar.gz")?
+    defer std.sys.Fs.close(move artifact)?
+    if fetchBody(root, "/release/darkline/files/$digest/$name", "release.tar.gz", artifact, runner)? != "ok" {
+        return rejected("download-http")
+    }
+    let hash = runner(["/usr/bin/sha256sum", "release.tar.gz"], opts)
+    if !completed(hash) || hash.stdout != "$digest  release.tar.gz\n" {
+        return rejected("checksum-mismatch")
+    }
+    let _ = checkedBytes("$root/release.tar.gz", artifact)?
+    DarklineRelease { ok: true, reason: "verified", channel, tarball: "$root/release.tar.gz" }
+}
+
+priv fn acquire(root: str, arch: str, cliOnly: bool, key: str,
+    runner: (Vec<str>, haoshoku_runtime.Options) -> haoshoku_runtime.Outcome)
+    -> DarklineRelease needs { std.sys.Fs } {
+    acquireInto(root, arch, cliOnly, key, runner) catch {
+        std.sys.IoError { .. } => rejected("io-error")
+    }
+}
+
+/// Pass a fresh, absolute 0700 directory under a trusted parent. The caller
+/// owns cleanup on all paths. Only a verified result exposes a tarball.
+pub fn acquireDarklineRelease(scratch: str, arch: str, cliOnly: bool) -> DarklineRelease
+    needs { std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Net,
+        std.sys.Poll, std.sys.Signals } {
+    acquire(scratch, arch, cliOnly, signingKey()) { argv, opts => haoshoku_runtime.execute(argv, opts) }
+}

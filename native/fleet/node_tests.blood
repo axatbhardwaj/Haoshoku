@@ -1,0 +1,93 @@
+namespace haoshoku_fleet
+
+test "debianNodeKeeps compatible runtime without an install" {
+    for version in ["v22.16.0", "v23.11.0", "24.10.0", "v25.0.0"] {
+        let calls: u64 = 0
+        let env: Option<Vec<str>> = .Some(["PATH=/fixture", "TOKEN=SYNTHETIC=VALUE"])
+        assert ensureT3NodeRuntime(env, { argv, opts =>
+            calls += 1
+            assert argv == ["node", "--version"]
+            assert opts.env == env && opts.ignoreInput
+            assert opts.stdout is .Quiet && opts.stderr is .Quiet
+            assert opts.timeoutMs == 5000
+            haoshoku_runtime.Outcome { code: 0, stdout: " $version\n" }
+        }, { _, _ =>
+            assert false
+            haoshoku_runtime.Outcome { code: 127 }
+        }, { _ => assert false }, { _ => assert false })
+        assert calls == 1
+    }
+}
+
+test "debianNodeBootstrap uses Fleet argv and reads the runtime again" {
+    let reads: u64 = 0
+    let installs: u64 = 0
+    let notes: Vec<str> = []
+    let env: Option<Vec<str>> = .Some(["PATH=/fixture"])
+    assert ensureT3NodeRuntime(env, { argv, opts =>
+        reads += 1
+        assert argv == ["node", "--version"] && opts.env == env
+        haoshoku_runtime.Outcome { code: 0, stdout: if reads == 1 { "v20.19.0" } else { "v24.10.0" } }
+    }, { argv, opts =>
+        installs += 1
+        assert opts.env == env && !opts.ignoreInput
+        assert opts.stdout is .Forward && opts.stderr is .Forward
+        if installs == 1 {
+            assert argv == ["bash", "-c", r#"set -o pipefail; "$@" | sudo bash -"#, "installer",
+                "curl", "-q", "-fsSL", "https://deb.nodesource.com/setup_24.x"]
+        } else {
+            assert argv == ["sudo", "apt", "install", "-y", "nodejs"]
+        }
+        haoshoku_runtime.Outcome { code: 0 }
+    }, { message => notes.push(message.clone()) }, { _ => assert false })
+    assert reads == 2 && installs == 2 && notes.len() == 1
+    assert notes[0].starts_with("Installing a T3 Code-compatible Node.js runtime")
+}
+
+test "debianNodeStops stops at a failed repository or apt step" {
+    for step in [1u64, 2] {
+        let reads: u64 = 0
+        let installs: u64 = 0
+        let errors: Vec<str> = []
+        assert !ensureT3NodeRuntime(.None, { _, _ =>
+            reads += 1
+            haoshoku_runtime.Outcome { code: 127 }
+        }, { _, _ =>
+            installs += 1
+            haoshoku_runtime.Outcome { code: if installs == step { 7 } else { 0 },
+                stdout: "SYNTHETIC_PRIVATE_VERSION", stderr: "SYNTHETIC_PRIVATE_ERROR" }
+        }, { _ => () }, { message => errors.push(message.clone()) })
+        assert reads == 1 && installs == step && errors.len() == 1
+        assert errors[0] == if step == 1 { "Could not configure the NodeSource Node.js 24 repository." }
+            else { "Could not install Node.js 24." }
+    }
+}
+
+test "debianNodeRejectsReadback refuses incompatible and failed readback without disclosure" {
+    let rejected: Vec<haoshoku_runtime.Outcome> = [
+        haoshoku_runtime.Outcome { code: 0, stdout: "SYNTHETIC_PRIVATE_VERSION" },
+        haoshoku_runtime.Outcome { code: 0, stdout: "v24.10.0-rc.1" },
+        haoshoku_runtime.Outcome { code: 0, stdout: "v22.15.0" },
+        haoshoku_runtime.Outcome { code: 127, stdout: "v24.10.0" },
+        haoshoku_runtime.Outcome { code: 0, signal: 15, stdout: "v24.10.0" },
+        haoshoku_runtime.Outcome { code: 0, timedOut: true, stdout: "v24.10.0" },
+        haoshoku_runtime.Outcome { code: 0, stdoutCapped: true, stdout: "v24.10.0" },
+    ]
+    for readback in rejected {
+        let reads: u64 = 0
+        let installs: u64 = 0
+        let notes: Vec<str> = []
+        let errors: Vec<str> = []
+        assert !ensureT3NodeRuntime(.None, { _, _ =>
+            reads += 1
+            if reads == 1 { haoshoku_runtime.Outcome { code: 0, stdout: "SYNTHETIC_PRIVATE_BEFORE" } }
+            else { readback.clone() }
+        }, { _, _ =>
+            installs += 1
+            haoshoku_runtime.Outcome { code: 0 }
+        }, { message => notes.push(message.clone()) }, { message => errors.push(message.clone()) })
+        assert reads == 2 && installs == 2 && notes.len() == 1 && errors.len() == 1
+        assert !notes[0].contains("SYNTHETIC_PRIVATE") && !errors[0].contains("SYNTHETIC_PRIVATE")
+        assert errors[0].contains("T3 Code requires ^22.16, ^23.11, or >=24.10.")
+    }
+}

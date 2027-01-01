@@ -1,5 +1,13 @@
 Package {
     name: "haoshoku_verified"
-    caps: [.Fs]
-    test_caps: [.Env]
+    caps: [.Process, .Clock, .Stdio, .Env, .Fs, .Net, .Tty]
+    ffi: Ffi {}
+    deps: [
+        Dep { name: "haoshoku_shared", caps: [.Process, .Clock, .Stdio, .Env, .Fs, .Net, .Tty] },
+        Dep {
+            name: "haoshoku_runtime"
+            caps: [.Process, .Clock, .Stdio, .Env, .Fs, .Net, .Tty]
+            allow_ffi: true
+        }
+    ]
 }
