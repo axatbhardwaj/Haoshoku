@@ -1,0 +1,93 @@
+namespace haoshoku_shared
+
+test "curlPreservesEndpointPolicy" {
+    let opts = haoshoku_runtime.Options {
+        cwd: "/fixture", env: .Some(["PATH=/fixture/bin"]), ignoreInput: true,
+        timeoutMs: 5000, stdout: .Quiet, stderr: .Forward,
+    }
+    let probe: Vec<str> = ["--max-time", "5", "--write-out", "%{http_code}", "https://example.invalid/"]
+    for status in ["302", "404"] {
+        let response = runCurl("/bin/curl", probe, opts) { argv, options =>
+            assert argv == ["/bin/curl", "-q", "--max-time", "5", "--write-out",
+                "%{http_code}", "https://example.invalid/"]
+            assert options.cwd == "/fixture" && options.env == .Some(["PATH=/fixture/bin"])
+            assert options.ignoreInput && options.timeoutMs == 5000
+            assert options.stdout is .Quiet && options.stderr is .Forward
+            haoshoku_runtime.Outcome { code: 0, stdout: status.clone() }
+        }
+        assert response.code == 0 && response.stdout == status
+    }
+    let key = runCurl("/usr/bin/curl", ["--proto", "=https", "-fsSL", "-o", "key file",
+        "https://example.invalid/key"], opts) { argv, _ =>
+        assert argv == ["/usr/bin/curl", "-q", "--proto", "=https", "-fsSL", "-o", "key file",
+            "https://example.invalid/key"]
+        haoshoku_runtime.Outcome { code: 22, stderr: "HTTP error" }
+    }
+    assert key.code == 22 && key.stderr == "HTTP error"
+}
+
+test "curlDisablesConfigFirst" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let home = tmp.path()
+        let opts = haoshoku_runtime.Options { env: .Some(["HOME=$home"]), ignoreInput: true }
+        let curl = "/usr/bin/curl"
+        assert haoshoku_runtime.execute([curl.clone(), "--version"], opts).code == 0
+        std.sys.write_text(tmp.join(".curlrc")?, "write-out = config-marker\n")?
+        std.sys.write_text(tmp.join("body")?, "offline")?
+        let url = "file://$home/body"
+        let control = haoshoku_runtime.execute([curl.clone(), "-sS", url.clone()], opts)
+        assert control.code == 0 && control.stdout == "offlineconfig-marker"
+        let wrapped = runCurl(curl, ["-sS", url], opts) { argv, options =>
+            haoshoku_runtime.execute(argv, options)
+        }
+        assert wrapped.code == 0 && wrapped.stdout == "offline"
+    }
+}
+
+priv fn fakeCurl(producer: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(producer, .Truncate)?
+    defer std.sys.Fs.close(move fd)?
+    std.sys.Fs.write_all(fd, r#"#!/bin/sh
+printf '%s\n' "$@" > recorded
+printf 'payload\n\n'
+exit "$PRODUCER"
+"#)?
+    std.sys.set_file_mode(fd, 0o700)?
+}
+
+test "curl direct and piped runners preserve literal argv, bytes and pipefail" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let producer = tmp.join("fake curl")?
+        fakeCurl(producer)?
+        std.sys.write_text(tmp.join("expected")?, "payload\n\n")?
+        let literal = r#"$(printf wrong) ; * "$HOME""#
+        let args: Vec<str> = ["-fsSL", literal.clone(), ""]
+        let recorded = tmp.join("recorded")?
+        let expected = "-q\n-fsSL\n$literal\n\n"
+        let direct = runCurl(producer, args, haoshoku_runtime.Options {
+            cwd: tmp.path(), env: .Some(["PRODUCER=7"]),
+        }) { argv, opts => haoshoku_runtime.execute(argv, opts) }
+        assert direct.code == 7 && direct.stdout == "payload\n\n"
+        assert std.sys.Fs.read_text(recorded)? == expected
+        let cases: Vec<(str, str, u8)> = [("0", "0", 0), ("7", "0", 7), ("0", "9", 9)]
+        for (source, sink, code) in cases {
+            std.sys.write_text(recorded, "")?
+            let opts = haoshoku_runtime.Options {
+                cwd: tmp.path(), env: .Some(["PATH=/usr/bin:/bin", "PRODUCER=$source", "SINK=$sink"]),
+            }
+            let piped = runCurl(producer, args, opts) { argv, options =>
+                let command = haoshoku_runtime.pipeline(
+                    r#""$@" | { cmp expected - || exit 11; exit "$SINK"; }"#)
+                command.push("installer")
+                for arg in argv { command.push(arg.clone()) }
+                haoshoku_runtime.execute(command, options)
+            }
+            assert piped.code == code
+            assert std.sys.Fs.read_text(recorded)? == expected
+        }
+    }
+}
