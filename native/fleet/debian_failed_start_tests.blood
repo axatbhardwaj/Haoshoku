@@ -84,6 +84,11 @@ priv fn failedStartCommand(home: str, argv: Vec<str>, mut manager: FailedStartMa
             manager.starts.push(bytes.clone())
             if bytes == candidate {
                 assert definition == "candidate unit"
+                if manager.block.starts_with("persistent") {
+                    assert manager.activity == "inactive" && manager.effects.contains("reset-failed")
+                    manager.activity = "active"
+                    return debianTestOutcome(0)
+                }
                 manager.activity = if manager.restarting { "activating" } else { "failed" }
                 return debianTestOutcome(if manager.restarting { 0 } else { 1 })
             }
@@ -113,7 +118,10 @@ priv fn checkFailedStart(home: str, prior: bool, enabled: bool, block: str)
         std.sys.write_text(unit, "prior unit")?
         setCliMode(unit, 0o640)?
     }
-    let manager = FailedStartManager { loaded: prior, enabled, activity: if prior { "active" } else { "inactive" },
+    let persistent = block.starts_with("persistent")
+    let accepts = block == "persistent-accept"
+    let manager = FailedStartManager { loaded: prior, enabled,
+        activity: if persistent { "failed" } else if prior { "active" } else { "inactive" },
         block: block.clone(), slow: block == "slow", restarting: block == "restarting" || block == "slow",
         priorFailure: block == "prior-restart" }
     let env: Vec<str> = ["HOME=$home", "PATH=$prefix/bin:$home/tools", "PRIVATE=SYNTHETIC"]
@@ -123,8 +131,8 @@ priv fn checkFailedStart(home: str, prior: bool, enabled: bool, block: str)
         if argv[0] == "systemctl" && argv[2] == "stop" && manager.slow { assert opts.timeoutMs > 6500 }
         failedStartCommand(home, argv, mut manager)
     }, { _ => .Some([T3ServiceEdit { file: .Unit, content: .Some(std.bytes.of_str("candidate unit")) }]) },
-        { _ => assert false; .Unverified }, { _ => assert false; false }, { _ => assert false })
-    assert result is .Held
+        { _ => assert persistent; .Loopback }, { _ => assert persistent; accepts }, { _ => assert false })
+    assert (result is .Accepted) == accepts
     if block == "restarting" || block == "slow" { assert manager.stops.contains("candidate unit") }
     if block == "prior-restart" {
         assert manager.activity == "failed" && cliEntry("$journal/service/restoring")?.is_some()
@@ -152,11 +160,16 @@ priv fn checkFailedStart(home: str, prior: bool, enabled: bool, block: str)
         assert retry is .Held
     }
 
-    if prior {
-        let priorStarts: Vec<str> = if block == "prior-restart" { ["candidate executable", "prior executable", "prior executable"] }
+    if accepts {
+        assert manager.starts == ["candidate executable"] && manager.activity == "active" && manager.enabled
+        assert std.sys.Fs.read_text(unit)? == "candidate unit" && std.sys.Fs.read_text(alias)? == "candidate executable"
+    } else if prior {
+        let priorStarts: Vec<str> = if persistent { ["candidate executable"] }
+            else if block == "prior-restart" { ["candidate executable", "prior executable", "prior executable"] }
             else { ["candidate executable", "prior executable"] }
         assert manager.starts == priorStarts
-        assert manager.activity == "active" && manager.enabled == enabled
+        assert manager.activity == (if persistent { "inactive" } else { "active" }) && manager.enabled == enabled
+        if persistent { assert manager.stops == ["prior unit", "candidate unit"] }
         assert std.sys.Fs.read_text(unit)? == "prior unit"
         assert std.sys.Fs.lstat(unit)?.mode.to_u32() & 0o777 == 0o640
         assert std.sys.Fs.read_text(alias)? == "prior executable"
@@ -226,5 +239,14 @@ test "debianRecovery retries a failed prior restart after restoring its CLI and 
         let tmp = std.r#test.TempDir.new()?
         defer tmp.close()?
         checkFailedStart(tmp.join("home")?, true, false, "prior-restart")?
+    }
+}
+
+test "debianRecovery upgrades a prior unit that stays failed after stop" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        checkFailedStart(tmp.join("rejected")?, true, true, "persistent-reject")?
+        checkFailedStart(tmp.join("accepted")?, true, false, "persistent-accept")?
     }
 }
