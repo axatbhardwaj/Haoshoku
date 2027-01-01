@@ -1,0 +1,56 @@
+namespace haoshoku_tooling
+
+priv const ARCH_STABLE_T3: str = "t3code-bin"
+
+priv fn t3PackageDigits(text: str) -> bool {
+    if text.is_empty() { return false }
+    for i in 0..text.len() {
+        if !std.text.is_ascii_digit(text.byte(i)) { return false }
+    }
+    true
+}
+
+/// Parse the pacman -Q row as name, optional epoch, version and final package release.
+pub fn parsePacmanT3Version(stdout: str) -> Option<str> {
+    let row = trimArchPackageText(stdout)
+    let prefix = "$ARCH_STABLE_T3 "
+    if !row.starts_with(prefix) { return .None }
+    let field = row[prefix.len()..row.len()].clone()
+    let start: u64 = 0
+    let colon = field.find(":") ?? field.len()
+    if colon < field.len() {
+        if !t3PackageDigits(field[0..colon]) { return .None }
+        start = colon + 1
+    }
+    let dash = field.len()
+    for i in start..field.len() {
+        if field.byte(i) == 45 { dash = i }
+    }
+    if dash == field.len() || dash == start { return .None }
+    for part in field[dash + 1..field.len()].clone().split(".") {
+        if !t3PackageDigits(part) { return .None }
+    }
+    let version = field[start..dash].clone()
+    if version.contains(" ") || trimArchPackageText(version) != version { return .None }
+    haoshoku_shared.parseT3Version(version)
+}
+
+priv fn stableArchT3Installed(helper: Option<AurHelper>, options: haoshoku_runtime.Options,
+    runner: (Vec<str>, haoshoku_runtime.Options) -> haoshoku_runtime.Outcome,
+    warn: (str) -> ()) -> bool {
+    let outcome = runner(["pacman", "-Q", ARCH_STABLE_T3], archProbeOptions(options, .Capture))
+    if archCommandSucceeded(outcome) && !outcome.stdoutCapped {
+        if parsePacmanT3Version(outcome.stdout) is .Some(version) {
+            if haoshoku_shared.meetsT3Floor(version) { return true }
+        }
+    }
+    let command = (helper ?? .Yay).command()
+    let floor = haoshoku_shared.T3_VERSION_FLOOR
+    warn("T3 desktop version is unknown, prerelease or below $floor; keeping it unchanged. After backing up and closing T3, inspect and run: $command -S aur/t3code-bin. Continuing with unrelated packages.")
+    false
+}
+
+priv fn unmanagedArchT3Present(installed: Vec<str>, commandExists: (str) -> bool) -> bool {
+    installed.contains("t3code-nightly-bin") || commandExists("t3") ||
+        commandExists("t3code") || commandExists("t3code-nightly")
+}
