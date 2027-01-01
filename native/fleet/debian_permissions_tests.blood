@@ -90,7 +90,10 @@ test "debianPermissions names a folder at a managed name and a failed write" {
             assert report.dropIns.is_empty() && report.commands.len() == 1 && events.len() == 9
             assert !std.sys.Fs.exists(unit)?
             if label == "folder" { assert std.sys.Fs.lstat(path)?.kind is .Dir }
-            else { assert std.sys.Fs.list(dir)?.is_empty() }
+            else {
+                assert std.text.ascii_lower_str(reason).contains("permission denied")
+                assert std.sys.Fs.list(dir)?.is_empty()
+            }
         }
     }
 }
