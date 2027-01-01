@@ -110,19 +110,37 @@ priv fn markCliAccepted(paths: CliPaths) needs { std.sys.Fs } fails { std.sys.Io
     std.sys.Fs.rename("$state/pending", "$state/accepted")?
 }
 
-priv fn restoreCliEntry(path: str, staged: str, backup: str, old: str, next: str)
+priv enum CliRestorePlace { Original, LiveReplacement, StagedReplacement }
+
+priv fn cliRestorePlace(path: str, staged: str, backup: str, old: str, next: str) -> CliRestorePlace
     needs { std.sys.Fs } fails { std.sys.IoError } {
     let live = cliId(path)?
     let waiting = cliId(staged)?
     let saved = cliId(backup)?
-    if live == old && waiting == next && saved == "-" { return }
+    if live == old && waiting == next && saved == "-" { return .Original }
     if saved != old { fail std.sys.io(.WouldBlock, "") }
-    if live == next && waiting == "-" {
-        std.sys.Fs.rename(path, staged)?
-    } else if live != "-" || waiting != next {
-        fail std.sys.io(.WouldBlock, "")
-    }
+    if live == next && waiting == "-" { return .LiveReplacement }
+    if live == "-" && waiting == next { return .StagedReplacement }
+    fail std.sys.io(.WouldBlock, "")
+}
+
+priv fn restoreCliEntry(path: str, staged: str, backup: str, old: str, next: str)
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let place = cliRestorePlace(path, staged, backup, old, next)?
+    if place is .Original { return }
+    if place is .LiveReplacement { std.sys.Fs.rename(path, staged)? }
     if old != "-" { std.sys.Fs.rename(backup, path)? }
+}
+
+priv fn verifyCliBackups(paths: CliPaths, journal: CliJournal, cleanup: bool)
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let state = paths.state
+    let package = if journal.newPackage == "-" { "-" } else { journal.oldPackage.clone() }
+    let entries: Vec<(str, str)> = [("$state/old-alias", journal.oldAlias.clone()), ("$state/old-package", package)]
+    for (path, expected) in entries {
+        let saved = cliId(path)?
+        if saved != expected && !(cleanup && saved == "-") { fail std.sys.io(.WouldBlock, "") }
+    }
 }
 
 priv fn checkCliStage(paths: CliPaths) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
