@@ -48,7 +48,7 @@ pub fn configureBashWithInfo(home: str, projectRoot: str, info: str -> ()) -> Ba
     if !before.is_empty() && before[before.len() - 1] != 10 { after.push_byte(10) }
     after.push_str("\n# Haoshoku managed shell additions\n$SOURCE_LINE\n")
     let mode: Option<u32> = if startup.state is .Live(existing) { .Some(haoshoku_files.settingMode(existing)) } else { .None }
-    let publication: haoshoku_files.SettingPublication = if broken { .CreateLinkedTarget } else { .Target }
+    let publication: haoshoku_files.SettingDestination = if broken { .CreateLinkedTarget } else { .Target }
     haoshoku_files.publishSettingBytes(startup, before, after.view_of(), mode, publication)?
     if haoshoku_files.settingHasHardLinks(startup) { info(desktopHardLinkWarning(rc)) }
     info("Added Haoshoku Bash additions to ~/.bashrc")
