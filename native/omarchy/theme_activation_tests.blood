@@ -65,7 +65,10 @@ test "appearance refuses atomic template replacement when destination bytes have
         let dest = "$directory/hyprland.lua.tpl"
         appearanceFixtureWrite(dest, "old pin")?
         let old = AppearanceTemplate { stat: std.sys.Fs.lstat(dest)?, bytes: std.bytes.of_str("old pin") }
-        appearanceFixtureWrite(dest, "my edit")?
+        let fd = std.sys.Fs.open(dest, .WriteOnly)?
+        defer std.sys.Fs.close(move fd)?
+        std.sys.Fs.write_all(fd, std.bytes.of_str("my edit"))?
+        assert std.sys.Fs.lstat(dest)?.inode == old.stat.inode
         let failure = try publishAppearanceTemplate(directory, appearanceFollowStat(directory)?, dest,
             std.bytes.of_str("new pin"), 0o644, .Some(old))
         assert failure.is_err()
