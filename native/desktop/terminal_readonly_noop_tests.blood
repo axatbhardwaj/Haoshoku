@@ -18,7 +18,7 @@ priv fn checkCorrectReadOnlySetting(role: ParityLinkCase)
             }
             desktopFixture(target, shipped, 0o444)?
             if linked {
-                std.sys.Fs.make_dir_all(desktopParent(path)?)?
+                std.sys.Fs.make_dir_all(haoshoku_files.settingParent(path)?)?
                 std.sys.Fs.symlink(target, path)?
             }
             match role {
@@ -75,7 +75,7 @@ test "Bash adds the startup line for a matching read-only fragment" {
                 assert !result.changed && result.bashrcChanged == (attempt == 0)
                 assertDesktopFile(fixture.rc, "$PARITY_PERSONAL$BASH_STARTUP", 0o640)?
                 assertDesktopFile(fixture.fragment, BASH_FIXTURE, 0o444)?
-                assert sameDesktopFile(fragment, std.sys.Fs.lstat(fixture.fragment)?)
+                assert haoshoku_files.sameSettingFile(fragment, std.sys.Fs.lstat(fixture.fragment)?)
                 assert parityTree(fixture.home)?.files.len() == 2
                 assert messages == (if attempt == 0 {
                     ["bashrc unchanged — skipping", "Added Haoshoku Bash additions to ~/.bashrc"]

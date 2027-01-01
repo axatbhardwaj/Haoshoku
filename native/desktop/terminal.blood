@@ -1,176 +1,13 @@
 namespace haoshoku_desktop
 
-priv enum DesktopState { Absent, BrokenLink(str), Live(std.sys.Stat) }
-
-priv struct DesktopPath {
-    requested: str,
-    physical: str,
-    target: str,
-    directory: std.sys.Stat,
-    entry: Option<std.sys.Stat>,
-    state: DesktopState,
-}
-
-priv fn desktopParent(path: str) -> str fails { std.sys.IoError } {
-    std.path.parent(path) catch { _ => fail std.sys.io(.Invalid, path) }
-}
-
-priv fn desktopEntry(path: str) -> Option<std.sys.Stat>
-    needs { std.sys.Fs } fails { std.sys.IoError } {
-    let stat = std.sys.Fs.lstat(path) catch {
-        std.sys.IoError { kind, .. } => {
-            if kind is .NotFound { return .None }
-            fail std.sys.io(kind, path)
-        }
-    }
-    .Some(stat)
-}
-
-priv fn desktopFollow(path: str) -> std.sys.Stat needs { std.sys.Fs } fails { std.sys.IoError } {
-    std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?
-}
-
-priv fn desktopMode(stat: std.sys.Stat) -> u32 {
-    stat.mode.to_u32() & 0o777
-}
-
-priv fn sameDesktopEntry(a: std.sys.Stat, b: std.sys.Stat) -> bool {
-    a.kind == b.kind && a.dev == b.dev && a.inode == b.inode && a.inode_hi == b.inode_hi
-}
-
-priv fn sameDesktopFile(a: std.sys.Stat, b: std.sys.Stat) -> bool {
-    sameDesktopEntry(a, b) && a.mode == b.mode && a.len == b.len && a.nlink == b.nlink
-}
-
-priv fn sameDesktopOptional(a: Option<std.sys.Stat>, b: Option<std.sys.Stat>) -> bool {
-    if a is .Some(previous) {
-        if b is .Some(current) { return sameDesktopFile(previous, current) }
-        return false
-    }
-    b.is_none()
-}
-
-priv fn physicalDesktopEntry(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
-    let name = std.path.file_name(path) ?? fail std.sys.io(.Invalid, path)
-    std.path.join(std.sys.Fs.resolve(desktopParent(path)?)?, name)
-}
-
-priv fn inspectDesktopLink(path: str, physical: str) -> (str, DesktopState)
-    needs { std.sys.Fs } fails { std.sys.IoError } {
-    let hop = physical.clone()
-    for depth in 1..=40 {
-        let link = std.sys.Fs.read_link(hop)?
-        let parent = desktopParent(hop)?
-        let raw = if std.path.is_abs(link) { link.clone() } else { "$parent/$link" }
-        let target = physicalDesktopEntry(raw)?
-        if target == physical || target == "$physical.orig" || target == "$physical.bak" ||
-            target.starts_with("$physical.bak.") || target == "$physical.haoshoku-first-capture" {
-            fail std.sys.io(.Invalid, "$path: link chain returns to the setting or its backup")
-        }
-        let slash = raw.ends_with("/")
-        let file = try { if slash { desktopEntry(target)? } else { desktopEntry(raw)? } } catch {
-            std.sys.IoError { kind, .. } => {
-                if kind is .NotDir { fail std.sys.io(.Invalid, "$path: linked target must be a regular file") }
-                fail std.sys.io(kind, path)
-            }
-        }
-        let .Some(stat) = file else {
-            if depth == 1 { return (target, .BrokenLink(raw)) }
-            fail std.sys.io(.Invalid, "$path: link chain ends at a missing file")
-        }
-        if !slash && stat.kind is .Symlink { hop = target; continue }
-        if slash || !(stat.kind is .File) { fail std.sys.io(.Invalid, "$path: linked target must be a regular file") }
-        return (target, .Live(stat))
-    }
-    fail std.sys.io(.Invalid, "$path: link chain loops or exceeds 40 links")
-}
-
-priv fn inspectDesktopPath(path: str) -> DesktopPath needs { std.sys.Fs } fails { std.sys.IoError } {
-    let parent = desktopParent(path)?
-    let directory = desktopFollow(parent)?
-    if !(directory.kind is .Dir) { fail std.sys.io(.NotDir, parent) }
-    let entry = desktopEntry(path)?
-    let physical = physicalDesktopEntry(path)?
-    let (target, state) = if entry is .Some(stat) {
-        match stat.kind {
-            .Symlink => inspectDesktopLink(path, physical)?,
-            .File => (physical.clone(), DesktopState.Live(stat)),
-            _ => fail std.sys.io(.Invalid, path),
-        }
-    } else { (physical.clone(), DesktopState.Absent) }
-    DesktopPath { requested: path.clone(), physical: physical, target: target,
-        directory: directory, entry: entry, state: state }
-}
-
-priv fn sameDesktopState(before: DesktopState, after: DesktopState) -> bool {
-    match (before, after) {
-        (.Absent, .Absent) => true,
-        (.BrokenLink(a), .BrokenLink(b)) => a == b,
-        (.Live(a), .Live(b)) => sameDesktopFile(a, b),
-        _ => false,
-    }
-}
-
-priv fn verifyDesktopPath(original: DesktopPath) needs { std.sys.Fs } fails { std.sys.IoError } {
-    let current = inspectDesktopPath(original.requested)?
-    if current.target != original.target || current.physical != original.physical ||
-        !sameDesktopEntry(original.directory, current.directory) ||
-        !sameDesktopOptional(original.entry, current.entry) || !sameDesktopState(original.state, current.state) {
-        fail std.sys.io(.WouldBlock, original.requested)
-    }
-}
-
-priv fn readDesktopFile(path: str, expected: std.sys.Stat) -> Vec<u8>
-    needs { std.sys.Fs } fails { std.sys.IoError } {
-    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
-    defer std.sys.Fs.close(move fd)?
-    let opened = std.sys.Fs.stat_fd(fd)?
-    if !sameDesktopFile(expected, opened) { fail std.sys.io(.WouldBlock, path) }
-    let bytes = std.sys.Fs.read_exact_at(fd, 0, opened.len)?
-    if !sameDesktopFile(opened, std.sys.Fs.stat_fd(fd)?) { fail std.sys.io(.WouldBlock, path) }
-    bytes
-}
-
-priv fn desktopBytes(path: DesktopPath) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
-    match path.state {
-        .Absent => [],
-        .BrokenLink(_) => fail std.sys.io(.NotFound, path.requested),
-        .Live(file) => readDesktopFile(path.target, file)?,
-    }
-}
-
-priv fn readDesktopSetting(path: DesktopPath) -> Option<Vec<u8>>
-    needs { std.sys.Fs } fails { std.sys.IoError } {
-    if path.state is .BrokenLink(_) { return .Some([]) }
-    let bytes = desktopBytes(path) catch {
-        std.sys.IoError { kind, path: failed } => {
-            if kind is .Denied || kind is .NotPermitted { return .None }
-            fail std.sys.io(kind, failed)
-        }
-    }
-    .Some(bytes)
-}
-
-priv fn sameDesktopDestination(a: DesktopPath, b: DesktopPath) -> bool {
-    if a.target == b.target { return true }
-    if a.state is .Live(left) && b.state is .Live(right) { return sameDesktopEntry(left, right) }
-    false
-}
-
-priv fn inspectPresentDesktopPath(path: str) -> Option<DesktopPath>
-    needs { std.sys.Fs } fails { std.sys.IoError } {
-    if desktopEntry(path)?.is_none() { return .None }
-    .Some(inspectDesktopPath(path)?)
-}
-
 priv fn checkDesktopCompanion(asset: str, companion: str)
     needs { std.sys.Fs } fails { std.sys.IoError } {
-    let left = inspectPresentDesktopPath(asset)?
-    let right = inspectPresentDesktopPath(companion)?
+    let left = haoshoku_files.inspectPresentSettingPath(asset)?
+    let right = haoshoku_files.inspectPresentSettingPath(companion)?
     let alias = match (left, right) {
-        (.Some(a), .Some(b)) => sameDesktopDestination(a, b),
-        (.Some(a), .None) => a.target == physicalDesktopEntry(companion)?,
-        (.None, .Some(b)) => physicalDesktopEntry(asset)? == b.target,
+        (.Some(a), .Some(b)) => haoshoku_files.sameSettingDestination(a, b),
+        (.Some(a), .None) => a.target == haoshoku_files.physicalSettingEntry(companion)?,
+        (.None, .Some(b)) => haoshoku_files.physicalSettingEntry(asset)? == b.target,
         _ => false,
     }
     if alias { fail std.sys.io(.Invalid, "$asset: aliases $companion") }
@@ -181,28 +18,8 @@ priv fn desktopBackupMessage(dest: str, backup: str) -> str {
     "Backed up existing $name to $backup"
 }
 
-priv fn desktopHasHardLinks(path: DesktopPath) -> bool {
-    path.state is .Live(file) && file.nlink > 1
-}
-
 priv fn desktopHardLinkWarning(dest: str) -> str {
     "Warning: Replaced $dest; its other hard links still hold the old content and are no longer linked to this file."
-}
-
-/// Check the setup user's access without creating or truncating the target.
-priv fn desktopSettingWritable(path: DesktopPath) -> bool
-    needs { std.sys.Fs } fails { std.sys.IoError } {
-    let .Live(expected) = path.state else { return true }
-    let fd = std.sys.Fs.open(path.target, .ReadWriteNoFollow) catch {
-        std.sys.IoError { kind, path: failed } => {
-            if kind is .Denied || kind is .NotPermitted { return false }
-            if kind is .Other(code) && code == std.os.EROFS { return false }
-            fail std.sys.io(kind, failed)
-        }
-    }
-    defer std.sys.Fs.close(move fd)?
-    if !sameDesktopFile(expected, std.sys.Fs.stat_fd(fd)?) { fail std.sys.io(.WouldBlock, path.requested) }
-    true
 }
 
 priv fn desktopReadOnlyMessage(path: str) -> str { "Skipped read-only $path; left it unchanged." }
@@ -219,29 +36,29 @@ priv fn copyDesktopAssetWithInfo(source: str, dest: str, info: str -> ()) -> Des
 
 priv fn copyDesktopAsset(source: str, dest: str, info: str -> ()) -> DesktopAssetCopy
     needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
-    let shipped = desktopFollow(source)?
+    let shipped = haoshoku_files.followSettingPath(source)?
     if !(shipped.kind is .File) { fail std.sys.io(.Invalid, source) }
-    let directory = desktopParent(dest)?
+    let directory = haoshoku_files.settingParent(dest)?
     std.sys.Fs.make_dir_all(directory)?
-    let path = inspectDesktopPath(dest)?
+    let path = haoshoku_files.inspectSettingPath(dest)?
     if path.state is .Live(_) {
-        let .Some(before) = readDesktopSetting(path)? else { return .ReadOnly }
-        let after = readDesktopFile(std.sys.Fs.resolve(source)?, shipped)?
+        let .Some(before) = haoshoku_files.readSetting(path)? else { return .ReadOnly }
+        let after = haoshoku_files.readSettingFile(std.sys.Fs.resolve(source)?, shipped)?
         if before == after {
             info("${std.path.file_name(dest) ?? dest.clone()} unchanged — skipping")
             return .Unchanged
         }
-        if !desktopSettingWritable(path)? { return .ReadOnly }
+        if !haoshoku_files.settingWritable(path)? { return .ReadOnly }
     }
     deployDesktopAsset(source, path, directory, info)?
 }
 
-priv fn deployDesktopAsset(source: str, path: DesktopPath, directory: str, info: str -> ()) -> DesktopAssetCopy
+priv fn deployDesktopAsset(source: str, path: haoshoku_files.SettingPath, directory: str, info: str -> ()) -> DesktopAssetCopy
     needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
     if path.entry is .Some(entry) && entry.kind is .Symlink {
         return if copyLinkedDesktopAsset(source, path, info)? { .Changed } else { .Unchanged }
     }
-    let shared = desktopHasHardLinks(path)
+    let shared = haoshoku_files.settingHasHardLinks(path)
     let dest = path.requested.clone()
     let backupDest = dest.clone()
     let changed = haoshoku_files.guardedCopyFileWithBackup(source, path.target, haoshoku_files.CopyOptions { atomic: true },
@@ -249,80 +66,26 @@ priv fn deployDesktopAsset(source: str, path: DesktopPath, directory: str, info:
             let name = std.path.file_name(backup) ?? backup.clone()
             info(desktopBackupMessage(backupDest, std.path.join(directory, name)))
         }) {
-        _ => verifyDesktopPath(path)?
+        _ => haoshoku_files.verifySettingPath(path)?
     }?
     if changed && shared { info(desktopHardLinkWarning(dest)) }
     if !changed { info("${std.path.file_name(dest) ?? dest.clone()} unchanged — skipping") }
     if changed { .Changed } else { .Unchanged }
 }
 
-priv fn writeDesktopStage(move fd: std.os.Fd, bytes: [u8], mode: u32)
+priv fn captureTerminalPreference(path: haoshoku_files.SettingPath, before: [u8]) -> haoshoku_files.SettingPath
     needs { std.sys.Fs } fails { std.sys.IoError } {
-    defer std.sys.Fs.close(move fd)?
-    std.sys.Fs.write_all(fd, bytes)?
-    std.sys.set_file_mode(fd, mode)?
-}
-
-priv fn discardDesktopStage(name: std.path.OsPath, owned: std.sys.Stat) needs { std.sys.Fs } {
-    let current = std.sys.Fs.stat_os(name) catch { std.sys.IoError { .. } => return }
-    if sameDesktopEntry(owned, current) { std.sys.Fs.remove_os(name) ?? () }
-}
-
-@derive(Copy)
-priv enum DesktopPublication { Target, CreateLinkedTarget, ReplaceLink }
-
-/// Recheck content, links and modes after staging before publishing.
-priv fn publishDesktopBytes(path: DesktopPath, before: [u8], after: [u8], preserveMode: Option<u32>,
-    publication: DesktopPublication = .Target)
-    needs { std.sys.Fs } fails { std.sys.IoError } {
-    if path.state is .BrokenLink(raw) {
-        if publication is .Target { fail std.sys.io(.NotFound, path.requested) }
-        if publication is .CreateLinkedTarget && raw.ends_with("/") { fail std.sys.io(.IsDir, raw) }
-        if publication is .CreateLinkedTarget && !(desktopFollow(desktopParent(raw)?)?.kind is .Dir) {
-            fail std.sys.io(.NotDir, raw)
-        }
-    }
-    let dest = if publication is .ReplaceLink { path.physical.clone() } else { path.target.clone() }
-    let stage = std.sys.AtomicFile.create(dest, if preserveMode.is_some() { 0o600 } else { 0o666 })?
-    let (name, fd) = stage.into_parts()
-    let owned = std.sys.Fs.stat_fd(fd) catch {
-        std.sys.IoError { kind, .. } => {
-            std.sys.Fs.close_quiet(move fd)
-            fail std.sys.io(kind, path.requested)
-        }
-    }
-    defer discardDesktopStage(name, owned)
-    let mode = preserveMode ?? desktopMode(owned)
-    writeDesktopStage(move fd, after, mode)?
-    let staged = std.sys.Fs.stat_os(name)?
-    if !sameDesktopEntry(owned, staged) || desktopMode(staged) != mode {
-        fail std.sys.io(.WouldBlock, path.requested)
-    }
-    verifyDesktopPath(path)?
-    if path.state is .Absent || publication is .CreateLinkedTarget {
-        std.sys.Fs.link_os(name, std.path.OsPath.from_str(dest))?
-        return
-    }
-    if path.state is .Live(_) && std.bytes.cmp(desktopBytes(path)?, before) != .Equal {
-        fail std.sys.io(.WouldBlock, path.requested)
-    }
-    let temporary = name.to_str() catch { std.Malformed { .. } => fail std.sys.io(.Invalid, path.requested) }
-    std.sys.Fs.rename(temporary, dest)?
-}
-
-priv fn captureTerminalPreference(path: DesktopPath, before: [u8]) -> DesktopPath
-    needs { std.sys.Fs } fails { std.sys.IoError } {
-    let capture = inspectDesktopPath("${path.requested}.haoshoku-first-capture")?
-    if sameDesktopDestination(path, capture) { fail std.sys.io(.Invalid, capture.requested) }
+    let capture = haoshoku_files.inspectSettingPath("${path.requested}.haoshoku-first-capture")?
+    if haoshoku_files.sameSettingDestination(path, capture) { fail std.sys.io(.Invalid, capture.requested) }
     if capture.state is .BrokenLink(_) { fail std.sys.io(.Exists, capture.requested) }
     if capture.state is .Live(_) { return capture }
 
-    verifyDesktopPath(path)?
-    if path.state is .Live(_) && std.bytes.cmp(desktopBytes(path)?, before) != .Equal {
+    haoshoku_files.verifySettingPath(path)?
+    if path.state is .Live(_) && std.bytes.cmp(haoshoku_files.settingBytes(path)?, before) != .Equal {
         fail std.sys.io(.WouldBlock, path.requested)
     }
-    let mode: Option<u32> = if path.state is .Live(existing) { .Some(desktopMode(existing)) } else { .None }
-    publishDesktopBytes(capture, b"", before, mode)?
+    let mode: Option<u32> = if path.state is .Live(existing) { .Some(haoshoku_files.settingMode(existing)) } else { .None }
+    haoshoku_files.publishSettingBytes(capture, b"", before, mode)?
     capture
 }
 
@@ -333,32 +96,32 @@ priv fn configureXdgTerminalPreference(preferencePath: str, desktopEntry: str) -
 
 priv fn configureXdgTerminalPreferenceWithInfo(preferencePath: str, desktopEntry: str, info: str -> ()) -> bool
     needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
-    std.sys.Fs.make_dir_all(desktopParent(preferencePath)?)?
-    let path = inspectDesktopPath(preferencePath)?
+    std.sys.Fs.make_dir_all(haoshoku_files.settingParent(preferencePath)?)?
+    let path = haoshoku_files.inspectSettingPath(preferencePath)?
     let linked = if path.entry is .Some(entry) { entry.kind is .Symlink } else { false }
-    let .Some(before) = readDesktopSetting(path)? else {
+    let .Some(before) = haoshoku_files.readSetting(path)? else {
         info(desktopReadOnlyMessage(preferencePath))
         return false
     }
     let selected = "# Terminal emulator preference order for xdg-terminal-exec\n"
     selected.push("# The first found and valid terminal will be used\n$desktopEntry\n")
     let needsChange = std.bytes.cmp(before, selected) != .Equal
-    if !desktopSettingWritable(path)? {
+    if !haoshoku_files.settingWritable(path)? {
         if needsChange { info(desktopReadOnlyMessage(preferencePath)) }
         return false
     }
     let capture = captureTerminalPreference(path, before)?
     if !needsChange { return false }
     let mode: Option<u32> = if path.state is .Live(existing) {
-        if capture.state is .Live(_) && desktopBytes(capture)? != before {
+        if capture.state is .Live(_) && haoshoku_files.settingBytes(capture)? != before {
             let stamp = std.sys.Clock.wall().ns / 1000000
-            let saved = reserveVersionedDesktopBackup(path, before, desktopMode(existing) & 0o666, stamp)?
+            let saved = reserveVersionedDesktopBackup(path, before, haoshoku_files.settingMode(existing) & 0o666, stamp)?
             info(desktopBackupMessage(preferencePath, saved))
         }
-        if linked { .None } else { .Some(desktopMode(existing)) }
+        if linked { .None } else { .Some(haoshoku_files.settingMode(existing)) }
     } else { .None }
-    let publication: DesktopPublication = if linked { .ReplaceLink } else { .Target }
-    publishDesktopBytes(path, before, selected, mode, publication)?
-    if !linked && desktopHasHardLinks(path) { info(desktopHardLinkWarning(preferencePath)) }
+    let publication: haoshoku_files.SettingDestination = if linked { .ReplaceLink } else { .Target }
+    haoshoku_files.publishSettingBytes(path, before, selected, mode, publication)?
+    if !linked && haoshoku_files.settingHasHardLinks(path) { info(desktopHardLinkWarning(preferencePath)) }
     true
 }
