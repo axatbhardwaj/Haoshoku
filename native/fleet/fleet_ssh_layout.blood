@@ -2,9 +2,12 @@ namespace haoshoku_fleet
 
 priv const FLEET_SSH_CONFIG_STEP: str = "Fleet SSH config"
 priv const FLEET_SSH_KEYS_STEP: str = "Fleet SSH key refresh"
-// Names in ~/.ssh that hold the user's own keys. Manifest identities are added to them.
-priv const SSH_USER_FILES: [str; 10] = ["known_hosts", "known_hosts2", "authorized_keys", "authorized_keys2",
-    "id_rsa", "id_dsa", "id_ecdsa", "id_ecdsa_sk", "id_ed25519", "id_ed25519_sk"]
+// The user's own files in ~/.ssh. Manifest identities join the keys, and each key has public companions.
+priv const SSH_USER_FILES: [str; 7] = ["known_hosts", "known_hosts.old", "known_hosts2", "authorized_keys", "authorized_keys2",
+    "rc", "environment"]
+priv const SSH_USER_KEYS: [str; 6] = ["id_rsa", "id_dsa", "id_ecdsa", "id_ecdsa_sk", "id_ed25519", "id_ed25519_sk"]
+/// How private and public keys start. An SSH config never starts like that.
+priv const SSH_KEY_STARTS: [str; 6] = ["-----BEGIN ", "---- BEGIN ", "PuTTY-User-Key-File-", "ssh-", "ecdsa-", "sk-"]
 
 priv struct FleetSshContent { id: std.sys.FileId, bytes: Vec<u8> }
 /// Path is the managed name. Target is the real file behind it, which may not exist yet.
@@ -43,9 +46,7 @@ priv fn brokenFleetSshLink(path: str) -> FleetSshProblem {
 /// Whether a directory or a link to one exists. Anything else in its place is a failure.
 priv fn hasFleetSshDirectory(path: str) -> bool needs { std.sys.Fs } fails { FleetSshProblem, std.sys.IoError } {
     if fleetSshEntry(path)?.is_none() { return false }
-    let stat = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) catch {
-        std.sys.IoError { .. } => fail brokenFleetSshLink(path),
-    }
+    let .Some(stat) = (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))).ok() else { fail brokenFleetSshLink(path) }
     if !(stat.kind is .Dir) { fail FleetSshProblem { message: "$path is not a directory" } }
     true
 }
@@ -67,11 +68,13 @@ priv fn closedFleetSshReason(home: str) -> str needs { std.sys.Fs } {
     for (path, name) in [(ssh.clone(), "~/.ssh"), ("$ssh/config.d", "~/.ssh/config.d")] {
         if !closedFleetSshDirectory(path) { continue }
         let visible = (try std.sys.Fs.lstat(path)).is_ok()
+        let target = std.sys.Fs.resolve(path) ?? ""
         // A link back to home or a home that cannot be entered. Its permissions are not ours to change.
-        if (std.sys.Fs.resolve(path) ?? "") == (std.sys.Fs.resolve(home) ?? home) || (path == ssh && !visible) {
-            return "$home cannot be opened"
-        }
-        reasons.push(if visible { "$path cannot be opened. Run chmod 700 $name" } else { "If $path exists, also run chmod 700 $name" })
+        if target == (std.sys.Fs.resolve(home) ?? home) || (path == ssh && !visible) { return "$home cannot be opened" }
+        // Never give a command for a link that may lead back to home.
+        reasons.push(if !visible { "If $path exists and is not a link, also run chmod 700 $name" }
+            else if target.is_empty() { "$path leads through a folder that cannot be opened. Open that folder first" }
+            else { "$path cannot be opened. Run chmod 700 $name" })
     }
     if !reasons.is_empty() { reasons.push("Until then SSH may be ignoring the files in there") }
     std.text.join(reasons, ". ")
@@ -85,17 +88,12 @@ priv fn readFleetSshFile(path: str, step: str) -> FleetSshFile
     let file = FleetSshFile { path: path.clone(), target, original: .None, step: step.clone() }
     if entry.is_none() { return file }
     if fleetSshEntry(file.target)?.is_none() { fail brokenFleetSshLink(path) }
-    file.original = .Some(readFleetSshContent(file.target)?)
-    file
-}
-
-priv fn readFleetSshContent(path: str) -> FleetSshContent
-    needs { std.sys.Fs } fails { FleetSshProblem, std.sys.IoError } {
-    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
+    let fd = std.sys.Fs.open(file.target, .ReadNonBlockNoFollow)?
     defer std.sys.Fs.close(move fd)?
     let stat = std.sys.Fs.stat_fd(fd)?
-    if !(stat.kind is .File) { fail FleetSshProblem { message: "$path is not a regular file" } }
-    FleetSshContent { id: fleetSshId(stat, path)?, bytes: std.sys.Fs.read_exact_at(fd, 0, stat.len)? }
+    if !(stat.kind is .File) { fail FleetSshProblem { message: "${file.target} is not a regular file" } }
+    file.original = .Some(FleetSshContent { id: fleetSshId(stat, file.target)?, bytes: std.sys.Fs.read_exact_at(fd, 0, stat.len)? })
+    file
 }
 
 priv fn fleetSshBytes(file: FleetSshFile) -> Option<Vec<u8>> {
@@ -104,16 +102,15 @@ priv fn fleetSshBytes(file: FleetSshFile) -> Option<Vec<u8>> {
 
 /// The text of a file that may be replaced whole, or nothing when it is not text.
 priv fn fleetSshText(file: FleetSshFile) -> Option<str> {
-    let text = std.text.from_utf8(fleetSshBytes(file) ?? []) catch { std.Malformed { .. } => return .None }
-    .Some(text)
+    (try std.text.from_utf8(fleetSshBytes(file) ?? [])).ok()
 }
 
 priv fn fleetSshNames(ssh: str, fleet: haoshoku_shared.Fleet) -> Vec<str> {
-    let names = ["$ssh/config", "$ssh/$FLEET_SSH_FRAGMENT", "$ssh/known_hosts_fleet"]
+    let names: Vec<str> = ["$ssh/config", "$ssh/$FLEET_SSH_FRAGMENT", "$ssh/known_hosts_fleet"]
     for name in SSH_USER_FILES { names.push("$ssh/$name") }
-    for host in fleet.hosts {
-        if host.identityFile is .Some(name) { names.push("$ssh/$name") }
-    }
+    let keys: Vec<str> = [name.clone() for name in SSH_USER_KEYS]
+    for host in fleet.hosts { if host.identityFile is .Some(name) { keys.push(name.clone()) } }
+    for key in keys { for end in ["", ".pub", "-cert.pub"] { names.push("$ssh/$key$end") } }
     names
 }
 
