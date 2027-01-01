@@ -39,7 +39,7 @@ priv fn sameDesktopEntry(a: std.sys.Stat, b: std.sys.Stat) -> bool {
 }
 
 priv fn sameDesktopFile(a: std.sys.Stat, b: std.sys.Stat) -> bool {
-    sameDesktopEntry(a, b) && a.mode == b.mode && a.len == b.len
+    sameDesktopEntry(a, b) && a.mode == b.mode && a.len == b.len && a.nlink == b.nlink
 }
 
 priv fn sameDesktopOptional(a: Option<std.sys.Stat>, b: Option<std.sys.Stat>) -> bool {
@@ -57,19 +57,32 @@ priv fn physicalDesktopEntry(path: str) -> str needs { std.sys.Fs } fails { std.
 
 priv fn inspectDesktopLink(path: str, physical: str) -> (str, DesktopState)
     needs { std.sys.Fs } fails { std.sys.IoError } {
-    let link = std.sys.Fs.read_link(physical)?
-    let parent = desktopParent(physical)?
-    let raw = if std.path.is_abs(link) { link.clone() } else { "$parent/$link" }
-    let file = desktopEntry(raw) catch {
-        std.sys.IoError { kind, .. } => {
-            if kind is .NotDir { fail std.sys.io(.Invalid, "$path: linked target must be a regular file") }
-            fail std.sys.io(kind, path)
+    let hop = physical.clone()
+    for depth in 1..=40 {
+        let link = std.sys.Fs.read_link(hop)?
+        let parent = desktopParent(hop)?
+        let raw = if std.path.is_abs(link) { link.clone() } else { "$parent/$link" }
+        let target = physicalDesktopEntry(raw)?
+        if target == physical || target == "$physical.orig" || target == "$physical.bak" ||
+            target.starts_with("$physical.bak.") || target == "$physical.haoshoku-first-capture" {
+            fail std.sys.io(.Invalid, "$path: link chain returns to the setting or its backup")
         }
+        let slash = raw.ends_with("/")
+        let file = try { if slash { desktopEntry(target)? } else { desktopEntry(raw)? } } catch {
+            std.sys.IoError { kind, .. } => {
+                if kind is .NotDir { fail std.sys.io(.Invalid, "$path: linked target must be a regular file") }
+                fail std.sys.io(kind, path)
+            }
+        }
+        let .Some(stat) = file else {
+            if depth == 1 { return (target, .BrokenLink(raw)) }
+            fail std.sys.io(.Invalid, "$path: link chain ends at a missing file")
+        }
+        if !slash && stat.kind is .Symlink { hop = target; continue }
+        if slash || !(stat.kind is .File) { fail std.sys.io(.Invalid, "$path: linked target must be a regular file") }
+        return (target, .Live(stat))
     }
-    let .Some(stat) = file else { return (physicalDesktopEntry(raw)?, .BrokenLink(raw)) }
-    if stat.kind is .Symlink { fail std.sys.io(.Invalid, "$path: link chain is unsupported") }
-    if !(stat.kind is .File) { fail std.sys.io(.Invalid, "$path: linked target must be a regular file") }
-    (physicalDesktopEntry(raw)?, .Live(stat))
+    fail std.sys.io(.Invalid, "$path: link chain loops or exceeds 40 links")
 }
 
 priv fn inspectDesktopPath(path: str) -> DesktopPath needs { std.sys.Fs } fails { std.sys.IoError } {
@@ -151,9 +164,17 @@ priv fn checkDesktopCompanion(asset: str, companion: str)
     if alias { fail std.sys.io(.Invalid, "$asset: aliases $companion") }
 }
 
-priv fn reportDesktopBackup(dest: str, backup: str, info: str -> ()) {
+priv fn desktopBackupMessage(dest: str, backup: str) -> str {
     let name = std.path.file_name(dest) ?? dest.clone()
-    info("Backed up existing $name to $backup")
+    "Backed up existing $name to $backup"
+}
+
+priv fn desktopHasHardLinks(path: DesktopPath) -> bool {
+    path.state is .Live(file) && file.nlink > 1
+}
+
+priv fn desktopHardLinkWarning(dest: str) -> str {
+    "Warning: Replaced $dest; its other hard links still hold the old content and are no longer linked to this file."
 }
 
 priv fn copyDesktopAsset(source: str, dest: str) -> bool
@@ -170,13 +191,18 @@ priv fn copyDesktopAssetWithInfo(source: str, dest: str, info: str -> ()) -> boo
     if path.entry is .Some(entry) && entry.kind is .Symlink {
         return copyLinkedDesktopAsset(source, path, info)?
     }
-    haoshoku_files.guardedCopyFileWithBackup(source, path.target, haoshoku_files.CopyOptions { atomic: true },
+    let shared = desktopHasHardLinks(path)
+    let backupDest = dest.clone()
+    let changed = haoshoku_files.guardedCopyFileWithBackup(source, path.target, haoshoku_files.CopyOptions { atomic: true },
         { backup =>
             let name = std.path.file_name(backup) ?? backup.clone()
-            reportDesktopBackup(dest, std.path.join(directory, name), info)
+            info(desktopBackupMessage(backupDest, std.path.join(directory, name)))
         }) {
         _ => verifyDesktopPath(path)?
     }?
+    if changed && shared { info(desktopHardLinkWarning(dest)) }
+    if !changed { info("${std.path.file_name(dest) ?? dest.clone()} unchanged — skipping") }
+    changed
 }
 
 priv fn writeDesktopStage(move fd: std.os.Fd, bytes: [u8], mode: u32)
@@ -200,6 +226,7 @@ priv fn publishDesktopBytes(path: DesktopPath, before: [u8], after: [u8], preser
     needs { std.sys.Fs } fails { std.sys.IoError } {
     if path.state is .BrokenLink(raw) {
         if publication is .Target { fail std.sys.io(.NotFound, path.requested) }
+        if publication is .CreateLinkedTarget && raw.ends_with("/") { fail std.sys.io(.IsDir, raw) }
         if publication is .CreateLinkedTarget && !(desktopFollow(desktopParent(raw)?)?.kind is .Dir) {
             fail std.sys.io(.NotDir, raw)
         }
@@ -232,16 +259,10 @@ priv fn publishDesktopBytes(path: DesktopPath, before: [u8], after: [u8], preser
     std.sys.Fs.rename(temporary, dest)?
 }
 
-priv fn verifyIndependentTerminalCapture(path: DesktopPath, capture: DesktopPath) fails { std.sys.IoError } {
-    if sameDesktopDestination(path, capture) {
-        fail std.sys.io(.Invalid, capture.requested)
-    }
-}
-
 priv fn captureTerminalPreference(path: DesktopPath, before: [u8]) -> DesktopPath
     needs { std.sys.Fs } fails { std.sys.IoError } {
     let capture = inspectDesktopPath("${path.requested}.haoshoku-first-capture")?
-    verifyIndependentTerminalCapture(path, capture)?
+    if sameDesktopDestination(path, capture) { fail std.sys.io(.Invalid, capture.requested) }
     if capture.state is .BrokenLink(_) { fail std.sys.io(.Exists, capture.requested) }
     if capture.state is .Live(_) { return capture }
 
@@ -273,11 +294,12 @@ priv fn configureXdgTerminalPreferenceWithInfo(preferencePath: str, desktopEntry
         if capture.state is .Live(_) && desktopBytes(capture)? != before {
             let stamp = std.sys.Clock.wall().ns / 1000000
             let saved = reserveVersionedDesktopBackup(path, before, desktopMode(existing) & 0o666, stamp)?
-            reportDesktopBackup(preferencePath, saved, info)
+            info(desktopBackupMessage(preferencePath, saved))
         }
         if linked { .None } else { .Some(desktopMode(existing)) }
     } else { .None }
     let publication: DesktopPublication = if linked { .ReplaceLink } else { .Target }
     publishDesktopBytes(path, before, selected, mode, publication)?
+    if !linked && desktopHasHardLinks(path) { info(desktopHardLinkWarning(preferencePath)) }
     true
 }
