@@ -60,7 +60,8 @@ test "doctor appearance findings keep evidence private and stop after failed ava
 
 test "doctor appearance handles absent optional icons and malformed JSON without commands" {
     let ignored: Vec<Option<str>> = [.None, .Some("{}"), .Some("null"), .Some("[]"),
-        .Some(r#"{"iconSet":null}"#), .Some(r#"{"iconSet":""}"#)]
+        .Some(r#"{"iconSet":null}"#), .Some(r#"{"iconSet":""}"#),
+        .Some(r#"{"iconSet":true,"iconSet":false}"#), .Some(r#"{"iconSet":0}"#)]
     for input in ignored {
         let result = runOmarchyDoctorCommon("pc", [], { _, _ => true }, doctorVersionOnly, { => input.clone() })
         assert result.report.findings.is_empty()
@@ -100,27 +101,75 @@ test "doctor appearance decodes the final icon field and normalizes its label" {
     assert calls == expected && result.report.findings.is_empty()
 }
 
-test "doctor appearance never trusts partial output or interrupted probes" {
-    for failList in [true, false] {
-        let calls: u64 = 0
-        let result = runOmarchyDoctorCommon("pc", ["PATH=/fixture"], { _, _ => true }, { argv, _ =>
-            calls += 1
-            if argv == ["omarchy", "version"] {
-                haoshoku_runtime.Outcome { code: 0, stdout: "4.6" }
-            } else if argv == ["omarchy", "icons", "list"] {
-                haoshoku_runtime.Outcome { code: 0, stdout: "Papercraft\n", stdoutCapped: failList }
-            } else {
-                assert argv == ["omarchy", "icons", "current"]
-                haoshoku_runtime.Outcome { code: 124, stderr: "private timeout detail", timedOut: true }
-            }
-        }, { => .Some(r#"{"iconSet":"Papercraft"}"#) })
-        let findings = result.report.findings
-        assert findings.len() == 1 && findings[0].class is .Unverified
-        if failList {
-            assert calls == 2 && findings[0].message == "`omarchy icons list` failed."
+test "doctor appearance rejects a capped icon list" {
+    assertDoctorIconCap(true)
+}
+
+test "doctor appearance rejects a capped current icon" {
+    assertDoctorIconCap(false)
+}
+
+priv fn assertDoctorIconCap(capList: bool) {
+    let calls: Vec<Vec<str>> = []
+    let result = runOmarchyDoctorCommon("pc", ["PATH=/fixture"], { _, _ => true }, { argv, _ =>
+        calls.push(argv.clone())
+        if argv == ["omarchy", "version"] {
+            haoshoku_runtime.Outcome { code: 0, stdout: "4.6" }
+        } else if argv == ["omarchy", "icons", "list"] {
+            haoshoku_runtime.Outcome { code: 0, stdout: "Papercraft\n", stdoutCapped: capList }
         } else {
-            assert calls == 3 && findings[0].message == "`omarchy icons current` failed."
+            assert argv == ["omarchy", "icons", "current"]
+            haoshoku_runtime.Outcome { code: 7, stdout: "Papercraft\n", stdoutCapped: true }
         }
-        assert !formatDoctorReport(result.report).contains("private timeout detail")
+    }, { => .Some(r#"{"iconSet":"Papercraft"}"#) })
+    let expected: Vec<Vec<str>> = [["omarchy", "version"], ["omarchy", "icons", "list"]]
+    if !capList { expected.push(["omarchy", "icons", "current"]) }
+    assert calls == expected
+    let findings = result.report.findings
+    assert findings.len() == 1 && findings[0].area == "appearance" && doctorExitCode(findings) == 1
+    assert findings[0].evidence == (if capList { "exit 0" } else { "exit 7" })
+    assert !formatDoctorReport(result.report).contains("Papercraft")
+}
+
+test "doctor appearance skips non-string icon sets when icons are unavailable" {
+    assertDoctorIconType("missing")
+}
+
+test "doctor appearance preserves icon list failure before slugging" {
+    assertDoctorIconType("exit")
+}
+
+test "doctor appearance reports blank icon lists before slugging" {
+    assertDoctorIconType("blank")
+}
+
+test "doctor appearance reports non-string icon slug failure" {
+    assertDoctorIconType("listed")
+}
+
+priv fn assertDoctorIconType(scenario: str) {
+    for value in ["true", "123", "[]", r#"{"private":true}"#] {
+        let calls: Vec<Vec<str>> = []
+        let result = runOmarchyDoctorCommon("iobox", ["PATH=/fixture"],
+            { name, _ => scenario != "missing" || name != "omarchy-icons-list" }, { argv, _ =>
+                calls.push(argv.clone())
+                if argv == ["omarchy", "version"] {
+                    haoshoku_runtime.Outcome { code: 0, stdout: "4.6" }
+                } else {
+                    assert argv == ["omarchy", "icons", "list"]
+                    haoshoku_runtime.Outcome { code: if scenario == "exit" { 7 } else { 0 },
+                        stdout: if scenario == "blank" { " \n\t\u{feff}" } else { "private set" } }
+                }
+            }, { => .Some("{\"iconSet\":\"unused\",\"iconSet\":$value}") })
+        let expected: Vec<Vec<str>> = [["omarchy", "version"]]
+        if scenario != "missing" { expected.push(["omarchy", "icons", "list"]) }
+        assert calls == expected
+        let found = result.report.findings
+        assert found.len() == 1 && found[0].area == (if scenario == "missing" { "capability" } else { "appearance" })
+        assert doctorExitCode(found) == (if scenario == "exit" { 0 } else { 1 })
+        if scenario == "exit" { assert found[0].class is .Unverified && found[0].evidence == "exit 7" }
+        if scenario == "blank" { assert found[0].message.contains("is not offered") }
+        if scenario == "listed" { assert found[0].message == "Appearance icon set check failed." }
+        assert !formatDoctorReport(result.report).contains("private")
     }
 }
