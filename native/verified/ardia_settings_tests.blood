@@ -1,0 +1,187 @@
+namespace haoshoku_verified
+
+priv fn ardiaFixture(root: str, original: str) -> str
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("$root/ardia")?
+    let path = "$root/ardia/config.json"
+    let fd = std.sys.Fs.open(path, .Truncate)?
+    defer std.sys.Fs.close(move fd)?
+    std.sys.Fs.write_all(fd, original)?
+    std.sys.set_file_mode(fd, 0o640)?
+    path
+}
+
+test "Ardia creates just the main-window preference under the chosen root" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let home = tmp.join("home")?
+        let external = tmp.join("external")?
+        for config in [external, ""] {
+            let result = configureArdiaSettings(home, config)
+            assert result.ok && result.changed && result.reason == "updated"
+            if !config.is_empty() { assert !std.sys.Fs.exists(home)? }
+            let root = if config.is_empty() { "$home/.config" } else { config.clone() }
+            let path = "$root/ardia/config.json"
+            assert std.sys.Fs.list("$root/ardia")?.len() == 1
+            assert (std.sys.Fs.stat(path)?.mode & 0o777) == 0o644
+            assert std.json.Value.parse(std.sys.Fs.read_text(path)?)? ==
+                std.json.Value.parse("{\"settings\":{\"openLinksInLittleArdia\":false}}")?
+        }
+    }
+}
+
+test "Ardia preserves unrelated values and permissions on atomic replacement" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let root = tmp.join("config")?
+        let prefix = "{\"theme\":\"é\",\"other\":{\"nested\":[1,null,9007199254740993]},"
+        let settings = "\"settings\":{\"sidebar\":\"left\",\"openLinksInLittleArdia\":"
+        for before in ["$prefix$settings true}}", "$prefix$settings 0}}"] {
+            let path = ardiaFixture(root, before)?
+            let old = std.sys.Fs.stat(path)?
+            assert configureArdiaSettings(root, root).changed
+            let current = std.sys.Fs.stat(path)?
+            assert (current.mode & 0o777) == 0o640 && current.file_id() != old.file_id()
+            assert std.json.Value.parse(std.sys.Fs.read_text(path)?)? ==
+                std.json.Value.parse("$prefix$settings false}}")?
+        }
+        let path = ardiaFixture(root, "{\"other\":true}")?
+        assert configureArdiaSettings(root, root).changed
+        assert std.json.Value.parse(std.sys.Fs.read_text(path)?)? ==
+            std.json.Value.parse("{\"other\":true,\"settings\":{\"openLinksInLittleArdia\":false}}")?
+    }
+}
+
+test "Ardia leaves an already correct document byte-identical" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let root = tmp.join("config")?
+        let original = " {\"settings\": {\"openLinksInLittleArdia\":false}}\r\n"
+        let path = ardiaFixture(root, original)?
+        let old = std.sys.Fs.stat(path)?
+        let result = configureArdiaSettings(root, root)
+        assert result.ok && !result.changed && result.reason == "unchanged"
+        assert std.sys.Fs.stat(path)?.file_id() == old.file_id()
+        assert std.sys.Fs.read_text(path)? == original
+    }
+}
+
+test "Ardia refuses malformed JSON and invalid shapes without replacement" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let root = tmp.join("config")?
+        for text in ["", "{bad", "{}{}", "[]", "null", "42", "{\"settings\":[]}",
+            "{\"settings\":null}", "{\"settings\":false}", "{\"x\":\"\\ud800\"}",
+            "{\"settings\":{},\"settings\":null}"] {
+            let path = ardiaFixture(root, text)?
+            let old = std.sys.Fs.stat(path)?
+            let result = configureArdiaSettings(root, root)
+            assert !result.ok && !result.changed && result.reason == "invalid-config"
+            assert std.sys.Fs.stat(path)?.file_id() == old.file_id()
+            assert std.sys.Fs.read_text(path)? == text
+        }
+    }
+}
+
+test "Ardia refuses invalid UTF-8 even within a JSON string" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let root = tmp.join("config")?
+        let path = ardiaFixture(root, "")?
+        let bytes: Vec<u8> = [123, 34, 120, 34, 58, 34, 255, 34, 125]
+        std.sys.Fs.write(path, bytes)?
+        assert configureArdiaSettings(root, root).reason == "invalid-config"
+        assert std.sys.Fs.read(path)? == bytes
+    }
+}
+
+test "Ardia rejects unsafe paths, linked parents and non-directory parents" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let home = tmp.join("home")?
+        let root = "$home/.config"
+        let other = tmp.join("other")?
+        std.sys.Fs.make_dir_all(home)?
+        assert configureArdiaSettings("relative", root).reason == "unsafe-target"
+        assert configureArdiaSettings(home, "relative").reason == "unsafe-target"
+        assert configureArdiaSettings(home, "$home/../escape").reason == "unsafe-target"
+        std.sys.Fs.symlink(other, root)?
+        assert configureArdiaSettings(home, "").reason == "unsafe-target"
+        std.sys.Fs.remove(root)?
+        std.sys.Fs.make_dir_all(root)?
+        let dir = "$root/ardia"
+        std.sys.Fs.symlink(other, dir)?
+        assert configureArdiaSettings(home, "").reason == "unsafe-target"
+        assert !std.sys.Fs.exists(other)?
+        std.sys.Fs.make_dir_all(other)?
+        assert configureArdiaSettings(home, "").reason == "unsafe-target"
+        assert std.sys.Fs.list(other)?.is_empty()
+        std.sys.Fs.remove(dir)?
+        std.sys.write_text(dir, "keep")?
+        assert configureArdiaSettings(home, "").reason == "unsafe-target"
+        assert std.sys.Fs.read_text(dir)? == "keep"
+    }
+}
+
+test "Ardia refuses linked and non-regular config files" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let home = tmp.join("home")?
+        let dir = "$home/.config/ardia"
+        std.sys.Fs.make_dir_all(dir)?
+        let path = "$dir/config.json"
+        let other = tmp.join("other")?
+        std.sys.write_text(other, "{}")?
+        std.sys.Fs.symlink(other, path)?
+        let result = configureArdiaSettings(home, "")
+        assert !result.ok && !result.changed && result.reason == "unsafe-target"
+        assert std.sys.Fs.read_text(other)? == "{}"
+        std.sys.Fs.remove(path)?
+        std.sys.Fs.make_dir_all(path)?
+        assert configureArdiaSettings(home, "").reason == "unsafe-target"
+        assert std.sys.Fs.stat(path)?.kind is .Dir
+    }
+}
+
+test "Ardia discards staged data when the inspected file has changed" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let root = tmp.join("config")?
+        let path = ardiaFixture(root, "{}")?
+        let old = std.sys.Fs.stat(path)?
+        std.sys.Fs.rename(path, "$root/original")?
+        let _ = ardiaFixture(root, "concurrent edit")?
+        let result = publishArdia("$root/ardia", .Some(old), "replacement") ?? false
+        assert !result
+        assert std.sys.Fs.list("$root/ardia")?.len() == 1
+        assert std.sys.Fs.read_text(path)? == "concurrent edit"
+        assert std.sys.Fs.read_text("$root/original")? == "{}"
+    }
+}
+
+test "Ardia refuses to read a replacement descriptor" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let root = tmp.join("config")?
+        let path = ardiaFixture(root, "{}")?
+        let old = std.sys.Fs.lstat(path)?
+        std.sys.Fs.rename(path, "$root/original")?
+        let _ = ardiaFixture(root, "replacement")?
+        let _ = readArdia(path, old) catch {
+            std.sys.IoError { kind, .. } => {
+                assert kind is .Invalid
+                return
+            }
+        }
+        assert false
+    }
+}
