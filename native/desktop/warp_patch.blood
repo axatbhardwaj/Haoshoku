@@ -1,0 +1,119 @@
+namespace haoshoku_desktop
+
+priv struct WarpEdit { end: u64, text: str }
+
+priv fn addWarpEdit(mut edits: Map<u64, WarpEdit>, mut offsets: Vec<u64>,
+    start: u64, end: u64, text: str) {
+    if (try edits.get(start)) is .Ok(previous) {
+        let prefix = previous.text
+        edits.insert(start, WarpEdit { end, text: "$prefix$text" })
+    } else {
+        edits.insert(start, WarpEdit { end, text: text.clone() })
+        offsets.push(start)
+    }
+}
+
+priv fn warpQuote(path: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(path.len() + 2)
+    out.push_byte(34)
+    for at in 0..path.len() {
+        let byte = path.byte(at)
+        if byte == 34 || byte == 92 {
+            out.push_byte(92)
+            out.push_byte(byte)
+        } else if byte == 10 {
+            out.push_str("\\n")
+        } else if byte < 32 || byte == 127 {
+            let hex = std.text.fmt_hex_u64(byte.to_u64(), 4)
+            out.push_str("\\u$hex")
+        } else {
+            out.push_byte(byte)
+        }
+    }
+    out.push_byte(34)
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn planWarpEdits(before: str, scan: WarpScan, values: Vec<str>,
+    mut edits: Map<u64, WarpEdit>, mut offsets: Vec<u64>) {
+    let first = before.find("\n") ?? 0
+    let newline = if first > 0 && before.byte(first - 1) == 13 { "\r\n" } else { "\n" }
+    let append = ""
+    for table in 0..2 {
+        let missing = ""
+        let start: u64 = if table == 0 { 0 } else { 2 }
+        let end: u64 = if table == 0 { 2 } else { 3 }
+        for field in start..end {
+            if scan.values[field] is .Some(span) {
+                addWarpEdit(mut edits, mut offsets, span.start, span.end, values[field])
+            } else {
+                let key = WARP_FIELDS[field]
+                let value = values[field]
+                missing.push("$key = $value$newline")
+            }
+        }
+        if missing.is_empty() { continue }
+        let headerEnd = scan.headers[table]
+        if headerEnd > 0 {
+            let insertion = if before.byte(headerEnd - 1) == 10 { missing } else { "$newline$missing" }
+            addWarpEdit(mut edits, mut offsets, headerEnd, headerEnd, insertion)
+        } else {
+            let name = WARP_TABLES[table]
+            if !append.is_empty() { append.push(newline) }
+            append.push("[$name]$newline$missing")
+        }
+    }
+    if append.is_empty() { return }
+    let gap = ""
+    if (try edits.get(before.len())).is_ok() {
+        gap.push(newline)
+    } else if !before.is_empty() {
+        if !before.ends_with("\n") { gap.push(newline) }
+        if !before.ends_with("\n\n") && !before.ends_with("\n\r\n") { gap.push(newline) }
+    }
+    addWarpEdit(mut edits, mut offsets, before.len(), before.len(), "$gap$append")
+}
+
+// Independently scan the result for all three expected values and compare
+// every original byte outside the authorized replacements and additions.
+priv fn validWarpPatch(before: str, after: str, values: Vec<str>,
+    edits: Map<u64, WarpEdit>, offsets: Vec<u64>) -> bool {
+    let .Some(scan) = scanWarp(after) else { return false }
+    for field in 0..3 {
+        let .Some(span) = scan.values[field] else { return false }
+        if after[span.start..span.end] != values[field] { return false }
+    }
+    let beforeAt: u64 = 0
+    let afterAt: u64 = 0
+    for offset in offsets {
+        let edit = edits.get(offset) catch { std.NotFound { .. } => return false }
+        let unchanged = before[beforeAt..offset].clone()
+        if !std.text.matches_at(after, afterAt, unchanged) { return false }
+        afterAt += unchanged.len()
+        if !std.text.matches_at(after, afterAt, edit.text) { return false }
+        afterAt += edit.text.len()
+        beforeAt = edit.end
+    }
+    before[beforeAt..before.len()] == after[afterAt..after.len()]
+}
+
+pub fn patchWarpSettings(before: str, themePath: str) -> Option<str> {
+    let .Some(scan) = scanWarp(before) else { return .None }
+    let path = warpQuote(themePath)
+    let values: Vec<str> = ["false", "{ custom = { name = \"Elysian\", path = $path } }", "77"]
+    let edits: Map<u64, WarpEdit> = Map.new()
+    let offsets: Vec<u64> = []
+    planWarpEdits(before, scan, values, mut edits, mut offsets)
+    offsets.sort()
+    let after = ""
+    let at: u64 = 0
+    for offset in offsets {
+        let edit = edits.get(offset) catch { std.NotFound { .. } => return .None }
+        after.push(before[at..offset].clone())
+        after.push(edit.text)
+        at = edit.end
+    }
+    after.push(before[at..before.len()].clone())
+    if !validWarpPatch(before, after, values, edits, offsets) { return .None }
+    .Some(after)
+}
