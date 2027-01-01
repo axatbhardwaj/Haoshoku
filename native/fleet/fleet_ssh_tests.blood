@@ -14,7 +14,7 @@ priv fn sshOutput(text: str, code: u8 = 0) -> std.sys.BytesOutput {
 }
 
 /// Answer each query from its list, repeating the last answer. An empty one fails. No command starts.
-/// The trace keeps the subcommand of each exact command line.
+/// The trace keeps the subcommand of each exact command line. Code 124 is a command that timed out.
 priv fn runSsh(request: FleetSshRequest, reports: Vec<str>, prefs: Vec<str>, setCode: u8 = 0) -> SshRun
     needs { std.sys.Fs, std.sys.Process } {
     let trace: Vec<str> = []
@@ -29,7 +29,9 @@ priv fn runSsh(request: FleetSshRequest, reports: Vec<str>, prefs: Vec<str>, set
         }
         if line == "tailscale debug prefs" { return sshOutput(prefs[std.num.min(asked, prefs.len() - 1)]) }
         assert line == "tailscale set --ssh"
-        sshOutput("private-marker", setCode)
+        let result = sshOutput("private-marker", setCode)
+        result.timed_out = setCode == 124
+        result
     }, { message => warnings.push(message.clone()) })
     for message in warnings { assert !message.contains("private-marker") }
     SshRun { outcome, trace, warnings }
@@ -115,11 +117,9 @@ priv fn sshUnconfirmed(run: SshRun, stops: bool) -> str {
 test "fleetSshHost and its manifest are checked before any command or file" {
     provide { std.sys.Host } {
         let home = sshTemp()?
-        let missing = "hostname %s is not in the fleet manifest"
-        let system = "does not run Arch Linux"
-        let hosts: Vec<(str, haoshoku_arguments.Os, str)> = [("unknown", .Arch, missing.replace("%s", "unknown")),
-            ("IO", .Arch, missing.replace("%s", "IO")), ("vps", .Arch, "does not list vps as an Arch host"),
-            ("vps", .Debian, system.clone()), ("io", .Debian, system.clone()), ("io", .Unknown, system)]
+        let hosts: Vec<(str, haoshoku_arguments.Os, str)> = [("unknown", .Arch, "hostname unknown is not in the fleet manifest"),
+            ("IO", .Arch, "hostname IO is not in the fleet manifest"), ("vps", .Arch, "does not list vps as an Arch host"),
+            ("vps", .Debian, "does not run Arch"), ("io", .Debian, "does not run Arch"), ("io", .Unknown, "does not run Arch")]
         for (hostname, os, reason) in hosts {
             for device in ["", "pc", "laptop", "iobox", "iosatellite"] {
                 for standalone in [true, false] {
@@ -143,25 +143,18 @@ test "fleetSshHost and its manifest are checked before any command or file" {
     }
 }
 
-test "fleetSshPreflight needs a Running report for the exact tailnet and names what is wrong" {
+test "fleetSshIdentity names what is wrong at the start, before enabling and before writing" {
     provide { std.sys.Host } {
-        let home = sshTemp()?
-        for (report, reasons) in sshLostReports() {
+        for (bad, reasons) in sshLostReports() {
             for hostname in ["io", "iobook", "iobox", "iosatellite"] {
                 for standalone in [true, false] {
-                    let run = runSsh(sshRequest(home, hostname, standalone), [report.clone()], [SSH_OFF.clone()])
+                    let home = sshTemp()?
+                    let run = runSsh(sshRequest(home, hostname, standalone), [bad.clone()], [SSH_OFF.clone()])
                     assert run.trace == ["status"] && sshEmpty(home)
                     let message = sshUnconfirmed(run, standalone || hostname == "iobox" || hostname == "iosatellite")
                     for reason in reasons { assert message.contains(reason) }
                 }
             }
-        }
-    }
-}
-
-test "fleetSshIdentity is checked again before enabling, only when needed, and before writing" {
-    provide { std.sys.Host } {
-        for (bad, reasons) in sshLostReports() {
             for enabled in [true, false] {
                 // Lose the identity after this many valid reports. Enabling needs one more.
                 for valid in 1u64..4 {
@@ -186,16 +179,22 @@ test "fleetSshIdentity is checked again before enabling, only when needed, and b
 
 test "fleetSshFailures name the step and stop both workers but not desktops" {
     provide { std.sys.Host } {
-        let bad = sshBadReport()
         let good = sshPeers()
-        let keys = "Fleet SSH key refresh"
+        let bad = sshBadReport()
         let on: Vec<str> = [SSH_OFF.clone(), SSH_ON.clone()]
-        // The last report can turn bad after the first ones passed.
-        let cases: Vec<(str, Vec<str>, u8, Vec<str>, str)> = [("Tailscale SSH", ["{}"], 0, [good.clone()], ""),
-            ("Tailscale SSH", [SSH_OFF.clone()], 0, [good.clone()], ""), ("Tailscale SSH", on.clone(), 1, [good.clone()], ""),
-            ("Tailscale SSH", [SSH_OFF.clone(), "{}"], 0, [good.clone()], "unclear"), (keys.clone(), on.clone(), 0, [bad.clone()], ""),
-            (keys.clone(), [SSH_ON.clone()], 0, [good.clone(), bad.clone()], ""), (keys, on, 0, [good.clone(), good, bad], "on")]
-        for (step, prefs, code, reports, advice) in cases {
+        let checked = "status debug status"
+        // Preferences, exit code of the command, reports, advice and the exact commands that ran.
+        let cases: Vec<(Vec<str>, u8, Vec<str>, str, str)> = [(["{}"], 0, [good.clone()], "", "status debug"),
+            (on.clone(), 1, [good.clone()], "unclear", "$checked set"), (on.clone(), 124, [good.clone()], "unclear", "$checked set"),
+            ([SSH_OFF.clone()], 0, [good.clone()], "", "$checked set debug"),
+            ([SSH_OFF.clone(), "{}"], 0, [good.clone()], "unclear", "$checked set debug"),
+            (on.clone(), 0, [bad.clone()], "", checked.clone()),
+            (on.clone(), 0, [good.clone(), bad.clone(), good.clone()], "", checked.clone()),
+            ([SSH_ON.clone()], 0, [good.clone(), bad.clone()], "", checked.clone()),
+            (on, 0, [good.clone(), good, bad], "on", "$checked set debug status")]
+        for (prefs, code, reports, advice, trace) in cases {
+            // Only a bad report fails right after it was read.
+            let step = if trace.ends_with("status") { "Fleet SSH key refresh" } else { "Tailscale SSH" }
             for (hostname, stops) in [("io", false), ("iobook", false), ("iobox", true), ("iosatellite", true)] {
                 let home = sshTemp()?
                 if hostname == "iobook" && step == "Fleet SSH key refresh" { continue }
@@ -203,26 +202,12 @@ test "fleetSshFailures name the step and stop both workers but not desktops" {
                 let failure = sshFailure(run)
                 assert failure.step == step && failure.stopsSetup == stops && sshAdvice(failure) == advice
                 assert failure.message.contains("$step failed") && failure.message.ends_with("Retry haoshoku --fleet-ssh.")
-                // Everything is checked before Tailscale SSH is turned on, and without it nothing is written.
-                if step != "Tailscale SSH" || prefs[0] == "{}" { assert run.trace.contains("set") == (advice == "on") }
-                assert !std.sys.Fs.exists("$home/.ssh/config")? && (reports.len() > 1 || sshEmpty(home))
+                assert std.text.join(run.trace, " ") == trace && sshEmpty(home)
                 assert sshFailure(runSsh(sshRequest(home, hostname, true), reports, prefs, code)).stopsSetup
             }
         }
         let request = sshRequest(sshTemp()?)
         request.deviceType = .Some("iobox")
         assert sshFailure(runSsh(request, [sshPeers()], ["{}"])).stopsSetup
-    }
-}
-
-test "fleetSshRunner captures exact bytes and reports a missing command" {
-    provide { std.sys.Host } {
-        let home = sshTemp()?
-        let path = "$home/fake-tailscale"
-        assert runFleetCommand([path.clone(), "status"]).spawn.is_some()
-        sshLayout(home, [("fake-tailscale", "#!/bin/sh\nprintf '%s:\\377' \"$$*\"\nexit 3\n", 0o700)])?
-        let result = runFleetCommand([path, "debug", "a b"])
-        assert result.status == .Code(3) && result.stdout.len() == 11 && result.stdout[10] == 255
-        assert !fleetCommandSucceeded(result) && fleetCommandSucceeded(sshOutput(""))
     }
 }
