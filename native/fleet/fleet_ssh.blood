@@ -1,0 +1,131 @@
+namespace haoshoku_fleet
+
+/// Full setup passes the selected device. Standalone mode refuses what full setup may skip.
+pub struct FleetSshRequest {
+    home: str,
+    hostname: str,
+    os: haoshoku_arguments.Os,
+    deviceType: Option<str> = .None,
+    standalone: bool = false,
+    source: haoshoku_shared.FleetSource = .Packaged,
+}
+/// StopsSetup is true for standalone mode and both workers. Desktops continue. A machine or network
+/// that is not confirmed at the start is a warning and Skipped there.
+pub struct FleetSshFailure { step: str, message: str, stopsSetup: bool }
+pub enum FleetSshOutcome { Configured, Skipped(str), Failed(FleetSshFailure) }
+
+priv const FLEET_SSH_TAILSCALE_STEP: str = "Tailscale SSH"
+
+/// Production runner. Output is captured and never printed.
+pub fn runFleetCommand(argv: Vec<str>) -> std.sys.BytesOutput needs { std.sys.Process } {
+    let command = std.sys.command(argv[0])
+    command.args = argv.slice(1, argv.len())
+    std.sys.run_bytes(command, 0) catch {
+        std.sys.IoError { kind, path } => std.sys.BytesOutput {
+            status: .Unknown, stdout: [], spawn: .Some(std.sys.io(kind, path)),
+        },
+    }
+}
+
+/// Set up SSH to the other fleet hosts. Nothing runs before the exact Arch host is known,
+/// and nothing changes before a fresh Running report for the fleet tailnet.
+/// Warnings are already delivered, including one for each file left alone to protect user content.
+/// The caller reports a failure and decides whether to continue.
+/// Tailscale SSH stays enabled if a later step fails.
+pub fn configureFleetSsh(request: FleetSshRequest, runner: Vec<str> -> std.sys.BytesOutput,
+    warn: str -> ()) -> FleetSshOutcome needs { std.sys.Fs, std.sys.Process } {
+    let stops = request.standalone || haoshoku_shared.isEngineeringWorker(request.deviceType ?? "")
+    let fleet = haoshoku_shared.loadFleet(request.source) catch {
+        haoshoku_shared.FleetError { message } =>
+            return .Failed(FleetSshFailure { step: "Fleet manifest", message, stopsSetup: stops }),
+    }
+    let .Some(host) = haoshoku_shared.getArchFleetHost(fleet, request.hostname, request.os) else {
+        let name = request.hostname
+        let reason = if request.os != .Arch { "this machine does not run Arch Linux" }
+            else if haoshoku_shared.lookupHost(fleet, name).is_none() { "hostname $name is not in the fleet manifest" }
+            else { "the fleet manifest does not list $name as an Arch host" }
+        return unconfirmedFleetSsh("Fleet host", reason, stops, warn)
+    }
+    if request.deviceType.is_none() { stops = request.standalone || haoshoku_shared.isEngineeringWorker(host.deviceType ?? "") }
+    let report = confirmFleetNetwork(fleet, runner) catch {
+        FleetSshFailed { step, message } => return unconfirmedFleetSsh(step, message, stops, warn),
+    }
+    applyFleetSsh(request.home, fleet, host.hostname, report, runner, warn) catch {
+        FleetSshFailed { step, message } => {
+            let text = "$step failed: $message. Retry haoshoku --fleet-ssh."
+            return .Failed(FleetSshFailure { step, message: text, stopsSetup: stops })
+        },
+    }
+    .Configured
+}
+
+priv fn unconfirmedFleetSsh(step: str, reason: str, stops: bool, warn: str -> ()) -> FleetSshOutcome {
+    let message = "Fleet SSH was not set up: $reason. Nothing was changed. Retry haoshoku --fleet-ssh."
+    if stops { return .Failed(FleetSshFailure { step: step.clone(), message, stopsSetup: true }) }
+    warn(message)
+    .Skipped(message)
+}
+
+/// Plan once before enabling Tailscale SSH and again from the newest report before writing.
+priv fn applyFleetSsh(home: str, fleet: haoshoku_shared.Fleet, own: str, first: str,
+    runner: Vec<str> -> std.sys.BytesOutput, warn: str -> ()) needs { std.sys.Fs, std.sys.Process }
+    fails { FleetSshFailed } {
+    let _ = planFleetSsh(std.path.join(home, ".ssh"), fleet, own, first)?
+    if !fleetSshEnabled(runner)? {
+        let _ = confirmFleetNetwork(fleet, runner)?
+        if !fleetCommandSucceeded(runner(["tailscale", "set", "--ssh"])) {
+            fail FleetSshFailed { step: FLEET_SSH_TAILSCALE_STEP.clone(), message: "tailscale set --ssh failed. Run it for details" }
+        }
+        if !fleetSshEnabled(runner)? {
+            fail FleetSshFailed { step: FLEET_SSH_TAILSCALE_STEP.clone(), message: "RunSSH: true was not verified" }
+        }
+    }
+    publishFleetSsh(home, fleet, own, confirmFleetNetwork(fleet, runner)?, warn)?
+}
+
+/// The shared check decides. Only the reason is read from the same answer, never quoting it.
+priv fn confirmFleetNetwork(fleet: haoshoku_shared.Fleet, runner: Vec<str> -> std.sys.BytesOutput) -> str
+    fails { FleetSshFailed } {
+    let answer = std.sys.BytesOutput { status: .Unknown, stdout: [] }
+    haoshoku_shared.readFleetStatus(fleet) { argv =>
+        let result = runner(argv)
+        answer = result.clone()
+        result
+    } catch {
+        haoshoku_shared.FleetError { .. } => {
+            let message = if fleetCommandSucceeded(answer) { fleetNetworkMismatch(answer.stdout, fleet.tailnet) }
+                else { "Tailscale could not be read, so the network is not confirmed" }
+            fail FleetSshFailed { step: FLEET_SSH_TAILSCALE_STEP.clone(), message }
+        },
+    }
+}
+
+priv fn fleetNetworkMismatch(report: Vec<u8>, tailnet: str) -> str {
+    let wrong: Vec<str> = []
+    try {
+        let fields = fleetSshDocument(std.text.from_utf8_slice(report)?)?
+        while fields.next_field()? is .Some(field) {
+            if field.key_eq("BackendState") && field.value.as_str()? != "Running" { wrong.push("Tailscale is not running") }
+            if field.key_eq("MagicDNSSuffix") && field.value.as_str()? != tailnet {
+                wrong.push("this machine is not on the fleet network $tailnet")
+            }
+        }
+    } catch {
+        std.json.Bad { .. } => wrong = [],
+        std.Malformed { .. } => wrong = [],
+    }
+    if wrong.is_empty() { "the Tailscale status is malformed, so the network is not confirmed" } else { std.text.join(wrong, " and ") }
+}
+
+priv fn fleetCommandSucceeded(result: std.sys.BytesOutput) -> bool {
+    result.spawn.is_none() && result.status == .Code(0) && !result.timed_out && !result.truncated
+}
+
+priv fn fleetSshEnabled(runner: Vec<str> -> std.sys.BytesOutput) -> bool fails { FleetSshFailed } {
+    let result = runner(["tailscale", "debug", "prefs"])
+    let text = std.text.from_utf8_slice(result.stdout) ?? ""
+    if fleetCommandSucceeded(result) {
+        if fleetSshPreference(text) is .Some(enabled) { return enabled }
+    }
+    fail FleetSshFailed { step: FLEET_SSH_TAILSCALE_STEP.clone(), message: "Cannot inspect tailscale debug prefs" }
+}
