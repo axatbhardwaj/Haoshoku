@@ -1,0 +1,105 @@
+namespace haoshoku_fleet
+
+/// Before publication temp holds the new file. Afterwards it holds the previous one,
+/// or a second name for a file that did not exist.
+priv struct FleetSshStage { file: u64, temp: str, id: std.sys.FileId, published: bool = false }
+/// The named step that failed and a message safe to print.
+priv struct FleetSshFailed { step: str, message: str }
+
+priv fn fleetSshIo(kind: std.sys.IoKind, path: str) -> str { "${kind.message()}: $path" }
+
+/// Replace all changed files or none. Returns leftover paths that could not be removed.
+priv fn publishFleetSsh(plan: FleetSshPlan) -> Vec<str> needs { std.sys.Fs } fails { FleetSshFailed } {
+    let directories: Vec<str> = []
+    let stages: Vec<FleetSshStage> = []
+    let step = FLEET_SSH_CONFIG_STEP.clone()
+    let message = try {
+        for path in plan.layout.missing {
+            std.sys.Fs.create_dir_mode(path, 0o700)?
+            directories.push(path.clone())
+        }
+        for i in 0..plan.files.len() {
+            step = plan.files[i].step.clone()
+            if fleetSshChanged(plan.files[i]) { stages.push(stageFleetSsh(plan.files[i], i)?) }
+        }
+        for stage in mut stages {
+            step = plan.files[stage.file].step.clone()
+            replaceFleetSsh(plan.files[stage.file], mut stage)?
+        }
+        let leftovers: Vec<str> = []
+        for stage in stages {
+            std.sys.Fs.remove(stage.temp) catch { std.sys.IoError { .. } => leftovers.push(stage.temp.clone()) }
+        }
+        return leftovers
+    } catch {
+        std.sys.IoError { kind, path } => fleetSshIo(kind, path),
+        FleetSshProblem { message } => message,
+    }
+    let kept = rollbackFleetSsh(plan, stages, directories)
+    if !kept.is_empty() {
+        let paths = std.text.join(kept, ", ")
+        message = "$message. Could not undo every change, check $paths"
+    }
+    fail FleetSshFailed { step, message }
+}
+
+priv fn fleetSshChanged(file: FleetSshFile) -> bool {
+    if file.original is .Some(original) { original.bytes != file.bytes } else { true }
+}
+
+priv fn stageFleetSsh(file: FleetSshFile, index: u64) -> FleetSshStage
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let (name, fd) = std.sys.AtomicFile.create(file.target, 0o600)?.into_parts()
+    errdefer dropFleetSshStage(name)
+    defer std.sys.Fs.close(move fd)?
+    std.sys.Fs.write_all(fd, file.bytes)?
+    let mode: u32 = if file.original is .Some(original) { original.mode } else { 0o600 }
+    std.sys.set_file_mode(fd, mode)?
+    let id = fleetSshId(std.sys.Fs.stat_fd(fd)?, file.target)?
+    let temp = name.to_str() catch { std.Malformed { .. } => fail std.sys.io(.Invalid, file.target) }
+    FleetSshStage { file: index, temp, id }
+}
+
+priv fn dropFleetSshStage(name: std.path.OsPath) needs { std.sys.Fs } { std.sys.Fs.remove_os(name) ?? () }
+
+/// Swap in one step, then prove that exactly the inspected file came out.
+/// A new file is linked, which refuses any name that appeared meanwhile.
+priv fn replaceFleetSsh(file: FleetSshFile, mut stage: FleetSshStage)
+    needs { std.sys.Fs } fails { FleetSshProblem, std.sys.IoError } {
+    if file.original is .Some(original) {
+        std.sys.Fs.exchange(stage.temp, file.target)?
+        stage.published = true
+        let same = try { readFleetSshOriginal(stage.temp)? == original } catch {
+            FleetSshProblem { .. } => false,
+            std.sys.IoError { .. } => false,
+        }
+        if !same { fail FleetSshProblem { message: "${file.path} changed during setup" } }
+    } else {
+        std.sys.Fs.link_os(std.path.OsPath.from_str(stage.temp), std.path.OsPath.from_str(file.target))?
+        stage.published = true
+    }
+}
+
+/// Restore the same files, not copies. Never removes a name that holds someone else's file.
+priv fn rollbackFleetSsh(plan: FleetSshPlan, stages: Vec<FleetSshStage>, directories: Vec<str>) -> Vec<str>
+    needs { std.sys.Fs } {
+    let kept: Vec<str> = []
+    for n in 0..stages.len() {
+        let stage = stages[stages.len() - 1 - n].clone()
+        let file = plan.files[stage.file].clone()
+        try {
+            if stage.published {
+                if fleetSshId(std.sys.Fs.lstat(file.target)?, file.target)? != stage.id { fail std.sys.io(.WouldBlock, file.target) }
+                if file.original.is_some() { std.sys.Fs.exchange(stage.temp, file.target)? }
+                else { std.sys.Fs.remove(file.target)? }
+            }
+            if fleetSshId(std.sys.Fs.lstat(stage.temp)?, stage.temp)? != stage.id { fail std.sys.io(.WouldBlock, stage.temp) }
+            std.sys.Fs.remove(stage.temp)?
+        } catch { std.sys.IoError { .. } => kept.push(stage.temp.clone()) }
+    }
+    for n in 0..directories.len() {
+        let path = directories[directories.len() - 1 - n].clone()
+        std.sys.Fs.remove(path) catch { std.sys.IoError { .. } => kept.push(path) }
+    }
+    kept
+}
