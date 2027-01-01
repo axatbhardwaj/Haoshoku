@@ -162,9 +162,11 @@ test "Bash upgrades linked settings and keeps legacy and collision backups besid
             assert std.sys.Fs.read_text("${link}.bak")? == "old fragment\n"
             assert std.sys.Fs.read_text(backup)? == "first collision\n"
             assert std.sys.Fs.read_link("${backup}.1")? == "absent"
-            assert std.sys.Fs.read_text("${backup}.2")? == "old fragment\n"
-            let reported = "${fixture.home}/.config/haoshoku/bashrc.bak.$stamp.2"
-            assert notes == ["Backed up existing bashrc to $reported", "Added Haoshoku Bash additions to ~/.bashrc"]
+            assertDesktopFile("${backup}.2", "old fragment\n", 0o640)?
+            let requested = "${fixture.home}/.config/haoshoku/bashrc"
+            let reported = "$requested.bak.$stamp.2"
+            assert notes == ["Backed up existing bashrc to $reported. Updated linked setting $requested at $fragment.",
+                "Added Haoshoku Bash additions to ~/.bashrc"]
             assert std.sys.Fs.list("${fixture.root}/profile")?.len() == 2
             let fragmentId = std.sys.Fs.lstat(fragment)?.inode
             notes.clear()
@@ -231,7 +233,12 @@ test "Bash leaves startup alone when the fragment source or destination fails" {
             desktopFixture("${fixture.root}/configs/bash/haoshoku.bash", BASH_FIXTURE)?
             std.sys.Fs.make_dir_all("${fixture.home}/.config/haoshoku")?
             std.sys.Fs.symlink("missing-dir/target", fixture.fragment)?
-            assertRefusalWithoutWrites(fixture.home) { (try configureBash(fixture.home, fixture.root)).is_err() }?
+            let notes: Vec<str> = []
+            let before = parityTree(fixture.home)?
+            let result = configureBashWithInfo(fixture.home, fixture.root, { msg => notes.push(msg.clone()) })?
+            assert !result.changed && !result.bashrcChanged
+            assert notes.len() == 1 && notes[0].contains("link chain")
+            assertSameParityTree(fixture.home, before)?
         }?
     }
 }
