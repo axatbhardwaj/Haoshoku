@@ -1,0 +1,89 @@
+namespace haoshoku_tooling
+
+test "installer selects fixed sinks and passes options and outcomes through" {
+    let cases: Vec<(InstallerSink, str)> = [
+        (.Bash, r#""$@" | bash"#),
+        (.BashStdin, r#""$@" | bash -"#),
+        (.SudoBashStdin, r#""$@" | sudo bash -"#),
+        (.Sh, r#""$@" | sh"#),
+        (.RustupSh, r#""$@" | sh -s -- -y"#),
+    ]
+    let opts = haoshoku_runtime.Options {
+        cwd: "/fixture", env: .Some(["PATH=/fixture/bin"]), timeoutMs: 2000, ignoreInput: true,
+        stdout: .Quiet, stderr: .Forward,
+    }
+    let calls: u64 = 0
+    for (sink, script) in cases {
+        let out = runInstaller("/fixture/fake curl", ["-L", "https://example.invalid/"], sink, opts) {
+            argv, options =>
+            calls += 1
+            assert argv == ["bash", "-c", "set -o pipefail; $script", "installer",
+                "/fixture/fake curl", "-q", "-L", "https://example.invalid/"]
+            assert options.cwd == "/fixture" && options.env == .Some(["PATH=/fixture/bin"])
+            assert options.timeoutMs == 2000 && options.ignoreInput
+            assert options.stdout is .Quiet && options.stderr is .Forward
+            haoshoku_runtime.Outcome { code: 124, timedOut: true, stderr: "expired" }
+        }
+        assert out.code == 124 && out.timedOut && out.stderr == "expired"
+    }
+    assert calls == 5
+}
+
+priv fn installerFixture(path: str, script: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Truncate)?
+    defer std.sys.Fs.close(move fd)?
+    std.sys.Fs.write_all(fd, script)?
+    std.sys.set_file_mode(fd, 0o700)?
+}
+
+test "fakePipeline preserves literal curl argv and bytes and reports either failure" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let dir = tmp.path()
+        let curl = tmp.join("fake curl")?
+        installerFixture(curl, r#"#!/bin/sh
+printf '%s\n' "$@" > recorded
+printf '\000\377\n\n'
+exit "$PRODUCER_STATUS"
+"#)?
+        installerFixture(tmp.join("bash")?, r#"#!/bin/sh
+if [ "$1" = -c ]; then exec /bin/bash "$@"; fi
+printf '%s\n' "$@" > sink-argv
+/bin/cat > received
+exit "$SINK_STATUS"
+"#)?
+        installerFixture(tmp.join("sudo")?, r#"#!/bin/sh
+printf '%s\n' "$@" > sudo-argv
+exec "$@"
+"#)?
+
+        let literal = r#"$(printf wrong) ; * "$HOME""#
+        let received = tmp.join("received")?
+        let sudoTrace = tmp.join("sudo-argv")?
+        let expected: Vec<u8> = [0, 255, 10, 10]
+        let cases: Vec<(InstallerSink, str, str, u8, str)> = [
+            (.BashStdin, "0", "0", 0, ""),
+            (.SudoBashStdin, "0", "0", 0, "bash\n-\n"),
+            (.SudoBashStdin, "7", "0", 7, "bash\n-\n"),
+            (.BashStdin, "0", "9", 9, ""),
+        ]
+        for (sink, producerStatus, sinkStatus, code, sudoArgv) in cases {
+            std.sys.write_text(sudoTrace, "")?
+            std.sys.write_text(received, "")?
+            let opts = haoshoku_runtime.Options {
+                cwd: dir.clone(), env: .Some(["PATH=$dir", "HOME=$dir",
+                    "PRODUCER_STATUS=$producerStatus", "SINK_STATUS=$sinkStatus"]),
+                ignoreInput: true,
+            }
+            let out = runInstaller(curl, ["-fsSL", literal.clone(), ""], sink, opts) { argv, options =>
+                haoshoku_runtime.execute(argv, options)
+            }
+            assert out.code == code
+            assert std.sys.Fs.read_text(tmp.join("recorded")?)? == "-q\n-fsSL\n$literal\n\n"
+            assert std.sys.Fs.read_text(tmp.join("sink-argv")?)? == "-\n"
+            assert std.sys.Fs.read_text(sudoTrace)? == sudoArgv
+            assert std.sys.Fs.read(received)? == expected
+        }
+    }
+}

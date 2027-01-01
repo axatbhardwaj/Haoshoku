@@ -1,0 +1,23 @@
+namespace haoshoku_tooling
+
+pub enum InstallerSink { Bash, BashStdin, SudoBashStdin, Sh, RustupSh }
+
+/// The caller supplies the trusted curl executable and endpoint policy.
+/// The producer argv stays positional and only a fixed script selects the sink.
+pub fn runInstaller(curl: str, curlArgs: Vec<str>, sink: InstallerSink,
+    options: haoshoku_runtime.Options,
+    runner: (Vec<str>, haoshoku_runtime.Options) -> haoshoku_runtime.Outcome) -> haoshoku_runtime.Outcome {
+    let script = match sink {
+        .Bash => r#""$@" | bash"#,
+        .BashStdin => r#""$@" | bash -"#,
+        .SudoBashStdin => r#""$@" | sudo bash -"#,
+        .Sh => r#""$@" | sh"#,
+        .RustupSh => r#""$@" | sh -s -- -y"#,
+    }
+    haoshoku_shared.runCurl(curl, curlArgs, options) { producer, opts =>
+        let command = haoshoku_runtime.pipeline(script)
+        command.push("installer")
+        for arg in producer { command.push(arg.clone()) }
+        runner(command, opts)
+    }
+}
