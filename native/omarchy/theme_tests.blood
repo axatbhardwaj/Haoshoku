@@ -122,20 +122,22 @@ test "appearance preserves a read-only template and still applies the theme back
     provide { std.sys.Host, std.os.Libc } {
         let temp = std.r#test.TempDir.new()?
         defer temp.close()?
-        for label in ["direct", "linked"] {
+        for label in ["direct", "linked", "unreadable-direct", "unreadable-linked"] {
+            let linked = label.ends_with("linked")
+            let mode: u32 = if label.starts_with("unreadable") { 0o000 } else { 0o464 }
             let home = "${temp.path()}/$label"
             let theme = appearanceThemePath(home)
             let source = "$theme/themed/hyprland.lua.tpl"
             let directory = "$home/.config/omarchy/themed"
             let dest = "$directory/hyprland.lua.tpl"
-            let target = if label == "linked" { "$home/target" } else { dest.clone() }
+            let target = if linked { "$home/target" } else { dest.clone() }
             seedAppearanceTheme(theme, true)?
             appearanceFixtureWrite(source, "old pin")?
             appearanceFixtureWrite(target, "old pin")?
             let fd = std.sys.Fs.open(target, .Read)?
             defer std.sys.Fs.close(move fd)?
-            std.sys.set_file_mode(fd, 0o464)?
-            if label == "linked" {
+            std.sys.set_file_mode(fd, mode)?
+            if linked {
                 std.sys.Fs.make_dir_all(directory)?
                 std.sys.Fs.symlink("../../../target", "$directory/next")?
                 std.sys.Fs.symlink("next", dest)?
@@ -155,11 +157,11 @@ test "appearance preserves a read-only template and still applies the theme back
             assert applied == [["omarchy", "theme", "set", "elysian"],
                 ["omarchy", "theme", "bg", "set", "$theme/backgrounds/$TEST_BACKGROUND"],
                 ["omarchy", "font", "set", TEST_FONT]]
-            assert std.sys.Fs.read_text(dest)? == "old pin"
+            assert std.sys.Fs.read_exact_at(fd, 0, before.len)? == std.bytes.of_str("old pin")
             let actual = std.sys.Fs.lstat(target)?
             assert sameAppearanceEntry(before, actual) && before.mode == actual.mode && before.modified.ns == actual.modified.ns
             assert sameAppearanceEntry(entry, std.sys.Fs.lstat(dest)?)
-            assert std.sys.Fs.list(directory)?.len() == (if label == "linked" { 2 } else { 1 })
+            assert std.sys.Fs.list(directory)?.len() == (if linked { 2 } else { 1 })
             assert warnings.len() == 1 && warnings[0].contains("read-only") &&
                 warnings[0].contains(dest) && warnings[0].contains(target)
         }
