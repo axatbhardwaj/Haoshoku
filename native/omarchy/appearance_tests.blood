@@ -31,7 +31,7 @@ priv fn appearanceFixtureWrite(path: str, contents: str) needs { std.sys.Fs } fa
 }
 
 test "appearance rejects retired style and iconTheme fields before effects" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.os.Libc } {
         let temp = std.r#test.TempDir.new()?
         defer temp.close()?
         for extra in [",\"style\":{\"variant\":\"obsidian-glass\"}", ",\"style\":null",
@@ -45,7 +45,7 @@ test "appearance rejects retired style and iconTheme fields before effects" {
 }
 
 test "appearance validates paths urls revision and icon names before effects" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.os.Libc } {
         let temp = std.r#test.TempDir.new()?
         defer temp.close()?
         let json = appearanceJson("")
@@ -72,7 +72,7 @@ test "appearance validates paths urls revision and icon names before effects" {
 }
 
 test "appearance version refusal consumes supplied failed probes without retry" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.os.Libc } {
         let temp = std.r#test.TempDir.new()?
         defer temp.close()?
         let old = appearanceRequest(temp.path(), ",\"iconSet\":\"Papercraft\"", "4.5.2-1")
