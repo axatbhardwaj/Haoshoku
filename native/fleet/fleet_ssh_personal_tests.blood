@@ -1,0 +1,69 @@
+namespace haoshoku_fleet
+
+test "fleetSshPersonal content in a managed file stops only that file" {
+    provide { std.sys.Host } {
+        let port = SSH_OLD_BLOCK.replace("  Strict", "  Port 2222\n  Strict")
+        let identified = SSH_OLD_BLOCK.replace("  Strict", "  IdentityFile ~/.ssh/id_old\n  Strict")
+        let fragments: Vec<(str, Vec<(str, str, u32)>)> = []
+        for text in ["$SSH_OLD_BLOCK\nHost mine\n  User b\n", "# mine\n$SSH_OLD_BLOCK", port, SSH_USER.clone(),
+            SSH_OLD_BLOCK.replace("User a", "User a # mine"), SSH_OLD_BLOCK.replace("lab.t1", "other.t1"),
+            SSH_OLD_BLOCK.replace("Host gone", "Host gone mine").replace("HostName gone", "HostName gone mine"),
+            "stale data\n", "Host gone\n", SSH_OLD_BLOCK.replace("HostName gone", "HostName private"),
+            SSH_OLD_BLOCK.replace("accept-new", "no"), "  ProxyJump mine\n$SSH_TAILSCALE_POLICY",
+            // Values that the manifest can never hold.
+            identified.replace("id_old", "keys/personal"), identified.replace("id_old", ".."),
+            SSH_OLD_BLOCK.replace("User a", "User a.b"), SSH_OLD_BLOCK.replace("gone", "gone_2"), "$SSH_OLD_BLOCK\n$SSH_OLD_BLOCK"] {
+            fragments.push(("fragment $text", sshBehind(SSH_BLOCKS, "", text)))
+            fragments.push(("linked fragment $text", sshBehind(SSH_BLOCKS, "dotfiles/fragment", text)))
+        }
+        assert otherSshOutcomes(fragments, SSH_BLOCKS)? == ""
+        let caches: Vec<(str, Vec<(str, str, u32)>)> = [("binary cache", [(".ssh/binary", "", 0o600)])]
+        for text in ["${SSH_OLD_KEYS}git.example $SSH_KEY_LINE\n", "# mine\n$SSH_OLD_KEYS", "iobook,iobook.lab.t1 # mine\n",
+            "*,*.lab.t1 $SSH_KEY_LINE\n", "gone_2,gone_2.lab.t1 $SSH_KEY_LINE\n", SSH_OLD_KEYS.replace("lab.t1", "other.t1"),
+            ",.lab.t1 $SSH_KEY_LINE\n", "a,b.lab.t1 $SSH_KEY_LINE\n"] {
+            caches.push(("cache $text", sshBehind(SSH_CACHE, "", text)))
+            caches.push(("linked cache $text", sshBehind(SSH_CACHE, "dotfiles/hosts", text)))
+        }
+        assert otherSshOutcomes(caches, SSH_CACHE)? == ""
+        assert sshOutcome(sshBehind("config", "dotfiles/key", "-----BEGIN SYNTHETIC-----\nQUJD\n"))? == "config"
+    }
+}
+
+test "fleetSshShared files are left alone under every managed name" {
+    provide { std.sys.Host } {
+        for (name, text) in [("config", SSH_USER), (SSH_BLOCKS, SSH_OLD_BLOCK), (SSH_CACHE, SSH_OLD_KEYS)] {
+            let up = if name == SSH_BLOCKS { "../" } else { "" }
+            let cases: Vec<(str, Vec<(str, str, u32)>)> = []
+            let keys = "host $SSH_KEY_LINE\n"
+            for own in ["known_hosts", "authorized_keys", "id_fixture"] {
+                cases.push(("$name leads to $own", [(".ssh/$own", text.clone(), 0o640), (".ssh/$name", "-> $up$own", 0)]))
+                cases.push(("$name leads to keys in $own", [(".ssh/$own", keys.clone(), 0o640), (".ssh/$name", "-> $up$own", 0)]))
+                cases.push(("$own leads to $name", [(".ssh/$name", text.clone(), 0o640), (".ssh/$own", "-> $name", 0)]))
+                cases.push(("$own leads to missing $name", [(".ssh/$own", "-> $name", 0)]))
+                cases.push(("$own is a hard link of $name", [(".ssh/$name", text.clone(), 0o640), (".ssh/$own", "=> ~/.ssh/$name", 0)]))
+                let shared = sshBehind(name, "dotfiles/shared", text)
+                shared.push((".ssh/$own", "-> ~/dotfiles/shared", 0))
+                cases.push(("$name and $own share a file", shared))
+            }
+            assert otherSshOutcomes(cases, name)? == ""
+        }
+        assert sshOutcome([("dotfiles/a", SSH_OLD_BLOCK.clone(), 0o600), (".ssh/config", "-> ~/dotfiles/a", 0),
+            (".ssh/$SSH_BLOCKS", "-> ~/dotfiles/a", 0)])? == "config $SSH_BLOCKS"
+    }
+}
+
+test "fleetSshEmptied cache behaves the same on every run" {
+    provide { std.sys.Host } {
+        for target in ["", "dotfiles/hosts"] {
+            let home = sshTemp()?
+            sshLayout(home, [(".ssh/", "", 0o700), ("dotfiles/", "", 0o755)])?
+            sshLayout(home, sshBehind(SSH_CACHE, target, SSH_OLD_KEYS))?
+            for _ in 0..2 {
+                let run = runSsh(sshRequest(home), [sshReport("null")], [SSH_ON.clone()])
+                // One warning for each of the three missing peers and none for a skipped file.
+                assert run.outcome is .Configured && run.warnings.len() == 3
+                assert std.sys.Fs.read("$home/.ssh/$SSH_CACHE")?.is_empty()
+            }
+        }
+    }
+}
