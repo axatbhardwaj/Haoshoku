@@ -120,7 +120,7 @@ priv fn configureXdgTerminalPreferenceWithInfo(preferencePath: str, desktopEntry
         }
         if linked { .None } else { .Some(haoshoku_files.settingMode(existing)) }
     } else { .None }
-    let publication: haoshoku_files.SettingPublication = if linked { .ReplaceLink } else { .Target }
+    let publication: haoshoku_files.SettingDestination = if linked { .ReplaceLink } else { .Target }
     haoshoku_files.publishSettingBytes(path, before, selected, mode, publication)?
     if !linked && haoshoku_files.settingHasHardLinks(path) { info(desktopHardLinkWarning(preferencePath)) }
     true
