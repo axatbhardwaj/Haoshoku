@@ -273,16 +273,21 @@ EOS
 # child can prove which signal actually arrived.
 cat > "$TD/signal-identity" <<EOS
 #!/usr/bin/env python3
-import signal, sys, time
+import os, signal, sys, time
 def rec(name, code):
     def handler(*_):
-        open("$TD/signal", "w").write(name)
+        with open(os.getenv("SIGNAL_FILE", "$TD/signal"), "w") as log:
+            log.write(name)
         sys.exit(code)
     return handler
 signal.signal(signal.SIGINT, rec("INT", 7))
-signal.signal(signal.SIGTERM, rec("TERM", 8))
-open("$TD/ready", "w").close()
-time.sleep(30)
+signal.signal(signal.SIGTERM, rec("TERM", 42))
+if "STARTUP_EVENT_FD" in os.environ:
+    os.write(int(os.environ["STARTUP_EVENT_FD"]), b"G")
+    signal.pause()
+else:
+    open("$TD/ready", "w").close()
+    time.sleep(30)
 EOS
 
 cat > "$TD/leaves-descendant" <<EOS
@@ -418,7 +423,12 @@ cat > "$TD/fake-sudo" <<EOS
 #!/usr/bin/env bash
 printf '%s\n' "\$*" >> "\$SUDO_LOG"
 [ "\$1 \$2 \$3 \$4" = "-n /usr/bin/sysctl -q -w" ] || exit 1
-printf '%s\n' "\${5#kernel.split_lock_mitigate=}" > "\$SPLIT_LOCK_FILE"
+value=\${5#kernel.split_lock_mitigate=}
+printf '%s\n' "\$value" > "\$SPLIT_LOCK_FILE"
+if [ "\$value" = 0 ] && [ "\${STARTUP_BLOCK_LIFT:-}" = 1 ]; then
+  printf L >&"\$STARTUP_EVENT_FD"
+  IFS= read -r -t 30 -u "\$STARTUP_RELEASE_FD" || exit 1
+fi
 EOS
 chmod +x "$TD/fake-sudo"
 
@@ -460,6 +470,114 @@ kill -TERM "$wrapper"
 wait "$wrapper"
 is "lifts, then restores the penalty around Steam's stop button" "0 1" \
    "$(sed 's/.*=//' "$TD/sudo.log" | tr '\n' ' ' | sed 's/ $//')"
+
+echo "place (stop during startup)"
+
+cat > "$TD/blocking-hyprctl" <<'EOS'
+#!/usr/bin/env bash
+[ "$*" = "monitors -j" ] || exit 1
+printf W >&"$STARTUP_EVENT_FD"
+IFS= read -r -t 30 -u "$STARTUP_RELEASE_FD"
+exit 1
+EOS
+chmod +x "$TD/blocking-hyprctl"
+
+# G follows handler installation. W precedes the blocked lookup.
+# L follows the fake lift, before sudo returns and the game starts.
+# The private process group lets the harness clean up leaks on failure.
+if python3 - "$SCRIPT" "$TD" <<'PY'
+import os
+from pathlib import Path
+import select
+import signal
+import subprocess
+import sys
+
+script, fixtures = map(Path, sys.argv[1:])
+
+
+def startup_case(game, events, stop=None):
+    setting = fixtures / "split_lock"
+    sudo_log = fixtures / "sudo.log"
+    signal_file = fixtures / "startup.signal"
+    setting.write_text("1\n")
+    sudo_log.write_text("")
+    signal_file.write_text("")
+    event_read, event_write = os.pipe()
+    release_read, release_write = os.pipe()
+    env = dict(os.environ, SUDO_LOG=str(sudo_log),
+               SPLIT_LOCK_FILE=str(setting),
+               SIGNAL_FILE=str(signal_file),
+               HAOSHOKU_GW_SPLIT_LOCK_FILE=str(setting),
+               HAOSHOKU_GW_SUDO=str(fixtures / "fake-sudo"),
+               HAOSHOKU_GW_HYPRCTL=str(fixtures / "blocking-hyprctl"),
+               STARTUP_EVENT_FD=str(event_write),
+               STARTUP_RELEASE_FD=str(release_read),
+               STARTUP_BLOCK_LIFT=str(int(events == b"L")))
+    child = subprocess.Popen(
+        [script, "place", "--", *game], env=env, start_new_session=True,
+        pass_fds=(event_write, release_read),
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    )
+    os.close(event_write)
+    os.close(release_read)
+    try:
+        ready = b""
+        for _ in events:
+            if not select.select([event_read], [], [], 10)[0]:
+                break
+            ready += os.read(event_read, 1)
+        if sorted(ready) != sorted(events):
+            raise RuntimeError(f"got {ready!r}, expected {events!r}")
+        if stop is not None:
+            child.send_signal(stop)
+            os.write(release_write, b"\n")
+        status = child.wait(timeout=10)
+        calls = sudo_log.read_text().splitlines()
+        writes = [line.rsplit("=", 1)[-1] for line in calls]
+        observed_signal = signal_file.read_text()
+        final_setting = setting.read_text().strip()
+        return status, observed_signal, writes, final_setting
+    finally:
+        try:
+            os.killpg(child.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        child.wait(timeout=10)
+        os.close(event_read)
+        os.close(release_write)
+
+
+game_with_handlers = [fixtures / "signal-identity"]
+checks = [
+    ("TERM while workspace lookup is blocked", game_with_handlers,
+     b"GW", signal.SIGTERM, (42, "TERM", ["0", "1"], "1")),
+    ("INT while workspace lookup is blocked", game_with_handlers,
+     b"GW", signal.SIGINT, (7, "INT", ["0", "1"], "1")),
+    ("TERM before the game PID is recorded", ["/bin/sleep", "300"],
+     b"L", signal.SIGTERM, (143, "", ["0", "1"], "1")),
+    ("game cannot start after the lift", [fixtures / "missing-game"],
+     b"", None, (127, "", ["0", "1"], "1")),
+]
+failed = False
+print("       Wrapper status, game signal, writes, final setting")
+for name, game, events, stop, expected in checks:
+    try:
+        actual = startup_case(game, events, stop)
+    except (OSError, RuntimeError, subprocess.TimeoutExpired) as error:
+        actual = str(error)
+    failed |= actual != expected
+    print(f"       {name}: {actual!r}")
+    if actual != expected:
+        print(f"       expected: {expected!r}")
+sys.exit(failed)
+PY
+then
+  ok "startup preserves signal, game status and split-lock setting"
+else
+  no "startup preserves signal, game status and split-lock setting" \
+     "all startup checks pass" "see observations above"
+fi
 
 printf '\n%d passed, %d failed\n' "$pass" "$fail"
 [ "$fail" -eq 0 ]
