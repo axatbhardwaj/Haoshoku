@@ -86,7 +86,10 @@ priv fn migrateGitWork(home: str, log: (GitLogLevel, str) -> ()) -> bool
 
 priv fn writeGitProfile(dest: str, content: str) needs { std.sys.Fs } fails { std.sys.IoError } {
     let _ = gitEntry(dest, .File)?
-    std.sys.write_text(dest, content)?
+    // Like writeFileSync, truncate the live file and preserve its link.
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(dest), .Truncate, 0o666)?
+    defer std.sys.Fs.close(move fd)?
+    std.sys.Fs.write_all(fd, content)?
 }
 
 priv fn inGitHome(path: str, home: str) -> bool {
