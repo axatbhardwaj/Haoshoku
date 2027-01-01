@@ -71,11 +71,50 @@ test "ardiaLookup accepts absence only from a keyring it can read in full" {
     }
 }
 
+// One complete key is not enough when another part of the listing is broken.
+test "ardiaLookup needs a complete fingerprint for every key in the full listing" {
+    provide { std.sys.Host } {
+        let ring = ardiaRing()
+        let pub = ardiaPub("u")
+        let own = ardiaFpr("2222222222222222222222222222222222222222")
+        let other = ardiaFpr("1111111111111111111111111111111111111111")
+        let notHex = ardiaFpr("GGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGG")
+        let cut = ring[0..ring.len() - 1].clone()
+        for report in ["pub:\n", pub.clone(), "$pub${ardiaFpr("")}", "$pub${ardiaFpr("2222")}",
+            "$pub$notHex", "$pub$ARDIA_SUB$own", "$own$pub", "$pub$ring", "$ring$pub",
+            "$ring$pub$ARDIA_SUB$other", "$ring$ARDIA_SUB", "$ring$own", "$ring$ring", "${ring}sec:-\n", cut,
+            "$ring[GNUPG:] FAILURE gpg-exit 33554433\n", "$ring[GNUPG:] NODATA 1\n"] {
+            refusesArdiaLookup(ArdiaFake { ring: .Some(.{ code: 0, stdout: report.clone() }) })?
+        }
+    }
+}
+
+test "ardiaLookup accepts a full listing of many keys in any state" {
+    provide { std.sys.Host } {
+        let listing = "tru::1:1700000000:0:3:1:5\n${ardiaRing()}$ARDIA_UID"
+        let count: u64 = 3
+        for validity in ["r", "e", "i", "n", "-", "f"] {
+            let digits = "$count".repeat(40)
+            let sub = ardiaFpr("$count".repeat(39).concat("A"))
+            listing = "$listing${ardiaPub(validity, "cC")}rvk:::1::::::$digits:80:\n"
+            listing = "$listing${ardiaFpr(digits)}${ARDIA_UID}uat:-::::1::HASH::1 99:\n$ARDIA_SUB$sub"
+            count += 1
+        }
+        let (result, steps, left) = trustArdia(ArdiaFake {
+            ring: .Some(.{ code: 0, stdout: listing }), signed: ardiaListing("f"),
+            shown: ardiaListing("-"),
+        })?
+        assert result.ok && result.changed && result.reason == "signed"
+        assert steps == "GPGDir list curl show add sign list" && left == 0
+    }
+}
+
 test "ardiaLookup stops on an ambiguous or contradictory local report" {
     provide { std.sys.Host } {
         let good = ardiaListing("f")
         for local in ["$good$good", "$good${ardiaRing()}", ardiaRing(), ardiaPub("f"),
-            "${good}sec:-\n", "$good[GNUPG:] ERROR keydb_search 33554445\n"] {
+            "${good}sec:-\n", "$good$ARDIA_SUB", good[0..good.len() - 1].clone(),
+            "$good[GNUPG:] ERROR keydb_search 33554445\n", "$good[GNUPG:] NODATA 1\n"] {
             refusesArdiaLookup(ArdiaFake { local: local.clone() })?
         }
         let considered = "[GNUPG:] KEY_CONSIDERED $ARDIA_KEY_PIN 0\n$good"
