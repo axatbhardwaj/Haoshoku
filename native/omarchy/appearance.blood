@@ -46,7 +46,7 @@ priv fn appearanceCommandOk(result: haoshoku_runtime.Outcome) -> bool {
 pub fn configureOmarchyAppearance(request: AppearanceRequest,
     runner: (Vec<str>, haoshoku_runtime.Options) -> haoshoku_runtime.Outcome,
     which: (str, str) -> bool, success: str -> (), warn: str -> ()) -> AppearanceResult
-    needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } {
     let appearance = readAppearanceManifest(request.assets) catch {
         AppearanceManifestError { message } => {
             warn(message)

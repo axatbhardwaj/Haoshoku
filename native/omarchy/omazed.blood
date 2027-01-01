@@ -21,7 +21,7 @@ priv const OMAZED_HOOK: str = "haoshoku-zed-glass"
 pub fn configureOmazed(request: OmazedRequest,
     runner: (Vec<str>, haoshoku_runtime.Options) -> haoshoku_runtime.Outcome,
     which: (str, str) -> bool, info: str -> (), warn: str -> ()) -> OmazedResult
-    needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } fails { std.sys.IoError } {
     let path = appearanceEnvValue(request.env, "PATH")
     if !which("omarchy", path) || !which("omazed", path) {
         info("Omazed or Omarchy is unavailable; skipping Zed theme sync.")
@@ -34,7 +34,17 @@ pub fn configureOmazed(request: OmazedRequest,
     }
     let config = std.path.join(home, ".config")
     let zed = "$config/zed"
-    let edit = selectOmazedSettings(zed, request.timestamp) catch {
+    let edit = selectOmazedSettings(zed, request.timestamp, { path, target =>
+        if target is .Some(file) {
+            info("Backed up Zed settings to $path before replacing $zed/$OMAZED_SETTINGS, which points to $file.")
+        } else { info("Backed up Zed settings to $path.") }
+    }, warn) catch {
+        OmazedReadOnly { path, target } => {
+            if target is .Some(file) {
+                warn("Preserving Zed settings link at $path because its target $file is read-only; skipping Omazed setup.")
+            } else { warn("Preserving read-only Zed settings at $path; skipping Omazed setup.") }
+            return OmazedResult {}
+        },
         OmazedJsoncError { message } => {
             warn("$message Skipping Omazed setup.")
             return OmazedResult {}
@@ -49,7 +59,7 @@ pub fn configureOmazed(request: OmazedRequest,
     let setup = haoshoku_shared.runOmarchy(["omazed", "setup"], env, "", runner)
     if !appearanceCommandOk(setup) {
         if edit is .Some(change) {
-            rollbackOmazedSettings(change) catch {
+            rollbackOmazedSettings(change, warn) catch {
                 std.sys.IoError { .. } => {
                     warn("Omazed setup failed and settings rollback was refused or failed. Check Zed settings and its per-edit backup if present.")
                     return OmazedResult {}
@@ -60,7 +70,7 @@ pub fn configureOmazed(request: OmazedRequest,
         return OmazedResult {}
     }
 
-    installOmazedHook(config, request.assetRoot) catch {
+    installOmazedHook(config, request.assetRoot, request.timestamp, info, warn) catch {
         std.sys.IoError { .. } => warn("Could not safely deploy the Zed theme hook for Omazed; continuing."),
     }
     let retired = retireOmazedLegacy("$zed/themes/caelestia.json")?
@@ -68,8 +78,8 @@ pub fn configureOmazed(request: OmazedRequest,
     OmazedResult { configured: true, retiredLegacyTheme: retired }
 }
 
-priv fn installOmazedHook(config: str, root: Option<str>)
-    needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+priv fn installOmazedHook(config: str, root: Option<str>, timestamp: Option<i64>, info: str -> (), warn: str -> ())
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } fails { std.sys.IoError } {
     let assetRoot = match root {
         .Some(path) => path.clone(),
         .None => haoshoku_files.projectRoot()?,
@@ -80,12 +90,31 @@ priv fn installOmazedHook(config: str, root: Option<str>)
         fail std.sys.io(.NotFound, source)
     }
     let directory = openOmazedDirectory("$config/$OMAZED_HOOK_DIR")?
-    let old = omazedSnapshot(std.path.join(directory.resolved, OMAZED_HOOK))?
-    if old is .Some(entry) && entry.file is .Some(file) &&
-        omazedPermissions(file.stat) == 0o755 && file.bytes == asset.bytes {
-        return
+    let destination = std.path.join(directory.resolved, OMAZED_HOOK)
+    let old = omazedSnapshot(destination)?
+    if old is .Some(entry) && entry.file is .Some(file) {
+        if file.bytes == asset.bytes {
+            if omazedPermissions(file.stat) != 0o755 {
+                let how: std.sys.OpenHow = if entry.link.is_some() { .ReadNonBlock } else { .ReadNonBlockNoFollow }
+                let fd = std.sys.Fs.open(destination, how)?
+                defer std.sys.Fs.close(move fd)?
+                checkOmazedDestination(directory, destination, old)?
+                if !sameOmazedMeta(file.stat, std.sys.Fs.stat_fd(fd)?) { fail std.sys.io(.WouldBlock, destination) }
+                std.sys.set_file_mode(fd, 0o755)?
+            }
+            return
+        }
+        // Keep backups outside the directory where Omarchy runs theme hooks.
+        let hooks = openOmazedDirectory("$config/omarchy/hooks")?
+        let target: Option<str> = if entry.link.is_some() { .Some(std.sys.Fs.resolve(destination)?) } else { .None }
+        let stamp = timestamp ?? (std.sys.Clock.wall().ns / 1000000)
+        let backup = backupOmazedFile(hooks, OMAZED_HOOK, file, stamp)?
+        if target is .Some(file) {
+            info("Backed up Zed theme hook to $backup before replacing $config/$OMAZED_HOOK_DIR/$OMAZED_HOOK, which points to $file.")
+        } else { info("Backed up Zed theme hook to $backup.") }
     }
-    let _ = publishOmazedFile(directory, OMAZED_HOOK, old, asset.bytes, 0o755)?
+    // This generated hook is Haoshoku-owned, including when marked read-only.
+    let _ = publishOmazedFile(directory, OMAZED_HOOK, old, asset.bytes, 0o755, warn, false)?
 }
 
 priv fn retireOmazedLegacy(path: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
