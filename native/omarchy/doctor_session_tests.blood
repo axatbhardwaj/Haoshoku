@@ -1,0 +1,199 @@
+namespace haoshoku_omarchy
+
+priv const SESSION_ENV: Vec<str> = ["PATH=/fixture", "OMARCHY_PATH=/override", "HOME=/fixture/home",
+    "HYPRLAND_INSTANCE_SIGNATURE=fixture", "OMARCHY_PATH="]
+priv const MONITOR_FILE: str = ".config/hypr/hyprmoncfg-monitors.lua"
+priv const MAIN_FILE: str = ".config/hypr/hyprland.lua"
+priv const MONITOR_LOADER: str = "dofile('hyprmoncfg-monitors.lua')"
+priv const PANEL_DISABLED: str = "  omarchy_monitor_panel_settings \u{a0}=\n false -- comment"
+priv const MONITOR_ARGV: Vec<str> = ["systemctl", "--user", "is-active", "hyprmoncfgd.service"]
+priv const ERRORS_ARGV: Vec<str> = ["hyprctl", "configerrors"]
+
+test "doctor session keeps monitor and config errors in probe order" {
+    let reads: Vec<str> = []
+    let commands: Vec<Vec<str>> = []
+    let findings = runOmarchyDoctorSession(.Common(.Desktop), SESSION_ENV, { path =>
+        reads.push(path.clone())
+        if path == MONITOR_FILE { .Some(PANEL_DISABLED) }
+        else { assert path == MAIN_FILE; .Some(MONITOR_LOADER) }
+    }, { argv, opts =>
+        assert opts.env == .Some(["PATH=/fixture", "HOME=/fixture/home",
+            "HYPRLAND_INSTANCE_SIGNATURE=fixture", "OMARCHY_PATH=/usr/share/omarchy"])
+        assert opts.ignoreInput && opts.cwd == ""
+        commands.push(argv.clone())
+        if argv == MONITOR_ARGV {
+            haoshoku_runtime.Outcome { code: 3, stdout: " \r\u{feff}inactive\u{a0}\n", stderr: "private monitor" }
+        } else {
+            assert argv == ERRORS_ARGV
+            haoshoku_runtime.Outcome { code: 0, stdout: " \r\nprivate first\r\n\nprivate third\t\n",
+                stderr: "private config stderr", stderrCapped: true }
+        }
+    })
+    let expectedReads: Vec<str> = [MONITOR_FILE, MAIN_FILE]
+    let expectedCommands: Vec<Vec<str>> = [MONITOR_ARGV, ERRORS_ARGV]
+    assert reads == expectedReads && commands == expectedCommands && findings.len() == 2
+    assert findings[0].class is .Broken && findings[0].area == "monitors"
+    assert findings[0].message ==
+        "hyprmoncfg-monitors.lua disables Omarchy monitor settings but hyprmoncfgd is not running."
+    assert findings[0].evidence == "~/.config/hypr/hyprmoncfg-monitors.lua"
+    assert findings[1].class is .Broken && findings[1].area == "hyprland"
+    assert findings[1].message == "Hyprland reports config errors; run hyprctl configerrors."
+    assert findings[1].evidence == "3 line(s)"
+}
+
+test "doctor session matches only complete exact monitor states" {
+    let running: Vec<str> = ["active", "activating", "reloading"]
+    for state in ["active", "activating", "reloading", "failed", "active\nprivate", " inactive typo", "\u{85}active", ""] {
+        let calls: u64 = 0
+        let findings = runOmarchyDoctorSession(.Common(.Desktop), SESSION_ENV, { path =>
+            if path == MONITOR_FILE { .Some(PANEL_DISABLED) }
+            else { assert path == MAIN_FILE; .Some(MONITOR_LOADER) }
+        }, { argv, _ =>
+            calls += 1
+            if argv == MONITOR_ARGV {
+                haoshoku_runtime.Outcome { code: 4, stdout: " $state\n", stderr: "private monitor" }
+            } else {
+                assert argv == ERRORS_ARGV
+                haoshoku_runtime.Outcome { code: 0, stdout: " \t\u{feff}\r\n\u{a0} " }
+            }
+        })
+        assert calls == 2 && findings.len() == 1 && findings[0].area == "monitors"
+        let finding = findings[0]
+        if state == "failed" {
+            assert finding.class is .Broken
+            assert finding.evidence == "~/.config/hypr/hyprmoncfg-monitors.lua"
+        } else if running.contains(state) {
+            assert finding.class is .SchemaDrift
+            assert finding.message ==
+                "Retired hyprmoncfg still owns monitor settings; see README/omarchy-workspaces.md."
+            assert finding.evidence == "hyprmoncfgd.service"
+        } else {
+            assert finding.class is .Unverified
+            assert finding.message == "User systemd is unavailable; hyprmoncfgd state is unknown."
+            assert finding.evidence == "exit 4"
+        }
+    }
+}
+
+test "doctor session reports only unloaded panel overrides and skips commented or unrelated values" {
+    let fixtures: Vec<Option<str>> = [.None, .Some("-- omarchy_monitor_panel_settings = false"),
+        .Some("--[=[omarchy_monitor_panel_settings = false]=]"), .Some("xomarchy_monitor_panel_settings = false"),
+        .Some("omarchy_monitor_panel_settings = false_flag"), .Some("omarchy_monitor_panel_settings = true"),
+        .Some(PANEL_DISABLED)]
+    for overrideText in fixtures {
+        let mainReads: u64 = 0
+        let commands: u64 = 0
+        let findings = runOmarchyDoctorSession(.Common(.Desktop), SESSION_ENV, { path =>
+            if path == MONITOR_FILE { overrideText.clone() }
+            else {
+                assert path == MAIN_FILE
+                mainReads += 1
+                .Some("-- $MONITOR_LOADER")
+            }
+        }, { argv, _ =>
+            commands += 1
+            assert argv == ERRORS_ARGV
+            haoshoku_runtime.Outcome { code: 0 }
+        })
+        assert commands == 1
+        if overrideText == .Some(PANEL_DISABLED) {
+            assert mainReads == 1 && findings.len() == 1
+            assert findings[0].class is .SchemaDrift && findings[0].area == "monitors"
+            assert findings[0].message ==
+                "Leftover hyprmoncfg-monitors.lua is no longer loaded; see README/omarchy-workspaces.md."
+            assert findings[0].evidence == "~/.config/hypr/hyprmoncfg-monitors.lua"
+        } else {
+            assert mainReads == 0 && findings.is_empty()
+        }
+    }
+}
+
+test "doctor session does not run configerrors for a missing signature" {
+    let environments: Vec<Vec<str>> = [["PATH=/fixture"],
+        ["HYPRLAND_INSTANCE_SIGNATURE=old", "HYPRLAND_INSTANCE_SIGNATURE="]]
+    for env in environments {
+        let reads: Vec<str> = []
+        let findings = runOmarchyDoctorSession(.Common(.Desktop), env.clone(), { path =>
+            reads.push(path.clone())
+            .None
+        }, { _, _ => assert false; haoshoku_runtime.Outcome { code: 127 } })
+        let expectedReads: Vec<str> = [MONITOR_FILE]
+        assert reads == expectedReads && findings.len() == 1
+        assert findings[0].class is .Unverified && findings[0].area == "hyprland"
+        assert findings[0].message == "No Hyprland session; config errors were not checked."
+        assert findings[0].evidence == "HYPRLAND_INSTANCE_SIGNATURE unset"
+    }
+}
+
+test "doctor session handles interrupted and stale outcomes without leaking output" {
+    for fault in ["signal", "timeout", "stale"] {
+        let code: u8 = match fault { "signal" => 137, "timeout" => 124, "stale" => 127, _ => 0 }
+        let signal: u8 = if fault == "signal" { 9 } else { 0 }
+        let findings = runOmarchyDoctorSession(.Common(.Desktop), SESSION_ENV, { path =>
+            if path == MONITOR_FILE { .Some(PANEL_DISABLED) }
+            else { assert path == MAIN_FILE; .Some(MONITOR_LOADER) }
+        }, { argv, _ =>
+            assert argv == MONITOR_ARGV || argv == ERRORS_ARGV
+            haoshoku_runtime.Outcome { code, signal, timedOut: fault == "timeout",
+                stdout: if argv == MONITOR_ARGV && fault != "stale" { "inactive" } else { "" },
+                stderr: "private stderr" }
+        })
+        assert findings.len() == 2
+        assert findings[0].area == "monitors"
+        if fault == "signal" || fault == "timeout" {
+            assert findings[0].class is .Broken
+            assert findings[0].evidence == "~/.config/hypr/hyprmoncfg-monitors.lua"
+        } else {
+            assert findings[0].class is .Unverified
+            assert findings[0].message == "User systemd is unavailable; hyprmoncfgd state is unknown."
+            assert findings[0].evidence == "exit $code"
+        }
+        assert findings[1].class is .Unverified && findings[1].area == "hyprland"
+        assert findings[1].message == "hyprctl could not reach Hyprland (stale session?)."
+        assert findings[1].evidence == "exit $code"
+    }
+}
+
+test "doctor session rejects a capped monitor probe" {
+    assertDoctorSessionCap(true)
+}
+
+test "doctor session rejects capped config errors" {
+    assertDoctorSessionCap(false)
+}
+
+priv fn assertDoctorSessionCap(capMonitor: bool) {
+    let calls: Vec<Vec<str>> = []
+    let findings = runOmarchyDoctorSession(.Common(.Desktop), SESSION_ENV, { path =>
+        if path == MONITOR_FILE { .Some(PANEL_DISABLED) }
+        else { assert path == MAIN_FILE; .Some(MONITOR_LOADER) }
+    }, { argv, _ =>
+        calls.push(argv.clone())
+        if argv == MONITOR_ARGV {
+            haoshoku_runtime.Outcome { code: 0, stdout: "active", stdoutCapped: capMonitor }
+        } else {
+            assert argv == ERRORS_ARGV
+            haoshoku_runtime.Outcome { code: 0, stdoutCapped: !capMonitor }
+        }
+    })
+    assert calls == [MONITOR_ARGV, ERRORS_ARGV] && findings.len() == (if capMonitor { 1 } else { 2 })
+    let fault = findings[findings.len() - 1]
+    assert fault.area == (if capMonitor { "monitors" } else { "hyprland" })
+    assert doctorExitCode(findings) == 1 && fault.class is .Broken && fault.evidence == "exit 0"
+}
+
+test "doctor session leaves reads and commands idle for absent Omarchy and both workers" {
+    let skipped = runOmarchyDoctorSession(.Skipped(.OmarchyAbsent), SESSION_ENV,
+        { _ => assert false; .None }, { _, _ => assert false; haoshoku_runtime.Outcome { code: 127 } })
+    assert skipped.is_empty()
+    for worker in ["iobox", "iosatellite"] {
+        let common = runOmarchyDoctorCommon(worker, SESSION_ENV, { _, _ => true }, { argv, _ =>
+            assert argv == ["omarchy", "version"]
+            haoshoku_runtime.Outcome { code: 0, stdout: "4.6" }
+        }, { => .None })
+        assert common.report.scope is .Common(.Worker)
+        let findings = runOmarchyDoctorSession(common.report.scope, SESSION_ENV, { _ => assert false; .None },
+            { _, _ => assert false; haoshoku_runtime.Outcome { code: 127 } })
+        assert findings.is_empty()
+    }
+}
