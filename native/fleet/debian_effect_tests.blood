@@ -166,14 +166,14 @@ test "debianDropIn replaces managed links and preserves the user's files and per
             assert std.sys.Fs.lstat("$freshDir/$name")?.mode.to_u32() & 0o777 == newMode
         }
         parityServiceRecord(root, r#"{"protocol":4,"activeVersion":"0.1.4"}"#)?
-        for (name, mode) in [("axstack-path.conf", 0o600u32), ("axstack-sandbox.conf", 0o400u32)] {
-            std.sys.write_text("$freshDir/$name", "")?
-            setCliMode("$freshDir/$name", mode)?
-        }
+        std.sys.write_text("$freshDir/axstack-path.conf", "")?
+        setCliMode("$freshDir/axstack-path.conf", 0o600)?
+        setCliMode("$freshDir/axstack-sandbox.conf", 0o400)?
         let replacement: Vec<str> = []
         assert paritySetup(root, "normal", true, mut replacement) is .Ready
         assert std.sys.Fs.lstat("$freshDir/axstack-path.conf")?.mode.to_u32() & 0o777 == 0o600
         assert std.sys.Fs.lstat("$freshDir/axstack-sandbox.conf")?.mode.to_u32() & 0o777 == 0o400
+        assert !std.sys.Fs.exists("$freshDir/axstack-sandbox.conf.bak")?
         assert std.sys.Fs.read_text("$freshDir/axstack-path.conf.bak")? == ""
     }
 }
@@ -220,7 +220,7 @@ test "debianDropIn preserves every drop-in when any required backup fails" {
     }
 }
 
-test "debianDropIn holds on broken link chains and loops" {
+test "debianPermissions names broken link chains and loops without changing them" {
     provide { std.sys.Host } {
         let tmp = std.r#test.TempDir.new()?
         defer tmp.close()?
@@ -232,8 +232,11 @@ test "debianDropIn holds on broken link chains and loops" {
             std.sys.Fs.symlink("hop", "$dir/axstack-loopback.conf")?
             std.sys.Fs.symlink(target, "$dir/hop")?
             let events: Vec<str> = []
-            let .Held(report, _) = paritySetup(home, "normal", true, mut events) else { assert false; return }
+            let .Held(report, reason) = paritySetup(home, "normal", true, mut events) else { assert false; return }
+            assert reason.contains("axstack-loopback.conf") && !reason.contains(home)
+            assert reason.contains(if target == "hop" { "link loop" } else { "broken link chain" })
             assert report.dropIns.is_empty() && !events.contains("install")
+            assert std.sys.Fs.list(dir)?.len() == 2
             assert std.sys.Fs.read_link("$dir/axstack-loopback.conf")? == "hop"
             assert std.sys.Fs.read_link("$dir/hop")? == target
         }
