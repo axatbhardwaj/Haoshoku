@@ -1,0 +1,75 @@
+namespace haoshoku_verified
+
+// Latin-1 é and è both decode to a replacement character. A concurrent
+// substitution between them must still invalidate the original prefix.
+priv fn repoRawCase(prefix: Vec<u8>, fault: str, expected: str)
+    needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    let tmp = std.r#test.TempDir.new()?
+    defer tmp.close()?
+    let f = repoFixture(tmp.path(), "")?
+    let conf = f.input.pacmanConf.clone()
+    std.sys.Fs.write(conf, prefix)?
+    f.input.allowDbRefresh = true
+    if fault == "failed" { f.install.code = 1 }
+    let current = prefix.clone()
+    if fault == "changed" { current[2] = 232 }
+    let appended = current.clone()
+    for i in 0..REPO_BLOCK.len() { appended.push(REPO_BLOCK.byte(i)) }
+    let input = f.input.clone()
+    let result = configureArdiaRepo(input) { argv, opts =>
+        if argv[0] != "/usr/bin/bash" {
+            return repoCommand(mut f, argv, opts) catch {
+                std.sys.IoError { .. } => haoshoku_runtime.Outcome { code: 99 }
+            }
+        }
+        let offset = "${current.len()}"
+        if argv[2] == "--setup" {
+            f.steps.push("setup")
+            assert (std.sys.Fs.read(conf) ?? []) == prefix
+            std.sys.Fs.write(conf, appended) catch {
+                std.sys.IoError { .. } => return haoshoku_runtime.Outcome { code: 99 }
+            }
+            return haoshoku_runtime.Outcome { code: 0, stdout: "$offset\n" }
+        }
+        assert argv[2] == "--rollback" && argv[3] == offset
+        f.steps.push("rollback")
+        assert (std.sys.Fs.read(conf) ?? []) == appended
+        std.sys.Fs.write(conf, current) catch {
+            std.sys.IoError { .. } => return haoshoku_runtime.Outcome { code: 99 }
+        }
+        haoshoku_runtime.Outcome { code: 0 }
+    }
+    assert std.text.join(f.steps, " ") == expected
+    if fault == "changed" || fault == "failed" {
+        assert !result.ok && !result.installed && !result.rollbackFailed
+        assert std.sys.Fs.read(conf)? == current
+    } else {
+        assert result.ok && result.installed
+        let saved = std.sys.Fs.read(conf)?
+        if fault == "synced" { assert saved == prefix } else { assert saved == appended }
+    }
+}
+
+test "ardiaRepo appends after Latin-1 and rolls back by the actual byte count" {
+    provide { std.sys.Host } {
+        let comment: Vec<u8> = [35, 32, 233, 10]
+        repoRawCase(comment, "", "key key setup -Syu")?
+        repoRawCase(comment, "failed", "key key setup -Syu rollback")?
+    }
+}
+
+test "ardiaRepo detects a same-length edit between distinct Latin-1 bytes" {
+    provide { std.sys.Host } {
+        repoRawCase([35, 32, 233, 10], "changed", "key key setup rollback")?
+    }
+}
+
+test "ardiaRepo preserves NUL in comments before appending or finding a section" {
+    provide { std.sys.Host } {
+        let comment: Vec<u8> = [35, 0, 10]
+        repoRawCase(comment, "", "key key setup -Syu")?
+        let section = "[ardia-nightly]\n"
+        for i in 0..section.len() { comment.push(section.byte(i)) }
+        repoRawCase(comment, "synced", "sync key key -S")?
+    }
+}
