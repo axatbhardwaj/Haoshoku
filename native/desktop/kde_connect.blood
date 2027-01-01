@@ -97,6 +97,18 @@ priv fn kdeCompleted(outcome: haoshoku_runtime.Outcome) -> bool {
     outcome.signal == 0 && !outcome.timedOut
 }
 
+priv fn kdeWriterFailure(result: haoshoku_runtime.Outcome) -> str {
+    let status = "KDE CommandsModel writer exited ${result.code}"
+    if result.stdoutCapped || result.stderrCapped { return "$status: output was too long to read fully" }
+    // A fragment can omit the context the shared masker needs.
+    let safe = haoshoku_runtime.redactLog("${result.stdout}\n${result.stderr}").trim().clone()
+    if safe.is_empty() { return status }
+    if safe.len() <= 512 { return "$status: $safe" }
+    let start = safe.len() - 512
+    while safe.floor_char_boundary(start) != start { start += 1 }
+    "$status: …${safe[start..safe.len()]}"
+}
+
 priv fn kdeUpdateCommands(projectRoot: str, home: str, id: str, env: Vec<str>,
     runner: (Vec<str>, haoshoku_runtime.Options) -> haoshoku_runtime.Outcome) -> bool
     fails { KdeConnectError } {
@@ -107,7 +119,7 @@ priv fn kdeUpdateCommands(projectRoot: str, home: str, id: str, env: Vec<str>,
         if result.code == 0 { return true }
         if result.code == 10 { return false }
     }
-    fail KdeConnectError { message: "KDE CommandsModel writer exited ${result.code}" }
+    fail KdeConnectError { message: kdeWriterFailure(result) }
 }
 
 priv fn kdeDeviceCall(id: str, method: str, args: Vec<str>, env: Vec<str>,
@@ -129,12 +141,18 @@ priv fn kdeHasTrueWord(text: str) -> bool {
 }
 
 priv fn kdeEnablePlugin(id: str, env: Vec<str>,
-    runner: (Vec<str>, haoshoku_runtime.Options) -> haoshoku_runtime.Outcome) -> bool {
+    runner: (Vec<str>, haoshoku_runtime.Options) -> haoshoku_runtime.Outcome) fails { KdeConnectError } {
+    let message = "run-command plugin enablement could not be verified"
     let plugin = "kdeconnect_runcommand"
     let set = kdeDeviceCall(id, "setPluginEnabled", [plugin.clone(), "true"], env, runner)
-    if !kdeCompleted(set) || set.code != 0 { return false }
+    if !kdeCompleted(set) || set.code != 0 { fail KdeConnectError { message: message.clone() } }
     let check = kdeDeviceCall(id, "isPluginEnabled", [plugin], env, runner)
-    kdeCompleted(check) && check.code == 0 && !check.stdoutCapped && kdeHasTrueWord(check.stdout)
+    if check.stdoutCapped {
+        fail KdeConnectError { message: "$message: gdbus reply was too long to read fully" }
+    }
+    if !kdeCompleted(check) || check.code != 0 || !kdeHasTrueWord(check.stdout) {
+        fail KdeConnectError { message: message }
+    }
 }
 
 @derive(Copy)
@@ -146,11 +164,6 @@ priv fn kdeRecovery(progress: KdeProgress) -> str {
         .WriterCalled => "The command update may be partial; inspect the KDE Connect command list.",
         .CommandStored => "Screens Off is stored, but plugin enablement is not confirmed.",
     }
-}
-
-priv fn kdeDiagnosticId(id: str) -> str {
-    if id.len() <= 64 { return id.clone() }
-    "${id[0..64]}..."
 }
 
 /// Pass the caller's home, packaged project root and captured environment.
@@ -179,7 +192,6 @@ pub fn configureKdeConnectCommands(home: str, projectRoot: str, env: Vec<str>,
     }
     for id in ids {
         let progress = KdeProgress.Untouched
-        let label = kdeDiagnosticId(id)
         try {
             let device = std.path.join(dir, id)
             let plugin = std.path.join(device, "kdeconnect_runcommand")
@@ -204,20 +216,18 @@ pub fn configureKdeConnectCommands(home: str, projectRoot: str, env: Vec<str>,
                 }
             }
             progress = .CommandStored
-            if !kdeEnablePlugin(id, env, runner) {
-                fail KdeConnectError { message: "run-command plugin enablement could not be verified" }
-            }
+            kdeEnablePlugin(id, env, runner)?
             if changed {
                 result.configured.push(id.clone())
-                success("Configured KDE Connect Screens Off for $label.")
+                success("Configured KDE Connect Screens Off for $id.")
             } else {
                 result.unchanged.push(id.clone())
-                success("KDE Connect Screens Off is already configured for $label.")
+                success("KDE Connect Screens Off is already configured for $id.")
             }
         } catch {
             KdeConnectError { message } => {
                 result.failed.push(id.clone())
-                warn("KDE Connect command setup failed for $label ($message). ${kdeRecovery(progress)}")
+                warn("KDE Connect command setup failed for $id ($message). ${kdeRecovery(progress)}")
             },
         }
     }
