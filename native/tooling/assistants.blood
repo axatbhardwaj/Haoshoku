@@ -11,10 +11,10 @@ priv fn assistantInstallSucceeded(outcome: haoshoku_runtime.Outcome) -> bool {
 }
 
 /// Install only the CLI. The caller supplies command discovery, execution and logging.
-pub fn installClaude(options: haoshoku_runtime.Options, commandExists: (str) -> bool,
+pub fn installClaude(home: str, options: haoshoku_runtime.Options, commandExists: (str) -> bool,
     runner: (Vec<str>, haoshoku_runtime.Options) -> haoshoku_runtime.Outcome,
     info: (str) -> (), error: (str) -> ()) -> AssistantInstallResult {
-    if commandExists("claude") {
+    if commandExists("claude") || commandExists(std.path.join(home, ".local/bin/claude")) {
         info("Claude Code already installed.")
         return .AlreadyInstalled
     }
