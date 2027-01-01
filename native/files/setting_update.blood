@@ -26,6 +26,7 @@ pub enum SettingPublication { Swap, InPlace, SwapOrInPlaceForLink }
 @derive(Copy)
 pub enum SettingBackup { None, FirstCapture, Versioned }
 
+@derive(Copy)
 pub struct SettingOptions {
     pub publication: SettingPublication = .Swap,
     pub backup: SettingBackup = .Versioned,
