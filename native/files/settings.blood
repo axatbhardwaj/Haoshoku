@@ -105,21 +105,21 @@ priv fn inspectSettingSnapshot(path: str, allowMissingParent: bool = false) -> S
     needs { std.sys.Fs } fails { std.sys.IoError, SettingRefusal } {
     let parent = settingParent(path)?
     let directory = followSettingPath(parent) catch {
-        std.sys.IoError { kind, path } => fail settingRefusal(kind, path)?,
+        std.sys.IoError { kind, path: failed } => fail settingRefusal(kind, failed)?,
     }
     if !(directory.kind is .Dir) { fail SettingRefusal { reason: .NotRegularFile, path: parent } }
     let entry = settingEntry(path) catch {
-        std.sys.IoError { kind, path } => fail settingRefusal(kind, path)?,
+        std.sys.IoError { kind, path: failed } => fail settingRefusal(kind, failed)?,
     }
     let physical = physicalSettingEntry(path) catch {
-        std.sys.IoError { kind, path } => fail settingRefusal(kind, path)?,
+        std.sys.IoError { kind, path: failed } => fail settingRefusal(kind, failed)?,
     }
     let noLinks: Vec<std.sys.FileId> = []
     let (target, state, links) = if entry is .Some(stat) {
         match stat.kind {
             .Symlink => inspectSettingLink(physical, allowMissingParent) catch {
-                SettingRefusal { reason, path } => fail SettingRefusal { reason: reason, path: path },
-                std.sys.IoError { kind, path } => fail settingRefusal(kind, path)?,
+                SettingRefusal { reason, path: refused } => fail SettingRefusal { reason: reason, path: refused },
+                std.sys.IoError { kind, path: failed } => fail settingRefusal(kind, failed)?,
             },
             .File => (physical.clone(), SettingState.Live(stat), noLinks),
             _ => fail SettingRefusal { reason: .NotRegularFile, path: path.clone() },
