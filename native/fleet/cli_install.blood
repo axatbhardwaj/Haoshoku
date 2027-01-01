@@ -1,6 +1,12 @@
 namespace haoshoku_fleet
 
-pub struct PreparedT3Cli { executable: str, latest: str, version: str, env: Vec<str> }
+pub struct PreparedT3Cli {
+    executable: str,
+    latest: str,
+    version: str,
+    env: Vec<str>,
+    warning: Option<str> = .None,
+}
 /// Accepted commits the CLI after the synchronous service callback succeeds.
 pub enum T3CliPreparation { Accepted(PreparedT3Cli), Held(str) }
 
@@ -11,6 +17,8 @@ priv const CLI_SERVICE_REFUSED: str = "The service declined the prepared T3 CLI.
 
 /// The Debian caller first ensures Node with ensureT3NodeRuntime and supplies
 /// its explicit service environment and latestT3Stable result.
+/// Use the returned absolute executable with the supplied environment when
+/// ~/.local/bin is missing from PATH.
 /// Run both entry points as the owner of the trusted home. Pending CLI changes
 /// recover on the next call. The service caller reconciles its own interrupted
 /// changes and returns true only after successful service acceptance.
@@ -23,6 +31,7 @@ pub fn prepareT3Cli(home: str, env: Vec<str>, latest: str,
 /// The Arch caller provides a fresh identity check before filesystem effects.
 /// The synchronous accept callback receives the executable with backups still
 /// available. Return true only after service acceptance, or false to restore.
+/// Surface the optional warning when a managed npm CLI shadows packaged T3.
 /// Keep all service-side recovery inside that callback before returning false.
 pub fn prepareArchT3Cli(home: str, ambient: Vec<str>, latest: str, guard: () -> bool,
     runner: (Vec<str>, haoshoku_runtime.Options) -> haoshoku_runtime.Outcome,
@@ -60,10 +69,11 @@ priv fn prepareCli(home: str, ambient: Vec<str>, latest: str, arch: Option<ArchC
         executable
     } else { .None }
 
-    if selection is .Reuse(executable, version) {
+    if selection is .Reuse(executable, version, warning) {
         let live = cliLive(paths) ?? return .Held(CLI_ORIGIN_GUIDANCE)
         if live.alias != before.alias || live.package != before.package { return .Held(CLI_ORIGIN_GUIDANCE) }
-        let cli = PreparedT3Cli { executable: executable.clone(), latest: latest.clone(), version: version.clone(), env: env.clone() }
+        let cli = PreparedT3Cli { executable: executable.clone(), latest: latest.clone(),
+            version: version.clone(), env: env.clone(), warning: warning.clone() }
         return if accept(cli) { .Accepted(cli) } else { .Held(CLI_SERVICE_REFUSED) }
     }
 
@@ -98,14 +108,19 @@ priv fn activateCli(paths: CliPaths, before: CliLive, selection: CliSelection, n
     runner: (Vec<str>, haoshoku_runtime.Options) -> haoshoku_runtime.Outcome,
     accept: PreparedT3Cli -> bool) -> T3CliPreparation needs { std.sys.Fs } fails { std.sys.IoError } {
     let prefix = paths.prefix
-    std.sys.Fs.make_dir_all("$prefix/bin")?
-    if npm.is_some() { std.sys.Fs.make_dir_all("$prefix/lib/node_modules")? }
+    ensureCliDirectory(prefix)?
+    ensureCliDirectory("$prefix/bin")?
+    if npm.is_some() {
+        ensureCliDirectory("$prefix/lib")?
+        ensureCliDirectory("$prefix/lib/node_modules")?
+    }
     checkCliLayout(paths)?
     beginCliStage(paths)?
     let candidate: (str, str, Option<str>) = match selection {
         .Packaged(path, version) => (path.clone(), version.clone(), .None),
-        .Npm(previous) => {
+        .Npm(previous, _) => {
             let stage = cliStageNpm(paths)
+            std.sys.Fs.create_dir_mode(stage, 0o700)?
             let out = runner([(npm ?? "").clone(), "--global", "--prefix", stage.clone(), "install", "t3@latest"],
                 haoshoku_runtime.Options { env: .Some(env.clone()), timeoutMs: 180000, ignoreInput: true,
                     stdout: .Quiet, stderr: .Quiet })
@@ -137,7 +152,8 @@ priv fn activateCli(paths: CliPaths, before: CliLive, selection: CliSelection, n
     if !cliExecutable(alias)? || selectedCliVersion(alias, latest, env, runner) != .Some(version.clone()) {
         return .Held("The published T3 alias failed version readback. Inspect the T3 CLI before retrying.")
     }
-    let cli = PreparedT3Cli { executable: alias, latest: latest.clone(), version, env: env.clone() }
+    let warning: Option<str> = if selection is .Npm(_, diagnostic) { diagnostic.clone() } else { .None }
+    let cli = PreparedT3Cli { executable: alias, latest: latest.clone(), version, env: env.clone(), warning }
     if !accept(cli) { return .Held(CLI_SERVICE_REFUSED) }
     .Accepted(cli)
 }
