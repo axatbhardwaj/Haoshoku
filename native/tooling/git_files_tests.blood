@@ -73,14 +73,14 @@ test "git profiles backs up changes and leaves matching global file untouched" {
         let global = "$home/.gitconfig"
         std.sys.write_text(global, "original")?
         std.sys.Fs.create_dir_mode("$home/.ssh", 0o755)?
-        let _ = gitTestConfigure(input.clone())?
+        let _ = gitTestConfigure(input)?
         assert std.sys.Fs.exists("${global}.bak")?
         assert std.sys.Fs.read_text("${global}.bak")? == "original"
         assert std.sys.Fs.read_text("${global}.haoshoku-first-capture")? == "original"
         assert std.sys.Fs.stat("$home/.ssh")?.mode & 0o777 == 0o755
         let live = std.sys.Fs.stat(global)?
         let entries = std.sys.Fs.list(home)?.len()
-        let _ = gitTestConfigure(input.clone())?
+        let _ = gitTestConfigure(input)?
         assert std.sys.Fs.stat(global)?.inode == live.inode && std.sys.Fs.stat(global)?.modified == live.modified
         assert std.sys.Fs.list(home)?.len() == entries && std.sys.Fs.list(stage)?.is_empty()
         std.sys.write_text(global, "later edit")?
@@ -136,7 +136,7 @@ test "git profiles refuses redirected directories and preserves unrelated files"
         let link = "$home/.ssh"
         std.sys.Fs.symlink(outside, link)?
         let denied = try {
-            let _ = gitTestConfigure(input.clone())?
+            let _ = gitTestConfigure(input)?
             ""
         } catch { std.sys.IoError { path, .. } => path }
         assert denied == link && std.sys.Fs.list(outside)?.len() == 1
