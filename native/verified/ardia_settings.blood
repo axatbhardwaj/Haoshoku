@@ -131,7 +131,7 @@ priv fn ardiaPut(object: std.json.Value, key: str, value: std.json.Value) -> std
     result.finish()
 }
 
-priv fn writeArdia(move fd: std.os.Fd, text: str, mode: u32)
+priv fn writeArdia(move fd: std.os.Fd, text: [u8], mode: u32)
     needs { std.sys.Fs } fails { std.sys.IoError } {
     defer std.sys.Fs.close(move fd)?
     std.sys.Fs.write_all(fd, text)?
@@ -145,7 +145,7 @@ priv fn discardArdia(temp: str, owned: std.sys.Stat) needs { std.sys.Fs } {
     }
 }
 
-priv fn publishArdia(dir: str, old: Option<std.sys.Stat>, text: str) -> bool
+priv fn publishArdia(dir: str, old: Option<std.sys.Stat>, text: [u8]) -> bool
     needs { std.sys.Fs } fails { std.sys.IoError } {
     let path = "$dir/config.json"
     let mode: u32 = 0o644
@@ -180,57 +180,91 @@ priv fn publishArdia(dir: str, old: Option<std.sys.Stat>, text: str) -> bool
     true
 }
 
-// Bad has no depth variant. Confirm the parser's failure offset with
-// Blood's own nesting guard, without matching diagnostic text.
-priv fn ardiaParseFailure(text: str, offset: u64) -> ArdiaSettings {
-    let bytes = text.clone().into_bytes()
-    let data = bytes.view_of()
-    let start = std.json.skip_ws(data, 0)
-    if start < data.len() && (data[start] == 123 || data[start] == 91) {
-        std.json.check_depth_at(data, start, 0) catch {
-            std.json.Bad { at, .. } => {
-                if at == offset { return ardiaFailure("nesting-limit") }
-            }
+// Offsets must refer to the original bytes, including malformed UTF-8.
+// Like editJsonField, use the standard lexer on validated JSON and keep
+// the last matching member. Missing members go after the last value.
+priv struct ArdiaField { start: u64, end: u64, comma: str }
+
+priv fn ardiaField(data: [u8], object: u64, key: str) -> ArdiaField fails { std.json.Bad } {
+    let at = object + 1
+    let insert = at
+    let comma = ""
+    let found: Option<ArdiaField> = .None
+    while at < data.len() {
+        let name = std.json.skip_ws(data, at)
+        if std.json.lex(data, mut at) is .Close { break }
+        let decoded = std.json.decode<str>(std.text.from_utf8_lossy(data[name..at]))?
+        let _ = std.json.lex(data, mut at)
+        let start = std.json.skip_ws(data, at)
+        let depth: u64 = 0
+        loop {
+            let token = std.json.lex(data, mut at)
+            if token is .Open || token is .OpenList { depth += 1 }
+            if token is .Close || token is .CloseList { depth -= 1 }
+            if depth == 0 { break }
         }
+        if decoded == key { found = .Some(ArdiaField { start, end: at, comma: "" }) }
+        insert = at
+        comma = ","
+        if std.json.lex(data, mut at) is .Close { break }
     }
-    ardiaFailure("invalid-config")
+    found ?? ArdiaField { start: insert, end: insert, comma }
+}
+
+priv fn spliceArdia(data: [u8], field: ArdiaField, value: str) -> Vec<u8> {
+    let output = std.bytes.Bytes.new()
+    output.push_bytes(data[0..field.start])
+    output.push_str(field.comma)
+    output.push_str(value)
+    output.push_bytes(data[field.end..data.len()])
+    output.into_vec()
 }
 
 priv fn updateArdia(dir: str) -> ArdiaSettings needs { std.sys.Fs } fails { std.sys.IoError } {
     let old = inspectArdia(dir, true)?
-    let root = std.json.object().finish()
-    let settings = std.json.object().finish()
-    let key = "openLinksInLittleArdia"
-    let protected = false
-    let disabled: std.json.Value = .Bool { value: false }
+    let initial = "{\n  \"settings\": {\n    \"openLinksInLittleArdia\": false\n  }\n}\n"
+    let output = initial.into_bytes().into_vec()
     if old is .Some(info) {
         let bytes = readArdia("$dir/config.json", info)?
-        let text = std.text.from_utf8_lossy(bytes.view_of())
-        root = std.json.Value.parse(text) catch {
-            std.json.Bad { at, .. } => return ardiaParseFailure(text, at)
+        let data = bytes.view_of()
+        let text = std.text.from_utf8_lossy(data).into_bytes()
+        let limit = std.json.MAX_VALUE_DEPTH
+        let root = std.json.decode_value_bytes(text.view_of(), limit) catch {
+            std.json.Bad { expected, .. } => {
+                if expected == "at most $limit levels of nesting" { return ardiaFailure("nesting-limit") }
+                return ardiaFailure("invalid-config")
+            }
         }
-        if !root.is_object() {
-            return ardiaFailure("invalid-config")
+        if !root.is_object() { return ardiaFailure("invalid-config") }
+        // The lexer requires UTF-8. Both searched keys are ASCII, so a
+        // one-byte placeholder per non-ASCII byte keeps raw offsets exact
+        // without ever turning an unrelated key into a match.
+        let scan = bytes.clone()
+        for i in 0..scan.len() {
+            if scan[i] >= 128 { scan[i] = 63 }
         }
-        protected = !pairedSurrogates(text)
-        if protected {
-            root = std.json.Value.parse(protectArdiaEscapes(text)) catch {
+        let tokens = scan.view_of()
+        let settings = ardiaField(tokens, std.json.skip_ws(tokens, 0), "settings") catch {
+            std.json.Bad { .. } => return ardiaFailure("invalid-config")
+        }
+        if settings.start == settings.end {
+            output = spliceArdia(data, settings, "\"settings\":{\"openLinksInLittleArdia\":false}")
+        } else {
+            if data[settings.start] != 123 { return ardiaFailure("invalid-config") }
+            let field = ardiaField(tokens, settings.start, "openLinksInLittleArdia") catch {
                 std.json.Bad { .. } => return ardiaFailure("invalid-config")
             }
-        }
-        root = ardiaValues(root)
-        if root.get_view("settings") is .Some(existing) {
-            if !existing.is_object() { return ardiaFailure("invalid-config") }
-            if existing.get_view(key) is .Some(value) && value == disabled {
-                return ArdiaSettings { ok: true, changed: false, reason: "unchanged" }
+            if field.start == field.end {
+                output = spliceArdia(data, field, "\"openLinksInLittleArdia\":false")
+            } else {
+                if data[field.start] == 102 { // false is the only JSON token starting with f
+                    return ArdiaSettings { ok: true, changed: false, reason: "unchanged" }
+                }
+                output = spliceArdia(data, field, "false")
             }
-            settings = existing.to_owned()
         }
     }
-    let updated = ardiaPut(root, "settings", ardiaPut(settings, key, disabled))
-    let json = std.json.encode_pretty(updated)
-    if protected { json = json.replace("%u", "\\u").replace("%p", "%") }
-    let _ = publishArdia(dir, old, "$json\n")?
+    let _ = publishArdia(dir, old, output.view_of())?
     ArdiaSettings { ok: true, changed: true, reason: "updated" }
 }
 
