@@ -257,9 +257,7 @@ test "git profiles skips generation when a lookup fails for another reason" {
         let warnings: Vec<str> = []
         let signing = prepareGitKey(key, "personal", "fixture@example.test", options,
             { _, _ => invoked = true; haoshoku_runtime.Outcome { code: 1 } },
-            { level, message => if level is .Warning { warnings.push(message.clone()) } }) catch {
-            std.sys.IoError { .. } => { assert false; return },
-        }
+            { level, message => if level is .Warning { warnings.push(message.clone()) } })
         assert !signing && !invoked && warnings.len() == 1
         assert warnings[0].contains("skipping generation")
     }
