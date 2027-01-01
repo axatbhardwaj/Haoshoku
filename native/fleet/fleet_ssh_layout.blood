@@ -17,7 +17,8 @@ priv struct FleetSshFile {
     /// Only the config holds user text, so it is compared again right before it is written.
     userOwned: bool = false,
 }
-/// Files in the order of writing. The Include comes last, so it never names a missing fragment.
+/// Files in the order of writing. The key cache comes first, because only the old fragment can prove a
+/// cache of a renamed network. The Include comes last, so it never names a missing fragment.
 priv struct FleetSshPlan { files: Vec<FleetSshFile>, warnings: Vec<str> }
 
 priv fn fleetSshEntry(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } fails { std.sys.IoError } {
@@ -39,15 +40,41 @@ priv fn brokenFleetSshLink(path: str) -> FleetSshProblem {
     FleetSshProblem { message: "Cannot resolve managed symlink $path. Fix or remove the link" }
 }
 
-/// The mode behind an existing directory or link to one, or nothing when it is missing.
-priv fn fleetSshDirectoryMode(path: str) -> Option<u32>
-    needs { std.sys.Fs } fails { FleetSshProblem, std.sys.IoError } {
-    if fleetSshEntry(path)?.is_none() { return .None }
+/// Whether a directory or a link to one exists. Anything else in its place is a failure.
+priv fn hasFleetSshDirectory(path: str) -> bool needs { std.sys.Fs } fails { FleetSshProblem, std.sys.IoError } {
+    if fleetSshEntry(path)?.is_none() { return false }
     let stat = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) catch {
         std.sys.IoError { .. } => fail brokenFleetSshLink(path),
     }
     if !(stat.kind is .Dir) { fail FleetSshProblem { message: "$path is not a directory" } }
-    .Some(stat.mode.to_u32() & 0o7777)
+    true
+}
+
+/// Mode bits alone do not tell. Enter and open the directory as this user.
+priv fn closedFleetSshDirectory(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        let _ = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str("$path/."))?
+        let fd = std.sys.Fs.open(path, .ReadNonBlock)?
+        std.sys.Fs.close(move fd)?
+        false
+    } catch { std.sys.IoError { kind, .. } => kind is .Denied }
+}
+
+/// What keeps setup out of the SSH folders and how to open them, or nothing. Setup never does that itself.
+priv fn closedFleetSshReason(home: str) -> str needs { std.sys.Fs } {
+    let ssh = std.path.join(home, ".ssh")
+    let reasons: Vec<str> = []
+    for (path, name) in [(ssh.clone(), "~/.ssh"), ("$ssh/config.d", "~/.ssh/config.d")] {
+        if !closedFleetSshDirectory(path) { continue }
+        let visible = (try std.sys.Fs.lstat(path)).is_ok()
+        // A link back to home or a home that cannot be entered. Its permissions are not ours to change.
+        if (std.sys.Fs.resolve(path) ?? "") == (std.sys.Fs.resolve(home) ?? home) || (path == ssh && !visible) {
+            return "$home cannot be opened"
+        }
+        reasons.push(if visible { "$path cannot be opened. Run chmod 700 $name" } else { "If $path exists, also run chmod 700 $name" })
+    }
+    if !reasons.is_empty() { reasons.push("Until then SSH may be ignoring the files in there") }
+    std.text.join(reasons, ". ")
 }
 
 /// Read a managed name without changing it.
