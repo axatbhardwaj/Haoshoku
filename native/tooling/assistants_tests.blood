@@ -139,7 +139,7 @@ priv fn claudeTrace(existing: bool, outcome: haoshoku_runtime.Outcome) -> Assist
     let probes: Vec<str> = []
     let commands: Vec<Vec<str>> = []
     let errors: Vec<str> = []
-    let result = installClaude(assistantOptions(), { name => probes.push(name.clone()); existing },
+    let result = installClaude("/fixture", assistantOptions(), { name => probes.push(name.clone()); existing },
         { argv, options =>
             retainsAssistantOptions(options)
             commands.push(argv.clone())
@@ -159,12 +159,12 @@ test "assistant Claude uses the fixed curl flags and Bash sink and reports failu
         "-fsSL", "https://claude.ai/install.sh"]
     let installed = claudeTrace(false, assistantExit(0))
     assert installed.result is .Installed && installed.errors.is_empty()
-    assert installed.probes == ["claude"] && installed.commands == [argv.clone()]
+    assert installed.probes == ["claude", "/fixture/.local/bin/claude"] && installed.commands == [argv.clone()]
 
     for outcome in [assistantExit(7), haoshoku_runtime.Outcome { code: 0, signal: 15 },
         haoshoku_runtime.Outcome { code: 0, timedOut: true }] {
         let trace = claudeTrace(false, outcome)
         assert trace.result is .InstallFailed && trace.errors.len() == 1
-        assert trace.probes == ["claude"] && trace.commands == [argv.clone()]
+        assert trace.probes == ["claude", "/fixture/.local/bin/claude"] && trace.commands == [argv.clone()]
     }
 }
