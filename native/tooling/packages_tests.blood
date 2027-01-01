@@ -93,7 +93,7 @@ test "arch packages proceed after snapshot failure and find missing non-reposito
 }
 
 priv fn archPackageFixture(path: str, script: str) needs { std.sys.Fs } fails { std.sys.IoError } {
-    let fd = std.sys.Fs.open(path, .Truncate)?
+    let fd = std.sys.Fs.open(path, .CreateNew)?
     defer std.sys.Fs.close(move fd)?
     std.sys.Fs.write_all(fd, script)?
     std.sys.set_file_mode(fd, 0o700)?
@@ -105,15 +105,13 @@ test "arch packages execute only fake programs and pass literal arguments throug
         defer tmp.close()?
         let dir = tmp.path()
         archPackageFixture(tmp.join("pacman")?, r#"#!/bin/sh
-printf 'pacman|%s\n' "$*" >> trace
 case "$1" in
-    -Qq) exit 0 ;;
-    -Si) [ "$2" = 'literal@a+b.c_9' ] ;;
+    -Qq) [ "$#" -eq 1 ] ;;
+    -Si) [ "$#" -eq 2 ] && [ "$2" = 'literal@a+b.c_9' ] ;;
     *) exit 99 ;;
 esac
 "#)?
         archPackageFixture(tmp.join("sudo")?, r#"#!/bin/sh
-printf 'sudo|%s\n' "$*" >> trace
 [ "$#" -eq 6 ] && [ "$1" = -n ] && [ "$2" = pacman ] &&
 [ "$3" = -S ] && [ "$4" = --needed ] && [ "$5" = --noconfirm ] &&
 [ "$6" = 'literal@a+b.c_9' ]
@@ -121,13 +119,16 @@ printf 'sudo|%s\n' "$*" >> trace
         let opts = haoshoku_runtime.Options {
             cwd: dir.clone(), env: .Some(["PATH=$dir", "HOME=$dir"]), ignoreInput: true,
         }
+        let trace: Vec<Vec<str>> = []
         let result = installArchPackageBatch(["literal@a+b.c_9", "evil;touch escaped", "aur"],
             .Some(.Yay), opts, { _ => false }, { argv, options =>
+                trace.push(argv.clone())
                 haoshoku_runtime.execute(argv, options)
             }, { _ => assert false })
         assert result.installed == ["literal@a+b.c_9"] && result.invalid == ["evil;touch escaped"]
         assert result.missing == ["aur"] && result.failed.is_empty()
-        assert std.sys.Fs.read_text(tmp.join("trace")?)? ==
-            "pacman|-Qq\npacman|-Si literal@a+b.c_9\npacman|-Si aur\nsudo|-n pacman -S --needed --noconfirm literal@a+b.c_9\n"
+        assert trace == [["pacman", "-Qq"], ["pacman", "-Si", "literal@a+b.c_9"],
+            ["pacman", "-Si", "aur"], ["yay", "-Si", "--aur", "aur"],
+            ["sudo", "-n", "pacman", "-S", "--needed", "--noconfirm", "literal@a+b.c_9"]]
     }
 }
