@@ -1,0 +1,80 @@
+namespace haoshoku_fleet
+
+priv const FLEET_SSH_FRAGMENT: str = "config.d/haoshoku-fleet"
+
+/// One block per other fleet host. Tailscale peers use the strict dedicated cache.
+/// OpenSSH hosts keep the ordinary known_hosts file and accept only a first key.
+priv fn fleetSshBlocks(fleet: haoshoku_shared.Fleet, own: str) -> str {
+    let text = ""
+    for host in fleet.hosts {
+        if host.hostname == own { continue }
+        if !text.is_empty() { text.push("\n") }
+        let name = host.hostname
+        text.push("Host $name\n  HostName $name.${fleet.tailnet}\n  User ${host.sshUser}\n")
+        if host.transport == "openssh" {
+            if host.identityFile is .Some(file) { text.push("  IdentityFile ~/.ssh/$file\n") }
+            text.push("  StrictHostKeyChecking accept-new\n")
+        } else {
+            text.push("  UserKnownHostsFile ~/.ssh/known_hosts_fleet\n  StrictHostKeyChecking yes\n")
+        }
+    }
+    text
+}
+
+/// Keep exactly one Include, first in the file, and every other byte in its original order.
+/// The rest of the file may use any encoding or line endings.
+priv fn withFleetSshInclude(existing: Vec<u8>) -> Vec<u8> {
+    let next = std.bytes.Bytes.new()
+    next.push_str("Include $FLEET_SSH_FRAGMENT\n")
+    let start: u64 = 0
+    while start < existing.len() {
+        let newline = std.bytes.find_byte(existing, start, existing.len(), 10)
+        let end = std.num.min(newline + 1, existing.len())
+        if !fleetSshIncludeLine(existing, start, newline) { next.push_bytes(existing.view_of()[start..end]) }
+        start = end
+    }
+    next.into_vec()
+}
+
+priv fn fleetSshIncludeLine(bytes: Vec<u8>, start: u64, end: u64) -> bool {
+    let from = start
+    let to = end
+    if to > from && bytes[to - 1] == 13 { to -= 1 }
+    while from < to && fleetSshBlank(bytes[from]) { from += 1 }
+    while to > from && fleetSshBlank(bytes[to - 1]) { to -= 1 }
+    if to - from < 8 || !fleetSshBlank(bytes[from + 7]) { return false }
+    if !std.bytes.eq_ignore_ascii_case(bytes, from, from + 7, "include") { return false }
+    from += 7
+    while from < to && fleetSshBlank(bytes[from]) { from += 1 }
+    std.bytes.eq(bytes.view_of()[from..to], std.bytes.of_str(FLEET_SSH_FRAGMENT))
+}
+
+priv fn fleetSshBlank(byte: u8) -> bool { byte == 32 || byte == 9 }
+
+/// True only for text this library could have written for the same tailnet, including
+/// hosts since removed from the manifest. Protects files that a managed link points to.
+priv fn ownedFleetSshBlocks(text: str, tailnet: str) -> bool {
+    if text.is_empty() { return true }
+    if !text.ends_with("\n") { return false }
+    for block in text[0..text.len() - 1].clone().split("\n\n") {
+        let lines = block.split("\n")
+        if lines.len() < 4 || !lines[0].starts_with("Host ") { return false }
+        let name = lines[0][5..lines[0].len()].clone()
+        let last = lines[lines.len() - 1].clone()
+        if name.is_empty() || lines[1] != "  HostName $name.$tailnet" || !lines[2].starts_with("  User ") {
+            return false
+        }
+        if last != "  StrictHostKeyChecking yes" && last != "  StrictHostKeyChecking accept-new" { return false }
+    }
+    true
+}
+
+priv fn ownedFleetSshCache(text: str, tailnet: str) -> bool {
+    for line in text.split("\n") {
+        if line.is_empty() { continue }
+        let comma = line.find(",") ?? 0
+        let name = line[0..comma].clone()
+        if name.is_empty() || !line.starts_with("$name,$name.$tailnet ") { return false }
+    }
+    true
+}
