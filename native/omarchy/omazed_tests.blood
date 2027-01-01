@@ -137,3 +137,129 @@ test "omazed failed setup preserves newer settings edits" {
         assert warnings.len() == 1 && warnings[0].contains("rollback")
     }
 }
+
+priv fn omazedSetupOk(argv: Vec<str>, _options: haoshoku_runtime.Options) -> haoshoku_runtime.Outcome {
+    assert argv == ["omazed", "setup"]
+    haoshoku_runtime.Outcome { code: 0 }
+}
+
+priv fn omazedNoSetup(_argv: Vec<str>, _options: haoshoku_runtime.Options) -> haoshoku_runtime.Outcome {
+    assert false
+    haoshoku_runtime.Outcome { code: 127 }
+}
+
+test "omazed skips if either command is unavailable" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close()?
+        let fixture = omazedFixture(temp.path())
+        for missing in ["omarchy", "omazed"] {
+            let checked: Vec<str> = []
+            let result = configureOmazed(omazedRequest(fixture), omazedNoSetup, { name, path =>
+                assert path == "/fixture"
+                checked.push(name.clone())
+                name != missing
+            }, omazedSilent, omazedUnexpected)?
+            assert !result.configured && !result.retiredLegacyTheme
+            assert checked == (if missing == "omarchy" { ["omarchy"] } else { ["omarchy", "omazed"] })
+            assert !std.sys.Fs.exists(fixture.home)?
+        }
+    }
+}
+
+test "omazed malformed settings refuse setup without modifying files" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close()?
+        let fixture = omazedFixture(temp.path())
+        let old = "{\"theme\": /* malformed"
+        writeOmazedFixture(fixture.settings, old, 0o640)?
+        writeOmazedFixture(fixture.legacy, "legacy")?
+        let warnings: Vec<str> = []
+        let result = configureOmazed(omazedRequest(fixture), omazedNoSetup, omazedTool, omazedUnexpected,
+            { message => warnings.push(message.clone()) })?
+        assert !result.configured && !result.retiredLegacyTheme
+        assert warnings.len() == 1 && warnings[0].contains("valid JSONC object")
+        assert std.sys.Fs.read_text(fixture.settings)? == old && omazedMode(fixture.settings)? == 0o640
+        assert std.sys.Fs.read_text(fixture.legacy)? == "legacy"
+        assert !std.sys.Fs.exists("${fixture.settings}.bak.42")? && !std.sys.Fs.exists(fixture.hook)?
+    }
+}
+
+test "omazed successful rerun retains settings and hook without new backups" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close()?
+        let fixture = omazedFixture(temp.path())
+        writeOmazedFixture("${fixture.assets}/$OMAZED_TEST_HOOK", OMAZED_TEST_HOOK_BODY)?
+        let setups: u64 = 0
+        let first = configureOmazed(omazedRequest(fixture), { argv, options =>
+            setups += 1
+            omazedSetupOk(argv, options)
+        }, omazedTool, omazedUnexpected, omazedUnexpected)?
+        assert first.configured && !first.retiredLegacyTheme
+        let settings = std.sys.Fs.lstat(fixture.settings)?
+        let bytes = std.sys.Fs.read_text(fixture.settings)?
+        let hook = std.sys.Fs.lstat(fixture.hook)?
+        let second = configureOmazed(omazedRequest(fixture), { argv, options =>
+            setups += 1
+            omazedSetupOk(argv, options)
+        }, omazedTool, omazedUnexpected, omazedUnexpected)?
+        assert second.configured && !second.retiredLegacyTheme && setups == 2
+        assert sameOmazedMeta(settings, std.sys.Fs.lstat(fixture.settings)?)
+        assert sameOmazedMeta(hook, std.sys.Fs.lstat(fixture.hook)?)
+        assert omazedMode(fixture.settings)? == 0o600 && omazedMode(fixture.hook)? == 0o755
+        assert std.sys.Fs.read_text(fixture.settings)? == bytes && bytes.contains("\"Omazed\"")
+        assert std.sys.Fs.read_text(fixture.hook)? == OMAZED_TEST_HOOK_BODY
+        assert std.sys.Fs.list("${fixture.home}/.config/zed")?.len() == 1
+        assert std.sys.Fs.list("${fixture.home}/.config/$OMAZED_HOOK_DIR")?.len() == 1
+        assert !std.sys.Fs.exists(fixture.helper)?
+        assert !std.sys.Fs.exists("${fixture.home}/.config/omarchy/hooks/theme-set")?
+    }
+}
+
+test "omazed failed setup removes only its newly created settings" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close()?
+        let fixture = omazedFixture(temp.path())
+        writeOmazedFixture(fixture.hook, "existing hook", 0o750)?
+        writeOmazedFixture(fixture.helper, "existing helper", 0o750)?
+        writeOmazedFixture(fixture.legacy, "legacy")?
+        let result = configureOmazed(omazedRequest(fixture), { argv, _ =>
+            assert argv == ["omazed", "setup"]
+            assert (std.sys.Fs.read_text(fixture.settings) ?? "").contains("\"Omazed\"")
+            haoshoku_runtime.Outcome { code: 0, signal: 15 }
+        }, omazedTool, omazedUnexpected, omazedSilent)?
+        assert !result.configured && !result.retiredLegacyTheme
+        assert !std.sys.Fs.exists(fixture.settings)? && !std.sys.Fs.exists("${fixture.settings}.bak.42")?
+        assert std.sys.Fs.read_text(fixture.hook)? == "existing hook" && omazedMode(fixture.hook)? == 0o750
+        assert std.sys.Fs.read_text(fixture.helper)? == "existing helper" && omazedMode(fixture.helper)? == 0o750
+        assert std.sys.Fs.read_text(fixture.legacy)? == "legacy"
+    }
+}
+
+test "omazed warns on hook failures and still retires the legacy theme" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close()?
+        for blocked in [false, true] {
+            let label = if blocked { "blocked" } else { "missing" }
+            let fixture = omazedFixture("${temp.path()}/$label")
+            writeOmazedFixture(fixture.legacy, "legacy")?
+            if blocked {
+                writeOmazedFixture("${fixture.assets}/$OMAZED_TEST_HOOK", OMAZED_TEST_HOOK_BODY)?
+                // Refuse to replace a directory, even when it occupies the hook path.
+                writeOmazedFixture("${fixture.hook}/personal", "personal")?
+            }
+            let warnings: Vec<str> = []
+            let result = configureOmazed(omazedRequest(fixture), omazedSetupOk, omazedTool, omazedSilent,
+                { message => warnings.push(message.clone()) })?
+            assert result.configured && result.retiredLegacyTheme
+            assert warnings.len() == 1 && warnings[0].contains("deploy the Zed theme hook")
+            assert std.sys.Fs.read_text(fixture.settings)?.contains("\"Omazed\"")
+            assert !std.sys.Fs.exists(fixture.legacy)?
+            if blocked { assert std.sys.Fs.read_text("${fixture.hook}/personal")? == "personal" }
+        }
+    }
+}
