@@ -1,0 +1,44 @@
+namespace haoshoku_verified
+
+priv fn selectFromText(text: str, arch: str, cli: bool) -> Option<Artifact> {
+    let .Some(rows) = parseChecksums(text) else { return .None }
+    selectArtifact(rows, arch, cli)
+}
+
+test "checksums require exactly one Linux target for architecture and CLI mode" {
+    let digest = "A".repeat(64)
+    let sums = ""
+    for target in ["x64", "arm64", "x64-musl", "arm64-musl"] {
+        sums.push("$digest  darkline-0.0.0-dev+1-linux-$target.tar.gz\r\n")
+    }
+    for arch in ["x64", "arm64"] {
+        for cli in [false, true] {
+            let suffix = if cli { "-musl" } else { "" }
+            let .Some(asset) = selectFromText(sums, arch, cli) else { assert false; return }
+            assert asset.name == "darkline-0.0.0-dev+1-linux-$arch$suffix.tar.gz"
+            assert asset.digest == "a".repeat(64)
+        }
+    }
+    assert selectFromText(sums, "x64-musl", false).is_none()
+    assert selectFromText(sums, "x64", true).is_some()
+    let extra = "$digest  darkline-b-linux-x64.tar.gz"
+    assert selectFromText("$sums$extra", "x64", false).is_none()
+    assert selectFromText(extra, "x64", true).is_none()
+    assert selectFromText(extra, "arm64", false).is_none()
+}
+
+test "checksums reject duplicate entries, unsafe names and malformed unrelated rows" {
+    let digest = "b".repeat(64)
+    let row = "$digest  darkline-v-linux-x64.tar.gz\n"
+    for name in ["../escape", "a/b", "a\\b", "a..b", "a b", "a%20", "a#b", "", "é", "x\r", "."] {
+        assert selectFromText("$row$digest  $name", "x64", false).is_none()
+    }
+    let nonHex = "g".repeat(64)
+    for tail in ["$digest other", "$digest   other", "123  other", "z$digest  other",
+        "$digest  ok\n$digest  ok", "$digest  ok\ninvalid", "$nonHex  other"] {
+        assert selectFromText("$row$tail", "x64", false).is_none()
+    }
+    for name in ["darkline--linux-x64", "darkline-a-nonlinux-x64", "a-linux-x64", "darkline-a-linux-x64x"] {
+        assert selectFromText("$digest  $name.tar.gz", "x64", false).is_none()
+    }
+}
