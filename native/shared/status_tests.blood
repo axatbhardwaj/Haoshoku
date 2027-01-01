@@ -1,0 +1,111 @@
+namespace haoshoku_shared
+
+priv const REPORT: str = r#"{"BackendState":"Running","MagicDNSSuffix":"lab.t1","Peer":{"private-marker":{"Name":"�"}}}"#
+
+priv fn probeOutput(data: str) -> std.sys.BytesOutput {
+    std.sys.BytesOutput { status: .Code(0), stdout: data.clone().into_bytes().into_vec() }
+}
+
+priv fn refusedStatus(fleet: Fleet, result: std.sys.BytesOutput) {
+    let _ = readFleetStatus(fleet) { _ => result.clone() } catch {
+        FleetError { message } => {
+            assert !message.contains("private-marker") && !message.contains("lab.t1")
+            return
+        }
+    }
+    assert false
+}
+
+test "statusRequiresRunningAndExactSuffix" {
+    provide { std.sys.Host } {
+        let fleet = loadFleet(.Fixture(sampleFleet(NODE)))?
+        let report = readFleetStatus(fleet) { argv =>
+            assert argv == ["tailscale", "status", "--json"]
+            probeOutput(REPORT)
+        }?
+        assert report == REPORT
+        for data in ["", "false", "{", "{}", "$REPORT{}", "$REPORT private-marker",
+            REPORT[0..REPORT.len() - 1].clone(), REPORT.replace("\"lab.t1\"", "null"),
+            REPORT.replace("Running", "Stopped"), REPORT.replace("BackendState", "state"),
+            REPORT.replace("MagicDNSSuffix", "suffix"), REPORT.replace("\"Running\"", "true"),
+            REPORT.replace("lab.t1", "Lab.t1"), REPORT.replace("lab.t1", "lab.t1."),
+            REPORT.replace("lab.t1", "other.lab.t1"), REPORT.replace("lab.t1", "lab.t1\\n"),
+            REPORT.replace("\"Peer\"", "\"BackendState\":\"Stopped\",\"Peer\"")] {
+            refusedStatus(fleet, probeOutput(data))
+        }
+        let result = probeOutput(REPORT)
+        result.status = .Code(1)
+        refusedStatus(fleet, result)
+        result.status = .Signal(9)
+        refusedStatus(fleet, result)
+        result.status = .Code(0)
+        result.timed_out = true
+        refusedStatus(fleet, result)
+        result.timed_out = false
+        result.truncated = true
+        refusedStatus(fleet, result)
+        result.truncated = false
+        result.spawn = .Some(std.sys.io(.NotFound, "private-marker"))
+        refusedStatus(fleet, result)
+    }
+}
+
+priv fn statusFixture(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Truncate)?
+    defer std.sys.Fs.close(move fd)?
+    std.sys.Fs.write_all(fd, "#!/bin/sh\nprintf '$text'\n")?
+    std.sys.set_file_mode(fd, 0o700)?
+}
+
+test "status capture distinguishes malformed bytes from a valid replacement character" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let path = tmp.join("fake-status")?
+        let fleet = loadFleet(.Fixture(sampleFleet(NODE)))?
+        refusedStatus(fleet, captureStatus([path.clone(), "status", "--json"]))
+        for bad in [true, false] {
+            let text = if bad { REPORT.replace("�", "\\377") } else { REPORT.clone() }
+            statusFixture(path, text)?
+            let result = captureStatus([path.clone(), "status", "--json"])
+            assert result.status == .Code(0)
+            if bad { refusedStatus(fleet, result) }
+            else { assert readFleetStatus(fleet) { _ => result.clone() }? == REPORT }
+        }
+    }
+}
+
+test "fresh status after preflight stops effects on identity loss" {
+    provide { std.sys.Host } {
+        let fleet = loadFleet(.Fixture(sampleFleet(NODE)))?
+        for lost in [REPORT.replace("Running", "Stopped"), REPORT.replace("lab.t1", "other.t1")] {
+            let host = haoshoku_arguments.Host { os: .Arch }
+            let args: Vec<str> = ["--fleet-ssh"]
+            let calls: u64 = 0
+            let effects: Vec<str> = []
+            for name in ["unknown", "Box", "Box"] {
+                host.fleet = if getArchFleetHost(fleet, name, host.os).is_some() { .Member } else { .Outside }
+                let check = haoshoku_arguments.decide(args, host)
+                assert check.log == .Off
+                if check.mode == .Refused { assert calls == 0; continue }
+                assert check.mode == .CheckFleetStatus
+                let _ = readFleetStatus(fleet) { _ =>
+                    calls += 1
+                    if calls == 1 { probeOutput(REPORT) } else { probeOutput(lost) }
+                } catch {
+                    FleetError { message } => {
+                        assert calls == 2
+                        host.fleet = .Failed(message)
+                        let refusal = haoshoku_arguments.decide(args, host)
+                        assert refusal.mode == .Refused && refusal.log == .Off
+                        continue
+                    }
+                }
+                host.fleet = .Ready
+                assert haoshoku_arguments.decide(args, host).mode == .FleetSsh
+                if calls > 1 { effects.push("enable") }
+            }
+            assert calls == 2 && effects.is_empty()
+        }
+    }
+}
