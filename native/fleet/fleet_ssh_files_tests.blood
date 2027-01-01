@@ -41,8 +41,8 @@ priv const SSH_BLOCKS: str = "config.d/haoshoku-fleet"
 priv const SSH_CACHE: str = "known_hosts_fleet"
 priv const SSH_MANAGED: [str; 3] = ["config", SSH_BLOCKS, SSH_CACHE]
 
-priv fn setUpSsh(home: str) -> SshRun needs { std.sys.Fs, std.sys.Process } {
-    runSsh(sshRequest(home), [sshPeers()], [SSH_OFF.clone(), SSH_ON.clone()])
+priv fn setUpSsh(home: str, on: bool = false) -> SshRun needs { std.sys.Fs, std.sys.Process } {
+    runSsh(sshRequest(home), [sshPeers()], if on { [SSH_ON.clone()] } else { [SSH_OFF.clone(), SSH_ON.clone()] })
 }
 
 priv fn sshStable(home: str) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
@@ -117,6 +117,31 @@ test "fleetSshDirectories work with any spelling of home and any owner permissio
                 checkSshSetup(home, SSH_USER)?
             }
         }
+    }
+}
+
+test "fleetSshReport is checked before Tailscale SSH is turned on, even when files cannot be" {
+    provide { std.sys.Host } {
+        let cache = ".ssh/$SSH_CACHE"
+        let cases: Vec<Vec<(str, str, u32)>> = [[(".ssh/", "", 0o600)], [(".ssh/", "", 0o700), (".ssh/config.d/", "", 0o200)],
+            [(".ssh/", "", 0o700), (cache.clone(), "# mine\n", 0o644)],
+            [(".ssh/", "", 0o700), (cache, "", 0o644), (".ssh/known_hosts", "-> known_hosts_fleet", 0)]]
+        for entries in cases {
+            for report in [sshBadReport(), sshReport("7")] {
+                let home = sshTemp()?
+                sshLayout(home, entries)?
+                let before = sshState("$home/.ssh")
+                let run = runSsh(sshRequest(home), [report.clone()], [SSH_OFF.clone(), SSH_ON.clone()])
+                assert sshFailure(run).step == "Fleet SSH key refresh" && sshAdvice(sshFailure(run)) == ""
+                assert run.trace == ["status"] && sshState("$home/.ssh") == before
+            }
+        }
+        // Files behind such a directory can only be checked once it is private, so this failure comes later.
+        let home = sshTemp()?
+        sshLayout(home, [(".ssh/", "", 0o700), (".ssh/config", "-> missing", 0), (".ssh/", "", 0o600)])?
+        let run = setUpSsh(home)
+        assert run.trace.len() == 6 && sshFailure(run).message.contains("Cannot resolve managed symlink $home/.ssh/config")
+        assert sshAdvice(sshFailure(run)) == "on"
     }
 }
 
@@ -231,14 +256,21 @@ test "fleetSshHome keeps its permissions with one warning when an SSH directory 
     }
 }
 
-test "fleetSshHardLinks split when the text changes and share the private mode otherwise" {
+test "fleetSshHardLinks split with one warning when the text changes and share the private mode otherwise" {
     provide { std.sys.Host } {
-        for (text, mode) in [("Host a\n", 0o644u32), ("Include config.d/haoshoku-fleet\nHost a\n", 0o600u32)] {
+        for (name, text) in [("config", "Host a\n"), (SSH_BLOCKS, SSH_OLD_BLOCK), (SSH_CACHE, SSH_OLD_KEYS)] {
             let home = sshTemp()?
-            sshLayout(home, [("dotfiles/", "", 0o755), ("dotfiles/config", text.clone(), 0o644), (".ssh/", "", 0o700),
-                (".ssh/config", "=> ~/dotfiles/config", 0)])?
-            checkSshSetup(home, "Host a\n")?
-            assert std.sys.Fs.read_text("$home/dotfiles/config")? == text && sshMode("$home/dotfiles/config")? == mode
+            let path = "$home/.ssh/$name"
+            sshLayout(home, [("dotfiles/", "", 0o755), ("dotfiles/old", text.clone(), 0o644), (".ssh/", "", 0o700),
+                (".ssh/config.d/", "", 0o700), (".ssh/$name", "=> ~/dotfiles/old", 0)])?
+            let run = setUpSsh(home)
+            assert run.outcome is .Configured && run.warnings ==
+                ["$path had another name. That name still holds the old content and is no longer linked to this file."]
+            assert std.sys.Fs.read_text("$home/dotfiles/old")? == text && sshMode("$home/dotfiles/old")? == 0o644
+            // Nothing is replaced on the next run, so a second name stays linked and there is no warning.
+            sshLayout(home, [("dotfiles/new", "=> ~/.ssh/$name", 0), (".ssh/$name", "", 0o644)])?
+            checkSshSetup(home, if name == "config" { text } else { "" })?
+            assert std.sys.Fs.lstat("$home/dotfiles/new")?.inode == std.sys.Fs.lstat(path)?.inode && sshMode("$home/dotfiles/new")? == 0o600
         }
     }
 }
@@ -277,24 +309,26 @@ priv layer SshFault(kind: str, target: str): std.sys.Fs needs { std.sys.Fs } {
     ..
 }
 
-priv fn setUpWithFault(home: str, kind: str, target: str) -> SshRun needs { std.sys.Fs, std.sys.Process } {
-    provide { SshFault(kind, target) } { setUpSsh(home) }
+priv fn setUpWithFault(home: str, kind: str, target: str, on: bool = false) -> SshRun needs { std.sys.Fs, std.sys.Process } {
+    provide { SshFault(kind, target) } { setUpSsh(home, on) }
 }
 
 test "fleetSshWrites stop at the first failure, name what is done and finish on the next run" {
     provide { std.sys.Host } {
         let order = [SSH_BLOCKS, SSH_CACHE, "config"]
         for existing in [true, false] {
-            for (kind, stop) in [("deny", 0u64), ("full", 0u64), ("deny", 1u64), ("deny", 2u64)] {
+            for (kind, stop, on) in [("deny", 0u64, false), ("full", 0u64, true), ("deny", 1u64, false), ("deny", 1u64, true),
+                ("deny", 2u64, false), ("deny", 2u64, true)] {
                 let home = sshHome(existing)?
                 let paths = ["$home/.ssh/$name" for name in order]
                 let before = [sshState(path) for path in paths]
-                let failure = sshFailure(setUpWithFault(home, kind, paths[stop]))
+                let failure = sshFailure(setUpWithFault(home, kind, paths[stop], on))
                 assert failure.step == (if stop == 1 { "Fleet SSH key refresh" } else { "Fleet SSH config" })
                 let names = std.text.join(paths.slice(0, stop), ", ")
                 let done = if stop == 0 { "No SSH file was written" } else { "Already written: $names" }
                 assert failure.message.contains("Cannot write ${paths[stop]}: ")
-                assert failure.message.contains("$done. Running setup again finishes the job. Retry haoshoku --fleet-ssh.")
+                assert failure.message.contains("$done. Running setup again finishes the job. ")
+                assert sshAdvice(failure) == (if on { "" } else { "on" })
                 let written = [fleetSshBlocks(sshFleet()?, "io"), SSH_KEYS.clone()]
                 for i in 0..3 {
                     if i >= stop { assert sshState(paths[i]) == before[i] }
@@ -311,7 +345,8 @@ test "fleetSshConfig that changed after it was read is left alone" {
     provide { std.sys.Host } {
         for existing in [true, false] {
             let home = sshHome(existing)?
-            let failure = sshFailure(setUpWithFault(home, "edit", "$home/.ssh/$SSH_CACHE"))
+            let failure = sshFailure(setUpWithFault(home, "edit", "$home/.ssh/$SSH_CACHE", existing))
+            assert sshAdvice(failure) == (if existing { "" } else { "on" })
             assert failure.step == "Fleet SSH config" && failure.message.contains("$home/.ssh/config changed after setup read it")
             assert failure.message.contains("Already written: $home/.ssh/$SSH_BLOCKS, $home/.ssh/$SSH_CACHE. Running setup again")
             assert std.sys.Fs.read_text("$home/.ssh/config")? == "edited meanwhile\n"
