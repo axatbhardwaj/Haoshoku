@@ -90,6 +90,15 @@ priv fn desktopBytes(path: DesktopPath) -> Vec<u8> needs { std.sys.Fs } fails { 
     []
 }
 
+priv fn checkDesktopCompanion(asset: str, companion: str)
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    if desktopEntry(companion)?.is_none() { return }
+    let target = std.sys.Fs.resolve(companion)?
+    if desktopEntry(asset)?.is_some() && std.sys.Fs.resolve(asset)? == target {
+        fail std.sys.io(.Invalid, asset)
+    }
+}
+
 priv fn copyDesktopAsset(source: str, dest: str) -> bool
     needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
     if !(desktopFollow(source)?.kind is .File) { fail std.sys.io(.Invalid, source) }
@@ -141,4 +150,34 @@ priv fn publishDesktopBytes(path: DesktopPath, before: [u8], after: [u8], preser
     }
     let temporary = name.to_str() catch { std.Malformed { .. } => fail std.sys.io(.Invalid, path.requested) }
     std.sys.Fs.rename(temporary, path.target)?
+}
+
+priv fn captureTerminalPreference(path: DesktopPath, before: [u8])
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let capture = inspectDesktopPath("${path.requested}.haoshoku-first-capture")?
+    if capture.target == path.target || (capture.entry is .Some(entry) && entry.kind is .Symlink) {
+        fail std.sys.io(.Invalid, capture.requested)
+    }
+    if capture.file.is_some() { return }
+
+    verifyDesktopPath(path)?
+    if std.bytes.cmp(desktopBytes(path)?, before) != .Equal {
+        fail std.sys.io(.WouldBlock, path.requested)
+    }
+    let mode = if path.file is .Some(existing) { desktopMode(existing) } else { 0o600 }
+    publishDesktopBytes(capture, b"", before, .Some(mode))?
+}
+
+priv fn configureXdgTerminalPreference(preferencePath: str, desktopEntry: str) -> bool
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(desktopParent(preferencePath)?)?
+    let path = inspectDesktopPath(preferencePath)?
+    let before = desktopBytes(path)?
+    captureTerminalPreference(path, before)?
+    let selected = "# Terminal emulator preference order for xdg-terminal-exec\n"
+    selected.push("# The first found and valid terminal will be used\n$desktopEntry\n")
+    if std.bytes.cmp(before, selected) == .Equal { return false }
+    let mode: Option<u32> = if path.file is .Some(existing) { .Some(desktopMode(existing)) } else { .None }
+    publishDesktopBytes(path, before, selected, mode)?
+    true
 }
