@@ -1,0 +1,149 @@
+namespace haoshoku_desktop
+
+pub struct KwinRulesError { pub message: str }
+
+@derive(Copy)
+struct KwinRulesLine { start: u64, textEnd: u64, end: u64 }
+
+struct KwinRulesSection { name: str, header: u64, bodyEnd: u64 }
+
+struct KwinRulesGeneral {
+    rules: Vec<str> = [],
+    rulesLine: Option<u64> = .None,
+    countLine: Option<u64> = .None,
+}
+
+struct KwinRulesLayout {
+    lines: Vec<KwinRulesLine>,
+    sections: Vec<KwinRulesSection>,
+    general: KwinRulesGeneral,
+}
+
+priv fn splitKwinRulesLines(content: str) -> Vec<KwinRulesLine> fails { KwinRulesError } {
+    let lines: Vec<KwinRulesLine> = []
+    let start: u64 = 0
+    for index in 0..content.len() {
+        let byte = content.byte(index)
+        if byte == '\r' && (index + 1 == content.len() || content.byte(index + 1) != '\n') {
+            fail KwinRulesError { message: "kwinrulesrc contains unsupported line endings" }
+        }
+        if byte == '\n' {
+            let end = index + 1
+            let textEnd = if index > start && content.byte(index - 1) == '\r' { index - 1 } else { index }
+            lines.push(KwinRulesLine { start, textEnd, end })
+            start = end
+        }
+    }
+    if start < content.len() {
+        lines.push(KwinRulesLine { start, textEnd: content.len(), end: content.len() })
+    }
+    lines
+}
+
+priv fn kwinRulesTrimStart(text: str) -> u64 {
+    let start: u64 = 0
+    while start < text.len() {
+        let decoded = std.text.decode_char(text, start)
+        // ECMAScript trimStart includes BOM and excludes NEXT LINE.
+        if decoded.c != 0xfeff && (decoded.c == 0x85 || !std.text.is_whitespace(decoded.c)) { break }
+        start += decoded.len
+    }
+    start
+}
+
+priv fn isKwinRulesHeader(text: str) -> bool {
+    let index: u64 = 0
+    while index < text.len() {
+        if text.byte(index) != '[' { return false }
+        index += 1
+        let start = index
+        while index < text.len() && text.byte(index) != '[' && text.byte(index) != ']' { index += 1 }
+        if index == start || index == text.len() || text.byte(index) != ']' { return false }
+        index += 1
+    }
+    true
+}
+
+priv fn kwinRulesLeadingComments(content: str, lines: Vec<KwinRulesLine>, header: u64) -> u64 {
+    let boundary = header
+    let foundComment = false
+    while boundary > 0 {
+        let line = lines[boundary - 1]
+        let text = content[line.start..line.textEnd]
+        let first = kwinRulesTrimStart(text)
+        if first < text.len() {
+            let byte = text.byte(first)
+            if byte != '#' && byte != ';' { break }
+            foundComment = true
+        }
+        boundary -= 1
+    }
+    if foundComment { boundary } else { header }
+}
+
+priv fn parseKwinGeneral(content: str, lines: Vec<KwinRulesLine>, section: KwinRulesSection)
+    -> KwinRulesGeneral fails { KwinRulesError } {
+    let general = KwinRulesGeneral {}
+    for index in section.header + 1..section.bodyEnd {
+        let line = lines[index]
+        let text = content[line.start..line.textEnd]
+        if text.starts_with("rules=") && general.rulesLine.is_none() {
+            general.rulesLine = .Some(index)
+        } else if text.starts_with("count=") && general.countLine.is_none() {
+            general.countLine = .Some(index)
+        } else if text.starts_with("rules=") || text.starts_with("count=") {
+            fail KwinRulesError { message: "Ambiguous duplicate rules/count key in [General]" }
+        }
+    }
+    if general.rulesLine is .Some(index) {
+        let line = lines[index]
+        let value = content[line.start + 6..line.textEnd].clone()
+        if !value.is_empty() {
+            let seen: Set<str> = Set.new()
+            for id in value.split(",") {
+                if id.is_empty() || !seen.insert(id.clone()) {
+                    fail KwinRulesError { message: "Ambiguous [General] rules list" }
+                }
+                general.rules.push(id.clone())
+            }
+        }
+    }
+    general
+}
+
+fn kwinRulesLayout(content: str) -> KwinRulesLayout fails { KwinRulesError } {
+    let lines = splitKwinRulesLines(content)?
+    let sections: Vec<KwinRulesSection> = []
+    let names: Set<str> = Set.new()
+    for index in 0..lines.len() {
+        let line = lines[index]
+        let text = content[line.start..line.textEnd]
+        let first = kwinRulesTrimStart(text)
+        if first == text.len() || text.byte(first) != '[' { continue }
+        if first != 0 || !isKwinRulesHeader(text) {
+            fail KwinRulesError { message: "Malformed INI section header: $text" }
+        }
+        let name = text[1..text.len() - 1].clone()
+        if !names.insert(name.clone()) {
+            fail KwinRulesError { message: "Duplicate INI section: $name" }
+        }
+        if !sections.is_empty() {
+            // Comments introducing the next section sit outside the preceding body.
+            sections[sections.len() - 1].bodyEnd = kwinRulesLeadingComments(content, lines, index)
+        }
+        sections.push(KwinRulesSection { name, header: index, bodyEnd: lines.len() })
+    }
+    let general = KwinRulesGeneral {}
+    for section in sections {
+        if section.name == "General" {
+            general = parseKwinGeneral(content, lines, section)?
+            break
+        }
+    }
+    KwinRulesLayout { lines, sections, general }
+}
+
+/// Validates the existing KWin rule text before the caller provisions activities.
+pub fn validateKwinRulesContent(original: str) fails { KwinRulesError } {
+    let _ = kwinRulesLayout(original)?
+}
