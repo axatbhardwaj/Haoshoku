@@ -14,7 +14,12 @@ priv fn ufwWords(line: str) -> Vec<str> fails { UfwRefusal } {
         let word = text[start..end].clone()
         at = if quoted { end + 1 } else { end }
         if at < text.len() && !std.text.is_ascii_space(text.byte(at)) { fail UfwRefusal { reason: "unclear quoting" } }
-        if word == "comment" { break }
+        if word == "comment" {
+            // UFW ends the line with a comment in single quotes. An open quote means that the text goes on in the next line.
+            let rest = text[at..text.len()].trim()
+            if rest == "'" || (rest.starts_with("'") && !rest.ends_with("'")) { fail UfwRefusal { reason: "its comment contains a line break, so remove or rewrite the comment" } }
+            break
+        }
         words.push(word)
         at = std.text.skip_bytes(text, at, { b => std.text.is_ascii_space(b) })
     }
