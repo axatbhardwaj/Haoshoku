@@ -1,0 +1,74 @@
+namespace haoshoku_shared
+
+test "chassisThenBattery" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let root = tmp.path()
+        let chassis = tmp.join("class/dmi/id/chassis_type")?
+        let supplies = tmp.join("class/power_supply")?
+        assert detectDeviceType(root).is_none()
+        std.sys.Fs.make_dir_all("$root/class/dmi/id")?
+        for value in ["8", "9", "10\n", "14", "30", "31", "32", "\t+08.0\r\n",
+            "\u{feff}1e1\u{a0}", "0xE", "0O12", "0b1000", ".8E+1", "10."] {
+            std.sys.write_text(chassis, value)?
+            assert (detectDeviceType(root) ?? "") == "laptop"
+        }
+        for value in ["", "2", "11", "12", "25", "29", "37", "8.5", "10foo", "3 4",
+            "1_0", "-8", "+0x8", "0b102", "0o8", "\u{85}8", "8e", "1e999"] {
+            std.sys.write_text(chassis, value)?
+            assert detectDeviceType(root).is_none()
+        }
+        std.sys.write_text(chassis, "2\n")?
+        std.sys.Fs.make_dir_all(supplies)?
+        assert detectDeviceType(root).is_none()
+        std.sys.Fs.make_dir_all("$root/devices/BAT0")?
+        std.sys.Fs.symlink("../../devices/BAT0", "$supplies/BAT0")?
+        let kind = "$root/devices/BAT0/type"
+        std.sys.write_text(kind, "Battery backup\n")?
+        assert detectDeviceType(root).is_none()
+        std.sys.write_text(kind, "\u{a0}bATterY\t\n")?
+        assert (detectDeviceType(root) ?? "") == "laptop"
+        for value in ["3\n", "4", "5", "6", "7", "13", "15", "16", "17", "18", "19",
+            "20", "21", "22", "23", "24", "33", "34", "35", "36", " 003 ", "0X21"] {
+            std.sys.write_text(chassis, value)?
+            assert (detectDeviceType(root) ?? "") == "pc"
+        }
+        std.sys.Fs.remove(chassis)?
+        assert (detectDeviceType(root) ?? "") == "laptop"
+        std.sys.Fs.make_dir_all(chassis)?
+        assert (detectDeviceType(root) ?? "") == "laptop"
+    }
+}
+
+test "powerSupplyStopsAtFirstFailureOrBattery" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let root = tmp.path()
+        let supplies = tmp.join("class/power_supply")?
+        std.sys.Fs.make_dir_all("$root/class")?
+        std.sys.write_text(supplies, "not a directory")?
+        assert detectDeviceType(root).is_none()
+        std.sys.Fs.remove(supplies)?
+        for name in ["AC", "BAT0"] { std.sys.Fs.make_dir_all("$supplies/$name")? }
+        // Use the fixture filesystem's enumeration order, independent of creation order.
+        let entries = std.sys.Fs.list(supplies)?
+        let first = std.path.join(supplies, entries[0].name)
+        let second = std.path.join(supplies, entries[1].name)
+        std.sys.write_text("$second/type", "Battery\n")?
+        assert detectDeviceType(root).is_none()
+        let malformed: Vec<u8> = [255]
+        std.sys.Fs.write("$first/type", malformed)?
+        assert (detectDeviceType(root) ?? "") == "laptop"
+        std.sys.write_text("$first/type", "Mains\n")?
+        assert (detectDeviceType(root) ?? "") == "laptop"
+        std.sys.Fs.remove("$second/type")?
+        std.sys.write_text("$first/type", "Battery\n")?
+        assert (detectDeviceType(root) ?? "") == "laptop"
+        std.sys.Fs.remove("$first/type")?
+        std.sys.Fs.make_dir_all("$first/type")?
+        std.sys.write_text("$second/type", "Battery\n")?
+        assert detectDeviceType(root).is_none()
+    }
+}
