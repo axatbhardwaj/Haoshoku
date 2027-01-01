@@ -1,0 +1,142 @@
+namespace haoshoku_omarchy
+
+pub enum AppearanceSource { Packaged, Root(str), Json(str) }
+
+pub struct AppearanceManifest {
+    theme: str,
+    repository: str,
+    revision: str,
+    legacyRevisions: Vec<str>,
+    background: str,
+    font: str,
+    iconSet: Option<str>,
+}
+
+pub struct AppearanceManifestError { message: str }
+
+/// Shared by setup, the appearance command, and read-only diagnostics.
+pub fn readAppearanceManifest(source: AppearanceSource = .Packaged) -> AppearanceManifest
+    needs { std.sys.Fs, std.sys.Process } fails { AppearanceManifestError } {
+    let text = appearanceManifestText(source) catch {
+        _ => fail AppearanceManifestError { message: "Could not read configs/omarchy/appearance.json." },
+    }
+    parseAppearanceManifest(text) catch {
+        std.json.Bad { .. } => fail AppearanceManifestError { message: "Invalid Omarchy appearance JSON." },
+        _ => ?,
+    }
+}
+
+priv fn appearanceManifestText(source: AppearanceSource) -> str
+    needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.Malformed } {
+    let root = match source {
+        .Packaged => haoshoku_files.projectRoot()?,
+        .Root(path) => path.clone(),
+        .Json(text) => return text.clone(),
+    }
+    let path = std.path.join(root, "configs/omarchy/appearance.json")
+    let bytes = std.sys.Fs.read_regular_bounded(path, 1048576)?
+    std.text.from_utf8(bytes.into_vec())?
+}
+
+priv fn invalidAppearance(field: str) -> AppearanceManifestError {
+    AppearanceManifestError { message: "Invalid Omarchy appearance manifest: $field." }
+}
+
+priv fn appearanceField(value: std.json.Cursor, key: str) -> str
+    fails { AppearanceManifestError, std.json.Bad } {
+    let .Some(field) = value.get_field(key)? else { fail invalidAppearance(key) }
+    if field.kind()? != .Str { fail invalidAppearance(key) }
+    field.as_str()?
+}
+
+priv fn parseAppearanceManifest(text: str) -> AppearanceManifest
+    fails { AppearanceManifestError, std.json.Bad } {
+    let document = std.json.Cursor.new(text)
+    let .Some(root) = document.next_doc()? else { fail invalidAppearance("expected an object") }
+    if root.kind()? != .Object || !document.at_end() { fail invalidAppearance("expected one object") }
+    let .Some(schema) = root.get_field("schemaVersion")? else { fail invalidAppearance("schemaVersion must be 1") }
+    if schema.as_f64()? != 1.0 { fail invalidAppearance("schemaVersion must be 1") }
+    if root.get_field("style")?.is_some() { fail invalidAppearance("style is no longer supported") }
+    if root.get_field("iconTheme")?.is_some() {
+        fail invalidAppearance("declare iconSet, or use the manual GTK icon override")
+    }
+    let iconSet: Option<str> = .None
+    if root.get_field("iconSet")?.is_some() {
+        let icon = appearanceField(root, "iconSet")?
+        if !validAppearanceIcon(icon) { fail invalidAppearance("iconSet must be an Omarchy icon set name") }
+        iconSet = .Some(icon)
+    }
+
+    let .Some(theme) = root.get_field("theme")? else { fail invalidAppearance("theme") }
+    let name = appearanceField(theme, "name")?
+    if !validThemeSlug(name) { fail invalidAppearance("theme.name must be a lowercase slug") }
+    let repository = appearanceField(theme, "repository")?
+    if !validThemeRepository(repository) { fail invalidAppearance("theme.repository must be an HTTPS URL") }
+    let revision = appearanceField(theme, "revision")?
+    if !validThemeRevision(revision) { fail invalidAppearance("theme.revision must be a full Git commit") }
+    let legacyRevisions: Vec<str> = []
+    if theme.get_field("legacyRevisions")? is .Some(entries) {
+        if entries.kind()? != .Null {
+            if entries.kind()? != .Array { fail invalidAppearance("theme.legacyRevisions must be an array") }
+            let values = entries
+            while values.next_elem()? is .Some(entry) {
+                let legacy = entry.as_str()?
+                if !validThemeRevision(legacy) { fail invalidAppearance("theme.legacyRevisions requires full commits") }
+                legacyRevisions.push(legacy)
+            }
+        }
+    }
+
+    let background = appearanceField(root, "background")?
+    if !validThemeBackground(background) { fail invalidAppearance("background must be an image filename within the theme") }
+    let font = appearanceField(root, "font")?
+    if font.is_empty() || std.text.trim(font) != font || font.contains("\n") ||
+        font.contains("\r") || font.contains("\0") {
+        fail invalidAppearance("font must be a non-empty single-line family name")
+    }
+    AppearanceManifest { theme: name, repository, revision, legacyRevisions, background, font, iconSet }
+}
+
+priv fn validThemeSlug(name: str) -> bool {
+    if name.is_empty() || name.starts_with("-") { return false }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if !(std.text.is_ascii_digit(b) || (b >= 97 && b <= 122) || b == 45) { return false }
+    }
+    true
+}
+
+priv fn validThemeRepository(url: str) -> bool {
+    if !std.text.ascii_lower_str(url).starts_with("https://") || url.len() <= 8 { return false }
+    let rest = url[8..url.len()]
+    let authority = rest[0..(rest.find("/") ?? rest.len())]
+    if authority.is_empty() || authority.contains("@") || authority.contains("?") || authority.contains("#") {
+        return false
+    }
+    for i in 0..url.len() {
+        let b = url.byte(i)
+        if b <= 32 || b == 127 || b == 92 { return false }
+    }
+    (try std.url.parse(url)).is_ok()
+}
+
+priv fn validThemeRevision(revision: str) -> bool {
+    if revision.len() != 40 { return false }
+    for i in 0..revision.len() {
+        let b = revision.byte(i)
+        if !(std.text.is_ascii_digit(b) || (b >= 97 && b <= 102)) { return false }
+    }
+    true
+}
+
+priv fn validThemeBackground(name: str) -> bool {
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if b < 32 || b == 127 || b == 47 || b == 92 { return false }
+    }
+    let lower = std.text.ascii_lower_str(name)
+    for extension in [".jpg", ".jpeg", ".png", ".webp"] {
+        if lower.len() > extension.len() && lower.ends_with(extension) { return true }
+    }
+    false
+}

@@ -1,0 +1,191 @@
+namespace haoshoku_omarchy
+
+priv fn appearanceStat(path: str) -> Option<std.sys.Stat>
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let value = std.sys.Fs.lstat(path) catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is .NotFound { return .None }
+            fail std.sys.io(kind, path)
+        },
+    }
+    .Some(value)
+}
+
+priv fn appearanceDirectory(path: str) -> bool needs { std.sys.Fs } {
+    let .Some(stat) = appearanceStat(path) ?? .None else { return false }
+    stat.kind is .Dir
+}
+
+priv fn appearanceFollowStat(path: str) -> std.sys.Stat
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?
+}
+
+priv fn sameAppearanceEntry(a: std.sys.Stat, b: std.sys.Stat) -> bool {
+    a.dev == b.dev && a.inode == b.inode && a.inode_hi == b.inode_hi
+}
+
+priv fn appearanceBackgroundExists(theme: str, name: str) -> bool needs { std.sys.Fs } {
+    if !appearanceDirectory("$theme/backgrounds") { return false }
+    let .Some(stat) = appearanceStat("$theme/backgrounds/$name") ?? .None else { return false }
+    stat.kind is .File
+}
+
+priv fn normalizedThemeRepository(url: str) -> str {
+    let value = std.text.trim(url)
+    while value.ends_with("/") { value = value[0..value.len() - 1].clone() }
+    if value.ends_with(".git") { value[0..value.len() - 4].clone() } else { value }
+}
+
+priv fn localThemeOrigin(url: str) -> bool {
+    let value = std.text.trim(url)
+    value.starts_with("file://") || value.starts_with("~/") || value.starts_with("/") ||
+        value.starts_with("./") || value.starts_with("../")
+}
+
+priv enum ThemeInspection { Legacy, Checked(AppearanceResult) }
+
+priv fn inspectAppearanceTheme(path: str, manifest: AppearanceManifest, env: Vec<str>,
+    runner: (Vec<str>, haoshoku_runtime.Options) -> haoshoku_runtime.Outcome,
+    warn: str -> (), mut previousTemplate: Option<Vec<u8>>) -> ThemeInspection needs { std.sys.Fs } {
+    let result = AppearanceResult { status: .Conflict, themePath: .Some(path.clone()) }
+    let .Some(marker) = appearanceStat("$path/.git") ?? .None else {
+        warn("Preserving $path: it is not the managed theme checkout.")
+        return .Checked(result)
+    }
+    if !(marker.kind is .Dir || marker.kind is .File) {
+        warn("Preserving $path: it is not the managed theme checkout.")
+        return .Checked(result)
+    }
+    let remote = haoshoku_shared.runOmarchy(["git", "remote", "get-url", "origin"], env, path, runner)
+    if !appearanceCommandOk(remote) || remote.stdoutCapped ||
+        normalizedThemeRepository(remote.stdout) != normalizedThemeRepository(manifest.repository) {
+        // Only a local origin, recognized detached revision, and exact
+        // working tree root qualify for the legacy migration.
+        if appearanceCommandOk(remote) && !remote.stdoutCapped && localThemeOrigin(remote.stdout) {
+            let head = haoshoku_shared.runOmarchy(["git", "rev-parse", "HEAD"], env, path, runner)
+            let top = haoshoku_shared.runOmarchy(["git", "rev-parse", "--show-toplevel"], env, path, runner)
+            let origin = std.text.trim(top.stdout)
+            if appearanceCommandOk(head) && !head.stdoutCapped &&
+                manifest.legacyRevisions.contains(std.text.trim(head.stdout)) &&
+                appearanceCommandOk(top) && !top.stdoutCapped && std.path.is_abs(origin) &&
+                std.path.normalize(origin) == std.path.normalize(path) {
+                return .Legacy
+            }
+        }
+        warn("Preserving $path: it is not the managed theme checkout.")
+        return .Checked(result)
+    }
+    let status = haoshoku_shared.runOmarchy(["git", "status", "--porcelain"], env, path, runner)
+    if !appearanceCommandOk(status) || status.stdoutCapped {
+        warn("Could not inspect $path; preserving it without applying.")
+        return .Checked(result)
+    }
+    if !std.text.trim(status.stdout).is_empty() {
+        warn("Preserving local changes in $path; applying the current checkout.")
+        result.preservedLocalChanges = true
+    } else {
+        let previous = readCheckoutTemplate(path) catch {
+            std.sys.IoError { path: templatePath, .. } => {
+                warn("Could not read the previous Omarchy Hyprland template at $templatePath; leaving the checkout unchanged.")
+                result.status = .UpdateFailed
+                return .Checked(result)
+            },
+        }
+        if previous is .Some(template) { previousTemplate = .Some(template.bytes) }
+        let fetched = haoshoku_shared.runOmarchy(["git", "fetch", "--prune", "origin"], env, path, runner)
+        if !appearanceCommandOk(fetched) || !appearanceCommandOk(haoshoku_shared.runOmarchy(
+            ["git", "checkout", "--detach", manifest.revision.clone()], env, path, runner)) {
+            warn("Could not update $path to ${manifest.revision}; preserving the existing checkout.")
+            result.status = .UpdateFailed
+            return .Checked(result)
+        }
+    }
+    result.status = .Configured
+    .Checked(result)
+}
+
+priv fn prepareAppearanceTheme(path: str, manifest: AppearanceManifest, env: Vec<str>,
+    runner: (Vec<str>, haoshoku_runtime.Options) -> haoshoku_runtime.Outcome,
+    warn: str -> (), mut previousTemplate: Option<Vec<u8>>) -> AppearanceResult
+    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let original = appearanceStat(path)?
+    if original is .Some(stat) {
+        let linked = stat.kind is .Symlink
+        let directory = if linked { appearanceFollowStat(path) ?? stat } else { stat }
+        if !(directory.kind is .Dir) {
+            warn("Preserving $path: it is not a theme directory.")
+            return AppearanceResult { status: .Conflict, themePath: .Some(path.clone()) }
+        }
+        // Keep Git on the checkout whose origin we inspect, even if the link moves.
+        let checkout = if linked { std.sys.Fs.resolve(path)? } else { path.clone() }
+        if linked && !sameAppearanceEntry(directory, appearanceFollowStat(checkout)?) {
+            warn("Preserving $path: the theme directory link changed.")
+            return AppearanceResult { status: .Conflict, themePath: .Some(path.clone()) }
+        }
+        if inspectAppearanceTheme(checkout, manifest, env, runner, warn, mut previousTemplate) is .Checked(result) {
+            if linked {
+                result.themePath = .Some(path.clone())
+                if !sameAppearanceEntry(directory, appearanceFollowStat(path) ?? stat) {
+                    warn("Preserving $path: the theme directory link changed.")
+                    result.status = .Conflict
+                }
+            }
+            return result
+        }
+        if linked {
+            warn("Preserving $path: legacy theme replacement requires a checkout directory.")
+            return AppearanceResult { status: .Conflict, themePath: .Some(path.clone()) }
+        }
+    }
+
+    let result = AppearanceResult { status: .InstallFailed, themePath: .Some(path.clone()) }
+    let themes = std.path.parent(path) catch { _ => fail std.sys.io(.Invalid, path) }
+    std.sys.Fs.make_dir_all(themes)?
+    let name = manifest.theme
+    let stamp = std.sys.Clock.wall().ns / 1000000
+    let scratch = reserveAppearanceDirectory("$themes/.haoshoku-$name-$stamp")?
+    // Keep ownership of the reservation until cleanup, even after moving the checkout.
+    let staging = "$scratch/checkout"
+    defer {
+        std.sys.Fs.remove_tree(scratch) catch {
+            std.sys.IoError { kind, .. } => {
+                if !(kind is .NotFound) { warn("Could not clean theme staging directory $scratch.") }
+            },
+        }
+    }
+    let cloned = haoshoku_shared.runOmarchy(["git", "clone", manifest.repository.clone(), staging.clone()], env, "", runner)
+    if !appearanceCommandOk(cloned) || !appearanceCommandOk(haoshoku_shared.runOmarchy(
+        ["git", "checkout", "--detach", manifest.revision.clone()], env, staging, runner)) {
+        warn("Could not install the $name theme; no theme was changed.")
+        return result
+    }
+    if !appearanceBackgroundExists(staging, manifest.background) {
+        warn("Theme background is missing: $staging/backgrounds/${manifest.background}")
+        result.status = .BackgroundMissing
+        return result
+    }
+    let backupStamp: Option<i64> = .None
+    if original is .Some(expected) {
+        let .Some(current) = appearanceStat(path)? else { return result }
+        if !sameAppearanceEntry(expected, current) {
+            warn("Preserving $path: the checkout changed during staging.")
+            return result
+        }
+        backupStamp = .Some(stamp)
+    }
+    match activateTheme(staging, path, backupStamp)? {
+        .Activated(backup) => {
+            if backup is .Some(destination) { warn("Backed up the recognized legacy $name checkout to $destination.") }
+            result.status = .Configured
+            result.installed = true
+            result.legacyBackupPath = backup
+        },
+        .Failed(backup) => {
+            if backup is .Some(destination) { warn("Could not restore the checkout. Its backup is at $destination.") }
+            else { warn("Could not activate the installed $name theme.") }
+            result.legacyBackupPath = backup
+        },
+    }
+    result
+}

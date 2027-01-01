@@ -1,0 +1,104 @@
+namespace haoshoku_omarchy
+
+test "appearance icon capability and availability precede all changes" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close()?
+        let request = appearanceRequest(temp.path(), ",\"iconSet\":\"Papercraft\"")
+        let refused = configureOmarchyAppearance(request, noAppearanceCommand,
+            { name, _ => name != "omarchy-icons-set" }, { _ => assert false }, { _ => () })
+        assert refused.status is .Refused && !refused.installed
+        let calls: u64 = 0
+        let missing = configureOmarchyAppearance(request, { argv, _ =>
+            calls += 1
+            assert argv == ["omarchy", "icons", "list"]
+            haoshoku_runtime.Outcome { code: 0, stdout: "Tela\nAdwaita\n" }
+        }, { _, _ => true }, { _ => assert false }, { _ => () })
+        assert missing.status is .InvalidIconSet && !missing.installed && calls == 1
+        assert std.sys.Fs.list(temp.path())?.is_empty()
+    }
+}
+
+priv struct IconCase { requested: str, current: str, set: str }
+
+test "appearance icon normalization preserves punctuation and applies after font" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close()?
+        let home = temp.path()
+        let theme = appearanceThemePath(home)
+        seedAppearanceTheme(theme, true)?
+        let cases: Vec<IconCase> = [
+            IconCase { requested: "papercraft", current: "Adwaita", set: "Papercraft" },
+            IconCase { requested: "Papercraft", current: "papercraft\n", set: "" },
+            IconCase { requested: "paper-craft", current: "Adwaita", set: "Paper Craft" },
+            IconCase { requested: "paper craft", current: "Adwaita", set: "Paper Craft" },
+            IconCase { requested: "paper.craft", current: "Adwaita", set: "Paper.craft" },
+            IconCase { requested: "paper-craft", current: "paper-craft", set: "" },
+            IconCase { requested: "paper--craft", current: "paper-craft", set: "Paper--craft" },
+            IconCase { requested: "paper-", current: "paper-craft", set: "Paper-" },
+            IconCase { requested: "Paper Craft", current: "paper.craft", set: "Paper Craft" },
+            IconCase { requested: "Paper Craft", current: "paper-craft", set: "" },
+        ]
+        for row in cases {
+            let requested = row.requested
+            let calls: Vec<Vec<str>> = []
+            let result = configureOmarchyAppearance(appearanceRequest(home, ",\"iconSet\":\"$requested\""),
+                { argv, opts =>
+                    if argv[0] == "omarchy" {
+                        assert opts.env == .Some(["PATH=/fixture", "SENTINEL=kept", "HOME=$home",
+                            "OMARCHY_PATH=/usr/share/omarchy"])
+                        calls.push(argv.clone())
+                    }
+                    let output = match argv[1] {
+                        "remote" => TEST_ORIGIN,
+                        "icons" => if argv[2] == "list" {
+                            "Adwaita\nPapercraft\nPaper Craft\nPaper.craft\nPaper--craft\nPaper-\nPaper\n"
+                        } else { row.current.clone() },
+                        _ => "",
+                    }
+                    haoshoku_runtime.Outcome { code: 0, stdout: output }
+                }, { _, _ => true }, { _ => () }, { _ => assert false })
+            let expected: Vec<Vec<str>> = [["omarchy", "icons", "list"],
+                ["omarchy", "theme", "set", "elysian"],
+                ["omarchy", "theme", "bg", "set", "$theme/backgrounds/$TEST_BACKGROUND"],
+                ["omarchy", "font", "set", TEST_FONT], ["omarchy", "icons", "current"]]
+            if !row.set.is_empty() { expected.push(["omarchy", "icons", "set", row.set.clone()]) }
+            assert result.status is .Configured && calls == expected
+        }
+        let resolved = resolveAppearanceIcon("paper-craft", [], { _, _ => true }, { _, _ =>
+            haoshoku_runtime.Outcome { code: 0, stdout: "Paper-craft\nPaper--craft\nPaper-\nPaper\n" }
+        }, { _ => assert false })
+        assert resolved is .Resolved("Paper-craft")
+    }
+}
+
+test "GTK override isolates its effects and recognizes stderr failure" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close()?
+        let home = temp.path()
+        let data = "$home/data"
+        let env: Vec<str> = ["HOME=$home", "PATH=/fixture", "XDG_DATA_HOME=$data",
+            "XDG_DATA_DIRS=relative:$data", "OMARCHY_PATH=/old"]
+        appearanceFixtureWrite("$data/icons/Papirus-Dark/index.theme", "[Icon Theme]\n")?
+        for invalid in ["", "../outside", "Missing"] {
+            assert !configureGtkIconTheme(invalid, env, noAppearanceCommand, { _ => assert false }, { _ => () })
+        }
+        for stderr in [" \n", "dconf-WARNING: failed to commit changes"] {
+            let count: u64 = 0
+            let successes: u64 = 0
+            let warnings: u64 = 0
+            let ok = configureGtkIconTheme("Papirus-Dark", env, { argv, options =>
+                count += 1
+                assert argv == ["gsettings", "set", "org.gnome.desktop.interface", "icon-theme", "Papirus-Dark"]
+                assert options.env == .Some(["HOME=$home", "PATH=/fixture", "XDG_DATA_HOME=$data",
+                    "XDG_DATA_DIRS=relative:$data", "OMARCHY_PATH=/usr/share/omarchy"])
+                haoshoku_runtime.Outcome { code: 0, stderr: stderr.clone() }
+            }, { _ => successes += 1 }, { _ => warnings += 1 })
+            assert count == 1 && ok == (stderr == " \n")
+            assert if ok { successes == 1 && warnings == 0 } else { successes == 0 && warnings == 1 }
+        }
+        assert !appearanceEntryExists("$home/.config")
+    }
+}

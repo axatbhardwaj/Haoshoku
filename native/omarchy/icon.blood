@@ -1,0 +1,99 @@
+namespace haoshoku_omarchy
+
+priv fn validAppearanceIcon(name: str) -> bool {
+    if name.is_empty() || std.text.trim(name) != name || !std.text.is_ascii_alnum(name.byte(0)) {
+        return false
+    }
+    for i in 1..name.len() {
+        let b = name.byte(i)
+        if !(std.text.is_ascii_alnum(b) || b == 32 || b == 43 || b == 45 || b == 46 || b == 95) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn appearanceIconSlug(name: str) -> str {
+    std.text.ascii_lower_str(std.text.trim(name)).replace(" ", "-")
+}
+
+priv enum AppearanceIcon { Resolved(str), Unavailable, MissingCapability }
+
+priv fn resolveAppearanceIcon(name: str, env: Vec<str>, which: (str, str) -> bool,
+    runner: (Vec<str>, haoshoku_runtime.Options) -> haoshoku_runtime.Outcome, warn: str -> ()) -> AppearanceIcon {
+    let caps = haoshoku_shared.probeOmarchyCapabilities(env, which)
+    if !caps.icons {
+        warn("Omarchy icon sets need: ${std.text.join(caps.missing.icons, ", ")}.")
+        return .MissingCapability
+    }
+    let listed = haoshoku_shared.runOmarchy(["omarchy", "icons", "list"], env, "", runner)
+    if appearanceCommandOk(listed) && !listed.stdoutCapped {
+        let wanted = appearanceIconSlug(name)
+        for row in listed.stdout.split("\n") {
+            let item = std.text.trim(row)
+            if appearanceIconSlug(item) == wanted { return .Resolved(item) }
+        }
+    }
+    warn("Omarchy icon set $name is not available from omarchy icons list.")
+    .Unavailable
+}
+
+priv fn applyAppearanceIcon(name: str, env: Vec<str>,
+    runner: (Vec<str>, haoshoku_runtime.Options) -> haoshoku_runtime.Outcome, warn: str -> ()) -> bool {
+    let current = haoshoku_shared.runOmarchy(["omarchy", "icons", "current"], env, "", runner)
+    if appearanceCommandOk(current) && !current.stdoutCapped &&
+        appearanceIconSlug(current.stdout) == appearanceIconSlug(name) { return true }
+    let set = haoshoku_shared.runOmarchy(["omarchy", "icons", "set", name.clone()], env, "", runner)
+    if !appearanceCommandOk(set) {
+        warn("Appearance command failed: omarchy icons set $name")
+        return false
+    }
+    true
+}
+
+pub fn configureGtkIconTheme(name: str, env: Vec<str>,
+    runner: (Vec<str>, haoshoku_runtime.Options) -> haoshoku_runtime.Outcome,
+    success: str -> (), warn: str -> ()) -> bool needs { std.sys.Fs } {
+    if !validAppearanceIcon(name) {
+        warn("Specify an installed GTK icon theme by directory name, e.g. Papirus-Dark.")
+        return false
+    }
+    let home = appearanceEnvValue(env, "HOME")
+    let data = appearanceEnvValue(env, "XDG_DATA_HOME")
+    let dirs = appearanceEnvValue(env, "XDG_DATA_DIRS")
+    let dataHome = if data.is_empty() && std.path.is_abs(home) { "$home/.local/share" } else { data }
+    let dataDirs = if dirs.is_empty() { "/usr/local/share:/usr/share" } else { dirs }
+    let roots: Vec<str> = []
+    if std.path.is_abs(home) { roots.push("$home/.icons") }
+    if std.path.is_abs(dataHome) { roots.push("$dataHome/icons") }
+    for dir in dataDirs.split(":") {
+        if std.path.is_abs(dir) { roots.push(std.path.join(dir, "icons")) }
+    }
+    let installed = for root in roots {
+        let path = std.path.OsPath.from_str("$root/$name/index.theme")
+        let stat = std.sys.Fs.stat_follow_os(path) catch {
+            std.sys.IoError { kind, .. } => {
+                if !(kind is .NotFound || kind is .NotDir) {
+                    warn("Could not inspect GTK icon theme $name in $root.")
+                }
+                continue
+            },
+        }
+        if stat.kind is .File { break true }
+    } else { false }
+    if !installed {
+        warn("GTK icon theme $name is missing. Install it in one of: ${std.text.join(roots, ", ")}.")
+        return false
+    }
+    let argv: Vec<str> = ["gsettings", "set", "org.gnome.desktop.interface", "icon-theme", name.clone()]
+    let result = haoshoku_shared.runOmarchy(argv, env, "", runner)
+    let error = std.text.trim(result.stderr)
+    // dconf may report a failed write with exit code zero.
+    if !appearanceCommandOk(result) || !error.is_empty() || result.stderrCapped {
+        let detail = if error.is_empty() { "gsettings exited ${result.code}" } else { error }
+        warn("Could not set GTK icon theme $name: $detail")
+        return false
+    }
+    success("Applied GTK icon theme $name.")
+    true
+}

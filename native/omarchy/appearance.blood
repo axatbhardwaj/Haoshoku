@@ -1,0 +1,123 @@
+namespace haoshoku_omarchy
+
+pub struct AppearanceRequest {
+    home: str,
+    assets: AppearanceSource = .Packaged,
+    env: Vec<str> = [],
+    probe: haoshoku_shared.OmarchyProbe = .Unattempted,
+}
+
+@derive(Copy, Eq)
+pub enum AppearanceStatus {
+    Configured, InvalidManifest, Refused, InvalidIconSet, Conflict, UpdateFailed,
+    InstallFailed, BackgroundMissing, ApplyFailed,
+}
+
+pub struct AppearanceResult {
+    status: AppearanceStatus,
+    installed: bool = false,
+    preservedLocalChanges: bool = false,
+    themePath: Option<str> = .None,
+    legacyBackupPath: Option<str> = .None,
+}
+
+priv fn appearanceEnvWithHome(env: Vec<str>, home: str) -> Vec<str> {
+    let result: Vec<str> = []
+    for entry in env {
+        if !entry.starts_with("HOME=") { result.push(entry.clone()) }
+    }
+    result.push("HOME=$home")
+    result
+}
+
+priv fn appearanceEnvValue(env: Vec<str>, name: str) -> str {
+    let prefix = "$name="
+    let value = ""
+    for entry in env {
+        if entry.starts_with(prefix) { value = entry[prefix.len()..entry.len()].clone() }
+    }
+    value
+}
+
+priv fn appearanceCommandOk(result: haoshoku_runtime.Outcome) -> bool {
+    result.code == 0 && result.signal == 0 && !result.timedOut
+}
+
+pub fn configureOmarchyAppearance(request: AppearanceRequest,
+    runner: (Vec<str>, haoshoku_runtime.Options) -> haoshoku_runtime.Outcome,
+    which: (str, str) -> bool, success: str -> (), warn: str -> ()) -> AppearanceResult
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let appearance = readAppearanceManifest(request.assets) catch {
+        AppearanceManifestError { message } => {
+            warn(message)
+            return AppearanceResult { status: .InvalidManifest }
+        },
+    }
+    let refused = if appearance.iconSet.is_some() {
+        haoshoku_shared.checkOmarchyAtLeast(4, 6, request.probe, request.env, runner, warn) is .Refused(_)
+    } else {
+        haoshoku_shared.checkOmarchyV4(request.probe, request.env, runner, warn) is .Refused(_)
+    }
+    if refused { return AppearanceResult { status: .Refused } }
+    let home = request.home
+    if !std.path.is_abs(home) {
+        warn("Omarchy appearance needs an absolute home directory.")
+        return AppearanceResult { status: .Refused }
+    }
+    let env = appearanceEnvWithHome(request.env, home)
+    let icon: Option<str> = .None
+    if appearance.iconSet is .Some(requested) {
+        match resolveAppearanceIcon(requested, env, which, runner, warn) {
+            .Resolved(name) => { icon = .Some(name) },
+            .Unavailable => return AppearanceResult { status: .InvalidIconSet },
+            .MissingCapability => return AppearanceResult { status: .Refused },
+        }
+    }
+
+    let config = std.path.join(home, ".config/omarchy")
+    let theme = std.path.join("$config/themes", appearance.theme)
+    let previousTemplate: Option<Vec<u8>> = .None
+    let result = prepareAppearanceTheme(theme, appearance, env, runner, warn, mut previousTemplate) catch {
+        std.sys.IoError { path, .. } => {
+            warn("Could not prepare the Omarchy theme at $path.")
+            return AppearanceResult { status: .InstallFailed, themePath: .Some(theme) }
+        },
+    }
+    if result.status != .Configured { return result }
+
+    let name = appearance.theme
+    let background = "$theme/backgrounds/${appearance.background}"
+    if !appearanceBackgroundExists(theme, appearance.background) {
+        warn("Theme background is missing: $background")
+        result.status = .BackgroundMissing
+        return result
+    }
+    installAppearanceTemplate(theme, config, previousTemplate, warn) catch {
+        std.sys.IoError { path, .. } => {
+            warn("Could not synchronize the Omarchy Hyprland template at $path.")
+            result.status = .ApplyFailed
+            return result
+        },
+    }
+    let commands: Vec<Vec<str>> = [["omarchy", "theme", "set", name.clone()],
+        ["omarchy", "theme", "bg", "set", background],
+        ["omarchy", "font", "set", appearance.font.clone()]]
+    for argv in commands {
+        let out = haoshoku_shared.runOmarchy(argv, env, "", runner)
+        if !appearanceCommandOk(out) {
+            warn("Appearance command failed: ${std.text.join(argv, " ")}")
+            result.status = .ApplyFailed
+            return result
+        }
+    }
+    if icon is .Some(set) {
+        if !applyAppearanceIcon(set, env, runner, warn) {
+            result.status = .ApplyFailed
+            return result
+        }
+        success("Applied Omarchy theme $name, background, font, and icon set $set.")
+    } else {
+        success("Applied Omarchy theme $name, background, font.")
+    }
+    result
+}
