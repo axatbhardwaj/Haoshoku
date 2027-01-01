@@ -234,7 +234,11 @@ test "updateSetting leaves the live file alone when saving the backup fails" {
             assert result is .Err(std.sys.IoError { kind: .Other { code: 28 }, path: failed }) && failed == slot
         }
         assert std.sys.Fs.lstat(path)? == prior && std.sys.Fs.read(path)? == b"old"
-        assert std.sys.Fs.list(tmp.path())?.len() == 1
+        for backup in ["$path.haoshoku-first-capture", "$path.bak"] {
+            assert std.sys.Fs.exists(backup)?
+            assert std.sys.Fs.read(backup)? == b"old" && permissions(backup)? == 0o640
+        }
+        assert !std.sys.Fs.exists(slot)? && std.sys.Fs.list(tmp.path())?.len() == 3
     }
 }
 
