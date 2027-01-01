@@ -1,0 +1,38 @@
+namespace haoshoku_desktop
+
+priv const SOURCE_LINE: str = "[[ -r \"$$HOME/.config/haoshoku/bashrc\" ]] && source \"$$HOME/.config/haoshoku/bashrc\""
+
+@derive(Copy)
+pub struct BashResult {
+    pub changed: bool,
+    pub bashrcChanged: bool,
+}
+
+priv fn hasBashSourceLine(bytes: [u8]) -> bool {
+    let at: u64 = 0
+    while at < bytes.len() {
+        let start = at
+        let end = std.bytes.next_line(bytes, mut at)
+        if std.bytes.cmp(bytes[start..end], SOURCE_LINE) == .Equal { return true }
+    }
+    false
+}
+
+pub fn configureBash(home: str, projectRoot: str) -> BashResult
+    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let fragment = std.path.join(home, ".config/haoshoku/bashrc")
+    let source = std.path.join(projectRoot, "configs/bash/haoshoku.bash")
+    let changed = copyDesktopAsset(source, fragment)?
+    let startup = inspectDesktopPath(std.path.join(home, ".bashrc"))?
+    let before = desktopBytes(startup)?
+    if hasBashSourceLine(before) {
+        return BashResult { changed: changed, bashrcChanged: false }
+    }
+    let after = std.bytes.Bytes.with_capacity(before.len() + SOURCE_LINE.len() + 40)
+    after.push_bytes(before)
+    if !before.is_empty() && before[before.len() - 1] != 10 { after.push_byte(10) }
+    after.push_str("\n# Haoshoku managed shell additions\n$SOURCE_LINE\n")
+    let mode: Option<u32> = if startup.file is .Some(existing) { .Some(desktopMode(existing)) } else { .None }
+    publishDesktopBytes(startup, before, after.view_of(), mode)?
+    BashResult { changed: changed, bashrcChanged: true }
+}
