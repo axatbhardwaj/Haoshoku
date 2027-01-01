@@ -40,6 +40,7 @@ pub fn ensureRustToolchain(curl: str, options: haoshoku_runtime.Options, command
     archCommandSucceeded(runInstaller(curl, ["https://sh.rustup.rs", "-sSf"], .RustupSh, options, runner))
 }
 
+@derive(Copy)
 pub struct DevToolsResult {
     uv: bool,
     foundry: bool,
