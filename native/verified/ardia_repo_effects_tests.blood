@@ -1,0 +1,136 @@
+namespace haoshoku_verified
+
+test "ardiaRepo refuses failed setup, missing readback and invalid byte receipts" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        for fault in ["setup", "missing", "invalid", "wrong"] {
+            let f = repoFixture(tmp.path(), "é")?
+            f.fault = fault.clone()
+            f.input.allowDbRefresh = true
+            let result = runRepo(mut f, "key key setup")
+            assert !result.ok && !result.installed && result.reason == "pacman-conf"
+            let expected = if fault == "setup" || fault == "missing" { "é" } else { "é$REPO_BLOCK" }
+            assert std.sys.Fs.read_text(f.input.pacmanConf)? == expected
+        }
+    }
+}
+
+test "ardiaRepo rolls back only its append on interrupted installs including zero offset" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        for original in ["", "# é\n"] {
+            for failure in [haoshoku_runtime.Outcome { code: 1 },
+                haoshoku_runtime.Outcome { code: 0, timedOut: true },
+                haoshoku_runtime.Outcome { code: 0, signal: 9 },
+                haoshoku_runtime.Outcome { code: 0, stdoutCapped: true }] {
+                let f = repoFixture(tmp.path(), original)?
+                f.input.allowDbRefresh = true
+                f.install = failure.clone()
+                let result = runRepo(mut f, "key key setup -Syu rollback")
+                assert !result.ok && !result.installed && result.reason == "package-install"
+                assert std.sys.Fs.read_text(f.input.pacmanConf)? == original
+            }
+        }
+    }
+}
+
+test "ardiaRepo retains competing appends and reports concurrent rollback conflicts" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        for fault in ["competitor", "edit"] {
+            let f = repoFixture(tmp.path(), "old")?
+            f.fault = fault.clone()
+            f.input.allowDbRefresh = true
+            f.install.code = 1
+            let conflict = fault == "edit"
+            let steps = if conflict { "key key setup -Syu rollback" } else { "key key setup -Syu" }
+            let result = runRepo(mut f, steps)
+            assert !result.ok && result.rollbackFailed == conflict
+            let suffix = if conflict { "edit" } else { "" }
+            assert std.sys.Fs.read_text(f.input.pacmanConf)? == "old$REPO_BLOCK$suffix"
+        }
+    }
+}
+
+test "ardiaRepo installs on Omarchy and replaces a hook link without following it" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let root = tmp.path()
+        let f = repoFixture(root, "old")?
+        let hook = "$root/.config/$REPO_HOOK"
+        std.sys.Fs.make_dir_all(std.path.parent(hook) ?? "")?
+        std.sys.write_text("$root/other", "safe")?
+        std.sys.Fs.symlink("$root/other", hook)?
+        f.input.allowDbRefresh = true
+        f.input.isOmarchy = true
+        assert runRepo(mut f, "key key setup -Sy").ok
+        assert std.sys.Fs.read_text(f.input.pacmanConf)? == "old$REPO_BLOCK"
+        assert std.sys.Fs.read_text("$root/other")? == "safe"
+        assert std.sys.Fs.read_text(hook)? == "fixture only"
+        assert (std.sys.Fs.lstat(hook)?.mode & 0o7777) == 0o755
+        f.steps = []
+        f.input.allowDbRefresh = false
+        assert runRepo(mut f, "sync key key -S").ok
+        assert std.sys.Fs.list(std.path.parent(hook) ?? "")?.len() == 1
+    }
+}
+
+test "ardiaRepo distinguishes post-install hook failure and preserves existing files" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let root = tmp.path()
+        let f = repoFixture(root, "[ardia]")?
+        f.input.isOmarchy = true
+        std.sys.Fs.symlink("$root/configs", "$root/.config")?
+        let result = runRepo(mut f, "sync key key -S")
+        assert !result.ok && result.installed && result.reason == "omarchy-hook"
+        std.sys.Fs.remove("$root/.config")?
+        std.sys.Fs.rename("$root/configs", "$root/.config")?
+        f.steps = []
+        assert !runRepo(mut f, "sync key key -S").ok
+        assert std.sys.Fs.read_text("$root/.config/$REPO_HOOK")? == "fixture only"
+    }
+}
+
+test "ardiaRepo refuses an incomplete signed block even with the right byte offset" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let f = repoFixture(tmp.path(), "old")?
+        f.input.allowDbRefresh = true
+        f.fault = "partial"
+        let result = runRepo(mut f, "key key setup")
+        assert !result.ok && result.reason == "pacman-conf"
+        assert std.sys.Fs.read_text(f.input.pacmanConf)? == "old\n[ardia]\n"
+    }
+}
+
+test "ardiaRepo creates hook directories only after success and cleans a failed rename" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let root = tmp.path()
+        let f = repoFixture(root, "[ardia]")?
+        f.input.isOmarchy = true
+        f.install.code = 1
+        assert !runRepo(mut f, "sync key key -S").ok
+        assert !std.sys.Fs.exists("$root/.config")?
+        f.steps = []
+        f.install.code = 0
+        assert runRepo(mut f, "sync key key -S").ok
+        let hook = "$root/.config/$REPO_HOOK"
+        assert std.sys.Fs.read_text(hook)? == "fixture only"
+        std.sys.Fs.remove(hook)?
+        std.sys.Fs.create_dir(hook)?
+        f.steps = []
+        let failed = runRepo(mut f, "sync key key -S")
+        assert !failed.ok && failed.installed && failed.reason == "omarchy-hook"
+        assert std.sys.Fs.lstat(hook)?.kind is .Dir
+        assert std.sys.Fs.list(std.path.parent(hook) ?? "")?.len() == 1
+    }
+}
