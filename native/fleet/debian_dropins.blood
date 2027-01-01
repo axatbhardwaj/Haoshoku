@@ -31,9 +31,8 @@ priv fn publishDebianDropIn(path: str, bytes: Vec<u8>, mode: Option<u32>)
     std.sys.Fs.rename(source, path)?
 }
 
-priv fn configureDebianDropIns(home: str, uid: u64,
-    backup: str -> Result<Option<str>, std.sys.IoError>, info: str -> (), warn: str -> (),
-    mut changed: Vec<str>) -> Option<str> needs { std.sys.Fs } {
+priv fn configureDebianDropIns(home: str, uid: u64, info: str -> (), warn: str -> (),
+    mut changed: Vec<str>) -> Option<str> needs { std.sys.Fs, std.sys.Clock } {
     try {
         let dir = "${debianServiceUnit(home)}.d"
         let files: Vec<(str, str)> = [
@@ -60,9 +59,8 @@ priv fn configureDebianDropIns(home: str, uid: u64,
         }
         for edit in edits {
             if edit.before.is_none() { continue }
-            let saved = match backup("$dir/${edit.name}") {
-                .Ok(value) => value.clone(),
-                .Err(error) => return .Some("Cannot back up T3 drop-in ${edit.name}: ${error.kind.message()}. Check the service directory before retrying."),
+            let saved = haoshoku_files.backupFile("$dir/${edit.name}") catch {
+                std.sys.IoError { kind, .. } => return .Some("Cannot back up T3 drop-in ${edit.name}: ${kind.message()}. Check the service directory before retrying.")
             }
             let .Some(path) = saved else {
                 return .Some("No backup was saved for T3 drop-in ${edit.name}. Inspect the service directory before retrying.")
