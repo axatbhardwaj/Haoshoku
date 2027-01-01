@@ -39,11 +39,20 @@ priv fn repoConfigured(text: str) -> bool {
     false
 }
 
-priv fn repoText(path: str) -> Option<str> needs { std.sys.Fs } {
-    let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, 4194304) catch {
-        std.sys.IoError { .. } => return .None
-    }
-    let text = std.text.from_utf8(bytes.view_of().to_vec()) catch { std.Malformed { .. } => return .None }
+// pacman.conf may be a live link. The packaged script must remain a regular
+// file in the trusted checkout. Read the full byte count for receipt checks.
+priv fn repoRead(path: str, follow: bool) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let how: std.sys.OpenHow = if follow { .ReadNonBlock } else { .ReadNonBlockNoFollow }
+    let fd = std.sys.Fs.open(path, how)?
+    defer std.sys.Fs.close(move fd)?
+    let info = std.sys.Fs.stat_fd(fd)?
+    if !(info.kind is .File) { fail std.sys.io(.Invalid, path) }
+    std.sys.Fs.read_exact_at(fd, 0, info.len)?
+}
+
+priv fn repoText(path: str, follow: bool = false) -> Option<str> needs { std.sys.Fs } {
+    let bytes = repoRead(path, follow) catch { std.sys.IoError { .. } => return .None }
+    let text = std.text.from_utf8(bytes) catch { std.Malformed { .. } => return .None }
     if text.contains("\u{0}") { return .None }
     .Some(text.clone())
 }
@@ -69,18 +78,31 @@ priv fn repoReceipt(output: str, original: str, current: str) -> Option<(str, bo
     .Some((offset, current != "$original$block"))
 }
 
+// Redact the complete diagnostic before shortening it. A retained fragment
+// can lack the context needed to identify a private value.
+priv fn repoCause(label: str, out: haoshoku_runtime.Outcome) -> str {
+    if out.stderrCapped || out.stderr.len() > 65536 { return "" }
+    let safe = haoshoku_runtime.redactLog(out.stderr).trim().clone()
+    if safe.is_empty() { return "" }
+    if safe.len() > 512 { return " $label: ${safe[0..safe.floor_char_boundary(512)]}…" }
+    " $label: $safe"
+}
+
 // Forwarding caps the retained copy only. Neither command parses that copy.
 priv fn repoVisible(argv: Vec<str>, options: haoshoku_runtime.Options,
-    runner: (Vec<str>, haoshoku_runtime.Options) -> haoshoku_runtime.Outcome) -> bool {
+    runner: (Vec<str>, haoshoku_runtime.Options) -> haoshoku_runtime.Outcome) -> haoshoku_runtime.Outcome {
     let visible = options.clone()
     visible.stdout = .Forward
     visible.stderr = .Forward
-    let out = runner(argv, visible)
+    runner(argv, visible)
+}
+
+priv fn repoExited(out: haoshoku_runtime.Outcome) -> bool {
     out.code == 0 && out.signal == 0 && !out.timedOut
 }
 
 priv fn repoRollback(source: str, offset: str, options: haoshoku_runtime.Options,
-    runner: (Vec<str>, haoshoku_runtime.Options) -> haoshoku_runtime.Outcome) -> bool {
+    runner: (Vec<str>, haoshoku_runtime.Options) -> haoshoku_runtime.Outcome) -> haoshoku_runtime.Outcome {
     repoVisible(["/usr/bin/bash", source.clone(), "--rollback", offset.clone()], options, runner)
 }
 
@@ -111,7 +133,7 @@ pub fn configureArdiaRepo(input: ArdiaRepoInputs,
         return ArdiaRepoResult { reason: "unowned-binary",
             warning: "Refusing to overwrite an unmanaged Ardia installation." }
     }
-    let .Some(original) = repoText(input.pacmanConf) else {
+    let .Some(original) = repoText(input.pacmanConf, true) else {
         return ArdiaRepoResult { reason: "pacman-conf" }
     }
     let configured = repoConfigured(original)
@@ -132,16 +154,20 @@ pub fn configureArdiaRepo(input: ArdiaRepoInputs,
         result.reason = "pacman-conf"
         result.warning = "Check pacman.conf before retrying. Setup may have changed it."
         let setup = runner(["/usr/bin/bash", source.clone(), "--setup"], hookOptions)
-        if !ardiaSucceeded(setup) { return result }
-        let .Some(current) = repoText(input.pacmanConf) else { return result }
+        if !ardiaSucceeded(setup) {
+            result.warning.push(repoCause("Setup", setup))
+            return result
+        }
+        let .Some(current) = repoText(input.pacmanConf, true) else { return result }
         let .Some(receipt) = repoReceipt(setup.stdout, original, current) else { return result }
         let (bytes, changed) = receipt
         if changed {
             // The hook rechecks the suffix under lock. Never install against a
             // different prefix, even if it happens to have the original size.
-            result.rollbackFailed = !repoRollback(source, bytes, hookOptions, runner)
+            let undo = repoRollback(source, bytes, hookOptions, runner)
+            result.rollbackFailed = !repoExited(undo)
             result.warning = if result.rollbackFailed {
-                "pacman.conf changed and rollback failed. Check it before retrying."
+                "pacman.conf changed and rollback failed. Check it before retrying.${repoCause("Rollback", undo)}"
             } else { "pacman.conf changed. The Ardia append was rolled back." }
             return result
         }
@@ -152,12 +178,17 @@ pub fn configureArdiaRepo(input: ArdiaRepoInputs,
     let flags = if synced { "-S" } else if input.isOmarchy { "-Sy" } else { "-Syu" }
     let installed = repoVisible(["/usr/bin/sudo", "-n", "/usr/bin/pacman", flags,
         "--needed", "--noconfirm", "ardia-bin"], options, runner)
-    if !installed {
+    if !repoExited(installed) {
         result.reason = "package-install"
         result.warning = "Check package state before retrying. The install did not finish cleanly."
-        if !offset.is_empty() && !repoRollback(source, offset, hookOptions, runner) {
-            result.rollbackFailed = true
-            result.warning = "Install and rollback failed. Check pacman.conf and package state."
+        result.warning.push(repoCause("Install", installed))
+        if !offset.is_empty() {
+            let undo = repoRollback(source, offset, hookOptions, runner)
+            if !repoExited(undo) {
+                result.rollbackFailed = true
+                result.warning.push(" Rollback failed. Check pacman.conf.")
+                result.warning.push(repoCause("Rollback", undo))
+            }
         }
         return result
     }
