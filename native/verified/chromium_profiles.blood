@@ -102,8 +102,9 @@ priv enum ProfileDecision { Keep(BrowserPlan), Seed(std.json.Value, str) }
 priv fn profileDecision(input: BrowserConfig) -> ProfileDecision {
     let read = browserRead(input)
     if read is .Invalid(reason) {
-        let warning = if reason.starts_with("~") { "~/.haoshoku.json must be an object; leaving it unchanged." }
-            else { "Malformed ~/.haoshoku.json; leaving it unchanged." }
+        let warning = if reason == "~/.haoshoku.json must contain an object" { "~/.haoshoku.json must be an object; leaving it unchanged." }
+            else if reason.starts_with("Unreadable") { "Malformed ~/.haoshoku.json; leaving it unchanged." }
+            else { "$reason; leaving it unchanged." }
         return .Keep(BrowserPlan { skipped: true, warning })
     }
     let .Valid(parsed) = read else { return .Keep(BrowserPlan { skipped: true }) }
