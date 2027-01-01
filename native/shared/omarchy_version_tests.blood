@@ -1,0 +1,145 @@
+namespace haoshoku_shared
+
+priv fn reported(text: str) -> Option<haoshoku_runtime.Outcome> {
+    .Some(haoshoku_runtime.Outcome { code: 0, stdout: text.clone() })
+}
+
+test "first word bounded version wins even with a packaged suffix" {
+    for text in ["4.6.0-1\n", "Omarchy v4.6.1", "x1.2 _3.9 v04.06 5.2", "é4.6.7x", "4.6-rc"] {
+        let .Some(v) = omarchyVersion(reported(text)) else { assert false; return }
+        assert v.major == 4.0 && v.minor == 6.0
+    }
+    for text in ["development build", "V4.6", "xv4.6", "_4.6", "4.6_", "4.60x", "4.", "4", "٤.٦"] {
+        assert omarchyVersion(reported(text)).is_none()
+    }
+    assert omarchyVersion(.None).is_none()
+    assert omarchyVersion(.Some(haoshoku_runtime.Outcome { code: 1, stdout: "4.6" })).is_none()
+    assert omarchyVersion(.Some(haoshoku_runtime.Outcome { code: 0, stderr: "4.6" })).is_none()
+}
+
+test "version probe inherits stdin and preserves explicit environment" {
+    let calls: u64 = 0
+    let gate = checkOmarchyV4(.Unattempted, ["SENTINEL=kept", "OMARCHY_PATH=/shim"], { argv, opts =>
+        calls += 1
+        assert argv == ["omarchy", "version"]
+        assert opts.env == .Some(["SENTINEL=kept", "OMARCHY_PATH=/usr/share/omarchy"])
+        assert !opts.ignoreInput && opts.timeoutMs == 0
+        haoshoku_runtime.Outcome { code: 0, stdout: "Omarchy v4.0.0" }
+    }) { _ => assert false }
+    assert calls == 1
+    let .Accepted(major) = gate else { assert false; return }
+    assert major == 4.0
+}
+
+priv fn unexpectedRun(_argv: Vec<str>, _opts: haoshoku_runtime.Options) -> haoshoku_runtime.Outcome {
+    assert false
+    haoshoku_runtime.Outcome { code: 127 }
+}
+
+test "failedVersionProbeRefuses" {
+    let refusal = "Omarchy 4 or newer must be installed and its version must be detectable."
+    assert OMARCHY_V4_REFUSAL == refusal
+    let probes: Vec<OmarchyProbe> = [
+        .Unattempted, .Supplied(.None), .Supplied(reported("development build")),
+        .Supplied(reported("3.9.9")), .Supplied(.Some(haoshoku_runtime.Outcome { code: 1, stdout: "4.6" })),
+    ]
+    for probe in probes {
+        let calls: u64 = 0
+        let warnings: Vec<str> = []
+        let gate = checkOmarchyV4(probe, [], { _, _ =>
+            calls += 1
+            haoshoku_runtime.Outcome { code: 127 }
+        }) { message => warnings.push(message.clone()) }
+        assert calls == (if probe is .Unattempted { 1 } else { 0 })
+        let .Refused(reason) = gate else { assert false; return }
+        assert reason == refusal && warnings == [refusal.clone()]
+    }
+}
+
+test "numeric floor includes equality and compares major before minor" {
+    for text in ["4.6.0-1", "4.10.0", "Omarchy v5.0.0"] {
+        let gate = checkOmarchyAtLeast(4, 6, .Supplied(reported(text)), [], unexpectedRun) { _ => assert false }
+        let .Accepted(v) = gate else { assert false; return }
+        if text.starts_with("4.10") { assert v.major == 4.0 && v.minor == 10.0 }
+        else if text.starts_with("4.6") { assert v.major == 4.0 && v.minor == 6.0 }
+        else { assert v.major == 5.0 && v.minor == 0.0 }
+    }
+    let refusal = "Omarchy 4.6 or newer must be installed and its version must be detectable."
+    for value in [reported("4.5.2"), reported("3.99"), .None] {
+        let warnings: Vec<str> = []
+        let gate = checkOmarchyAtLeast(4, 6, .Supplied(value.clone()), [], unexpectedRun) { msg =>
+            warnings.push(msg.clone())
+        }
+        let .Refused(reason) = gate else { assert false; return }
+        assert reason == refusal && warnings == [refusal.clone()]
+    }
+}
+
+test "injected direct runner can override probe stdin and custom floors name both components" {
+    let calls: u64 = 0
+    let warnings: Vec<str> = []
+    let gate = checkOmarchyAtLeast(5, 12, .Unattempted, ["PATH=/fixture"], { argv, opts =>
+        runOmarchy(argv, opts.env ?? [], opts.cwd) { args, direct =>
+            calls += 1
+            assert args == ["omarchy", "version"] && direct.ignoreInput
+            assert direct.env == .Some(["PATH=/fixture", "OMARCHY_PATH=/usr/share/omarchy"])
+            haoshoku_runtime.Outcome { code: 0, stdout: "5.11" }
+        }
+    }) { message => warnings.push(message.clone()) }
+    assert calls == 1
+    let .Refused(reason) = gate else { assert false; return }
+    assert reason == "Omarchy 5.12 or newer must be installed and its version must be detectable."
+    assert warnings == [reason.clone()]
+}
+
+test "independentCapabilities" {
+    let calls: Vec<str> = []
+    let absent = probeOmarchyCapabilities(["PATH=/custom"]) { name, path =>
+        assert path == "/custom"
+        calls.push(name.clone())
+        false
+    }
+    assert !absent.bar && !absent.icons && !absent.launchFiles && !absent.hyprlandMonitor
+    assert absent.missing.bar == ["omarchy-bar", "omarchy-plugin-list", "omarchy-plugin-disable"]
+    assert absent.missing.icons == ["omarchy-icons-list", "omarchy-icons-current", "omarchy-icons-set"]
+    assert absent.missing.launchFiles == ["omarchy-launch-files", "omarchy-launch-files-cwd", "folio"]
+    assert absent.missing.hyprlandMonitor == ["omarchy-hyprland-monitor-scaling",
+        "omarchy-hyprland-monitor-resolution", "omarchy-hyprland-monitor-rotate", "omarchy-hyprland-monitor-layout"]
+    let complete = probeOmarchyCapabilities(["PATH=/fixture"]) { _, _ => true }
+    assert complete.bar && complete.icons && complete.launchFiles && complete.hyprlandMonitor
+    assert complete.missing.bar.is_empty() && complete.missing.icons.is_empty()
+    assert complete.missing.launchFiles.is_empty() && complete.missing.hyprlandMonitor.is_empty()
+    assert calls.len() == 13
+    for i in 0..calls.len() {
+        let result = probeOmarchyCapabilities([]) { name, _ => name != calls[i] }
+        assert result.bar == (i >= 3)
+        assert result.icons == (i < 3 || i >= 6)
+        assert result.launchFiles == (i < 6 || i >= 9)
+        assert result.hyprlandMonitor == (i < 9)
+    }
+}
+
+test "lookup checks execute permissions without running any capability" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let dir = tmp.path()
+        let marker = tmp.join("ran")?
+        let tools = OMARCHY_CAPABILITIES
+        for group in [tools.bar, tools.icons, tools.launchFiles, tools.hyprlandMonitor] {
+            for name in group {
+                let fd = std.sys.Fs.open(tmp.join(name)?, .Truncate)?
+                defer std.sys.Fs.close(move fd)?
+                std.sys.Fs.write_all(fd, "#!/bin/sh\nexit 0 > '$marker'\n")?
+                std.sys.set_file_mode(fd, if name == "folio" { 0o600 } else { 0o700 })?
+            }
+        }
+        let env: Vec<str> = ["PATH=/nonexistent:$dir"]
+        let result = probeOmarchyCapabilities(env) { name, path => omarchyWhich(name, path) }
+        assert result.bar && result.icons && !result.launchFiles && result.hyprlandMonitor
+        assert result.missing.launchFiles == ["folio"]
+        assert result.missing.bar.is_empty() && result.missing.icons.is_empty()
+        assert result.missing.hyprlandMonitor.is_empty()
+        assert !std.sys.Fs.exists(marker)?
+    }
+}
