@@ -152,11 +152,21 @@ priv fn createGitStage(root: str) -> str needs { std.sys.Fs } fails { std.sys.Io
     fail std.sys.io(.Exists, root)
 }
 
-priv fn deployGitGlobal(dest: str, root: str, content: str) -> bool
+priv fn deployGitGlobal(dest: str, root: str, content: str, log: (GitLogLevel, str) -> ()) -> bool
     needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let existing = gitEntry(dest, .File)?
     let stage = createGitStage(root)?
     defer std.sys.Fs.remove_tree(stage)?
     let src = std.path.join(stage, "gitconfig")
-    std.sys.write_text(src, content)?
-    haoshoku_files.safeCopyFile(src, dest, haoshoku_files.CopyOptions {})?
+    {
+        // The direct copy uses the staged mode. For a new file, honor the umask.
+        let mode = if existing.is_some() { 0o600 } else { 0o666 }
+        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(src), .CreateNew, mode)?
+        defer std.sys.Fs.close(move fd)?
+        if existing is .Some(stat) { std.sys.set_file_mode(fd, stat.mode.to_u32() & 0o777)? }
+        std.sys.Fs.write_all(fd, content)?
+    }
+    haoshoku_files.safeCopyFileWithBackup(src, dest, haoshoku_files.CopyOptions {}, { backup =>
+        log(.Info, "Backed up existing .gitconfig to $backup")
+    })?
 }
