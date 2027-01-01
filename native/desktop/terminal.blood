@@ -305,7 +305,7 @@ priv fn configureXdgTerminalPreferenceWithInfo(preferencePath: str, desktopEntry
     std.sys.Fs.make_dir_all(desktopParent(preferencePath)?)?
     let path = inspectDesktopPath(preferencePath)?
     let linked = if path.entry is .Some(entry) { entry.kind is .Symlink } else { false }
-    if !linked && !desktopSettingWritable(path)? {
+    if !desktopSettingWritable(path)? {
         info(desktopReadOnlyMessage(preferencePath))
         return false
     }
