@@ -19,3 +19,11 @@ omarchy_monitor_panel_settings = false -- dropped"#
     assert doctorLuaCode(source) == expected
     assert doctorLuaCode("--[==[a\nb") == "\n"
 }
+
+test "doctor overlay keeps a lone carriage return inside a string" {
+    assert doctorLuaCode("local x = \"a\r-- kept\" -- dropped") == "local x = \"a\r-- kept\" "
+}
+
+test "doctor overlay ends a string at LF after an escaped carriage return" {
+    assert doctorLuaCode("local x = \"a\\\r\n-- dropped\nnext") == "local x = \"a\\\r\n\nnext"
+}
