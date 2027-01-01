@@ -1,0 +1,157 @@
+namespace haoshoku_desktop
+
+priv const WARP_FIELDS: Vec<str> = ["system_theme", "theme", "override_opacity"]
+priv const WARP_TABLES: Vec<str> = ["appearance.themes", "appearance.window"]
+
+@derive(Copy)
+priv struct WarpSpan { start: u64, end: u64 }
+
+priv struct WarpScan {
+    headers: Vec<u64> = [0, 0],
+    values: Vec<Option<WarpSpan>> = [.None, .None, .None],
+}
+
+priv fn warpSpace(byte: u8) -> bool { byte == 32 || byte == 9 }
+
+priv fn warpTrimEnd(line: str, end: u64) -> u64 {
+    let at = end
+    while at > 0 && warpSpace(line.byte(at - 1)) { at -= 1 }
+    at
+}
+
+@derive(Copy)
+priv struct WarpLine {
+    end: u64,
+    equals: Option<u64> = .None,
+    complete: bool,
+}
+
+// Find syntax outside single-line strings. Multiline text is deliberately
+// refused, so a header in a string can never become an edit location.
+priv fn warpLex(line: str) -> Option<WarpLine> {
+    let at: u64 = 0
+    let quote: u8 = 0
+    let depth: i64 = 0
+    let equals: Option<u64> = .None
+    while at < line.len() {
+        let byte = line.byte(at)
+        if quote != 0 {
+            if byte == 92 && quote == 34 && at + 1 < line.len() {
+                at += 2
+                continue
+            }
+            if byte == quote { quote = 0 }
+        } else if byte == 35 {
+            break
+        } else if byte == 34 || byte == 39 {
+            if at + 2 < line.len() && line.byte(at + 1) == byte && line.byte(at + 2) == byte {
+                return .None
+            }
+            quote = byte
+        } else if byte == 91 || byte == 123 {
+            depth += 1
+        } else if byte == 93 || byte == 125 {
+            depth -= 1
+        } else if byte == 61 && equals.is_none() {
+            equals = .Some(at)
+        }
+        at += 1
+    }
+    if equals.is_some() && depth > 0 { return .None }
+    .Some(WarpLine { end: warpTrimEnd(line, at), equals, complete: quote == 0 && depth == 0 })
+}
+
+// This normalization is only used to recognize spellings we cannot safely
+// edit, as well as ordinary dotted headers with optional horizontal space.
+priv fn warpCompact(key: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(key.len())
+    for at in 0..key.len() {
+        let byte = key.byte(at)
+        if !warpSpace(byte) && byte != 34 && byte != 39 { out.push_byte(byte) }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn warpInside(key: str, name: str) -> bool {
+    key == name || key.starts_with("$name.")
+}
+
+priv fn warpTableIndex(name: str) -> u64 {
+    if name == WARP_TABLES[0] { return 0 }
+    if name == WARP_TABLES[1] { return 1 }
+    2
+}
+
+priv fn warpHeaderName(raw: str) -> str {
+    let first = std.text.skip_bytes(raw, 0, { byte => byte == 91 })
+    let end = raw.len()
+    while end > first && raw.byte(end - 1) == 93 { end -= 1 }
+    raw[first..end].clone()
+}
+
+priv fn scanWarpHeader(raw: str, next: u64, mut scan: WarpScan) -> Option<str> {
+    let name = warpHeaderName(raw)
+    if name.contains("\\") { return .None }
+    let table = warpCompact(name)
+    let index = warpTableIndex(table)
+    if index < 2 {
+        if scan.headers[index] != 0 || !raw.ends_with("]") ||
+            raw.starts_with("[[") || raw.ends_with("]]") || name.contains("\"") || name.contains("'") {
+            return .None
+        }
+        scan.headers[index] = next
+    } else if (table == "appearance" && raw.starts_with("[[")) ||
+        warpInside(table, "appearance.themes.theme") ||
+        warpInside(table, "appearance.themes.system_theme") ||
+        warpInside(table, "appearance.window.override_opacity") {
+        return .None
+    }
+    .Some(table)
+}
+
+priv fn scanWarpValue(line: str, syntax: WarpLine, table: str,
+    offset: u64, mut scan: WarpScan) -> bool {
+    let .Some(equals) = syntax.equals else { return true }
+    let key = line[0..warpTrimEnd(line, equals)].clone()
+    let compact = warpCompact(key)
+    if key.contains("\\") { return false }
+    if (table.is_empty() && (compact == "appearance" || warpInside(compact, WARP_TABLES[0]) ||
+            warpInside(compact, WARP_TABLES[1]))) ||
+        (table == "appearance" && (warpInside(compact, "themes") || warpInside(compact, "window"))) {
+        return false
+    }
+    for index in 0..3 {
+        let ownedTable = if index < 2 { WARP_TABLES[0] } else { WARP_TABLES[1] }
+        let field = WARP_FIELDS[index]
+        if table != ownedTable || !warpInside(compact, field) { continue }
+        let start = std.text.skip_bytes(line, equals + 1, warpSpace)
+        if key != field || scan.values[index].is_some() || start >= syntax.end || !syntax.complete {
+            return false
+        }
+        scan.values[index] = .Some(WarpSpan { start: offset + start, end: offset + syntax.end })
+    }
+    true
+}
+
+priv fn scanWarp(text: str) -> Option<WarpScan> {
+    let scan = WarpScan {}
+    let table = ""
+    let offset: u64 = 0
+    for raw in text.split("\n") {
+        let end = if raw.ends_with("\r") { raw.len() - 1 } else { raw.len() }
+        let indent = std.text.skip_bytes(raw, 0, warpSpace)
+        let line = raw[indent..end].clone()
+        let .Some(syntax) = warpLex(line) else { return .None }
+        let next = offset + raw.len() + 1
+        if line.starts_with("[") {
+            let header = line[0..syntax.end].clone()
+            let .Some(name) = scanWarpHeader(header, std.num.min(next, text.len()), mut scan)
+                else { return .None }
+            table = name
+        } else if !scanWarpValue(line, syntax, table, offset + indent, mut scan) {
+            return .None
+        }
+        offset = next
+    }
+    .Some(scan)
+}
