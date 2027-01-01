@@ -17,6 +17,7 @@ priv fn recoverCli(paths: CliPaths, service: bool, env: Vec<str>,
         fail std.sys.io(.Invalid, "")
     }
     let phase = if pending { "pending" } else if accepted { "accepted" } else if discard { "discard" } else { "" }
+    if service && accepted { verifyCliBackups(paths, readCliJournal("$state/accepted")?, true)? }
     serviceBeforeCliRecovery(paths, phase, service, env, runner)?
     let receipt = ""
     if pending {
@@ -27,6 +28,14 @@ priv fn recoverCli(paths: CliPaths, service: bool, env: Vec<str>,
             if std.sys.Fs.resolve("${cliStageNpm(paths)}/lib/node_modules")? !=
                 "${cliStageNpm(paths)}/lib/node_modules" {
                 fail std.sys.io(.Invalid, "")
+            }
+        }
+        // A joined rollback must leave both live CLI entries in place if
+        // either prior copy cannot be restored.
+        if service {
+            let _ = cliRestorePlace(paths.alias, cliNextAlias(paths), "$state/old-alias", j.oldAlias, j.newAlias)?
+            if j.newPackage != "-" {
+                let _ = cliRestorePlace(paths.package, stagedPkg, "$state/old-package", j.oldPackage, j.newPackage)?
             }
         }
         restoreCliEntry(paths.alias, cliNextAlias(paths), "$state/old-alias", j.oldAlias, j.newAlias)?
