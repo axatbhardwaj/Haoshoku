@@ -125,8 +125,8 @@ test "doctor session does not run configerrors for a missing signature" {
     }
 }
 
-test "doctor session handles interrupted capped and stale outcomes without leaking output" {
-    for fault in ["signal", "timeout", "stdout cap", "stale"] {
+test "doctor session handles interrupted and stale outcomes without leaking output" {
+    for fault in ["signal", "timeout", "stale"] {
         let code: u8 = match fault { "signal" => 137, "timeout" => 124, "stale" => 127, _ => 0 }
         let signal: u8 = if fault == "signal" { 9 } else { 0 }
         let findings = runOmarchyDoctorSession(.Common(.Desktop), SESSION_ENV, { path =>
@@ -134,7 +134,7 @@ test "doctor session handles interrupted capped and stale outcomes without leaki
             else { assert path == MAIN_FILE; .Some(MONITOR_LOADER) }
         }, { argv, _ =>
             assert argv == MONITOR_ARGV || argv == ERRORS_ARGV
-            haoshoku_runtime.Outcome { code, signal, timedOut: fault == "timeout", stdoutCapped: fault == "stdout cap",
+            haoshoku_runtime.Outcome { code, signal, timedOut: fault == "timeout",
                 stdout: if argv == MONITOR_ARGV && fault != "stale" { "inactive" } else { "" },
                 stderr: "private stderr" }
         })
@@ -152,6 +152,34 @@ test "doctor session handles interrupted capped and stale outcomes without leaki
         assert findings[1].message == "hyprctl could not reach Hyprland (stale session?)."
         assert findings[1].evidence == "exit $code"
     }
+}
+
+test "doctor session rejects a capped monitor probe" {
+    assertDoctorSessionCap(true)
+}
+
+test "doctor session rejects capped config errors" {
+    assertDoctorSessionCap(false)
+}
+
+priv fn assertDoctorSessionCap(capMonitor: bool) {
+    let calls: Vec<Vec<str>> = []
+    let findings = runOmarchyDoctorSession(.Common(.Desktop), SESSION_ENV, { path =>
+        if path == MONITOR_FILE { .Some(PANEL_DISABLED) }
+        else { assert path == MAIN_FILE; .Some(MONITOR_LOADER) }
+    }, { argv, _ =>
+        calls.push(argv.clone())
+        if argv == MONITOR_ARGV {
+            haoshoku_runtime.Outcome { code: 0, stdout: "active", stdoutCapped: capMonitor }
+        } else {
+            assert argv == ERRORS_ARGV
+            haoshoku_runtime.Outcome { code: 0, stdoutCapped: !capMonitor }
+        }
+    })
+    assert calls == [MONITOR_ARGV, ERRORS_ARGV] && findings.len() == (if capMonitor { 1 } else { 2 })
+    let fault = findings[findings.len() - 1]
+    assert fault.area == (if capMonitor { "monitors" } else { "hyprland" })
+    assert doctorExitCode(findings) == 1 && fault.class is .Broken && fault.evidence == "exit 0"
 }
 
 test "doctor session leaves reads and commands idle for absent Omarchy and both workers" {
