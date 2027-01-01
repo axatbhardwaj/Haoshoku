@@ -1,0 +1,68 @@
+namespace haoshoku_verified
+
+priv fn ardiaPub(validity: str, caps: str = "scESC") -> str {
+    "pub:$validity:255:22:484742F0A39B0332:1700000000:::-:::$caps:::::ed25519:::0:\n"
+}
+
+priv fn ardiaFpr(value: str) -> str { "fpr:::::::::$value:\n" }
+
+const ARDIA_SUB: str = "sub:-:255:18:1111111111111111:1700000000::::::e:::::cv25519::\n"
+const ARDIA_UID: str = "uid:-::::1700000000::HASH::Ardia::::::::::0:\n"
+
+priv fn ardiaListing(validity: str) -> str {
+    let primary = ardiaPub(validity)
+    let pin = ardiaFpr(ARDIA_KEY_PIN)
+    let other = ardiaFpr("1111111111111111111111111111111111111111")
+    "tru::1:1700000000:0:3:1:5\n$primary$pin$ARDIA_UID$ARDIA_SUB$other"
+}
+
+test "ardiaReport extracts the primary fingerprint and validity, never the subkey's" {
+    for validity in ["-", "o", "q", "m", "f", "u"] {
+        let key = soleArdiaPrimary(ardiaListing(validity))
+        assert key is .Some(found) && found.fingerprint == ARDIA_KEY_PIN && found.validity == validity
+    }
+}
+
+// Lowercase letters describe the primary alone. Uppercase S covers the whole key.
+test "ardiaReport needs a signing capability that is usable now" {
+    let pin = ardiaFpr(ARDIA_KEY_PIN)
+    for caps in ["scESC", "scSC", "cSC", "cS"] {
+        assert soleArdiaPrimary("${ardiaPub("-", caps)}$pin") is .Some(_)
+    }
+    for caps in ["cC", "sc", "scEC", "", "cSCD"] {
+        let report = "${ardiaPub("-", caps)}$pin"
+        assert soleArdiaPrimary(report) is .None
+        assert readArdiaPrimary(report) is .Some(key) && !key.usable
+    }
+}
+
+test "ardiaReport refuses revoked, expired, disabled, invalid and unclear primaries" {
+    for validity in ["r", "e", "d", "i", "n"] {
+        assert soleArdiaPrimary(ardiaListing(validity)) is .None
+        assert readArdiaPrimary(ardiaListing(validity)) is .Some(key) && !key.usable
+    }
+    for validity in ["", "x", "ff"] { assert readArdiaPrimary(ardiaListing(validity)) is .None }
+    let disabled = ardiaPub("f", "scESCD")
+    assert soleArdiaPrimary("$disabled${ardiaFpr(ARDIA_KEY_PIN)}") is .None
+}
+
+test "ardiaReport refuses missing, extra and ambiguous records" {
+    let good = ardiaListing("-")
+    let pin = ardiaFpr(ARDIA_KEY_PIN)
+    let primary = ardiaPub("-")
+    for report in ["", "\n", pin.clone(), primary.clone(), "$good$good", "$good$primary",
+        "$pin$good", "$primary$pin$pin", "$primary$ARDIA_SUB$pin", "$ARDIA_SUB$pin",
+        "${primary}fpr:::::::::\n", "${primary}fpr:short\n", "pub:-:255\n$pin",
+        "${good}rvs:::::::::\n", "${good}sec:-\n", "${good}ssb:-\n", "${good}crt:-\n",
+        "gpg: warning\n$good"] {
+        assert readArdiaPrimary(report) is .None
+    }
+}
+
+// An empty fingerprint is a record already seen, not one still to come.
+test "ardiaReport refuses an empty primary fingerprint even when the pin follows" {
+    let primary = ardiaPub("-")
+    let pin = ardiaFpr(ARDIA_KEY_PIN)
+    assert soleArdiaPrimary("$primary$pin") is .Some(_)
+    assert readArdiaPrimary("$primary${ardiaFpr("")}$pin") is .None
+}

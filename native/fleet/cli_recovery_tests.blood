@@ -1,0 +1,73 @@
+namespace haoshoku_fleet
+
+test "cliInterrupted recovers a published but unaccepted CLI in a fresh preparation" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let home = tmp.join("user")?
+        let prefix = "$home/.local"
+        let alias = "$prefix/bin/t3"
+        cliNpmFixture(prefix, "0.1.3", "bin/t3.js", "prior bytes")?
+        std.sys.write_text("$prefix/bin/unrelated", "personal")?
+        for checkpoint in ["npm", "old-moved", "package", "alias", "accepted"] {
+            {
+                let paths = cliPaths(home)?
+                beginCliStage(paths)?
+                let npm = "$prefix/.haoshoku-t3-install/npm"
+                cliNpmFixture(npm, "0.1.4", "bin/t3.mjs", "candidate bytes")?
+                let before = cliLive(paths)?
+                std.sys.Fs.symlink("../lib/node_modules/t3/bin/t3.mjs", cliNextAlias(paths))?
+                if checkpoint != "npm" {
+                    startCliPublish(paths, before, true)?
+                    let active = "$prefix/lib/node_modules/t3"
+                    assert std.sys.Fs.read_text("$active/bin/t3.mjs")? == "candidate bytes"
+                    if checkpoint == "old-moved" { std.sys.Fs.rename(active, "$npm/lib/node_modules/t3")? }
+                    if checkpoint == "alias" || checkpoint == "accepted" { publishCliAlias(paths)? }
+                    if checkpoint == "accepted" { markCliAccepted(paths)? }
+                }
+                // The caller goes away without any in-memory recovery handle.
+            }
+            let expected = if checkpoint == "accepted" { "0.1.4" } else { "0.1.3" }
+            let result = prepareT3Cli(home, ["PATH=$prefix/bin"], "0.1.4", { argv, _ =>
+                assert argv == [alias.clone(), "--version"]
+                haoshoku_runtime.Outcome { code: 0, stdout: expected.clone() }
+            }, { c => c.version == expected })
+            assert result is .Accepted
+            let bytes = if checkpoint == "accepted" { "candidate bytes" } else { "prior bytes" }
+            let link = if checkpoint == "accepted" { "bin/t3.mjs" } else { "bin/t3.js" }
+            assert std.sys.Fs.read_text(alias)? == bytes
+            assert std.sys.Fs.read_link(alias)? == "../lib/node_modules/t3/$link"
+            assert std.sys.Fs.lstat("$prefix/lib/node_modules/t3/$link")?.mode.to_u32() & 0o777 == 0o751
+            assert std.sys.Fs.read_text("$prefix/bin/unrelated")? == "personal"
+            assert !std.sys.Fs.exists("$prefix/.haoshoku-t3-install")?
+        }
+    }
+}
+
+test "cliRecoveryConflict preserves the only old copy and the unrelated obstruction" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let home = tmp.join("user")?
+        let prefix = "$home/.local"
+        let pkg = "$prefix/lib/node_modules/t3"
+        cliNpmFixture(prefix, "0.1.3", "bin/t3.js", "prior bytes")?
+        let paths = cliPaths(home)?
+        beginCliStage(paths)?
+        cliNpmFixture("$prefix/.haoshoku-t3-install/npm", "0.1.4", "bin/t3.mjs", "candidate bytes")?
+        std.sys.Fs.symlink("../lib/node_modules/t3/bin/t3.mjs", cliNextAlias(paths))?
+        startCliPublish(paths, cliLive(paths)?, true)?
+        std.sys.Fs.rename(pkg, "$prefix/lib/node_modules/saved-candidate")?
+        std.sys.Fs.make_dir_all(pkg)?
+        std.sys.write_text("$pkg/foreign", "personal package")?
+        let result = prepareT3Cli(home, ["PATH=$prefix/bin"], "0.1.4", { _, _ =>
+            assert false
+            haoshoku_runtime.Outcome { code: 127 }
+        }, { _ => assert false; false })
+        let .Held(reason) = result else { assert false; return }
+        assert reason.contains("recovery")
+        assert std.sys.Fs.read_text("$pkg/foreign")? == "personal package"
+        assert std.sys.Fs.read_text("$prefix/.haoshoku-t3-install/old-package/bin/t3.js")? == "prior bytes"
+        assert std.sys.Fs.read_text("$prefix/lib/node_modules/saved-candidate/bin/t3.mjs")? == "candidate bytes"
+    }
+}
