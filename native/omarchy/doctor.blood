@@ -1,0 +1,81 @@
+namespace haoshoku_omarchy
+
+pub struct DoctorCommonResult {
+    report: DoctorReport,
+    capabilities: Option<haoshoku_shared.OmarchyCapabilities>,
+}
+
+/// Common checks only. The caller supplies lookup, a command runner and a
+/// reader for configs/omarchy/appearance.json. None means no readable file.
+pub fn runOmarchyDoctorCommon(deviceType: str, env: Vec<str>, which: (str, str) -> bool,
+    runner: (Vec<str>, haoshoku_runtime.Options) -> haoshoku_runtime.Outcome,
+    readAppearance: () -> Option<str>) -> DoctorCommonResult {
+    let findings: Vec<DoctorFinding> = []
+    if !which("omarchy", appearanceEnvValue(env, "PATH")) {
+        return DoctorCommonResult {
+            report: DoctorReport { scope: .Skipped(.OmarchyAbsent), findings },
+            capabilities: .None,
+        }
+    }
+
+    let role: DoctorRole = if haoshoku_shared.isEngineeringWorker(deviceType) { .Worker } else { .Desktop }
+    let capabilities = haoshoku_shared.probeOmarchyCapabilities(env, which)
+    if checkDoctorVersion(env, runner) is .Some(finding) { findings.push(finding) }
+    if checkDoctorCapabilities(capabilities, role) is .Some(finding) { findings.push(finding) }
+    if checkDoctorAppearance(readAppearance(), capabilities.icons, env, runner) is .Some(finding) {
+        findings.push(finding)
+    }
+    DoctorCommonResult {
+        report: DoctorReport { scope: .Common(role), findings },
+        capabilities: .Some(capabilities),
+    }
+}
+
+priv fn doctorCappedOutput(area: str, probe: str, code: u8) -> Option<DoctorFinding> {
+    .Some(DoctorFinding { class: .Broken, area: area.clone(), message: "$probe output was too long to read fully.",
+        evidence: "exit $code" })
+}
+
+priv fn checkDoctorVersion(env: Vec<str>,
+    runner: (Vec<str>, haoshoku_runtime.Options) -> haoshoku_runtime.Outcome) -> Option<DoctorFinding> {
+    let result = runDoctorCommand(.Version, env, runner)
+    let code = result.code
+    if result.stdoutCapped { return doctorCappedOutput("version", "Omarchy version", code) }
+    let supplied: Option<haoshoku_runtime.Outcome> = .Some(result)
+    let gate = haoshoku_shared.checkOmarchyAtLeast(4, 6, .Supplied(supplied.clone()), env, runner, { _ => () })
+    if gate is .Accepted(_) { return .None }
+    if haoshoku_shared.omarchyVersion(supplied) is .Some(version) {
+        let evidence = ""
+        std.text.push_f64_shortest_compact(mut evidence, version.major)
+        evidence.push(".")
+        std.text.push_f64_shortest_compact(mut evidence, version.minor)
+        .Some(DoctorFinding {
+            class: .Broken, area: "version",
+            message: "Haoshoku needs Omarchy 4.6 or newer.", evidence,
+        })
+    } else {
+        .Some(DoctorFinding {
+            class: .Broken, area: "version",
+            message: "Omarchy is installed but `omarchy version` failed.", evidence: "exit $code",
+        })
+    }
+}
+
+priv fn checkDoctorCapabilities(capabilities: haoshoku_shared.OmarchyCapabilities, role: DoctorRole)
+    -> Option<DoctorFinding> {
+    let missing: Vec<str> = []
+    let groups = capabilities.missing
+    if role is .Desktop {
+        for name in groups.bar { missing.push(name.clone()) }
+    }
+    for name in groups.icons { missing.push(name.clone()) }
+    if role is .Desktop {
+        for name in groups.launchFiles { missing.push(name.clone()) }
+        for name in groups.hyprlandMonitor { missing.push(name.clone()) }
+    }
+    if missing.is_empty() { return .None }
+    .Some(DoctorFinding {
+        class: .Broken, area: "capability", message: "Required Omarchy binaries are missing.",
+        evidence: std.text.join(missing, ", "),
+    })
+}

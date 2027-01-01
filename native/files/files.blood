@@ -6,14 +6,36 @@ pub struct CopyOptions {
     pub timestamp: Option<i64> = .None
 }
 
+/// Save a live file's bytes beside the requested entry and return the reserved backup path.
+pub fn backupFile(path: str) -> Option<str>
+    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    if fileTarget(path)?.is_none() { return .None }
+    let (bytes, mode) = readBackupSource(path)?
+    let stamp = std.sys.Clock.wall().ns / 1000000
+    .Some(backups(path, bytes, mode & 0o666, stamp)?)
+}
+
 pub fn safeCopyFile(src: str, dest: str, options: CopyOptions) -> bool
     needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
     guardedCopyFile(src, dest, options) { _ => () }?
 }
 
+/// Report the versioned backup path after the existing bytes have been saved.
+pub fn safeCopyFileWithBackup(src: str, dest: str, options: CopyOptions, onBackup: str -> ()) -> bool
+    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    guardedCopyFileWithBackup(src, dest, options, onBackup) { _ => () }?
+}
+
 /// The guard runs before inspection and again after staging for atomic copies.
 pub fn guardedCopyFile(src: str, dest: str, options: CopyOptions,
     guard: bool -> () fails E) -> bool
+    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, E } {
+    guardedCopyFileWithBackup(src, dest, options, { _ => () }, guard)?
+}
+
+/// A reported backup is already saved even if the staged copy is later denied.
+pub fn guardedCopyFileWithBackup(src: str, dest: str, options: CopyOptions,
+    onBackup: str -> (), guard: bool -> () fails E) -> bool
     needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, E } {
     guard(false)?
     let bytes = std.sys.Fs.read(src)?
@@ -23,10 +45,10 @@ pub fn guardedCopyFile(src: str, dest: str, options: CopyOptions,
     // a sidecar or changing an unchanged destination.
     if original.target.is_some() && !options.atomic {
         return withLockedTarget(dest, original) {
-            deploy(src, dest, bytes, original, options, guard)?
+            deploy(src, dest, bytes, original, options, onBackup, guard)?
         }?
     }
-    deploy(src, dest, bytes, original, options, guard)?
+    deploy(src, dest, bytes, original, options, onBackup, guard)?
 }
 
 @derive(Copy, Eq)
@@ -79,7 +101,7 @@ priv fn lockWithin(fd: std.os.Fd, dest: str)
 }
 
 priv fn deploy(src: str, dest: str, bytes: Vec<u8>, original: Destination,
-    options: CopyOptions, guard: bool -> () fails E) -> bool
+    options: CopyOptions, onBackup: str -> (), guard: bool -> () fails E) -> bool
     needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, E } {
     let exists = original.target.is_some()
     let previous = if exists { std.sys.Fs.read(dest)? } else { [] }
@@ -87,7 +109,7 @@ priv fn deploy(src: str, dest: str, bytes: Vec<u8>, original: Destination,
     let mode = permissions(if exists { dest } else { src })?
     if exists {
         let stamp = options.timestamp ?? (std.sys.Clock.wall().ns / 1000000)
-        backups(dest, previous, mode & 0o666, stamp)?
+        onBackup(backups(dest, previous, mode & 0o666, stamp)?)
     }
     if options.atomic {
         replaceAtomic(dest, bytes, mode) {
@@ -155,26 +177,36 @@ priv fn permissions(path: str) -> u32 needs { std.sys.Fs } fails { std.sys.IoErr
     std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?.mode.to_u32() & 0o777
 }
 
-priv fn backups(dest: str, previous: Vec<u8>, mode: u32, stamp: i64)
+// Read the bytes and their mode from the same descriptor.
+priv fn readBackupSource(path: str) -> (Vec<u8>, u32)
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .ReadNonBlock)?
+    defer std.sys.Fs.close(move fd)?
+    let contents = std.sys.Fs.read_regular_bounded_fd(fd, std.u64.MAX)?
+    (contents.into_vec(), std.sys.Fs.stat_fd(fd)?.mode.to_u32())
+}
+
+priv fn backups(dest: str, previous: Vec<u8>, mode: u32, stamp: i64) -> str
     needs { std.sys.Fs } fails { std.sys.IoError } {
     let capture = "${dest}.haoshoku-first-capture"
     if entryId(capture)?.is_none() {
         let orig = "${dest}.orig"
         if fileTarget(orig)?.is_some() {
-            let _ = reserve(capture, std.sys.Fs.read(orig)?, mode)?
+            let (bytes, origMode) = readBackupSource(orig)?
+            let _ = reserve(capture, bytes, mode & origMode)?
         } else {
             let _ = reserve(capture, previous, mode)?
         }
     }
     let _ = reserve("${dest}.bak", previous, mode)?
     let base = "${dest}.bak.$stamp"
-    if reserve(base, previous, mode)? { return }
-    let suffix: u64 = 1
-    while true {
-        let slot = "${base}.$suffix"
-        if reserve(slot, previous, mode)? { return }
+    let slot = base.clone()
+    let suffix: u64 = 0
+    while !reserve(slot, previous, mode)? {
         suffix += 1
+        slot = "${base}.$suffix"
     }
+    slot
 }
 
 /// Only EEXIST from exclusive creation means a different writer won.

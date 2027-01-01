@@ -1,0 +1,96 @@
+namespace haoshoku_verified
+
+test "ardiaRepo forwards both package streams during a system upgrade" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let f = repoFixture(tmp.path(), "")?
+        f.input.allowDbRefresh = true
+        assert runRepo(mut f, "key key setup -Syu").ok
+        assert f.installVisible
+    }
+}
+
+test "ardiaRepo forwards both rollback streams after a failed install" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let f = repoFixture(tmp.path(), "")?
+        f.input.allowDbRefresh = true
+        f.install.code = 1
+        assert !runRepo(mut f, "key key setup -Syu rollback").ok
+        assert f.rollbackVisible
+    }
+}
+
+test "ardiaRepo accepts capped retention after a successful package command" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let f = repoFixture(tmp.path(), "")?
+        f.input.allowDbRefresh = true
+        f.install.stdoutCapped = true
+        f.install.stderrCapped = true
+        let result = runRepo(mut f, "key key setup -Syu")
+        assert result.ok && result.installed
+        assert std.sys.Fs.read_text(f.input.pacmanConf)? == REPO_BLOCK
+    }
+}
+
+test "ardiaRepo checks rollback exit, signal and timeout independently of retention" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        for outcome in [haoshoku_runtime.Outcome { code: 0 },
+            haoshoku_runtime.Outcome { code: 1 },
+            haoshoku_runtime.Outcome { code: 0, signal: 9 },
+            haoshoku_runtime.Outcome { code: 0, timedOut: true }] {
+            let f = repoFixture(tmp.path(), "old")?
+            f.input.allowDbRefresh = true
+            f.install = haoshoku_runtime.Outcome { code: 1, stderrCapped: true }
+            f.rollback = outcome.clone()
+            f.rollback.stdoutCapped = true
+            f.rollback.stderrCapped = true
+            let result = runRepo(mut f, "key key setup -Syu rollback")
+            let failed = outcome.code != 0 || outcome.signal != 0 || outcome.timedOut
+            assert !result.ok && !result.installed && result.rollbackFailed == failed
+            let expected = if failed { "old$REPO_BLOCK" } else { "old" }
+            assert std.sys.Fs.read_text(f.input.pacmanConf)? == expected
+        }
+    }
+}
+
+test "ardiaRepo refuses changed prefixes and rolls back only the proven suffix" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        for original in ["old", "12345"] {
+            for fault in ["before", "before-conflict"] {
+                let f = repoFixture(tmp.path(), original)?
+                f.input.allowDbRefresh = true
+                f.fault = fault.clone()
+                let result = runRepo(mut f, "key key setup rollback")
+                let conflict = fault == "before-conflict"
+                assert !result.ok && !result.installed && result.reason == "pacman-conf"
+                assert result.rollbackFailed == conflict && f.rollbackVisible
+                let suffix = if conflict { "${REPO_BLOCK}edit" } else { "" }
+                assert std.sys.Fs.read_text(f.input.pacmanConf)? == "# é\n$suffix"
+            }
+        }
+    }
+}
+
+test "ardiaRepo leaves changed prefixes alone with malformed or capped receipts" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        for fault in ["before-leading", "before-count", "before-short", "before-capped"] {
+            let f = repoFixture(tmp.path(), "old")?
+            f.input.allowDbRefresh = true
+            f.fault = fault.clone()
+            let result = runRepo(mut f, "key key setup")
+            assert !result.ok && !result.rollbackFailed && result.reason == "pacman-conf"
+            assert std.sys.Fs.read_text(f.input.pacmanConf)? == "# é\n$REPO_BLOCK"
+        }
+    }
+}

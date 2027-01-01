@@ -1,0 +1,112 @@
+namespace haoshoku_omarchy
+
+priv fn doctorSwapField(object: std.json.Cursor, key: str) -> Option<Vec<u8>> fails { std.json.Bad } {
+    let fields = object
+    let value: Option<Vec<u8>> = .None
+    // JSON.parse uses the last occurrence, including escaped property names.
+    while fields.next_field()? is .Some(field) {
+        if field.key_eq(key) { value = .Some(field.value.raw()?.to_vec()) }
+    }
+    value
+}
+
+priv fn doctorSwapEvidence(field: Option<Vec<u8>>) -> Option<str> fails { std.json.Bad } {
+    let .Some(raw) = field else { return .Some("") }
+    let value = std.json.Cursor.new(raw)
+    match value.kind()? {
+        .Null => .Some(""),
+        .Bool => .Some(if value.as_bool()? { "true" } else { "" }),
+        .Number => doctorSwapJsonNumber(value, true)?,
+        _ => doctorSwapJsValue(value)?,
+    }
+}
+
+/// String.includes and the report formatter both coerce JSON values in the
+/// JavaScript doctor. None represents an object that cannot convert to text.
+priv fn doctorSwapJsString(field: Option<Vec<u8>>) -> Option<str> fails { std.json.Bad } {
+    let .Some(raw) = field else { return .Some("undefined") }
+    doctorSwapJsValue(std.json.Cursor.new(raw))?
+}
+
+priv fn doctorSwapJsValue(value: std.json.Cursor) -> Option<str> fails { std.json.Bad } {
+    match value.kind()? {
+        .Null => .Some("null"),
+        .Bool => .Some(if value.as_bool()? { "true" } else { "false" }),
+        .Number => doctorSwapJsonNumber(value, false)?,
+        .Str => .Some(value.as_str()?),
+        .Object => {
+            // A JSON property can shadow toString but cannot supply a method.
+            if value.get_field("toString")?.is_some() { .None } else { .Some("[object Object]") }
+        },
+        .Array => doctorSwapJsArray(value)?,
+    }
+}
+
+priv fn doctorSwapJsArray(value: std.json.Cursor) -> Option<str> fails { std.json.Bad } {
+    let elements = value
+    let pieces: Vec<str> = []
+    while elements.next_elem()? is .Some(element) {
+        if element.kind()? == .Null {
+            pieces.push("")
+        } else {
+            let .Some(text) = doctorSwapJsValue(element)? else { return .None }
+            pieces.push(text)
+        }
+    }
+    .Some(std.text.join(pieces, ","))
+}
+
+priv fn doctorSwapJsonNumber(value: std.json.Cursor, hideZero: bool) -> Option<str> fails { std.json.Bad } {
+    // JSON.parse permits a numeric literal to overflow to Infinity.
+    let raw = value.raw()?
+    let number = std.num.parse_f64_bytes(raw) catch { std.Malformed { .. } => return .None }
+    .Some(if hideZero && number == 0.0 { "" } else { doctorSwapJsNumber(number) })
+}
+
+priv fn doctorSwapJsNumber(number: f64) -> str {
+    if number == 0.0 { return "0" }
+    let sign = if number < 0.0 { "-" } else { "" }
+    if std.f64.is_infinite(number) { return "${sign}Infinity" }
+
+    let shortest = ""
+    std.text.push_f64_shortest_compact(mut shortest, std.f64.abs(number))
+    let expAt = shortest.find("e") ?? shortest.len()
+    let exponent: i64 = if expAt == shortest.len() { 0 }
+        else { std.text.parse_i64(shortest[expAt + 1..shortest.len()]) ?? 0 }
+    let significand = shortest[0..expAt].clone()
+    let dot = significand.find(".") ?? significand.len()
+    let digits = significand.replace(".", "")
+    let first = std.text.skip_bytes(digits, 0, { byte => byte == 48 })
+    let last = digits.len()
+    while last > first + 1 && digits.byte(last - 1) == 48 { last -= 1 }
+    let mantissa = digits[first..last]
+    let decimal = dot.to_i64() + exponent - first.to_i64()
+
+    // ECMAScript uses fixed notation for exponents from -6 through 20.
+    let text = sign.clone()
+    if decimal > 0 && decimal <= 21 {
+        let point = decimal.to_u64()
+        if point < mantissa.len() {
+            text.push(mantissa[0..point])
+            text.push(".")
+            text.push(mantissa[point..mantissa.len()])
+        } else {
+            text.push(mantissa)
+            for _ in mantissa.len()..point { text.push("0") }
+        }
+    } else if decimal <= 0 && decimal > -6 {
+        text.push("0.")
+        for _ in 0..(-decimal).to_u64() { text.push("0") }
+        text.push(mantissa)
+    } else {
+        text.push(mantissa[0..1])
+        if mantissa.len() > 1 {
+            text.push(".")
+            text.push(mantissa[1..mantissa.len()])
+        }
+        let power = decimal - 1
+        let exponentSign = if power >= 0 { "+" } else { "" }
+        text.push("e$exponentSign$power")
+    }
+    text
+}

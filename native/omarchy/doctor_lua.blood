@@ -1,0 +1,129 @@
+namespace haoshoku_omarchy
+
+@derive(Copy)
+priv struct DoctorLuaString {
+    bodyStart: u64,
+    bodyEnd: u64,
+    end: u64,
+    closed: bool,
+}
+
+priv fn doctorLuaLongString(source: str, start: u64) -> Option<DoctorLuaString> {
+    if !source.matches_at(start, "[") { return .None }
+    let levelEnd = std.text.skip_bytes(source, start + 1, { byte => byte == 61 })
+    if !source.matches_at(levelEnd, "[") { return .None }
+    let bodyStart = levelEnd + 1
+    let close = "]${source[start + 1..levelEnd]}]"
+    let body = source[bodyStart..source.len()]
+    let bodyEnd = bodyStart + (body.find(close) ?? body.len())
+    let closed = bodyEnd < source.len()
+    let end = if closed { bodyEnd + close.len() } else { source.len() }
+    .Some(DoctorLuaString { bodyStart, bodyEnd, end, closed })
+}
+
+priv fn doctorLuaString(source: str, start: u64) -> Option<DoctorLuaString> {
+    if start >= source.len() { return .None }
+    let quote = source.byte(start)
+    if quote != 34 && quote != 39 { return doctorLuaLongString(source, start) }
+    let bodyStart = start + 1
+    let i = bodyStart
+    while i < source.len() {
+        let byte = source.byte(i)
+        if byte == quote {
+            return .Some(DoctorLuaString { bodyStart, bodyEnd: i, end: i + 1, closed: true })
+        }
+        // The CLI stops at LF, including the LF after an escaped CR.
+        if byte == 10 { break }
+        if byte == 92 && i + 1 < source.len() { i += 1 }
+        i += 1
+    }
+    .Some(DoctorLuaString { bodyStart, bodyEnd: i, end: i, closed: false })
+}
+
+/// Strip Lua line and levelled block comments while preserving strings and
+/// line breaks. Monitor checks can use this before matching an override.
+priv fn doctorLuaCode(source: str) -> str {
+    let code = ""
+    let kept = 0
+    let i = 0
+    while i < source.len() {
+        if source.matches_at(i, "--") {
+            code.push(source[kept..i])
+            let start = i + 2
+            let end = if doctorLuaLongString(source, start) is .Some(block) {
+                block.end
+            } else {
+                start + (source[start..source.len()].find("\n") ?? (source.len() - start))
+            }
+            for byteIndex in start..end {
+                if source.byte(byteIndex) == 10 { code.push("\n") }
+            }
+            kept = end
+            i = end
+        } else if doctorLuaString(source, i) is .Some(literal) {
+            i = literal.end
+        } else {
+            i += 1
+        }
+    }
+    code.push(source[kept..source.len()])
+    code
+}
+
+priv const DOCTOR_OVERLAY_PREFIX: str = "hypr.haoshoku."
+
+priv struct DoctorOverlayRequire {
+    start: u64,
+    end: u64,
+    module: str,
+}
+
+priv fn doctorLuaWordByte(byte: u8) -> bool {
+    std.text.is_ascii_alnum(byte) || byte == 95
+}
+
+// Match the CLI's literal pattern, whose quoted arguments do not interpret escapes.
+priv fn doctorRequireLiteral(code: str, start: u64) -> Option<DoctorLuaString> {
+    if start >= code.len() { return .None }
+    let quote = code.byte(start)
+    if quote != 34 && quote != 39 { return doctorLuaLongString(code, start) }
+    let bodyStart = start + 1
+    let closing = if quote == 34 { "\"" } else { "'" }
+    let bodyEnd = bodyStart + (code[bodyStart..code.len()].find(closing) ?? return .None)
+    if code[bodyStart..bodyEnd].contains("\n") { return .None }
+    .Some(DoctorLuaString { bodyStart, bodyEnd, end: bodyEnd + 1, closed: true })
+}
+
+priv fn doctorLuaRequire(code: str, start: u64) -> Option<DoctorLuaString> {
+    if !code.matches_at(start, "require") { return .None }
+    if start > 0 {
+        let previous = code.byte(start - 1)
+        if doctorLuaWordByte(previous) || previous == 46 || previous == 58 { return .None }
+    }
+    let arg = doctorSkipLuaSpace(code, start + 7)
+    let value = if code.matches_at(arg, "(") { doctorSkipLuaSpace(code, arg + 1) } else { arg }
+    let .Some(literal) = doctorRequireLiteral(code, value) else { return .None }
+    if !literal.closed { return .None }
+    let closing = doctorSkipLuaSpace(code, literal.end)
+    let end = if code.matches_at(closing, ")") { closing + 1 } else { literal.end }
+    .Some(DoctorLuaString { bodyStart: literal.bodyStart, bodyEnd: literal.bodyEnd, end, closed: true })
+}
+
+/// Recognize the CLI's literal pattern in comment-free source, including quoted examples.
+priv fn doctorOverlayRequires(code: str) -> Vec<DoctorOverlayRequire> {
+    let calls: Vec<DoctorOverlayRequire> = []
+    let i = 0
+    while i < code.len() {
+        if doctorLuaRequire(code, i) is .Some(literal) {
+            let name = doctorTrimOutput(code[literal.bodyStart..literal.bodyEnd])
+            if name.starts_with(DOCTOR_OVERLAY_PREFIX) {
+                calls.push(DoctorOverlayRequire { start: i, end: literal.end,
+                    module: name[DOCTOR_OVERLAY_PREFIX.len()..name.len()].clone() })
+            }
+            i = literal.end
+        } else {
+            i += 1
+        }
+    }
+    calls
+}

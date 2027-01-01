@@ -1,0 +1,210 @@
+namespace haoshoku_verified
+
+pub struct ArdiaRepoInputs {
+    arch: str,
+    home: str,
+    projectRoot: str,
+    scratchBase: str,
+    env: Vec<str>,
+    isOmarchy: bool,
+    allowDbRefresh: bool = false,
+    binary: str = "/usr/bin/ardia",
+    pacmanConf: str = "/etc/pacman.conf",
+}
+
+pub struct ArdiaRepoResult {
+    ok: bool = false,
+    skipped: bool = false,
+    installed: bool = false,
+    keyChanged: bool = false,
+    keyReason: str = "",
+    rollbackFailed: bool = false,
+    reason: str,
+    warning: str = "",
+}
+
+priv fn repoPath(path: str) -> bool {
+    if !path.starts_with("/") || path.contains("\u{0}") { return false }
+    for part in path.split("/") {
+        if part == ".." || part == "." { return false }
+    }
+    true
+}
+
+// Decode only for section discovery. Receipts and edits use the original bytes.
+priv fn repoConfigured(bytes: [u8]) -> bool {
+    let text = std.text.from_utf8_lossy(bytes)
+    for line in text.split("\n") {
+        let section = line.trim()
+        if section == "[ardia]" || section == "[ardia-nightly]" { return true }
+    }
+    false
+}
+
+// pacman.conf may be a live link. The packaged script must remain a regular
+// file in the trusted checkout. Read the full byte count for receipt checks.
+priv fn repoRead(path: str, follow: bool) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let how: std.sys.OpenHow = if follow { .ReadNonBlock } else { .ReadNonBlockNoFollow }
+    let fd = std.sys.Fs.open(path, how)?
+    defer std.sys.Fs.close(move fd)?
+    let info = std.sys.Fs.stat_fd(fd)?
+    if !(info.kind is .File) { fail std.sys.io(.Invalid, path) }
+    std.sys.Fs.read_exact_at(fd, 0, info.len)?
+}
+
+priv fn repoText(path: str) -> Option<str> needs { std.sys.Fs } {
+    let bytes = repoRead(path, false) catch { std.sys.IoError { .. } => return .None }
+    let text = std.text.from_utf8(bytes) catch { std.Malformed { .. } => return .None }
+    if text.contains("\u{0}") { return .None }
+    .Some(text.clone())
+}
+
+priv fn repoHookOptions(input: ArdiaRepoInputs) -> haoshoku_runtime.Options {
+    let env: Vec<str> = []
+    for value in input.env {
+        if !value.starts_with("PACMAN_CONF=") { env.push(value.clone()) }
+    }
+    env.push("PACMAN_CONF=${input.pacmanConf}")
+    haoshoku_runtime.Options { env: .Some(env), ignoreInput: true }
+}
+
+// The hook prints stat's byte count followed by LF. A competing writer prints
+// nothing. Do not pass an arbitrary number or untrusted text to truncate.
+priv fn repoReceipt(output: str, original: Vec<u8>, current: Vec<u8>) -> Option<(str, bool)> {
+    if !repoConfigured(current) { return .None }
+    if output.is_empty() { return .Some(("", false)) }
+    let block = "\n[ardia]\nSigLevel = Required TrustedOnly\nServer = https://ardia.dev/arch/stable/\u{24}arch\n"
+    if current.len() < block.len() { return .None }
+    let start = current.len() - block.len()
+    if current[start..current.len()].to_vec() != std.bytes.of_str(block) { return .None }
+    let offset = "$start"
+    if output != "$offset\n" { return .None }
+    .Some((offset, current[0..start].to_vec() != original))
+}
+
+// Redact the complete diagnostic before shortening it. A retained fragment
+// can lack the context needed to identify a private value.
+priv fn repoCause(label: str, out: haoshoku_runtime.Outcome) -> str {
+    if out.stderrCapped || out.stderr.len() > 65536 { return "" }
+    let safe = haoshoku_runtime.redactLog(out.stderr).trim().clone()
+    if safe.is_empty() { return "" }
+    if safe.len() > 512 { return " $label: ${safe[0..safe.floor_char_boundary(512)]}…" }
+    " $label: $safe"
+}
+
+// Forwarding caps the retained copy only. Neither command parses that copy.
+priv fn repoVisible(argv: Vec<str>, options: haoshoku_runtime.Options,
+    runner: (Vec<str>, haoshoku_runtime.Options) -> haoshoku_runtime.Outcome) -> haoshoku_runtime.Outcome {
+    let visible = options.clone()
+    visible.stdout = .Forward
+    visible.stderr = .Forward
+    runner(argv, visible)
+}
+
+priv fn repoExited(out: haoshoku_runtime.Outcome) -> bool {
+    out.code == 0 && out.signal == 0 && !out.timedOut
+}
+
+priv fn repoRollback(source: str, offset: str, options: haoshoku_runtime.Options,
+    runner: (Vec<str>, haoshoku_runtime.Options) -> haoshoku_runtime.Outcome) -> haoshoku_runtime.Outcome {
+    repoVisible(["/usr/bin/bash", source.clone(), "--rollback", offset.clone()], options, runner)
+}
+
+/// The Arch caller supplies trusted absolute paths and the complete environment.
+/// Only successful non-skipped installs may continue to settings. installed means
+/// confirmed success. External package changes may survive a failed command.
+pub fn configureArdiaRepo(input: ArdiaRepoInputs,
+    runner: (Vec<str>, haoshoku_runtime.Options) -> haoshoku_runtime.Outcome)
+    -> ArdiaRepoResult needs { std.sys.Fs } {
+    if input.arch != "x64" {
+        return ArdiaRepoResult { ok: true, skipped: true, reason: "unsupported-arch" }
+    }
+    if !repoPath(input.home) || !repoPath(input.projectRoot) || !repoPath(input.scratchBase) ||
+        !repoPath(input.binary) || !repoPath(input.pacmanConf) {
+        return ArdiaRepoResult { reason: "invalid-path" }
+    }
+    let options = haoshoku_runtime.Options { env: .Some(input.env.clone()), ignoreInput: true }
+    let present = try {
+        let _ = std.sys.Fs.lstat(input.binary)?
+        true
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if !(kind is .NotFound) { return ArdiaRepoResult { reason: "ownership-check" } }
+            false
+        }
+    }
+    if present && !ardiaSucceeded(runner(["/usr/bin/pacman", "-Qo", input.binary.clone()], options)) {
+        return ArdiaRepoResult { reason: "unowned-binary",
+            warning: "Refusing to overwrite an unmanaged Ardia installation." }
+    }
+    let original = repoRead(input.pacmanConf, true) catch {
+        std.sys.IoError { .. } => return ArdiaRepoResult { reason: "pacman-conf" }
+    }
+    let configured = repoConfigured(original)
+    let synced = configured && ardiaSucceeded(runner(["/usr/bin/pacman", "-Si", "ardia-bin"], options))
+    if !synced && !input.allowDbRefresh {
+        return ArdiaRepoResult { reason: "db-refresh-required",
+            warning: "A database refresh is required. Review the system upgrade before using --allow-db-refresh." }
+    }
+    let key = ensureArdiaSigningKey(input.scratchBase, input.env, runner)
+    let result = ArdiaRepoResult { reason: "signing-key", keyChanged: key.changed,
+        keyReason: key.reason.clone() }
+    if !key.ok { return result }
+
+    let source = "${input.projectRoot}/configs/omarchy/hooks/pre-refresh-pacman.d/haoshoku-ardia-repo"
+    let hookOptions = repoHookOptions(input)
+    let offset = ""
+    if !configured {
+        result.reason = "pacman-conf"
+        result.warning = "Check pacman.conf before retrying. Setup may have changed it."
+        let setup = runner(["/usr/bin/bash", source.clone(), "--setup"], hookOptions)
+        if !ardiaSucceeded(setup) {
+            result.warning.push(repoCause("Setup", setup))
+            return result
+        }
+        let current = repoRead(input.pacmanConf, true) catch {
+            std.sys.IoError { .. } => return result
+        }
+        let .Some(receipt) = repoReceipt(setup.stdout, original, current) else { return result }
+        let (bytes, changed) = receipt
+        if changed {
+            // The hook rechecks the suffix under lock. Never install against a
+            // different prefix, even if it happens to have the original size.
+            let undo = repoRollback(source, bytes, hookOptions, runner)
+            result.rollbackFailed = !repoExited(undo)
+            result.warning = if result.rollbackFailed {
+                "pacman.conf changed and rollback failed. Check it before retrying.${repoCause("Rollback", undo)}"
+            } else { "pacman.conf changed. The Ardia append was rolled back." }
+            return result
+        }
+        offset = bytes.clone()
+        result.warning = ""
+    }
+
+    let flags = if synced { "-S" } else if input.isOmarchy { "-Sy" } else { "-Syu" }
+    let installed = repoVisible(["/usr/bin/sudo", "-n", "/usr/bin/pacman", flags,
+        "--needed", "--noconfirm", "ardia-bin"], options, runner)
+    if !repoExited(installed) {
+        result.reason = "package-install"
+        result.warning = "Check package state before retrying. The install did not finish cleanly."
+        result.warning.push(repoCause("Install", installed))
+        if !offset.is_empty() {
+            let undo = repoRollback(source, offset, hookOptions, runner)
+            if !repoExited(undo) {
+                result.rollbackFailed = true
+                result.warning.push(" Rollback failed. Check pacman.conf.")
+                result.warning.push(repoCause("Rollback", undo))
+            }
+        }
+        return result
+    }
+    result.installed = true
+    if input.isOmarchy && !publishArdiaHook(input.home, source) {
+        result.reason = "omarchy-hook"
+        result.warning = "ardia-bin is installed but the Omarchy refresh hook could not be deployed."
+        return result
+    }
+    result.ok = true
+    result.reason = "installed"
+    result
+}

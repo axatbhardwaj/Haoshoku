@@ -1,0 +1,58 @@
+namespace haoshoku_verified
+
+/// Capture before device selection. Only a genuinely absent file is Missing.
+pub enum BrowserConfig { Missing, Unreadable, Text(str) }
+
+/// No bytes and no skip means keep the existing bytes verbatim.
+pub struct BrowserPlan {
+    bytes: Option<str> = .None,
+    skipped: bool = false,
+    warning: str = "",
+}
+
+priv enum BrowserRead { Valid(std.json.Value), Invalid(str) }
+
+priv fn browserRead(snapshot: BrowserConfig) -> BrowserRead {
+    match snapshot {
+        .Missing => .Valid(std.json.object().finish()),
+        .Unreadable => .Invalid("Unreadable ~/.haoshoku.json"),
+        .Text(text) => {
+            let bytes = text.clone().into_bytes()
+            let root = std.json.decode_value_bytes(bytes.view_of(), std.json.MAX_VALUE_DEPTH) catch {
+                std.json.Bad { expected, .. } => {
+                    let limit = std.json.MAX_VALUE_DEPTH
+                    if expected == "at most $limit levels of nesting" {
+                        return .Invalid("~/.haoshoku.json exceeds the JSON nesting limit (expected $expected)")
+                    }
+                    return .Invalid("Malformed ~/.haoshoku.json")
+                }
+            }
+            if !root.is_object() { return .Invalid("~/.haoshoku.json must contain an object") }
+            .Valid(root)
+        },
+    }
+}
+
+// JS enumerates canonical array indices first. Other keys keep their first
+// insertion position, even though get_view selects the last decoded value.
+priv fn browserKeys(root: std.json.Value) -> Vec<str> {
+    let names: Vec<str> = []
+    let indices: Vec<u64> = []
+    let seen: Map<str, bool> = Map.new()
+    if root is .Object { keys, .. } {
+        for i in 0..keys.len() {
+            let key = keys[i]
+            if seen.get(key) ?? false { continue }
+            seen.insert(key.clone(), true)
+            let index = key.parse_u64() ?? 4294967295
+            if index < 4294967295 && "$index" == key { indices.push(index) }
+            else { names.push(key.clone()) }
+        }
+    }
+    if indices.is_empty() { return names }
+    indices.sort()
+    let result: Vec<str> = []
+    for index in indices { result.push("$index") }
+    for key in names { result.push(key.clone()) }
+    result
+}

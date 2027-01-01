@@ -7,6 +7,241 @@ priv fn fixture(path: str, data: str, mode: u32) needs { std.sys.Fs } fails { st
     std.sys.set_file_mode(fd, mode)?
 }
 
+test "backupFile saves regular bytes and returns a fresh collision suffix on rerun" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let path = tmp.join("settings")?
+        let orig = "${path}.orig"
+        let capture = "${path}.haoshoku-first-capture"
+        let stamp = std.sys.Clock.wall().ns / 1000000
+        let slot = "${path}.bak.$stamp"
+        let bytes: Vec<u8> = [0, 255, 10]
+        fixture(path, "", 0o600)?
+        std.sys.Fs.write(path, bytes)?
+        fixture(orig, "legacy settings", 0o640)?
+        let liveId = entryId(path)?
+        let origId = entryId(orig)?
+
+        assert backupFile(path)? == .Some(slot.clone())
+        fixture("${slot}.1", "occupied", 0o640)?
+        assert backupFile(path)? == .Some("${slot}.2")
+        for saved in ["${path}.bak", slot.clone(), "${slot}.2"] {
+            assert std.sys.Fs.read(saved)? == bytes
+            assert permissions(saved)? == 0o600
+        }
+        assert std.sys.Fs.read_text("${slot}.1")? == "occupied"
+        assert permissions("${slot}.1")? == 0o640
+        assert std.sys.Fs.read_text(capture)? == "legacy settings"
+        assert permissions(capture)? == 0o600
+        assert entryId(orig)? == origId && permissions(orig)? == 0o640
+        assert std.sys.Fs.read_text(orig)? == "legacy settings"
+        assert entryId(path)? == liveId && permissions(path)? == 0o600
+        assert std.sys.Fs.read(path)? == bytes
+    }
+}
+
+test "backupFile saves target bytes beside a link in a linked folder" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let root = tmp.path()
+        let path = "$root/prefs/settings"
+        let target = "$root/target"
+        std.sys.Fs.make_dir_all("$root/storage")?
+        std.sys.Fs.symlink("storage", "$root/prefs")?
+        std.sys.Fs.symlink("../bridge", path)?
+        std.sys.Fs.symlink("target", "$root/bridge")?
+        fixture(target, "linked settings", 0o640)?
+        let linkId = entryId(path)?
+        let targetId = entryId(target)?
+        let stamp = std.sys.Clock.wall().ns / 1000000
+
+        assert backupFile(path)? == .Some("${path}.bak.$stamp")
+        for suffix in [".bak.$stamp", ".bak", ".haoshoku-first-capture"] {
+            let saved = "$root/storage/settings$suffix"
+            assert std.sys.Fs.read_text(saved)? == "linked settings"
+            assert permissions(saved)? == 0o640
+        }
+        assert !std.sys.Fs.exists("${target}.bak")?
+        assert entryId(path)? == linkId && entryId(target)? == targetId
+        assert std.sys.Fs.read_link(path)? == "../bridge"
+        assert std.sys.Fs.read_link("$root/bridge")? == "target"
+        assert std.sys.Fs.read_link("$root/prefs")? == "storage"
+        assert std.sys.Fs.read_text(target)? == "linked settings"
+        assert permissions(target)? == 0o640
+    }
+}
+
+test "backupFile skips absent targets and rejects non-files without writing" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let root = tmp.path()
+        std.sys.Fs.symlink("missing", "$root/dangling")?
+        std.sys.Fs.symlink("loop", "$root/loop")?
+        std.sys.Fs.make_dir_all("$root/dir")?
+        std.sys.Fs.symlink("dir", "$root/dir-link")?
+        for name in ["missing", "dangling", "loop"] {
+            assert backupFile("$root/$name")? == .None
+        }
+        for path in ["$root/dir", "$root/dir-link"] {
+            let result = try backupFile(path)
+            assert result is .Err(std.sys.IoError { kind: .Invalid, path: label }) && label == path
+        }
+        assert std.sys.Fs.read_link("$root/dangling")? == "missing"
+        assert std.sys.Fs.read_link("$root/loop")? == "loop"
+        assert std.sys.Fs.read_link("$root/dir-link")? == "dir"
+        assert std.sys.Fs.list("$root/dir")?.is_empty()
+        assert std.sys.Fs.list(root)?.len() == 4
+    }
+}
+
+test "backupFile leaves the source and existing backups alone when first capture fails" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let path = tmp.join("settings")?
+        let orig = "${path}.orig"
+        let stamp = std.sys.Clock.wall().ns / 1000000
+        let occupied = "${path}.bak.$stamp"
+        fixture(path, "personal", 0o640)?
+        fixture("${path}.bak", "older", 0o600)?
+        fixture(occupied, "occupied", 0o600)?
+        std.sys.Fs.make_dir_all(orig)?
+        let originalId = entryId(path)?
+        let result = try backupFile(path)
+        assert result is .Err(std.sys.IoError { kind: .Invalid, path: label }) && label == orig
+        assert entryId(path)? == originalId && permissions(path)? == 0o640
+        assert std.sys.Fs.read_text(path)? == "personal"
+        assert std.sys.Fs.read_text("${path}.bak")? == "older"
+        assert std.sys.Fs.read_text(occupied)? == "occupied"
+        assert std.sys.Fs.list(orig)?.is_empty()
+        assert std.sys.Fs.list(tmp.path())?.len() == 4
+    }
+}
+
+priv fn checkLegacyCaptureMode(atomic: bool)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Env } fails { std.sys.IoError, std.Malformed } {
+    let tmp = std.r#test.TempDir.new()?
+    defer tmp.close()?
+    let src = tmp.join("source")?
+    fixture(src, "shipped settings", 0o600)?
+    let options = CopyOptions { atomic: atomic, timestamp: .Some(42) }
+    let cases: Vec<(str, u32, u32, u32)> = [
+        ("private-orig", 0o600, 0o640, 0o600),
+        ("private-live", 0o640, 0o600, 0o600),
+        ("both-private", 0o600, 0o600, 0o600),
+        ("both-readable", 0o640, 0o640, 0o640),
+        ("different-group-bits", 0o620, 0o640, 0o600),
+        ("executable", 0o750, 0o750, 0o640)
+    ]
+    for (name, origMode, destMode, captureMode) in cases {
+        let dst = tmp.join(name)?
+        let orig = "${dst}.orig"
+        let capture = "${dst}.haoshoku-first-capture"
+        fixture(orig, "legacy settings", origMode)?
+        fixture(dst, "user edits", destMode)?
+
+        assert safeCopyFile(src, dst, options)?
+        assert std.sys.Fs.read_text(dst)? == "shipped settings"
+        assert (std.sys.Fs.stat(capture)?.mode & 0o777) == captureMode
+        assert !safeCopyFile(src, dst, options)?
+        assert !std.sys.Fs.exists("${dst}.bak.42.1")?
+
+        fixture(dst, "later edits", 0o650)?
+        assert safeCopyFile(src, dst, options)?
+        assert std.sys.Fs.read_text(orig)? == "legacy settings"
+        assert (std.sys.Fs.stat(orig)?.mode & 0o777) == origMode
+        assert std.sys.Fs.read_text(capture)? == "legacy settings"
+        assert (std.sys.Fs.stat(capture)?.mode & 0o777) == captureMode
+        for backup in ["${dst}.bak", "${dst}.bak.42"] {
+            assert std.sys.Fs.read_text(backup)? == "user edits"
+            assert (std.sys.Fs.stat(backup)?.mode & 0o777) == (destMode & 0o666)
+        }
+        assert std.sys.Fs.read_text("${dst}.bak.42.1")? == "later edits"
+        assert (std.sys.Fs.stat("${dst}.bak.42.1")?.mode & 0o777) == 0o640
+    }
+}
+
+test "legacy capture intersects original and destination permissions for direct copies" {
+    provide { std.sys.Host } {
+        checkLegacyCaptureMode(false)?
+    }
+}
+
+test "legacy capture intersects original and destination permissions for atomic copies" {
+    provide { std.sys.Host } {
+        checkLegacyCaptureMode(true)?
+    }
+}
+
+test "backup reporting identifies the reserved collision path for direct and atomic copies" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let src = tmp.join("source")?
+        fixture(src, "shipped settings", 0o644)?
+        for atomic in [false, true] {
+            let dst = tmp.join(if atomic { "atomic" } else { "direct" })?
+            let slot = "${dst}.bak.42"
+            fixture(dst, "user edits", 0o640)?
+            fixture("${dst}.orig", "original", 0o644)?
+            fixture("${dst}.bak", "legacy", 0o644)?
+            fixture(slot, "occupied", 0o644)?
+            fixture("${slot}.1", "occupied suffix", 0o644)?
+            let reported: Vec<str> = []
+            let options = CopyOptions { atomic: atomic, timestamp: .Some(42) }
+            assert safeCopyFileWithBackup(src, dst, options, { path => reported.push(path.clone()) })?
+            assert std.sys.Fs.read_text("${slot}.2")? == "user edits"
+            assert std.sys.Fs.read_text(dst)? == "shipped settings"
+            assert std.sys.Fs.read_text("${dst}.orig")? == "original"
+            assert std.sys.Fs.read_text("${dst}.haoshoku-first-capture")? == "original"
+            assert std.sys.Fs.read_text("${dst}.bak")? == "legacy"
+            assert std.sys.Fs.read_text(slot)? == "occupied"
+            assert std.sys.Fs.read_text("${slot}.1")? == "occupied suffix"
+            assert reported == ["${slot}.2"]
+        }
+    }
+}
+
+test "backup reporting follows actual reservation even if the staged copy is denied" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let src = tmp.join("source")?
+        let dst = tmp.join("live")?
+        let options = CopyOptions { atomic: true, timestamp: .Some(42) }
+        fixture(src, "shipped settings", 0o644)?
+        let reported: Vec<str> = []
+        assert safeCopyFileWithBackup(src, dst, options, { path => reported.push(path.clone()) })?
+        assert !safeCopyFileWithBackup(src, dst, options, { path => reported.push(path.clone()) })?
+        assert !std.sys.Fs.exists("${dst}.bak.42")?
+
+        fixture(dst, "user edits", 0o640)?
+        let phases: Vec<bool> = []
+        let deniedEarly = try guardedCopyFileWithBackup(src, dst, options,
+            { path => reported.push(path.clone()) }) { staged =>
+            phases.push(staged)
+            fail std.sys.io(.Invalid, dst)
+        }
+        assert deniedEarly.is_err()
+        assert phases == [false]
+        assert !std.sys.Fs.exists("${dst}.bak.42")?
+        assert reported.is_empty()
+        let deniedAfterStaging = try guardedCopyFileWithBackup(src, dst, options,
+            { path => reported.push(path.clone()) }) { staged =>
+            phases.push(staged)
+            if staged { fail std.sys.io(.Invalid, dst) }
+        }
+        assert deniedAfterStaging.is_err()
+        assert phases == [false, false, true]
+        assert std.sys.Fs.read_text(dst)? == "user edits"
+        assert std.sys.Fs.read_text("${dst}.bak.42")? == "user edits"
+        assert reported == ["${dst}.bak.42"]
+    }
+}
+
 test "atomic deploy inherits original and preserves private live edits through collisions" {
     provide { std.sys.Host } {
         let tmp = std.r#test.TempDir.new()?
@@ -90,18 +325,22 @@ test "direct deploy follows a live link while atomic deploy replaces it" {
         fixture(src, "direct", 0o755)?
         fixture(target, "before", 0o644)?
         std.sys.Fs.symlink("target", dst)?
-        assert safeCopyFile(src, dst, CopyOptions { timestamp: .Some(1) })?
+        let reported: Vec<str> = []
+        assert safeCopyFileWithBackup(src, dst, CopyOptions { timestamp: .Some(1) },
+            { path => reported.push(path.clone()) })?
         assert std.sys.Fs.read_link(dst)? == "target"
         assert std.sys.Fs.read_text(target)? == "direct"
         assert std.sys.Fs.read_text("${dst}.bak")? == "before"
         assert (std.sys.Fs.stat("${dst}.bak")?.mode & 0o777) == 0o644
         assert std.sys.Fs.read_text("${dst}.haoshoku-first-capture")? == "before"
         fixture(src, "atomic", 0o600)?
-        assert safeCopyFile(src, dst, CopyOptions { atomic: true, timestamp: .Some(2) })?
+        assert safeCopyFileWithBackup(src, dst, CopyOptions { atomic: true, timestamp: .Some(2) },
+            { path => reported.push(path.clone()) })?
         assert std.sys.Fs.lstat(dst)?.kind is .File
         assert std.sys.Fs.read_text(target)? == "direct"
         assert std.sys.Fs.read_text(dst)? == "atomic"
         assert std.sys.Fs.read_text("${dst}.bak.2")? == "direct"
+        assert reported == ["${dst}.bak.1", "${dst}.bak.2"]
     }
 }
 

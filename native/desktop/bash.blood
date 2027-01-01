@@ -10,13 +10,19 @@ pub struct BashResult {
 
 pub fn configureBash(home: str, projectRoot: str) -> BashResult
     needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    configureBashWithInfo(home, projectRoot, { _ => () })?
+}
+
+pub fn configureBashWithInfo(home: str, projectRoot: str, info: str -> ()) -> BashResult
+    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
     let fragment = std.path.join(home, ".config/haoshoku/bashrc")
     let rc = std.path.join(home, ".bashrc")
     let source = std.path.join(projectRoot, "configs/bash/haoshoku.bash")
     checkDesktopCompanion(fragment, rc)?
-    let changed = copyDesktopAsset(source, fragment)?
+    let changed = copyDesktopAssetWithInfo(source, fragment, info)?
     let startup = inspectDesktopPath(rc)?
-    let before = desktopBytes(startup)?
+    let broken = startup.state is .BrokenLink(_)
+    let before = if broken { [] } else { desktopBytes(startup)? }
     // Match the existing substring rule, including indented and commented uses.
     if std.bytes.find(before, 0, before.len(), SOURCE_LINE) < before.len() {
         return BashResult { changed: changed, bashrcChanged: false }
@@ -25,7 +31,10 @@ pub fn configureBash(home: str, projectRoot: str) -> BashResult
     after.push_bytes(before)
     if !before.is_empty() && before[before.len() - 1] != 10 { after.push_byte(10) }
     after.push_str("\n# Haoshoku managed shell additions\n$SOURCE_LINE\n")
-    let mode: Option<u32> = if startup.file is .Some(existing) { .Some(desktopMode(existing)) } else { .None }
-    publishDesktopBytes(startup, before, after.view_of(), mode)?
+    let mode: Option<u32> = if startup.state is .Live(existing) { .Some(desktopMode(existing)) } else { .None }
+    let publication: DesktopPublication = if broken { .CreateLinkedTarget } else { .Target }
+    publishDesktopBytes(startup, before, after.view_of(), mode, publication)?
+    if desktopHasHardLinks(startup) { info(desktopHardLinkWarning(rc)) }
+    info("Added Haoshoku Bash additions to ~/.bashrc")
     BashResult { changed: changed, bashrcChanged: true }
 }
