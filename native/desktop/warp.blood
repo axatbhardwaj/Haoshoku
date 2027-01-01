@@ -1,0 +1,180 @@
+namespace haoshoku_desktop
+
+pub struct WarpPaths {
+    pub settings: str,
+    pub xdgTerminalPreference: str,
+    pub themePath: str,
+    pub tabConfigDir: str,
+}
+
+pub fn resolveWarpPaths(home: str, xdgConfigHome: str = "", xdgDataHome: str = "") -> WarpPaths {
+    let config = if xdgConfigHome.is_empty() { std.path.join(home, ".config") }
+        else { xdgConfigHome.clone() }
+    let share = if xdgDataHome.is_empty() { std.path.join(home, ".local/share") }
+        else { xdgDataHome.clone() }
+    WarpPaths {
+        settings: std.path.join(config, "warp-terminal/settings.toml"),
+        xdgTerminalPreference: std.path.join(config, "xdg-terminals.list"),
+        themePath: std.path.join(share, "warp-terminal/themes/elysian.yaml"),
+        tabConfigDir: std.path.join(share, "warp-terminal/tab_configs"),
+    }
+}
+
+priv fn warpTarget(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let stat = haoshoku_files.followSettingPath(path) catch {
+        std.sys.IoError { kind, path: failed } => {
+            if kind is .NotFound || kind is .NotDir || kind is .Denied || kind is .NotPermitted ||
+                (kind is .Other(code) && code == std.os.ELOOP) { return .None }
+            fail std.sys.io(kind, failed)
+        }
+    }
+    .Some(stat)
+}
+
+priv fn warpBackupPaths(file: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let dir = haoshoku_files.settingParent(file)?
+    let .Some(stat) = warpTarget(dir)? else { return [] }
+    if !(stat.kind is .Dir) { return [] }
+    let name = std.path.file_name(file) ?? fail std.sys.io(.Invalid, file)
+    [std.path.join(dir, entry.name) for entry in std.sys.Fs.list(dir)? if
+        entry.name == "$name.bak" || entry.name == "$name.orig" ||
+        entry.name == "$name.haoshoku-first-capture" || entry.name.starts_with("$name.bak.")]
+}
+
+priv fn warpOverlap(a: str, b: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    // The target may still be a live file even when the setting's own link
+    // policy refuses to traverse part of its chain.
+    if warpTarget(a)? is .Some(left) && warpTarget(b)? is .Some(right) &&
+        haoshoku_files.sameSettingEntry(left, right) { return true }
+    if warpTarget(haoshoku_files.settingParent(a)?)?.is_none() ||
+        warpTarget(haoshoku_files.settingParent(b)?)?.is_none() { return false }
+    checkDesktopCompanion(a, b, true) catch {
+        std.sys.IoError { kind, path: failed } => {
+            if kind is .Invalid && failed == "$a: aliases $b" { return true }
+            fail std.sys.io(kind, failed)
+        }
+    }
+    false
+}
+
+priv fn independentWarpPath(path: str, companions: Vec<str>, report: str -> ()) -> bool
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    for other in companions {
+        if warpOverlap(path, other)? {
+            report("Skipped $path because it aliases $other.")
+            return false
+        }
+    }
+    true
+}
+
+priv fn copyWarpAsset(source: str, dest: str, protected: Vec<str>, companions: Vec<str>, info: str -> ()) -> DesktopAssetCopy
+    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    if !independentWarpPath(dest, protected, info)? || !independentWarpPath(dest, companions, info)? { return .ReadOnly }
+    copyDesktopAssetWithInfo(source, dest, info)?
+}
+
+priv fn saveWarpSettings(file: haoshoku_files.SettingPath, before: [u8], after: str,
+    info: str -> (), warn: str -> ()) -> bool
+    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let linked = file.entry is .Some(entry) && entry.kind is .Symlink
+    let requested = file.requested
+    if !haoshoku_files.settingWritable(file)? {
+        warn(desktopReadOnlyMessage(requested))
+        return false
+    }
+    if !independentWarpPath(requested, warpBackupPaths(requested)?, warn)? { return false }
+    haoshoku_files.verifySettingPath(file)?
+    let mode: Option<u32> = if file.state is .Live(existing) {
+        if std.bytes.cmp(haoshoku_files.settingBytes(file)?, before) != .Equal {
+            fail std.sys.io(.WouldBlock, requested)
+        }
+        let current = haoshoku_files.settingMode(existing)
+        if !before.is_empty() {
+            let saved = haoshoku_files.backupFile(requested)? ?? fail std.sys.io(.WouldBlock, requested)
+            info(desktopBackupMessage(requested, saved))
+        }
+        if linked { .None } else { .Some(current) }
+    } else { .None }
+    let publication: haoshoku_files.SettingDestination = if linked { .ReplaceLink } else { .Target }
+    haoshoku_files.publishSettingBytes(file, before, after, mode, publication)?
+    if !linked && haoshoku_files.settingHasHardLinks(file) { warn(desktopHardLinkWarning(requested)) }
+    true
+}
+
+priv fn configureWarpSettings(path: str, theme: str, info: str -> (), warn: str -> ())
+    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(haoshoku_files.settingParent(path)?)?
+    match haoshoku_files.inspectSetting(path)? {
+        .Denied { .. } => return warn(desktopReadOnlyMessage(path)),
+        .Refused(reason) => return warn(desktopSettingNotice(path, .Refused(reason))),
+        .Ready(_) => (),
+    }
+    let file = haoshoku_files.inspectSettingPath(path)?
+    let .Some(before) = haoshoku_files.readSetting(file)? else {
+        return warn(desktopReadOnlyMessage(path))
+    }
+    let original = std.text.from_utf8(before) catch {
+        std.Malformed { .. } => return warn("Leaving Warp settings unchanged at $path because they are not UTF-8.")
+    }
+    let .Some(after) = patchWarpSettings(original, theme) else {
+        warn("Leaving Warp settings unchanged at $path because the managed fields are ambiguous or contain multiline text.")
+        return
+    }
+    if original == after {
+        info("Warp theme already active — no change.")
+        return
+    }
+    let changed = saveWarpSettings(file, before, after, info, warn) catch {
+        std.sys.IoError { kind, path: filePath } => {
+            if kind is .WouldBlock {
+                warn("Leaving Warp settings unchanged at $path because they changed while being read or written.")
+                return
+            }
+            fail std.sys.io(kind, filePath)
+        }
+    }
+    if changed {
+        if before.is_empty() { info("Created Warp settings.toml with Elysian theme.") }
+        else { info("Activated Elysian Warp theme in settings.toml.") }
+    }
+}
+
+pub fn configureWarp(home: str, projectRoot: str, info: str -> (), warn: str -> (),
+    xdgConfigHome: str = "", xdgDataHome: str = "")
+    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let paths = resolveWarpPaths(home, xdgConfigHome, xdgDataHome)
+    let settings = paths.settings
+    let protected = warpBackupPaths(settings)?
+    protected.push(settings.clone())
+    let pref = paths.xdgTerminalPreference
+    let capture = "$pref.haoshoku-first-capture"
+    let source = std.path.join(projectRoot, "configs/warp")
+    let tabs = std.path.join(source, "tab_configs")
+    if haoshoku_files.settingEntry(tabs)?.is_some() {
+        std.sys.Fs.make_dir_all(paths.tabConfigDir)?
+        let allDeployed = true
+        for entry in std.sys.Fs.list(tabs)? {
+            if entry.kind is .File && entry.name.ends_with(".toml") && entry.name.len() > 5 {
+                let src = std.path.join(tabs, entry.name)
+                let dest = std.path.join(paths.tabConfigDir, entry.name)
+                let result = copyWarpAsset(src, dest, protected,
+                    [pref.clone(), capture.clone(), paths.themePath.clone()], info)?
+                if result is .ReadOnly { allDeployed = false }
+            }
+        }
+        if allDeployed { info("Deployed Warp tab configs.") }
+    }
+    if independentWarpPath(pref, protected, info)? && independentWarpPath(capture, protected, info)? &&
+        configureXdgTerminalPreferenceWithInfo(pref, "dev.warp.Warp.desktop", info)? {
+        info("Set Warp as the XDG terminal default.")
+    }
+    let theme = std.path.join(source, "themes/elysian.yaml")
+    if haoshoku_files.settingEntry(theme)?.is_some() {
+        let result = copyWarpAsset(theme, paths.themePath, protected, [pref, capture], info)?
+        if !(result is .ReadOnly) { info("Deployed Warp Elysian theme.") }
+    } else {
+        warn("Warp Elysian theme source not found at $theme — activating the expected destination anyway.")
+    }
+    configureWarpSettings(settings, paths.themePath, info, warn)?
+}
