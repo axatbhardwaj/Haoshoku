@@ -87,22 +87,56 @@ priv fn policyFileReady(path: str, entry: Option<PolicyEntry>, content: str, uid
     bytes == std.bytes.of_str(content)
 }
 
-// Write a hidden sibling first, so that a failure leaves the working entry as it
-// was. Creation applies the umask, as today. The rename replaces a link or a
-// read-only file without touching a linked target. Only an empty folder is removed.
-priv fn publishPolicy(path: str, folder: bool, content: str)
+// Chromium reads every plain file in the managed folder, whatever its name, but no
+// subfolder (config_dir_policy_loader.cc). A file is therefore prepared in a private
+// folder inside it, which also keeps the swap on one filesystem.
+priv fn createPolicyStage(managed: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let source = std.sys.Fs.open("/dev/urandom", .ReadNonBlock)?
+    defer std.sys.Fs.close(move source)?
+    let path = "$managed/.haoshoku"
+    for byte in std.sys.Fs.read_exact_at(source, 0, 16)? { path.push("-$byte") }
+    std.sys.Fs.create_dir_mode(path, 0o700)?
+    path
+}
+
+// Creation applies the umask, as today, so the mode is final before the swap. The
+// rename replaces a link or a read-only file without touching a linked target.
+// Only an empty folder is removed.
+priv fn publishPolicy(staged: str, path: str, folder: bool, content: str)
     needs { std.sys.Fs } fails { std.sys.IoError } {
-    let stage = std.sys.AtomicFile.create(path, 0o644)?
-    try {
-        stage.write_all(content)?
-        if folder { std.sys.Fs.remove(path)? }
-    } catch {
-        std.sys.IoError { kind, path: label } => {
-            stage.abort()
-            fail std.sys.io(kind, label)
+    writePolicy(staged, content)?
+    if folder { std.sys.Fs.remove(path)? }
+    std.sys.Fs.rename(staged, path)?
+}
+
+priv fn writePolicy(path: str, content: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 0o644)?
+    defer std.sys.Fs.close(move fd)?
+    std.sys.Fs.write_all(fd, content)?
+}
+
+priv struct PendingPolicy { policy: BravePolicy, folder: bool }
+
+// False means a folder with files was kept. The staging folder goes away on every
+// return. Only a hard stop can leave it, and the browser does not read it.
+priv fn replacePolicies(managed: str, pending: Vec<PendingPolicy>, report: BravePolicyNotice -> ()) -> bool
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    if pending.is_empty() { return true }
+    let stage = createPolicyStage(managed)?
+    defer { std.sys.Fs.remove_tree(stage) ?? () }
+    let complete = true
+    for item in pending {
+        let name = item.policy.filename.clone()
+        publishPolicy("$stage/$name", "$managed/$name", item.folder, item.policy.content) catch {
+            std.sys.IoError { kind, path } => {
+                if !item.folder || !(kind is .NotEmpty) { fail std.sys.io(kind, path) }
+                // Today's CLI deletes this folder and everything in it.
+                report(.Warning("$managed/$name is a folder with files in it. Setup left it alone. Move it and run setup again."))
+                complete = false
+            }
         }
     }
-    stage.commit()?
+    complete
 }
 
 priv fn applyBravePolicies(input: BravePolicyInputs, inspect: str -> Option<PolicyEntry>,
@@ -133,22 +167,17 @@ priv fn applyBravePolicies(input: BravePolicyInputs, inspect: str -> Option<Poli
         return false
     }
 
-    let complete = true
+    let pending: Vec<PendingPolicy> = []
     for policy in policies {
         let path = "${input.policyDirectory}/${policy.filename}"
         let entry = inspect(path)
         if policyFileReady(path, entry, policy.content, input.uid, input.gid) { continue }
         let folder = if entry is .Some(e) { e.kind is .Dir } else { false }
-        publishPolicy(path, folder, policy.content) catch {
-            std.sys.IoError { kind, path: label } => {
-                if !folder || !(kind is .NotEmpty) { fail std.sys.io(kind, label) }
-                // Today's CLI deletes this folder and everything in it.
-                report(.Warning("$path is a folder with files in it. Setup left it alone. Move it and run setup again."))
-                complete = false
-            }
-        }
+        pending.push(PendingPolicy { policy: policy.clone(), folder })
     }
-    if complete { report(.Success("Brave managed browser policies installed.")) }
+    if replacePolicies(input.policyDirectory, pending, report)? {
+        report(.Success("Brave managed browser policies installed."))
+    }
 
     // Nothing writes Chromium policies as the user. Only an existing tree is repaired.
     if inspect(input.chromiumPolicyDirectory).is_none() { return true }
