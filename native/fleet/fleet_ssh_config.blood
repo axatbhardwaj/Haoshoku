@@ -103,8 +103,5 @@ priv fn fleetSshRow(name: str, user: str, tailscale: bool, identity: str) -> str
 priv fn fleetSshRecovered(rows: Vec<str>, tailnet: str) -> Option<haoshoku_shared.Fleet>
     needs { std.sys.Fs, std.sys.Process } {
     let hosts = std.text.join(rows, ",")
-    let fleet = haoshoku_shared.loadFleet(.Fixture("{\"name\":\"fleet\",\"tailnet\":\"$tailnet\",\"hosts\":[$hosts]}")) catch {
-        haoshoku_shared.FleetError { .. } => return .None,
-    }
-    .Some(fleet)
+    (try haoshoku_shared.loadFleet(.Fixture("{\"name\":\"fleet\",\"tailnet\":\"$tailnet\",\"hosts\":[$hosts]}"))).ok()
 }
