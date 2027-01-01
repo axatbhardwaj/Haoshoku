@@ -1,0 +1,123 @@
+namespace haoshoku_shared
+
+pub struct DeviceInputs {
+    home: str, hostname: str, isTTY: bool, forced: str = "", source: FleetSource = .Packaged,
+}
+
+pub struct DeviceChoice { title: str, value: Option<str> }
+pub struct DeviceQuestion { message: str, choices: Vec<DeviceChoice>, initial: u64 }
+pub enum DeviceAnswer { Choice(str), Skip, Cancel, Unavailable }
+pub enum DeviceDetection { Detected(Option<str>), Failed }
+
+priv fn deviceQuestion() -> DeviceQuestion {
+    DeviceQuestion {
+        message: "Which device is this? (routes monitor, workspace, and audio configs)",
+        choices: [
+            DeviceChoice { title: "PC (io)", value: .Some("pc") },
+            DeviceChoice { title: "Laptop (iobook)", value: .Some("laptop") },
+            DeviceChoice { title: "Agent box (iobox)", value: .Some("iobox") },
+            DeviceChoice { title: "Laptop worker (iosatellite)", value: .Some("iosatellite") },
+            DeviceChoice { title: "Skip — don't persist", value: .None },
+        ],
+        initial: 0,
+    }
+}
+
+priv fn validDevice(value: str) -> bool {
+    for device in DEVICE_TYPES {
+        if device == value { return true }
+    }
+    false
+}
+
+priv struct DeviceConfig {
+    fields: std.json.Value,
+    replacement: str = "",
+}
+
+priv fn loadDeviceConfig(path: str) -> DeviceConfig
+    needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let empty = std.json.object().finish()
+    let stat = std.sys.Fs.lstat(path) catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is .NotFound { return DeviceConfig { fields: empty } }
+            fail std.sys.io(kind, path)
+        }
+    }
+    if !(stat.kind is .File) { fail std.sys.io(.Invalid, path) }
+    let text = std.sys.Fs.read_text(path)?
+    let fields = std.json.Value.parse(text) catch {
+        std.json.Bad { .. } => return DeviceConfig {
+            fields: empty, replacement: "Malformed ~/.haoshoku.json; replacing it while saving deviceType.",
+        }
+    }
+    if !fields.is_object() {
+        return DeviceConfig {
+            fields: empty, replacement: "~/.haoshoku.json must contain an object; replacing it while saving deviceType.",
+        }
+    }
+    DeviceConfig { fields }
+}
+
+priv fn saveDevice(path: str, config: DeviceConfig, device: str, warn: str -> ()) -> Option<str>
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let object = std.json.object()
+    let replaced = false
+    if config.fields is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if keys[i] == "deviceType" {
+                if !replaced { object.push("deviceType", .Str { value: device.clone() }) }
+                replaced = true
+            } else { object.push(keys[i].clone(), values[i].clone()) }
+        }
+    }
+    if !replaced { object.push("deviceType", .Str { value: device.clone() }) }
+    if !config.replacement.is_empty() { warn(config.replacement) }
+    let json = std.json.encode_pretty(object.finish())
+    std.sys.write_text(path, "$json\n")?
+    .Some(device.clone())
+}
+
+/// The caller adapts detector and terminal errors to Failed and Unavailable.
+/// A transient pc is not persisted. Setup must re-read the file for routing.
+pub fn promptDeviceType(input: DeviceInputs, detect: () -> DeviceDetection,
+    select: DeviceQuestion -> DeviceAnswer, warn: str -> ()) -> Option<str>
+    needs { std.sys.Fs, std.sys.Process } fails { FleetError, std.sys.IoError, std.Malformed } {
+    let fleet = loadFleet(input.source)?
+    let hint: Option<str> = match lookupHost(fleet, input.hostname) {
+        .Some(host) => host.deviceType,
+        .None => .None,
+    }
+    let path = std.path.join(input.home, ".haoshoku.json")
+    let config = loadDeviceConfig(path)?
+    if validDevice(input.forced) { return saveDevice(path, config, input.forced, warn)? }
+    if config.fields.get_view("deviceType") is .Some(field) {
+        let stored = field.as_str() ?? ""
+        if validDevice(stored) {
+            if hint is .Some(expected) && stored != expected {
+                warn("Stored deviceType disagrees with fleet; keeping stored value. Run haoshoku --device-type $expected to change it.")
+            }
+            return .Some(stored)
+        }
+    }
+    if hint is .Some(device) { return saveDevice(path, config, device, warn)? }
+    match detect() {
+        .Failed => warn("Automatic device-type detection failed."),
+        .Detected(result) => {
+            if result is .Some(device) && validDevice(device) { return saveDevice(path, config, device, warn)? }
+        }
+    }
+    let answer: DeviceAnswer = if input.isTTY { select(deviceQuestion()) } else { .Unavailable }
+    match answer {
+        .Choice(device) => {
+            if !validDevice(device) { return .None }
+            saveDevice(path, config, device, warn)?
+        }
+        .Skip | .Cancel => .None,
+        .Unavailable => {
+            let reason = if input.isTTY { "Device type prompt failed" } else { "No interactive terminal available" }
+            warn("$reason; returning deviceType pc without saving it; full setup routing reads persisted config independently.")
+            .Some("pc")
+        }
+    }
+}
