@@ -52,4 +52,5 @@ PY
 
 cd /tmp/repo
 cp -R /opt/haoshoku/native /opt/haoshoku/package.json /opt/haoshoku/scripts .
+bash scripts/native-ci/regressions.sh
 exec bash scripts/native-ci/test.sh
