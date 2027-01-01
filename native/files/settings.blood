@@ -189,11 +189,11 @@ priv fn discardSettingStage(name: std.path.OsPath, owned: std.sys.Stat) needs { 
 }
 
 @derive(Copy)
-pub enum SettingPublication { Target, CreateLinkedTarget, ReplaceLink }
+pub enum SettingDestination { Target, CreateLinkedTarget, ReplaceLink }
 
 /// Recheck content, links and modes after staging before publishing.
 pub fn publishSettingBytes(path: SettingPath, before: [u8], after: [u8], preserveMode: Option<u32>,
-    publication: SettingPublication = .Target)
+    publication: SettingDestination = .Target)
     needs { std.sys.Fs } fails { std.sys.IoError } {
     if path.state is .BrokenLink(raw) {
         if publication is .Target { fail std.sys.io(.NotFound, path.requested) }
