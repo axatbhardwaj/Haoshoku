@@ -1,0 +1,61 @@
+namespace haoshoku_shared
+
+// A setup consumer must decide again after selection, even after a transient pc.
+priv fn routeWorkspace(home: str, root: str) -> bool
+    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let device = readDeviceType(home) { _ => () }
+    if isEngineeringWorker(device) { return false }
+    let source = "$root/configs/omarchy/haoshoku/workspaces.lua"
+    std.sys.Fs.make_dir_all("$home/.config/hypr/haoshoku")?
+    let destination = "$home/.config/hypr/haoshoku/workspaces.lua"
+    haoshoku_files.safeCopyFile(source, destination, haoshoku_files.CopyOptions { atomic: true })?
+}
+
+test "workspaceUsesPersistedDevice" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let root = tmp.path()
+        let assets = "$root/configs/omarchy/haoshoku"
+        std.sys.Fs.make_dir_all(assets)?
+        let lua = "-- synthetic workspace\n"
+        std.sys.write_text("$assets/workspaces.lua", lua)?
+        let rows: Vec<str> = []
+        for device in DEVICE_TYPES {
+            let role = if isEngineeringWorker(device) { "worker" } else { "access" }
+            rows.push("{\"hostname\":\"$device\",\"role\":\"$role\",\"os\":\"arch\",\"deviceType\":\"$device\",\"sshUser\":\"user\",\"transport\":\"tailscale\"}")
+        }
+        rows.push(r#"{"hostname":"server","role":"control","os":"debian","sshUser":"root","transport":"openssh"}"#)
+        let hosts = std.text.join(rows, ",")
+        let manifest = "{\"name\":\"lab\",\"tailnet\":\"lab.net\",\"hosts\":[$hosts]}"
+        std.sys.write_text("$root/configs/fleet.json", manifest)?
+        for scenario in ["pc", "laptop", "unset", "malformed", "iobox", "iosatellite", "fallback"] {
+            let home = "$root/$scenario"
+            std.sys.Fs.make_dir_all(home)?
+            let path = "$home/.haoshoku.json"
+            let destination = "$home/.config/hypr/haoshoku/workspaces.lua"
+            let input = DeviceInputs {
+                home: home.clone(), hostname: scenario.clone(), isTTY: scenario != "fallback",
+                source: .Root(root.clone()),
+            }
+            if scenario == "malformed" { std.sys.write_text(path, "{broken")? }
+            else if scenario == "fallback" {
+                assert promptDeviceType(input, { => .Detected(.None) }, { _ => assert false; .Skip }) { _ => () }? == .Some("pc")
+                assert readConfiguredDeviceType(home) { _ => assert false }.is_none()
+            } else if scenario != "unset" {
+                let _ = promptDeviceType(input, { => assert false; .Failed }, { _ => assert false; .Cancel }) { _ => assert false }?
+                assert (readConfiguredDeviceType(home) { _ => assert false } ?? "") == scenario
+            }
+            let worker = scenario == "iobox" || scenario == "iosatellite"
+            assert routeWorkspace(home, root)? == !worker
+            if worker {
+                assert std.sys.Fs.list(home)?.len() == 1 && !std.sys.Fs.exists(destination)?
+                assert (readConfiguredDeviceType(home) { _ => assert false } ?? "") == scenario
+            } else { assert std.sys.Fs.read_text(destination)? == lua }
+            if scenario == "unset" || scenario == "fallback" { assert !std.sys.Fs.exists(path)? }
+            if scenario == "malformed" { assert std.sys.Fs.read_text(path)? == "{broken" }
+            assert std.sys.Fs.read_text("$assets/workspaces.lua")? == lua
+            assert std.sys.Fs.read_text("$root/configs/fleet.json")? == manifest
+        }
+    }
+}
