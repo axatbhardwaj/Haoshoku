@@ -1,0 +1,66 @@
+namespace haoshoku_shared
+
+pub const T3_VERSION_FLOOR: str = "0.1.0"
+
+// ECMAScript trim includes BOM and excludes NEXT LINE.
+priv fn trimT3(text: str) -> str {
+    let start = text.len()
+    let end: u64 = 0
+    let i: u64 = 0
+    while i < text.len() {
+        let ch = std.text.decode_char(text, i)
+        if ch.c != 0xfeff && (ch.c == 0x85 || !std.text.is_whitespace(ch.c)) {
+            if start == text.len() { start = i }
+            end = i + ch.len
+        }
+        i += ch.len
+    }
+    if end == 0 { "" } else { text[start..end].clone() }
+}
+
+priv fn t3Identifiers(text: str) -> bool {
+    for part in text.split(".") {
+        if part.is_empty() { return false }
+        for i in 0..part.len() {
+            let b = part.byte(i)
+            if !std.text.is_ascii_alnum(b) && b != 45 { return false }
+        }
+    }
+    !text.is_empty()
+}
+
+pub fn parseT3Version(text: str) -> Option<str> {
+    let trimmed = trimT3(text)
+    let prefix: u64 = if trimmed.starts_with("t3 v") { 4 }
+        else if trimmed.starts_with("v") { 1 } else { 0 }
+    let version = trimmed[prefix..trimmed.len()].clone()
+    let plus = version.find("+") ?? version.len()
+    let dash = version[0..plus].find("-") ?? plus
+    if plus < version.len() && !t3Identifiers(version[plus + 1..version.len()]) { return .None }
+    if dash < plus && !t3Identifiers(version[dash + 1..plus]) { return .None }
+    let core = version[0..dash].clone().split(".")
+    if core.len() != 3 { return .None }
+    for part in core {
+        if part.is_empty() || (part.len() > 1 && part.starts_with("0")) { return .None }
+        for i in 0..part.len() {
+            if !std.text.is_ascii_digit(part.byte(i)) { return .None }
+        }
+    }
+    .Some(version)
+}
+
+pub fn meetsT3Floor(text: str) -> bool {
+    let .Some(version) = parseT3Version(text) else { return false }
+    let core = version[0..version.find("+") ?? version.len()].clone()
+    if core.contains("-") { return false }
+    let parts = core.split(".")
+    // Bun 1.5.0 throws on overflow even when an earlier component wins.
+    for part in parts {
+        let _ = part.parse_u64() catch {
+            std.Overflow { .. } => return false,
+            std.Malformed { .. } => return false,
+        }
+    }
+    // With canonical digits, any nonzero major or minor reaches 0.1.0.
+    parts[0] != "0" || parts[1] != "0"
+}

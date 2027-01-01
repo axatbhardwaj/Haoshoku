@@ -1,0 +1,51 @@
+namespace haoshoku_shared
+
+test "systemOmarchyEnvAndArgv" {
+    let env: Vec<str> = ["PATH=/fixture", "OMARCHY_PATH=/shim", "HOME=/home/fake", "OMARCHY_PATH=",
+        "OMARCHY_PATH_EXTRA=a=b"]
+    let calls: u64 = 0
+    let result = runOmarchy(["omarchy", "icons", "set", "a b"], env, "/cwd") { argv, opts =>
+        calls += 1
+        assert argv == ["omarchy", "icons", "set", "a b"]
+        assert opts.env == .Some(["PATH=/fixture", "HOME=/home/fake", "OMARCHY_PATH_EXTRA=a=b",
+            "OMARCHY_PATH=/usr/share/omarchy"])
+        assert opts.cwd == "/cwd" && opts.ignoreInput && opts.timeoutMs == 0
+        assert opts.stdout is .Capture && opts.stderr is .Capture
+        haoshoku_runtime.Outcome { code: 3, stdout: "out", stderr: "err" }
+    }
+    assert calls == 1 && result.code == 3 && result.stdout == "out" && result.stderr == "err"
+    assert env[1] == "OMARCHY_PATH=/shim" && env[3] == "OMARCHY_PATH="
+    assert OMARCHY_PATH == "/usr/share/omarchy"
+    assert omarchyEnv([]) == ["OMARCHY_PATH=/usr/share/omarchy"]
+}
+
+priv fn fixtureCommand(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Truncate)?
+    defer std.sys.Fs.close(move fd)?
+    std.sys.Fs.write_all(fd, r#"#!/bin/sh
+printf '%s\n' "$PATH" "$HOME" "$OMARCHY_PATH" "$PWD" "$SENTINEL" "${BLOOD_CPU-unset}" "$@"
+printf 'error\n' >&2
+exit 9
+"#)?
+    std.sys.set_file_mode(fd, 0o700)?
+}
+
+test "explicit PATH selects only the fixture and passes literal arguments" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let dir = tmp.path()
+        fixtureCommand(tmp.join("fixture-tool")?)?
+        let literal = r#"$HOME; * $(printf wrong) '""#
+        let env: Vec<str> = ["PATH=$dir", "HOME=/fake", "OMARCHY_PATH=/shim", "SENTINEL=kept"]
+        let result = runOmarchy(["fixture-tool", literal.clone(), ""], env, dir) { argv, opts =>
+            haoshoku_runtime.execute(argv, opts)
+        }
+        assert result.code == 9 && result.stderr == "error\n"
+        assert result.stdout == "$dir\n/fake\n/usr/share/omarchy\n$dir\nkept\nunset\n$literal\n\n"
+        let missing = runOmarchy(["echo", "wrong"], env, dir) { argv, opts =>
+            haoshoku_runtime.execute(argv, opts)
+        }
+        assert missing.code == 127 && missing.stdout == "" && missing.stderr.contains("echo")
+    }
+}

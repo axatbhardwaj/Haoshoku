@@ -1,0 +1,131 @@
+namespace haoshoku_shared
+
+pub const OMARCHY_V4_REFUSAL: str = "Omarchy 4 or newer must be installed and its version must be detectable."
+
+@derive(Copy)
+pub struct OmarchyVersion { major: f64, minor: f64 }
+
+/// A supplied null represents a failed attempt and must never trigger a retry.
+pub enum OmarchyProbe { Unattempted, Supplied(Option<haoshoku_runtime.Outcome>) }
+pub enum OmarchyGate<T> { Accepted(T), Refused(str) }
+
+priv fn wordByte(b: u8) -> bool {
+    std.text.is_ascii_alnum(b) || b == 95
+}
+
+priv fn digitsEnd(text: str, start: u64) -> u64 {
+    let end = start
+    while end < text.len() && std.text.is_ascii_digit(text.byte(end)) { end += 1 }
+    end
+}
+
+/// Match the first ASCII word-bounded v?major.minor. An optional patch
+/// cannot affect the captures since its leading dot is already a boundary.
+pub fn omarchyVersion(result: Option<haoshoku_runtime.Outcome>) -> Option<OmarchyVersion> {
+    let .Some(out) = result else { return .None }
+    if out.code != 0 || out.timedOut || out.signal != 0 { return .None }
+    let text = out.stdout
+    for i in 0..text.len() {
+        if i > 0 && wordByte(text.byte(i - 1)) { continue }
+        let start = if text.byte(i) == 118 { i + 1 } else { i }
+        let dot = digitsEnd(text, start)
+        if dot == start || dot == text.len() || text.byte(dot) != 46 { continue }
+        let end = digitsEnd(text, dot + 1)
+        if end == dot + 1 || (end < text.len() && wordByte(text.byte(end))) { continue }
+        let major = std.num.parse_f64(text[start..dot]) catch { std.Malformed { .. } => return .None }
+        let minor = std.num.parse_f64(text[dot + 1..end]) catch { std.Malformed { .. } => return .None }
+        return .Some(OmarchyVersion { major, minor })
+    }
+    .None
+}
+
+priv fn gateOmarchy(major: u64, minor: u64, refusal: str, probe: OmarchyProbe, env: Vec<str>,
+    runner: (Vec<str>, haoshoku_runtime.Options) -> haoshoku_runtime.Outcome,
+    warn: str -> ()) -> OmarchyGate<OmarchyVersion> {
+    let result: Option<haoshoku_runtime.Outcome> = match probe {
+        .Supplied(value) => value,
+        .Unattempted => .Some(runner(["omarchy", "version"], haoshoku_runtime.Options {
+            env: .Some(omarchyEnv(env)),
+        })),
+    }
+    if omarchyVersion(result) is .Some(v) {
+        if v.major > major.to_f64() || (v.major == major.to_f64() && v.minor >= minor.to_f64()) {
+            return .Accepted(v)
+        }
+    }
+    warn(refusal)
+    .Refused(refusal.clone())
+}
+
+pub fn checkOmarchyAtLeast(major: u64, minor: u64, probe: OmarchyProbe, env: Vec<str>,
+    runner: (Vec<str>, haoshoku_runtime.Options) -> haoshoku_runtime.Outcome,
+    warn: str -> ()) -> OmarchyGate<OmarchyVersion> {
+    let refusal = "Omarchy $major.$minor or newer must be installed and its version must be detectable."
+    gateOmarchy(major, minor, refusal, probe, env, runner, warn)
+}
+
+pub fn checkOmarchyV4(probe: OmarchyProbe, env: Vec<str>,
+    runner: (Vec<str>, haoshoku_runtime.Options) -> haoshoku_runtime.Outcome,
+    warn: str -> ()) -> OmarchyGate<f64> {
+    match gateOmarchy(4, 0, OMARCHY_V4_REFUSAL, probe, env, runner, warn) {
+        .Accepted(v) => .Accepted(v.major),
+        .Refused(message) => .Refused(message),
+    }
+}
+
+pub struct OmarchyGroups {
+    bar: Vec<str>,
+    icons: Vec<str>,
+    launchFiles: Vec<str>,
+    hyprlandMonitor: Vec<str>,
+}
+
+pub const OMARCHY_CAPABILITIES: OmarchyGroups = OmarchyGroups {
+    bar: ["omarchy-bar", "omarchy-plugin-list", "omarchy-plugin-disable"],
+    icons: ["omarchy-icons-list", "omarchy-icons-current", "omarchy-icons-set"],
+    launchFiles: ["omarchy-launch-files", "omarchy-launch-files-cwd", "folio"],
+    hyprlandMonitor: ["omarchy-hyprland-monitor-scaling", "omarchy-hyprland-monitor-resolution",
+        "omarchy-hyprland-monitor-rotate", "omarchy-hyprland-monitor-layout"],
+}
+
+pub struct OmarchyCapabilities {
+    bar: bool,
+    icons: bool,
+    launchFiles: bool,
+    hyprlandMonitor: bool,
+    missing: OmarchyGroups,
+}
+
+pub fn omarchyWhich(binary: str, path: str) -> bool needs { std.sys.Env, std.sys.Fs } {
+    for dir in path.split(":") {
+        if !dir.is_empty() && haoshoku_runtime.commandExists("$dir/$binary") { return true }
+    }
+    false
+}
+
+priv fn missingTools(tools: Vec<str>, path: str, which: (str, str) -> bool) -> Vec<str> {
+    let missing: Vec<str> = []
+    for tool in tools {
+        if !which(tool, path) { missing.push(tool.clone()) }
+    }
+    missing
+}
+
+pub fn probeOmarchyCapabilities(env: Vec<str>, which: (str, str) -> bool) -> OmarchyCapabilities {
+    let path = ""
+    for entry in env {
+        if entry.starts_with("PATH=") { path = entry[5..entry.len()].clone() }
+    }
+    let groups = OMARCHY_CAPABILITIES
+    let missing = OmarchyGroups {
+        bar: missingTools(groups.bar, path, which),
+        icons: missingTools(groups.icons, path, which),
+        launchFiles: missingTools(groups.launchFiles, path, which),
+        hyprlandMonitor: missingTools(groups.hyprlandMonitor, path, which),
+    }
+    OmarchyCapabilities {
+        bar: missing.bar.is_empty(), icons: missing.icons.is_empty(),
+        launchFiles: missing.launchFiles.is_empty(), hyprlandMonitor: missing.hyprlandMonitor.is_empty(),
+        missing,
+    }
+}

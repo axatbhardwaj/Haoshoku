@@ -1,0 +1,6 @@
+namespace haoshoku_shared
+
+test "doctorAndWriterAgree" {
+    assert STEAM_AUTOSTART_LINE == "o.exec_on_start(\"[workspace special:steam silent] uwsm-app -- steam\")"
+    assert OMAKADE_AUTOSTART_LINE == "o.launch_on_start(\"omakade\")"
+}
