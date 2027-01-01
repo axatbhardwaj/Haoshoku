@@ -362,3 +362,15 @@ it.each([
 	expect(commands.at(-1)).toBe(install(flags));
 	expect(fs.readFileSync(conf, "utf8")).toBe(`[core]\n#[ardia]\n${block}`);
 });
+
+it("matches the native Ardia receipt block to the packaged hook", () => {
+	const native = fs.readFileSync(
+		path.join(projectRoot, "native/verified/ardia_repo.blood"),
+		"utf8",
+	);
+	const literal = native.match(/let block = ("[^"]+")/)[1];
+	const bytes = Buffer.from(JSON.parse(literal.replaceAll("\\u{24}", "$")));
+	const script = fs.readFileSync(source, "utf8");
+	const body = script.match(/cat <<'REPO'\n([\s\S]*?\n)REPO\n/)[1];
+	expect(bytes).toEqual(Buffer.from(body));
+});
