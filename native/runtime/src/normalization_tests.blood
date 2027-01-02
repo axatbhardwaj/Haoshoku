@@ -12,7 +12,8 @@ test "only framed environment names turn NUL into a field separator" {
     assert !envField("token=private", 0, false)
     let boundaries: Set<u64> = Set.new()
     let hidden: Vec<Consumed> = []
-    let clean = stripControls("Ready\x00token=private\x00", mut boundaries, mut hidden)
+    let framing = Framing {}
+    let clean = stripControls("Ready\x00token=private\x00", mut boundaries, mut hidden, mut framing)
     assert spaces(" \tReading", 0) == 2
     assert clean == "Ready token=private\x01"
 }
