@@ -252,7 +252,12 @@ test "fleetSshReadOnly permissions that are lost during setup never lead to a wr
             assert std.text.join(run.trace, " ") == (if on { SSH_CHECKED } else { SSH_TURNED_ON })
             assert std.sys.Fs.read_text("$home/.ssh/config")? == SSH_USER && sshMode("$home/.ssh/config")? == 0o444
         }
-        // Lost right after the last plan, before the Include is written or only the mode is set.
+    }
+}
+
+test "fleetSshReadOnly config that loses write access after the last plan keeps its mode and content" {
+    provide { std.sys.Host } {
+        // The Include would be written next, or is there already and only the mode would be set.
         for text in [SSH_USER.clone(), "$SSH_INCLUDE$SSH_USER"] {
             for linked in [false, true] {
                 for on in [false, true] {
