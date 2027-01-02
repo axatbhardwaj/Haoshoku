@@ -103,33 +103,36 @@ test "without curl Arch skips installer downloads and continues in setup order" 
 }
 
 test "Arch setup records failed lookups as probes and excludes them from the failure summary" {
-    provide { std.sys.Host, std.os.Libc } {
-        let temp = std.r#test.TempDir.new()?
-        defer temp.close()?
-        let home = temp.path()
-        let ctx = archFixture(home)?
-        for name in ["paru", "gh"] { archCommand(home, name)? }
-        std.sys.write_text("${ctx.root}/common/paru_applist.txt", "missing-app\nt3code-bin\n")?
-        std.sys.Fs.symlink(std.sys.Fs.resolve("../configs/worktree-cleanup")?, "${ctx.root}/configs/worktree-cleanup")?
-        let lookups: Vec<Vec<str>> = [
-            ["pacman", "-Si", "missing-app"], ["paru", "-Si", "--aur", "missing-app"],
-            ["pacman", "-Q", "t3code-bin"], ["gh", "extension", "list"], ["systemctl", "--user", "--version"],
-        ]
-        provide { std.sys.Env.Test } {
-            std.sys.Env.Test.set("PATH", "$home/bin")
-            assert runCli(["--os=arch"], ctx, { argv, _ =>
-                if argv == ["pacman", "-Qq"] { return haoshoku_runtime.Outcome { code: 0, stdout: "t3code-bin\n" } }
-                haoshoku_runtime.Outcome { code: if lookups.contains(argv) { 1 } else { 0 } }
-            }) == 1
-        }
-        let log = archLog(home)?
-        let end = log.find("Arch setup is incomplete because")?
-        assert log.contains("Command: [\"pacman\",\"-Qq\"]\nExit: 0\n")
-        for argv in lookups {
-            let label = std.json.encode(argv)
-            assert log.contains("Probe: $label\nExit: 1\n")
-            assert !log.contains("Executing: ${std.text.join(argv, " ")}")
-            assert !log[end..].contains(label)
+    for helper in ["yay", "paru"] {
+        provide { std.sys.Host, std.os.Libc } {
+            let temp = std.r#test.TempDir.new()?
+            defer temp.close()?
+            let home = temp.path()
+            let ctx = archFixture(home)?
+            archCommand(home, helper)?
+            archCommand(home, "gh")?
+            std.sys.write_text("${ctx.root}/common/paru_applist.txt", "missing-app\nt3code-bin\n")?
+            std.sys.Fs.symlink(std.sys.Fs.resolve("../configs/worktree-cleanup")?, "${ctx.root}/configs/worktree-cleanup")?
+            let lookups: Vec<Vec<str>> = [
+                ["pacman", "-Si", "missing-app"], [helper.clone(), "-Si", "--aur", "missing-app"],
+                ["pacman", "-Q", "t3code-bin"], ["gh", "extension", "list"], ["systemctl", "--user", "--version"],
+            ]
+            provide { std.sys.Env.Test } {
+                std.sys.Env.Test.set("PATH", "$home/bin")
+                assert runCli(["--os=arch"], ctx, { argv, _ =>
+                    if argv == ["pacman", "-Qq"] { return haoshoku_runtime.Outcome { code: 0, stdout: "t3code-bin\n" } }
+                    haoshoku_runtime.Outcome { code: if lookups.contains(argv) { 1 } else { 0 } }
+                }) == 1
+            }
+            let log = archLog(home)?
+            let end = log.find("Arch setup is incomplete because")?
+            assert log.contains("Command: [\"pacman\",\"-Qq\"]\nExit: 0\n")
+            for argv in lookups {
+                let label = std.json.encode(argv)
+                assert log.contains("Probe: $label\nExit: 1\n")
+                assert !log.contains("Executing: ${std.text.join(argv, " ")}")
+                assert !log[end..].contains(label)
+            }
         }
     }
 }
