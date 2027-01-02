@@ -40,7 +40,7 @@ pub fn configureSplitLockSudoers(username: str, tmpDir: str, nonInteractiveSudo:
         runner(argv, options, match mode {
             .LogFailureOutput => .LogFailureOutput, .Probe => .Probe, .OmitCapturedOutput => .OmitCapturedOutput,
         })
-    }, { => true }, info, warn) {
+    }, { _ => true }, info, warn) {
         .Unchanged => { info("Split-lock sudoers rule is already configured."); true },
         .Installed => { info("Games launched through haoshoku-gaming-workspace now run without the split-lock penalty."); true },
         .Failed => false,
