@@ -13,7 +13,7 @@ priv const PARITY_OLD_CONFIG: str = "# user config\n"
 priv enum ParityLinkCase { Startup, Fragment, Config, Preference, CaptureEmpty, CaptureExisting, CaptureLive, PreferenceLive }
 
 @derive(Copy, Eq)
-priv enum ParityResult { BashChanged, BashUnchanged, GhosttyDone, NotFound, Exists, Unexpected }
+priv enum ParityResult { BashChanged, BashAssetChanged, BashUnchanged, GhosttyDone, NotFound, Exists, Unexpected }
 
 priv fn parityFile(name: str, mode: u32, contents: str) -> str {
     "$name file $mode:\n$contents"
@@ -90,6 +90,7 @@ priv fn runParityCall(home: str, root: str, bash: bool) -> ParityResult
             std.sys.IoError { kind, .. } => return readParityFailure(kind)
         }
         if result.changed && result.bashrcChanged { return .BashChanged }
+        if result.changed && !result.bashrcChanged { return .BashAssetChanged }
         if !result.changed && !result.bashrcChanged { return .BashUnchanged }
         return .Unexpected
     }
@@ -99,7 +100,7 @@ priv fn runParityCall(home: str, root: str, bash: bool) -> ParityResult
     .GhosttyDone
 }
 
-priv fn checkParityLink(scenario: ParityLinkCase, missingParent: bool)
+priv fn checkParityLink(scenario: ParityLinkCase, missingParent: bool, missingTarget: str = "")
     needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { std.sys.IoError, std.Malformed } {
     withDesktopFixture(.Both) { fixture =>
         let freshMode = modeUnderUmask("${fixture.root}/mode-reference")?
@@ -107,7 +108,7 @@ priv fn checkParityLink(scenario: ParityLinkCase, missingParent: bool)
         let bash = scenario is .Startup || scenario is .Fragment
         let hasCapture = scenario is .CaptureEmpty || scenario is .CaptureExisting || scenario is .CaptureLive
         let hasPreference = scenario is .CaptureExisting || scenario is .CaptureLive
-        let target = if missingParent { "absent/missing" } else { "dots/target" }
+        let target = if !missingTarget.is_empty() { missingTarget.clone() } else if missingParent { "absent/missing" } else { "dots/target" }
         let subject = match scenario {
             .Startup => PARITY_RC,
             .Fragment => PARITY_FRAGMENT,
@@ -165,10 +166,13 @@ priv fn checkParityLink(scenario: ParityLinkCase, missingParent: bool)
                     expected.push(parityFile(PARITY_RC, freshMode, BASH_STARTUP))
                 }
             }
-            if missingParent { .NotFound } else { .BashChanged }
+            if !missingParent { .BashChanged }
+            else if scenario is .Startup { .BashAssetChanged } else { .BashUnchanged }
         } else if scenario is .Config && missingParent {
             expected.push(parityLink(subject, link))
-            .NotFound
+            expected.push(parityFile(PARITY_PREFERENCE, freshMode, GHOSTTY_PREFERENCE))
+            expected.push(parityFile(PARITY_CAPTURE, freshMode, ""))
+            .GhosttyDone
         } else {
             if scenario is .Config {
                 expected.push(parityLink(subject, link))
@@ -211,7 +215,7 @@ priv fn checkParityLink(scenario: ParityLinkCase, missingParent: bool)
         }
 
         assert first == expectedResult
-        let repeated: ParityResult = if expectedResult is .BashChanged { .BashUnchanged } else { expectedResult }
+        let repeated: ParityResult = if expectedResult is .BashChanged || expectedResult is .BashAssetChanged { .BashUnchanged } else { expectedResult }
         assert second == repeated
         expected.sort()
         assert afterFirst.files == expected
@@ -269,5 +273,36 @@ test "Ghostty parity with a broken config whose destination parent is missing" {
 }
 
 test "Ghostty parity replacing a broken preference whose destination parent is missing" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed } { checkParityLink(.Preference, true)? }
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed } {
+        for target in ["absent/missing", "absent/", "absent/missing/"] { checkParityLink(.Preference, true, target)? }
+    }
+}
+
+priv fn checkRefusedCompanionChain(bash: bool)
+    needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { std.sys.IoError, std.Malformed } {
+    withDesktopFixture(.Both) { fixture =>
+        let entry = if bash { fixture.rc.clone() } else { fixture.config.clone() }
+        let hop = "${fixture.home}/hop"
+        std.sys.Fs.make_dir_all(haoshoku_files.settingParent(entry)?)?
+        std.sys.Fs.symlink(if bash { PARITY_FRAGMENT } else { PARITY_PREFERENCE }, hop)?
+        std.sys.Fs.symlink(if bash { "hop" } else { hop.clone() }, entry)?
+        let before = parityTree(fixture.home)?
+        for _ in 0..2 {
+            let notices: Vec<str> = []
+            if bash {
+                let result = configureBashWithInfo(fixture.home, fixture.root, { msg => notices.push(msg.clone()) })?
+                assert !result.changed && !result.bashrcChanged
+            } else { configureGhosttyWithInfo(fixture.home, fixture.root, "", { msg => notices.push(msg.clone()) })? }
+            assert notices.len() == 1 && notices[0].contains(entry) && notices[0].contains("link chain")
+            assertSameParityTree(fixture.home, before)?
+        }
+    }?
+}
+
+test "Bash cannot create the endpoint of a refused startup chain" {
+    provide { std.sys.Host } { checkRefusedCompanionChain(true)? }
+}
+
+test "Ghostty cannot create the endpoint of a refused config chain" {
+    provide { std.sys.Host } { checkRefusedCompanionChain(false)? }
 }

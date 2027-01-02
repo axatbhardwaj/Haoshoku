@@ -1,0 +1,179 @@
+namespace haoshoku_files
+
+@derive(Copy, Eq)
+pub enum SettingKind { Absent, MissingTarget, Live }
+
+@derive(Copy, Eq)
+pub enum SettingRefusalReason { BrokenChain, Loop, InaccessibleFolder, NotRegularFile, BackupAlias }
+
+pub struct SettingRefusal { pub reason: SettingRefusalReason, pub path: str }
+pub struct SettingLocation {
+    pub kind: SettingKind,
+    pub target: str,
+    pub fileId: Option<std.sys.FileId>,
+    pub mode: Option<u32>,
+    pub isLink: bool,
+}
+pub struct SettingInput { pub location: SettingLocation, pub before: Vec<u8> }
+pub enum SettingInspection {
+    Ready(SettingLocation),
+    Denied { target: Option<str> },
+    Refused(SettingRefusal),
+}
+
+@derive(Copy)
+pub enum SettingPublication { Swap, InPlace, SwapOrInPlaceForLink }
+
+@derive(Copy)
+pub enum SettingBackup { None, FirstCapture, Versioned }
+
+@derive(Copy)
+pub struct SettingOptions {
+    pub publication: SettingPublication = .Swap,
+    pub backup: SettingBackup = .Versioned,
+    pub freshMode: u32 = 0o666,
+    pub modeCeiling: Option<u32> = .None,
+}
+
+pub enum SettingResult {
+    Unchanged,
+    Denied { target: Option<str> },
+    Refused(SettingRefusal),
+    ChangedSinceRead { target: str, backup: Option<str> },
+    WriteFailed { target: str, backup: Option<str>, kind: std.sys.IoKind },
+    Written { target: str, backup: Option<str>, splitHardLinks: bool },
+}
+
+priv fn settingLocation(path: SettingPath) -> SettingLocation {
+    let (kind, fileId, mode): (SettingKind, Option<std.sys.FileId>, Option<u32>) = match path.state {
+        .Absent => (SettingKind.Absent, Option<std.sys.FileId>.None, Option<u32>.None),
+        .BrokenLink(_) => (.MissingTarget, .None, .None),
+        .Live(stat) => (.Live, .Some(identity(stat)), .Some(settingMode(stat))),
+    }
+    let isLink = path.entry is .Some(entry) && entry.kind is .Symlink
+    SettingLocation { kind: kind, target: path.target.clone(), fileId: fileId, mode: mode, isLink: isLink }
+}
+
+pub fn inspectSetting(path: str) -> SettingInspection
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let snapshot = inspectSettingSnapshot(path) catch {
+        SettingRefusal { reason, path: refused } => return .Refused(SettingRefusal { reason: reason, path: refused }),
+        std.sys.IoError { kind, path: failed } => fail std.sys.io(kind, failed),
+    }
+    if snapshot.state is .Live(file) {
+        let fd = std.sys.Fs.open(snapshot.target, .ReadNonBlockNoFollow) catch {
+            std.sys.IoError { kind, path: failed } => {
+                if settingDenied(kind) { return .Denied { target: .Some(snapshot.target.clone()) } }
+                fail std.sys.io(kind, failed)
+            }
+        }
+        defer std.sys.Fs.close(move fd)?
+        if !sameSettingFile(file, std.sys.Fs.stat_fd(fd)?) { fail std.sys.io(.WouldBlock, snapshot.target) }
+    }
+    .Ready(settingLocation(snapshot))
+}
+
+priv fn settingDenied(kind: std.sys.IoKind) -> bool {
+    kind is .Denied || kind is .NotPermitted || (kind is .Other(code) && code == std.os.EROFS)
+}
+
+priv fn settingMoved(kind: std.sys.IoKind) -> bool {
+    kind is .WouldBlock || kind is .NotFound || kind is .NotDir ||
+        (kind is .Other(code) && code == std.os.ELOOP)
+}
+
+priv fn aliasesSettingBackup(path: SettingPath) -> Option<str>
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let .Live(file) = path.state else { return .None }
+    for suffix in [".orig", ".bak", ".haoshoku-first-capture"] {
+        let candidate = "${path.physical}$suffix"
+        if matchesSettingBackup(candidate, file)? { return .Some("${path.requested}$suffix") }
+    }
+    let leaf = std.path.file_name(path.physical) ?? fail std.sys.io(.Invalid, path.requested)
+    let parent = settingParent(path.physical)?
+    for entry in std.sys.Fs.list(parent)? {
+        if entry.name.starts_with("$leaf.bak.") && matchesSettingBackup(std.path.join(parent, entry.name), file)? {
+            return .Some(std.path.join(settingParent(path.requested)?, entry.name))
+        }
+    }
+    .None
+}
+
+priv fn matchesSettingBackup(path: str, file: std.sys.Stat) -> bool
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let backup = followSettingPath(path) catch {
+        std.sys.IoError { kind, path: failed } => {
+            if kind is .NotFound || (kind is .Other(code) && code == std.os.ELOOP) { return false }
+            fail std.sys.io(kind, failed)
+        }
+    }
+    sameSettingEntry(file, backup)
+}
+
+/// IoError means the setting itself is unchanged. Backups completed earlier
+/// may remain. WriteFailed carries any saved backup and can mean an in-place
+/// write changed the file. The last comparison and the write are separate
+/// filesystem operations, so another writer can still intervene between them.
+pub fn updateSetting(path: str, options: SettingOptions,
+    edit: SettingInput -> Option<Vec<u8>> fails E) -> SettingResult
+    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, E } {
+    let snapshot = inspectSettingSnapshot(path) catch {
+        SettingRefusal { reason, path: refused } => return .Refused(SettingRefusal { reason: reason, path: refused }),
+        std.sys.IoError { kind, path: failed } => fail std.sys.io(kind, failed),
+    }
+    let target = snapshot.target.clone()
+    let observed = readSetting(snapshot) catch {
+        std.sys.IoError { kind, path: failed } => {
+            if settingMoved(kind) { return .ChangedSinceRead { target: target.clone(), backup: .None } }
+            fail std.sys.io(kind, failed)
+        }
+    }
+    let .Some(before) = observed else { return .Denied { target: .Some(target) } }
+    let .Some(after) = edit(SettingInput { location: settingLocation(snapshot), before: before.clone() })? else {
+        return .Unchanged
+    }
+    let ceiling = options.modeCeiling ?? 0o777
+    let mode: Option<u32> = if snapshot.state is .Live(file) {
+        let current = settingMode(file)
+        if before == after && (current & ceiling) == current { return .Unchanged }
+        .Some(current & ceiling)
+    } else { .None }
+
+    let backup: Option<str> = .None
+    let attemptedWrite = false
+    let result = try {
+        verifySettingSnapshot(snapshot, before)?
+        if !settingWritable(snapshot)? { return .Denied { target: .Some(target) } }
+        if aliasesSettingBackup(snapshot)? is .Some(alias) {
+            return .Refused(SettingRefusal { reason: .BackupAlias, path: alias })
+        }
+        backup = backupSettingSnapshot(snapshot, before, options.backup)?
+        let split = publishUpdatedSetting(snapshot, before, after, mode, options, { => attemptedWrite = true })?
+        SettingResult.Written { target: target.clone(), backup: backup.clone(), splitHardLinks: split }
+    } catch {
+        std.sys.IoError { kind, path: failed } => {
+            if !attemptedWrite && settingMoved(kind) {
+                return .ChangedSinceRead { target: target, backup: backup }
+            }
+            if attemptedWrite || backup.is_some() {
+                return .WriteFailed { target: target, backup: backup, kind: kind }
+            }
+            fail std.sys.io(kind, failed)
+        }
+    }
+    result
+}
+
+priv fn backupSettingSnapshot(path: SettingPath, before: Vec<u8>, policy: SettingBackup) -> Option<str>
+    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let .Live(file) = path.state else { return .None }
+    if policy is .Versioned {
+        let name = backupFile(path.requested)? ?? fail std.sys.io(.WouldBlock, path.requested)
+        return .Some(name)
+    }
+    if policy is .FirstCapture {
+        let capture = "${path.requested}.haoshoku-first-capture"
+        if reserve(capture, before, settingMode(file) & 0o666)? { return .Some(capture) }
+    }
+    .None
+}

@@ -1,0 +1,363 @@
+namespace haoshoku_files
+
+@derive(Copy)
+priv enum SettingCase { LiveChain, MissingTarget, BrokenChain, ReadOnly, HardLink, FirstCapture, BackupAlias }
+
+priv fn updateFixture(path: str, options: SettingOptions = SettingOptions {}) -> SettingResult
+    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    updateSetting(path, options) { _ => .Some(b"new") }?
+}
+
+priv layer CreateAtPublication(target: str): std.sys.Fs needs { std.sys.Fs } {
+    fn link_os(from_: std.path.OsPath, to: std.path.OsPath) fails { std.sys.IoError } {
+        if (to.to_str() ?? "") == target { fixture(target, "racing bytes", 0o640)? }
+        std.sys.Fs.link_os(from_, to)?
+    }
+    ..
+}
+
+priv fn checkSettingCase(root: str, which: SettingCase)
+    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, std.Malformed } {
+    let path = "$root/setting"
+    let live = "$root/live"
+    let stamp = std.sys.Clock.wall().ns / 1000000
+    let numbered = "$path.bak.$stamp"
+    match which {
+        .LiveChain => {
+            for links in [2u64, 3] {
+                let name = "$root/setting-$links"
+                let hop = "$root/hop-$links"
+                let target = "$root/live-$links"
+                let next = if links == 2 { target.clone() } else { "$root/last" }
+                fixture(target, "old", 0o640)?
+                std.sys.Fs.symlink("hop-$links", name)?
+                std.sys.Fs.symlink(next, hop)?
+                if links == 3 { std.sys.Fs.symlink("live-$links", next)? }
+                let linkId = entryId(name)?
+                let hopId = entryId(hop)?
+                let .Written { target: updated, backup, splitHardLinks } = updateFixture(name)? else { assert false; return }
+                let saved = "$name.bak.$stamp"
+                assert updated == target && backup == .Some(saved.clone()) && !splitHardLinks
+                assert std.sys.Fs.read(saved)? == b"old" && permissions(saved)? == 0o640
+                assert entryId(name)? == linkId && entryId(hop)? == hopId
+                assert std.sys.Fs.read_link(name)? == "hop-$links"
+                assert std.sys.Fs.read_link(hop)? == next
+                if links == 3 { assert std.sys.Fs.read_link(next)? == "live-$links" }
+                assert std.sys.Fs.read(target)? == b"new" && permissions(target)? == 0o640
+            }
+        },
+        .MissingTarget => {
+            std.sys.Fs.symlink("live", path)?
+            let .Ready(location) = inspectSetting(path)? else { assert false; return }
+            assert location.kind is .MissingTarget && location.fileId.is_none()
+            let reference = std.sys.Fs.open_mode_os(std.path.OsPath.from_str("$root/reference"), .CreateNew, 0o666)?
+            defer std.sys.Fs.close(move reference)?
+            let mode = settingMode(std.sys.Fs.stat_fd(reference)?) & 0o640
+            let options = SettingOptions { modeCeiling: .Some(0o640) }
+            let .Written { target, backup, splitHardLinks } = updateFixture(path, options)? else { assert false; return }
+            assert target == live && backup.is_none() && !splitHardLinks
+            assert std.sys.Fs.read_link(path)? == "live" && std.sys.Fs.read(live)? == b"new"
+            assert permissions(live)? == mode && std.sys.Fs.list(root)?.len() == 3
+            for linked in [false, true] {
+                let requested = "$root/race-$linked"
+                let target = if linked { "$requested-target" } else { requested.clone() }
+                if linked { std.sys.Fs.symlink(target, requested)? }
+                let count = std.sys.Fs.list(root)?.len()
+                provide { CreateAtPublication(target) } {
+                    let result = updateFixture(requested)?
+                    assert result is .ChangedSinceRead { target: changed, backup: .None } && changed == target
+                }
+                assert std.sys.Fs.read(target)? == b"racing bytes" && permissions(target)? == 0o640
+                assert std.sys.Fs.list(root)?.len() == count + 1
+                assert updateFixture(requested)? is .Written { .. }
+                assert std.sys.Fs.read("$requested.bak")? == b"racing bytes"
+                assert permissions(target)? == 0o640 && updateFixture(requested)? is .Unchanged
+                if linked { assert std.sys.Fs.read_link(requested)? == target }
+            }
+        },
+        .BrokenChain => {
+            std.sys.Fs.symlink("hop", path)?
+            let hop = "$root/hop"
+            for leaf in ["missing", "setting", "absent-parent/target", "directory"] {
+                std.sys.Fs.symlink(leaf, hop)?
+                if leaf == "directory" { std.sys.Fs.make_dir_all("$root/directory")? }
+                let expected: SettingRefusalReason = if leaf == "setting" { .Loop }
+                    else if leaf == "directory" { .NotRegularFile } else { .BrokenChain }
+                let count = std.sys.Fs.list(root)?.len()
+                let result = updateSetting(path, SettingOptions {}) { _ => assert false; .Some(b"new") }?
+                let .Refused(reason) = result else { assert false; return }
+                assert reason.reason == expected
+                assert std.sys.Fs.read_link(path)? == "hop" && std.sys.Fs.read_link(hop)? == leaf
+                assert std.sys.Fs.list(root)?.len() == count
+                std.sys.Fs.remove(hop)?
+            }
+        },
+        .ReadOnly => {
+            std.sys.Fs.symlink("live", path)?
+            fixture(live, "new", 0o444)?
+            let before = std.sys.Fs.lstat(live)?
+            assert updateFixture(path)? is .Unchanged
+            let result = updateSetting(path, SettingOptions {}) { _ => .Some(b"changed") }?
+            assert result is .Denied { target: .Some(target) } && target == live
+            assert std.sys.Fs.lstat(live)? == before && std.sys.Fs.read(live)? == b"new"
+            assert std.sys.Fs.list(root)?.len() == 2
+            let fd = std.sys.Fs.open(live, .Read)?
+            defer std.sys.Fs.close(move fd)?
+            std.sys.set_file_mode(fd, 0)?
+            let inspected = inspectSetting(path)?
+            assert inspected is .Denied { target: .Some(target) } && target == live
+        },
+        .HardLink => {
+            for inPlace in [false, true] {
+                let name = "$root/setting-$inPlace"
+                let other = "$root/other-$inPlace"
+                fixture(name, "old", 0o640)?
+                std.sys.Fs.link_os(std.path.OsPath.from_str(name), std.path.OsPath.from_str(other))?
+                let oldId = entryId(other)?
+                let publication: SettingPublication = if inPlace { .InPlace } else { .Swap }
+                let options = SettingOptions { publication: publication, backup: .None }
+                let result = updateSetting(name, options) { _ =>
+                    let fd = std.sys.Fs.open(other, .WriteOnly)?
+                    defer std.sys.Fs.close(move fd)?
+                    std.sys.Fs.write_all(fd, b"now")?
+                    .Some(b"new")
+                }?
+                assert result is .ChangedSinceRead { target, backup: .None } && target == name
+                assert entryId(name)? == oldId && std.sys.Fs.read(other)? == b"now"
+                let .Written { splitHardLinks, .. } = updateFixture(name, options)? else { assert false; return }
+                assert splitHardLinks == !inPlace
+                assert entryId(other)? == oldId && (entryId(name)? == oldId) == inPlace
+                assert std.sys.Fs.read_text(other)? == (if inPlace { "new" } else { "now" })
+                assert std.sys.Fs.read(name)? == b"new" && permissions(name)? == 0o640
+                assert updateFixture(name, options)? is .Unchanged
+            }
+            assert std.sys.Fs.list(root)?.len() == 4
+        },
+        .FirstCapture => {
+            fixture(path, "old", 0o640)?
+            let capture = "$path.haoshoku-first-capture"
+            let first = SettingOptions { backup: .FirstCapture, modeCeiling: .Some(0o600) }
+            let .Written { target, backup: firstBackup, splitHardLinks } = updateFixture(path, first)? else { assert false; return }
+            assert target == path && firstBackup == .Some(capture.clone()) && !splitHardLinks
+            assert std.sys.Fs.read(capture)? == b"old" && permissions(capture)? == 0o640
+            assert permissions(path)? == 0o600 && std.sys.Fs.list(root)?.len() == 2
+            fixture(numbered, "occupied", 0o600)?
+            let result = updateSetting(path, SettingOptions {}) { _ => .Some(b"latest") }?
+            let .Written { backup, .. } = result else { assert false; return }
+            assert backup == .Some("$numbered.1")
+            assert std.sys.Fs.read(numbered)? == b"occupied" && std.sys.Fs.read("$numbered.1")? == b"new"
+            assert std.sys.Fs.read("$path.bak")? == b"new" && std.sys.Fs.read(capture)? == b"old"
+            assert updateSetting(path, SettingOptions {}) { _ => .Some(b"latest") }? is .Unchanged
+            assert std.sys.Fs.list(root)?.len() == 5
+        },
+        .BackupAlias => {
+            fixture(path, "old", 0o640)?
+            for alias in ["$path.orig", "$path.bak.123"] {
+                std.sys.Fs.link_os(std.path.OsPath.from_str(path), std.path.OsPath.from_str(alias))?
+                let prior = entryId(path)?
+                let .Refused(reason) = updateFixture(path, SettingOptions { publication: .InPlace })? else { assert false; return }
+                assert reason.reason is .BackupAlias
+                assert entryId(path)? == prior && entryId(alias)? == prior
+                assert std.sys.Fs.read(path)? == b"old" && std.sys.Fs.list(root)?.len() == 2
+                std.sys.Fs.remove(alias)?
+            }
+            std.sys.Fs.rename(path, "$path.bak.123")?
+            std.sys.Fs.symlink("setting.bak.123", path)?
+            let .Refused(reason) = updateFixture(path)? else { assert false; return }
+            assert reason.reason is .BackupAlias
+            assert std.sys.Fs.read_link(path)? == "setting.bak.123" && std.sys.Fs.read(path)? == b"old"
+            assert std.sys.Fs.list(root)?.len() == 2
+        },
+    }
+}
+
+test "updateSetting preserves users' files across seven common cases" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed } {
+        let cases: Vec<SettingCase> = [.LiveChain, .MissingTarget, .BrokenChain, .ReadOnly,
+            .HardLink, .FirstCapture, .BackupAlias]
+        for which in cases {
+            let tmp = std.r#test.TempDir.new()?
+            defer tmp.close()?
+            checkSettingCase(tmp.path(), which)?
+        }
+    }
+}
+
+test "settings distinguish a missing parent from a link to a missing folder" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let target = tmp.join("missing/setting")?
+        let link = tmp.join("link")?
+        assert (try inspectSetting(target)) is .Err(std.sys.IoError { kind: .NotFound, .. })
+        assert (try updateFixture(target)) is .Err(std.sys.IoError { kind: .NotFound, .. })
+        std.sys.Fs.symlink("missing/setting", link)?
+        let .Refused(inspected) = inspectSetting(link)? else { assert false; return }
+        let .Refused(updated) = updateFixture(link)? else { assert false; return }
+        assert inspected.reason is .BrokenChain && updated.reason is .BrokenChain
+        assert inspected.path == target && updated.path == target
+    }
+}
+
+priv fn checkSettingFolder(mode: u32) needs { std.sys.Fs, std.sys.Clock, std.sys.Env }
+    fails { std.sys.IoError } {
+    let tmp = std.r#test.TempDir.new()?
+    defer tmp.close()?
+    let root = tmp.path()
+    let folder = "$root/target"
+    let live = "$folder/file"
+    let path = "$root/setting"
+    std.sys.Fs.make_dir_all(folder)?
+    fixture(live, "old", 0o640)?
+    std.sys.Fs.symlink("target/file", path)?
+    let prior = entryId(live)?
+    let fd = std.sys.Fs.open(folder, .Read)?
+    defer std.sys.Fs.close(move fd)?
+    let stamp = std.sys.Clock.wall().ns / 1000000
+    let saved = "$path.bak.$stamp"
+    let options = SettingOptions { publication: .SwapOrInPlaceForLink }
+    for attempt in 0..2 {
+        std.sys.set_file_mode(fd, mode)?
+        let result = try updateFixture(path, options)
+        std.sys.set_file_mode(fd, 0o700)?
+        let .Ok(outcome) = result else { assert false; return }
+        assert entryId(live)? == prior && permissions(live)? == 0o640
+        assert std.sys.Fs.read_link(path)? == "target/file"
+        if mode == 0 {
+            let .Refused(reason) = outcome else { assert false; return }
+            assert reason.reason is .InaccessibleFolder
+            assert std.sys.Fs.read(live)? == b"old" && std.sys.Fs.list(root)?.len() == 2
+        } else {
+            if attempt == 0 {
+                let .Written { target, backup, splitHardLinks } = outcome else { assert false; return }
+                assert target == live && backup == .Some(saved.clone()) && !splitHardLinks
+            } else { assert outcome is .Unchanged }
+            assert std.sys.Fs.read(live)? == b"new" && std.sys.Fs.list(root)?.len() == 5
+            for backup in [saved.clone(), "$path.bak", "$path.haoshoku-first-capture"] {
+                assert std.sys.Fs.read(backup)? == b"old" && permissions(backup)? == 0o640
+            }
+            assert std.sys.Fs.list(folder)?.len() == 1
+        }
+    }
+}
+
+test "updateSetting refuses a link into a closed folder" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed } { checkSettingFolder(0)? }
+}
+
+test "updateSetting preserves the writable inode in a non-writable linked folder" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed } { checkSettingFolder(0o555)? }
+}
+
+priv layer FailNumberedSettingBackup(slot: str): std.sys.Fs needs { std.sys.Fs } {
+    fn write_all(fd: std.os.Fd, bytes: [u8]) fails { std.sys.IoError } {
+        if settingEntry(slot)? is .Some(entry) && sameSettingEntry(entry, std.sys.Fs.stat_fd(fd)?) {
+            std.sys.Fs.write_all(fd, bytes[0..1])?
+            fail std.sys.io(.Other { code: 28 }, slot)
+        }
+        std.sys.Fs.write_all(fd, bytes)?
+    }
+    ..
+}
+
+test "updateSetting leaves the live file alone when saving the backup fails" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let path = tmp.join("setting")?
+        let stamp = std.sys.Clock.wall().ns / 1000000
+        let slot = "$path.bak.$stamp"
+        fixture(path, "old", 0o640)?
+        let prior = std.sys.Fs.lstat(path)?
+        provide { FailNumberedSettingBackup(slot) } {
+            let result = try updateFixture(path)
+            assert result is .Err(std.sys.IoError { kind: .Other { code: 28 }, path: failed }) && failed == slot
+        }
+        assert std.sys.Fs.lstat(path)? == prior && std.sys.Fs.read(path)? == b"old"
+        for backup in ["$path.haoshoku-first-capture", "$path.bak"] {
+            assert std.sys.Fs.exists(backup)?
+            assert std.sys.Fs.read(backup)? == b"old" && permissions(backup)? == 0o640
+        }
+        assert !std.sys.Fs.exists(slot)? && std.sys.Fs.list(tmp.path())?.len() == 3
+    }
+}
+
+priv layer FailSettingTruncate: std.sys.Fs needs { std.sys.Fs } {
+    fn truncate(fd: std.os.Fd, len: u64) fails { std.sys.IoError } {
+        std.sys.Fs.truncate(fd, 0)?
+        fail std.sys.io(.Other { code: 28 }, "setting")
+    }
+    ..
+}
+
+test "updateSetting reports the saved backup after an in-place write fails" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let path = tmp.join("setting")?
+        fixture(path, "old", 0o640)?
+        let stamp = std.sys.Clock.wall().ns / 1000000
+        let saved = "$path.bak.$stamp"
+        fixture(saved, "occupied", 0o640)?
+        let prior = entryId(path)?
+        provide { FailSettingTruncate } {
+            let result = updateFixture(path, SettingOptions { publication: .InPlace })?
+            let .WriteFailed { target, backup, kind } = result else { assert false; return }
+            assert target == path && backup == .Some("$saved.1") && kind is .Other { code: 28 }
+        }
+        assert entryId(path)? == prior && std.sys.Fs.read(path)? == b""
+        assert std.sys.Fs.read("$saved.1")? == b"old" && permissions("$saved.1")? == 0o640
+        assert std.sys.Fs.read(saved)? == b"occupied"
+    }
+}
+
+priv layer EditWhileStaging(path: str): std.sys.Fs needs { std.sys.Fs } {
+    fn write_all(fd: std.os.Fd, bytes: [u8]) fails { std.sys.IoError } {
+        std.sys.Fs.write_all(fd, bytes)?
+        if std.bytes.cmp(bytes, b"new") == .Equal {
+            let other = std.sys.Fs.open(path, .WriteOnly)?
+            defer std.sys.Fs.close(move other)?
+            std.sys.Fs.write_all(other, b"now")?
+        }
+    }
+    ..
+}
+
+test "updateSetting reports the saved backup when publication detects a same-size edit" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let path = tmp.join("setting")?
+        let stamp = std.sys.Clock.wall().ns / 1000000
+        let saved = "$path.bak.$stamp"
+        fixture(path, "old", 0o640)?
+        let prior = entryId(path)?
+        provide { EditWhileStaging(path) } {
+            let .ChangedSinceRead { target, backup } = updateFixture(path)? else { assert false; return }
+            assert target == path && backup == .Some(saved.clone())
+        }
+        assert entryId(path)? == prior && std.sys.Fs.read(path)? == b"now"
+        assert std.sys.Fs.read(saved)? == b"old"
+        assert std.sys.Fs.list(tmp.path())?.len() == 4
+    }
+}
+
+test "settings identify a final link separately from a linked folder" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let root = tmp.path()
+        fixture("$root/file", "old", 0o640)?
+        std.sys.Fs.symlink("file", "$root/live")?
+        std.sys.Fs.symlink("missing", "$root/dangling")?
+        std.sys.Fs.symlink(".", "$root/folder")?
+        for (name, linked) in [("file", false), ("live", true), ("dangling", true), ("folder/file", false)] {
+            let .Ready(location) = inspectSetting("$root/$name")? else { assert false; return }
+            assert location.isLink == linked
+            assert updateSetting("$root/$name", SettingOptions {}) { input =>
+                assert input.location.isLink == linked
+                .None
+            }? is .Unchanged
+        }
+    }
+}
