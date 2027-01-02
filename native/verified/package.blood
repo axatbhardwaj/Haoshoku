@@ -3,6 +3,7 @@ Package {
     caps: [.Process, .Clock, .Stdio, .Env, .Fs, .Net, .Tty]
     ffi: Ffi {}
     deps: [
+        Dep { name: "haoshoku_files", caps: [.Fs, .Process, .Clock] },
         Dep { name: "haoshoku_shared", caps: [.Process, .Clock, .Stdio, .Env, .Fs, .Net, .Tty] },
         Dep {
             name: "haoshoku_runtime"
