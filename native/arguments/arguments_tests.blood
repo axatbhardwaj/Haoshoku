@@ -55,7 +55,6 @@ test "all standalone switches dispatch without entering setup" {
     expect_mode("--omarchy-doctor", .OmarchyDoctor)
     expect_mode("--vicinae", .Vicinae)
     expect_mode("--discord-theme", .DiscordTheme)
-    expect_mode("--3-4-migrate", .Migrate)
     expect_mode("--brave-managed-policies", .BraveManagedPolicies)
     expect_mode("--share-log", .ShareLog)
     assert decide(["--server-t3-code"], debian()).mode == Mode.ServerT3Code
@@ -297,4 +296,14 @@ test "logging boundaries for early fleet errors and delimited operands" {
         let d = decide(["--os", "arch", "--", flag.clone()], arch())
         assert d.mode == Mode.Refused && d.code == 1 && d.log == Log.Normal
     }
+}
+
+test "the old upgrade is refused without logging or suggestions" {
+    let forms: Vec<Vec<str>> = [["--3-4-migrate"], ["--3-4-migrate=foo"], ["--", "--3-4-migrate"]]
+    for args in forms {
+        let d = decide(args, arch())
+        assert d.mode == .Refused && d.code == 2 && d.log == .Off
+        assert d.message == "--3-4-migrate is no longer available. Version 13.5.0 can still do that upgrade."
+    }
+    assert !decide(["--3-4-migrat"], arch()).message.contains("--3-4-migrate")
 }
