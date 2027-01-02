@@ -246,9 +246,9 @@ priv fn writeFishSetting(dest: str, bytes: Vec<u8>, packagedMode: Option<u32>,
     let label = dest.clone()
     let result = try {
         std.sys.Fs.make_dir_all(std.path.parent(dest) ?? "")?
+        let path = haoshoku_files.inspectSettingPath(dest)?
+        label = fishTargetLabel(dest, path.target)
         if packagedMode.is_some() {
-            let path = haoshoku_files.inspectSettingPath(dest)?
-            label = fishTargetLabel(dest, path.target)
             if !(path.state is .Live(_)) {
                 let publication: haoshoku_files.SettingDestination =
                     if path.state is .BrokenLink(_) { .CreateLinkedTarget } else { .Target }
@@ -285,6 +285,6 @@ priv fn writeFishSetting(dest: str, bytes: Vec<u8>, packagedMode: Option<u32>,
             warn("Could not finish updating $label.")
             false
         },
-        .Refused(_) => { warn("Could not safely update $dest."); false },
+        .Refused(_) => { warn("Could not safely update $label."); false },
     }
 }
