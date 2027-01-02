@@ -141,14 +141,14 @@ test "workspace checks follow directory links once and keep each Lua file alias"
         std.sys.Fs.symlink(hypr, "$source/back")?
         std.sys.write_text("$source/nested.lua", call)?
         let scan = findRetiredWorkspaceCallers(home)
-        assert scan.callers == ["$hypr/b.lua", "$hypr/c.lua", "$hypr/d-linked/nested.lua"]
+        assert scan.callers == ["$hypr/b.lua", "$hypr/c.lua", "$hypr/d-linked/nested.lua", "$hypr/retired-alias.lua"]
         assert scan.unreadable.is_empty()
         assert std.sys.Fs.read_text(retired)? == call
         assert std.sys.Fs.read_link("$hypr/haoshoku/voa_desk.lua")? == retired
     }
 }
 
-test "workspace checks use shipped replacements for old files and their aliases" {
+test "workspace checks use shipped replacements and keep a symlink alias until deployment" {
     provide { std.sys.Host } {
         let tmp = std.r#test.TempDir.new()?
         defer tmp.close()?
@@ -172,17 +172,47 @@ test "workspace checks use shipped replacements for old files and their aliases"
                 else { std.sys.Fs.read("../configs/$asset")? }
             planned.push(WorkspacePlannedFile { path: path.clone(), bytes })
         }
-        std.sys.Fs.symlink("haoshoku/bindings.lua", alias)?
         let before = findRetiredWorkspaceCallers(home)
-        assert before.callers.len() == 4 && before.unreadable.is_empty()
+        assert before.callers.len() == 3 && before.unreadable.is_empty()
         let after = findRetiredWorkspaceCallers(home, planned)
         assert after.callers.is_empty() && after.unreadable.is_empty()
 
-        planned[0].bytes = stale.clone().into_bytes().into_vec()
-        let stillUsed = findRetiredWorkspaceCallers(home, planned)
-        assert stillUsed.callers.contains(alias) && stillUsed.callers.contains("$overlay/bindings.lua")
-        assert stillUsed.callers.len() == 2 && stillUsed.unreadable.is_empty()
+        std.sys.Fs.symlink("haoshoku/bindings.lua", alias)?
+        let beforeDeploy = findRetiredWorkspaceCallers(home, planned)
+        assert beforeDeploy.callers == [alias.clone()] && beforeDeploy.unreadable.is_empty()
+        std.sys.Fs.write(planned[0].path, planned[0].bytes)?
+        let afterDeploy = findRetiredWorkspaceCallers(home, planned)
+        assert afterDeploy.callers.is_empty() && afterDeploy.unreadable.is_empty()
         assert std.sys.Fs.read_text("$overlay/workspaces.lua")? == stale
+    }
+}
+
+test "workspace checks read surviving symlink targets and hard-link twins from disk" {
+    provide { std.sys.Host } {
+        for (name, twinName, symlink) in [("workspaces.lua", "workspaces.lua", true),
+            ("workspaces.lua", "workspaces.lua", false), ("voa_desk.lua", "copy.lua", false)] {
+            let tmp = std.r#test.TempDir.new()?
+            defer tmp.close()?
+            let home = tmp.path()
+            let hypr = "$home/.config/hypr"
+            std.sys.Fs.make_dir_all("$hypr/haoshoku")?
+            std.sys.Fs.make_dir_all("$hypr/my")?
+            let managed = "$hypr/haoshoku/$name"
+            let survivor = "$hypr/my/$twinName"
+            let stale = "require('hypr.haoshoku.workspace_targets')"
+            if symlink {
+                std.sys.write_text(survivor, stale)?
+                std.sys.Fs.symlink("../my/$twinName", managed)?
+            } else {
+                std.sys.write_text(managed, stale)?
+                std.sys.Fs.link_os(std.path.OsPath.from_str(managed), std.path.OsPath.from_str(survivor))?
+            }
+            let planned: Vec<WorkspacePlannedFile> = if name == "workspaces.lua" {
+                [WorkspacePlannedFile { path: managed.clone(), bytes: [] }]
+            } else { [] }
+            let scan = findRetiredWorkspaceCallers(home, planned)
+            assert scan.callers == [survivor.clone()] && scan.unreadable.is_empty()
+        }
     }
 }
 
@@ -296,6 +326,8 @@ test "workspace checks detect each monitor override and defer on an unreadable m
             let .Present(path) = hasHyprmoncfgWorkspaceOverride(hypr) else { assert false; return }
             assert path == secondary
         }
+        std.sys.write_text(secondary, "hl.workspace_rule({ workspace = \"1\", workspace = \"2\" })")?
+        assert hasHyprmoncfgWorkspaceOverride(hypr) is .Clear
         workspaceTestRaw(secondary, "hl.workspace_rule({ workspace = \"name:test\", monitor = \"DP-1\" }) -- ")?
         assert hasHyprmoncfgWorkspaceOverride(hypr) is .Clear
         workspaceTestMode(secondary, 0o000)?
