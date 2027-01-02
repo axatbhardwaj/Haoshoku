@@ -30,6 +30,7 @@ priv struct DictationFixture {
     version: haoshoku_runtime.Outcome = haoshoku_runtime.Outcome { code: 0, stdout: "4.6.1" },
     retirement: DictationRetirement = .Changed,
     failedCommand: Vec<str> = [],
+    checkStreams: bool = false,
 }
 
 priv struct DictationTrace {
@@ -59,6 +60,12 @@ priv fn dictationTestFixture(home: str, fixture: DictationFixture) -> DictationT
                 "OMARCHY_PATH=/usr/share/omarchy"]
         } else { env.clone() }
         assert opts.env == .Some(expected)
+        if fixture.checkStreams {
+            let query = argv == DICTATION_TEST_COMMANDS[0] || argv == DICTATION_TEST_COMMANDS[2] ||
+                argv == DICTATION_TEST_COMMANDS[4]
+            if query { assert opts.stdout is .Quiet && opts.stderr is .Quiet }
+            else { assert opts.stdout is .Forward && opts.stderr is .Forward && !opts.ignoreInput }
+        }
         if argv == fixture.failedCommand {
             return haoshoku_runtime.Outcome { code: 1, stderr: "PRIVATE_FIXTURE" }
         }
@@ -128,6 +135,16 @@ test "dictation retires both legacy backends before running the desktop sequence
         assert repeated.calls == [DICTATION_TEST_COMMANDS[i].clone() for i in [0u64, 1, 2, 3, 4, 6, 7, 8, 9]]
         assert repeated.warnings.is_empty()
         assert std.sys.Fs.read_text("$home/$DICTATION_MAIN")? == "-- personal configuration\n"
+    }
+}
+
+test "dictation forwards action streams with inherited input and keeps queries quiet" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        dictationTestHome(tmp.path())?
+        let trace = dictationTestFixture(tmp.path(), DictationFixture { checkStreams: true })
+        assert trace.result.ok && trace.calls == DICTATION_TEST_COMMANDS && trace.warnings.is_empty()
     }
 }
 
