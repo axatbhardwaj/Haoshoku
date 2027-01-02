@@ -11,3 +11,39 @@ test "joined argv values own the whole tail but never the next argument" {
     let (ordinary, hide) = diagnostic("--tokenizer=visible")
     assert ordinary == "--tokenizer=visible" && !hide
 }
+
+// Each argument is its own text. Whatever follows a private value inside
+// it can still belong to that value, so only later arguments may stay.
+priv fn check_argument(arg: str, shown: str) {
+    let safe = safeArguments(["tool", arg.clone(), "keep"])
+    assert safe == ["tool", shown.clone(), "keep"]
+    for piece in ["SYN", "NTH", "VAL"] { assert arg.contains(piece) && !safe[1].contains(piece) }
+}
+
+test "a private value owns the rest of its argument" {
+    for lead in ["", "--env=", "-e ", "run --env "] {
+        check_argument("${lead}API_TOKEN=SYNTH_VAL SYNTH_VAL", "${lead}API_TOKEN=[REDACTED]")
+    }
+    for label in ["--password=", "DB_PASSWORD: ", "Authorization: Bearer ", "tool --token "] {
+        for rest in [" SYNTH_VAL", "\tSYNTH_VAL", "\nSYNTH_VAL", "\r\nnext SYNTH_VAL", " \"a\" SYNTH_VAL", " \"a\"\nSYNTH_VAL"] {
+            check_argument("${label}SYNTH_VAL$rest", "$label[REDACTED]")
+        }
+    }
+}
+
+test "a private value on a later argument line owns what follows" {
+    check_argument("first line\nAPI_TOKEN=SYNTH_VAL SYNTH_VAL\nSYNTH_VAL", "first line\nAPI_TOKEN=[REDACTED]")
+    check_argument("first line\nAPI_TOKEN=\nSYNTH_VAL SYNTH_VAL", "first line\nAPI_TOKEN=\n[REDACTED]")
+}
+
+test "an argument URL keeps its host and hides both private values" {
+    check_argument("https://u:SYNTH_VAL@h.test/?token=SYNTH_VAL", "https://[REDACTED]@h.test/?token=[REDACTED]")
+    check_argument("https://u:SYNTH_VAL@h.test/?token=SYNTH_VAL SYNTH_VAL", "https://[REDACTED]@h.test/?token=[REDACTED]")
+    check_argument("https://u:SYNTH_VAL@h.test/path ready", "https://[REDACTED]@h.test/path ready")
+    check_argument("https://u:SYNTH_VAL@h.test/ \"a\" token=b\nSYNTH_VAL", "https://[REDACTED]")
+}
+
+test "arguments without a private value stay whole" {
+    let plain: Vec<str> = ["tool", "no_tokenizer=a b", "first line\nsecond line", "https://h.test:8080/a b", "keep"]
+    assert safeArguments(plain) == plain
+}
