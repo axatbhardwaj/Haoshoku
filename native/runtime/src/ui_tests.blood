@@ -1,11 +1,12 @@
 namespace haoshoku_runtime
 
 test "help lists every public option and skips retired modes" {
-    let banner = cliBanner()
-    assert banner == cliBanner() && banner.contains("Haoshoku: Color of the Supreme King. Dominate your setup.")
-    let help = cliHelp("1.2.3")
-    assert help.contains("--server-t3-code                   Configure the T3 Code headless service over Tailscale on Debian (keeps Grok CLI on PATH)")
-    assert help.contains("1.2.3") && help.contains("Usage: haoshoku [options]")
+    let help = cliHelp()
+    let pad = std.text.repeat(" ", 38)
+    assert help.starts_with("${cliBanner()}Usage: haoshoku [options]\n\nHaoshoku: portable setup for Arch / Omarchy and Debian Server.\n\nOptions:\n")
+    assert help.contains("  --server-t3-code                    Configure the T3 Code headless service\n${pad}over Tailscale on Debian (keeps Grok CLI\n${pad}on PATH)\n")
+    assert help.contains("  --gaming-omakade-autostart <state>  Set Omakade login autostart; it opens on\n${pad}gaming slot 4 (enabled or disabled)\n")
+    for line in help.lines() { assert line.char_count() <= 80 }
     let options: Vec<str> = [
         "--os <type>", "--allow-db-refresh", "-h, --help", "-V, --version",
         "--fleet-ssh", "--server-t3-code", "--tailscale-t3", "--server-hermes-relay",
@@ -22,15 +23,54 @@ test "help lists every public option and skips retired modes" {
     assert !help.contains("--3-4-migrate") && !help.contains("--axstack")
 }
 
+test "the banner keeps six full rows and a blank line after the subtitle" {
+    let banner = cliBanner()
+    assert banner.len() == 457
+    let rows = banner.split("\n")
+    for i in 0..6 { assert rows[i].len() == 65 }
+    assert rows[0].starts_with("  _") && rows[0].ends_with(" ") && rows[4].ends_with(" ")
+    assert rows[5] == std.text.repeat(" ", 65)
+    let subtitle = "  Haoshoku: Color of the Supreme King. Dominate your setup."
+    assert banner.ends_with("\n$subtitle\n\n") && !banner.contains("\x1b")
+    assert cliBanner(true).ends_with("\n\x1b[2m$subtitle\x1b[22m\n\n")
+}
+
+test "help wraps at the requested width and stacks on narrow displays" {
+    assert cliHelp(130).contains("--server-t3-code                    Configure the T3 Code headless service over Tailscale on Debian (keeps Grok CLI on PATH)\n")
+    assert cliHelp(60).contains("\n\nHaoshoku: portable setup for Arch / Omarchy and Debian\nServer.\n\nOptions:\n")
+    assert cliHelp(24).contains("  --os <type>\n  Specify the target OS\n  (arch, debian-server)\n")
+}
+
 test "console lines mask command values and remove terminal controls" {
     assert formatExecuting(["git", "status"]) == "Executing: git status"
     assert formatExecuting(["tool", "one\ntwo\tthree"]) == "Executing: tool one two three"
     let command = formatExecuting(["tool", "--token", "private value", "--password=secret", "\x1b[31mred\x1b[0m"])
     assert command.contains("[REDACTED]") && command.contains("red")
     assert !command.contains("private") && !command.contains("secret") && !command.contains("\x1b")
-    for level in ["info", "warn", "error", "ok"] {
-        assert formatConsoleLine(level, "ready") == "[$level] ready"
+    for (level, prefix, code) in [("info", "ℹ ", "34"), ("success", "✔ ", "32"),
+        ("warning", "⚠ ", "33"), ("error", "✖ ", "31"), ("dim", "", "90")] {
+        assert formatConsoleLine(level, "ready") == "${prefix}ready"
         let line = formatConsoleLine(level, "token=private\x1b[0m")
         assert !line.contains("private") && !line.contains("\x1b")
+        let symbol = if prefix.is_empty() { "" } else { "\x1b[${code}m$prefix\x1b[39m" }
+        assert formatConsoleLine(level, "\x1b[5mready", true) == "$symbol\x1b[${code}mready\x1b[39m"
+    }
+}
+
+priv layer ColorEnv(key: str, value: str): std.sys.Env needs { std.sys.Env } {
+    fn var(name: str) -> Option<str> {
+        if name == key { .Some(value.clone()) } else { .None }
+    }
+    ..
+}
+
+test "color requires a terminal and respects suppression variables" {
+    provide { std.sys.SystemEnv, std.sys.Stdio.Capture } {
+        provide { ColorEnv("FORCE_COLOR", "1") } { assert !useColor(1) }
+        std.sys.Stdio.Capture.set_tty(true)
+        provide { ColorEnv("NO_COLOR", "") } { assert useColor(1) && useColor(2) }
+        for (key, value) in [("NO_COLOR", "1"), ("FORCE_COLOR", "0"), ("TERM", "dumb")] {
+            provide { ColorEnv(key.clone(), value.clone()) } { assert !useColor(1) && !useColor(2) }
+        }
     }
 }
