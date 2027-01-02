@@ -131,18 +131,36 @@ test "audio sync routes every group, preserves bytes and leaves an unchanged rer
                 std.sys.Fs.symlink("portable.conf", "$source/link.conf")?
                 std.sys.Fs.make_dir_all("$source/folder.conf")?
             }
+            let wire = liveAudio(root, 2)
+            if device == "pc" {
+                let pc = repoAudio(root, 2)
+                let laptop = repoAudio(root, 2, "laptop")
+                seedAudio(laptop, "common.conf", b"legacy")?
+                std.sys.Fs.symlink("device.conf", "$pc/common.conf")?
+                std.sys.Fs.symlink("common.conf", "$laptop/other.conf")?
+                seedAudio(wire, "common.conf", AUDIO_TEST_MARKER)?
+                seedAudio(wire, "other.conf", AUDIO_TEST_MARKER)?
+            }
 
             let choice: Option<str> = if device == "unset" { .None } else { .Some(device.clone()) }
             let first = runAudio(root, choice)
             assert first.complete && first.success.len() == 1
             let count: u64 = if device == "unset" { 2 } else { 3 }
-            assert audioMessageCount(first.info, "Synced ") == count
+            assert audioMessageCount(first.info, "Synced ") == count + 2 + (if device == "pc" { 1u64 } else { 0u64 })
             for index in 0..count {
                 let file = if index == 2 { "device.conf" } else { "portable.conf" }
                 let dir = liveAudio(root, index)
                 let expected: [u8] = if index == 2 { marked } else { raw }
                 assert std.sys.Fs.read("$dir/$file")? == expected
-                assert std.sys.Fs.list(dir)?.len() == 1
+                if index != 2 { assert std.sys.Fs.read("$dir/link.conf")? == raw }
+                if index != 2 || device != "pc" {
+                    assert std.sys.Fs.list(dir)?.len() == (if index == 2 { 1u64 } else { 2u64 })
+                }
+            }
+            if device == "pc" {
+                assertAudioFile("$wire/common.conf", marked, 0o600)?
+                assertAudioFile("$wire/other.conf", AUDIO_TEST_MARKER, 0o600)?
+                assert audioMessageCount(first.info, "Removed stale") == 0
             }
             if device == "unset" {
                 assert !std.sys.Fs.exists(liveAudio(root, 2))?
@@ -152,9 +170,14 @@ test "audio sync routes every group, preserves bytes and leaves an unchanged rer
             let file = if count == 3 { "$dir/device.conf" } else { "$dir/portable.conf" }
             let before = std.sys.Fs.lstat(file)?
             let rerun = runAudio(root, choice)
-            assert rerun.complete && rerun.warnings == first.warnings
-            assert audioMessageCount(rerun.info, "Synced ") == 0
+            assert rerun.complete && rerun.success.len() == 1 && rerun.warnings == first.warnings
+            assert rerun.info.is_empty()
             assert std.sys.Fs.lstat(file)? == before
+            for index in 0..2 { assert std.sys.Fs.read("${liveAudio(root, index)}/link.conf")? == raw }
+            if device == "pc" {
+                assertAudioFile("$wire/common.conf", marked, 0o600)?
+                assertAudioFile("$wire/other.conf", AUDIO_TEST_MARKER, 0o600)?
+            }
         }
     }
 }
@@ -325,6 +348,34 @@ test "audio archives only managed stale WirePlumber files and retries after arch
     }
 }
 
+test "audio sync reports invalid current checkout links and keeps their live drop-ins" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close()?
+        let root = temp.path()
+        let current = repoAudio(root, 2)
+        let live = liveAudio(root, 2)
+        seedAudio(root, "unreadable", b"private", 0o000)?
+        seedAudio(current, "working.conf", b"rest")?
+        for (name, target) in [("broken.conf", "missing"), ("loop.conf", "loop.conf"),
+            ("directory.conf", root.clone()), ("unreadable.conf", "$root/unreadable")] {
+            std.sys.Fs.symlink(target, "$current/$name")?
+            seedAudio(repoAudio(root, 2, "laptop"), name, b"legacy")?
+            seedAudio(live, name, AUDIO_TEST_MARKER)?
+        }
+        for _run in 0..2 {
+            let result = runAudio(root, .Some("pc"))
+            assert !result.complete && result.success.is_empty()
+            for name in ["broken.conf", "loop.conf", "directory.conf", "unreadable.conf"] {
+                assert audioMessageCount(result.warnings, "$current/$name") >= 1
+                assertAudioFile("$live/$name", AUDIO_TEST_MARKER, 0o600)?
+            }
+            assert std.sys.Fs.read("$live/working.conf")?[AUDIO_TEST_MARKER.len()..] == b"rest"
+            assert !std.sys.Fs.exists(retiredAudio(root))?
+        }
+    }
+}
+
 test "audio sync creates empty PipeWire drop-ins at absent and dangling paths" {
     provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed } {
         let temp = std.r#test.TempDir.new()?
@@ -371,6 +422,8 @@ test "audio snapshot follows live conf links, strips the raw marker and skips un
         std.sys.Fs.symlink("$root/match", "$linkedRepo/plain.conf")?
         seedAudio(liveAudio(root, 0), "empty.conf", b"", 0o444)?
         seedAudio(liveAudio(root, 1), "edited.conf", b"first", 0o444)?
+        seedAudio(liveAudio(root, 1), "private.conf", b"private", 0o600)?
+        seedAudio(liveAudio(root, 1), "group.conf", b"group", 0o640)?
         for run in 0..2 {
             let unset = runAudio(root, .None, true)
             assert unset.complete && audioMessageCount(unset.warnings, "skipping device-specific WirePlumber backup") == 1
@@ -380,7 +433,10 @@ test "audio snapshot follows live conf links, strips the raw marker and skips un
             assert std.sys.Fs.read_link(linkedRepo)? == "$root/checkout-folder"
             let edited = "${repoAudio(root, 1)}/edited.conf"
             let expected: [u8] = if run == 0 { b"first" } else { b"second" }
-            assert std.sys.Fs.read(edited)? == expected && (std.sys.Fs.lstat(edited)?.mode.to_u32() & 0o200) != 0
+            assertAudioFile("${repoAudio(root, 1)}/private.conf", b"private", 0o600)?
+            assertAudioFile("${repoAudio(root, 1)}/group.conf", b"group", 0o640)?
+            assertAudioFile(edited, expected, 0o644)?
+            assertAudioFile("${liveAudio(root, 1)}/edited.conf", expected, 0o444)?
             if run == 0 {
                 audioTestChmod("${liveAudio(root, 1)}/edited.conf", 0o600)?
                 seedAudio(liveAudio(root, 1), "edited.conf", b"second", 0o444)?
@@ -396,7 +452,7 @@ test "audio snapshot follows live conf links, strips the raw marker and skips un
                 assert std.sys.Fs.read("$repo/live.conf")? == contents
                 assert std.sys.Fs.read("$repo/linked.conf")? == contents
                 assert std.sys.Fs.read("$repo/plain.conf")? == b"unmarked"
-                assert std.sys.Fs.list(repo)?.len() == (if index == 2 { 3u64 } else { 4u64 })
+                assert std.sys.Fs.list(repo)?.len() == [4u64, 6u64, 3u64][index]
             }
         }
     }
