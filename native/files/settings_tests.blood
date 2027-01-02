@@ -352,10 +352,9 @@ test "settings identify a final link separately from a linked folder" {
         std.sys.Fs.symlink("missing", "$root/dangling")?
         std.sys.Fs.symlink(".", "$root/folder")?
         for (name, linked) in [("file", false), ("live", true), ("dangling", true), ("folder/file", false)] {
-            let path = "$root/$name"
-            let .Ready(location) = inspectSetting(path)? else { assert false; return }
+            let .Ready(location) = inspectSetting("$root/$name")? else { assert false; return }
             assert location.isLink == linked
-            assert updateSetting(path, SettingOptions {}) { input =>
+            assert updateSetting("$root/$name", SettingOptions {}) { input =>
                 assert input.location.isLink == linked
                 .None
             }? is .Unchanged
