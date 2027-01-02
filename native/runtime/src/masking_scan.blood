@@ -1,0 +1,153 @@
+namespace haoshoku_runtime
+
+priv struct MaskLine {
+    ends: Vec<u64>,
+    values: Vec<bool>,
+    authorities: Set<u64>,
+    sensitive: bool = false,
+    missingValue: bool = false,
+    joined: u64,
+}
+
+@derive(Copy)
+priv struct MaskRecordState {
+    stopped: bool = false,
+    continued: bool = false,
+    pending: bool = false,
+}
+
+priv fn maskRecordState() -> MaskRecordState { MaskRecordState {} }
+
+// Each fixed pattern can consume or skip an ambiguous terminal byte.
+// Track every live prefix, keeping the earliest start for overlapping masks.
+priv fn maskScan(mut m: MaskLine, s: str, key: str, events: Vec<MaskEvent>, boundaries: Set<u64>) {
+    let flag = key.starts_with("--")
+    let login = key.starts_with("https")
+    let url = key == "://"
+    let bearer = key == "bearer"
+    let field = flag || bearer || key == "token" || key == "password"
+    let missing = s.len() + 1
+    let active = Vec.filled(key.len() + 1, missing)
+    let gap = false
+    let closed = false
+    let assigned = false
+    let token: u64 = 0
+    for index in 0..events.len() {
+        let event = events[index]
+        let i = event.pos
+        let optional = event.after == i
+        let c = event.c
+        if field {
+            let matched = active[key.len()] != missing
+            let space = c == 1 || (bearer && event.labelSpace) ||
+                (!optional && std.text.is_whitespace(std.text.decode_char(s, i).c))
+            let delimiter = !bearer && (c == 61 || c == 58)
+            if flag && active[key.len()] == 0 && delimiter {
+                m.joined = std.num.min(m.joined, event.after)
+            }
+            if !optional && !space && (assigned || (gap && (flag || bearer))) {
+                m.values[i] = true
+            }
+            // A closing key quote can precede JSON punctuation or an argv comma.
+            assigned = (assigned && (optional || space)) || (flag && closed && c == 44) ||
+                (delimiter && (matched || (!flag && (gap || closed))))
+            closed = (matched && (c == 34 || c == 39)) || (closed && (optional || space))
+            gap = (space && (matched || gap)) || (optional && gap)
+        }
+        let boundary = flag || login || url || boundaries.contains(i) ||
+            i == 0 || !std.text.is_ascii_alnum(s.byte(i - 1))
+        active[0] = if boundary { i } else { missing }
+        let completes = key.byte(key.len() - 1) == c && active[key.len() - 1] != missing
+        let j = key.len()
+        while j > 0 {
+            let found = if key.byte(j - 1) == c { active[j - 1] } else { missing }
+            active[j] = if optional || c == 1 { std.num.min(active[j], found) } else { found }
+            j -= 1
+        }
+        let start = active[key.len()]
+        if start == missing { continue }
+        let end = event.after
+        if flag && start == 0 && end == s.len() { m.sensitive = true }
+        if field { continue }
+        if url { if completes { let _ = m.authorities.insert(index) } }
+        else if login { if start < s.len() { m.values[start] = true } }
+        else if start >= token {
+            token = end
+            while token < s.len() {
+                let b = s.byte(token)
+                if !std.text.is_ascii_alnum(b) && b != 95 && b != 45 && b != 1 { break }
+                token += 1
+            }
+            maskMarkRange(mut m.ends, start, token)
+        }
+    }
+    // A break can separate a key from its punctuation or its value.
+    if field && (assigned || gap || closed || active[key.len()] != missing) {
+        m.missingValue = true
+    }
+}
+
+priv fn maskDiagnosticKeys() -> Vec<str> {
+    ["://", "token", "password", "--token", "--password", "bearer", "https://login.tailscale.com/a/",
+        "ghp_", "gho_", "ghs_", "ghu_", "ghr_", "github_pat_", "sk-", "tskey-"]
+}
+
+// Only the state at the end matters. A backslash is literal inside a
+// shell single quote, but consumes the next character in the other pass.
+priv fn maskOpenLine(s: str, shell: bool, privateValue: bool = false) -> bool {
+    let quote: u8 = 0
+    let escaped = false
+    let escapedQuote = false
+    let valueWord = privateValue
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if valueWord && (c < 128 || c >= 192) && std.text.is_whitespace(std.text.decode_char(s, i).c) {
+            valueWord = false
+        }
+        if escaped {
+            // In the first word of a private value, escaped double quotes
+            // can be serialized delimiters. Keep track of their pairing.
+            if c == 34 && (escapedQuote || (valueWord && quote == 0)) { escapedQuote = !escapedQuote }
+            escaped = false
+            continue
+        }
+        if c == 92 && !(shell && quote == 39) { escaped = true; continue }
+        if escapedQuote { continue }
+        if quote != 0 {
+            if quote == c { quote = 0 }
+        } else if c == 34 || c == 39 {
+            if !valueWord && c == 39 && i > 0 && i + 1 < s.len() &&
+                std.text.is_ascii_alnum(s.byte(i - 1)) && std.text.is_ascii_alpha(s.byte(i + 1)) { continue }
+            quote = c
+        }
+    }
+    quote != 0 || escaped || escapedQuote
+}
+
+// Removing a control may turn a literal quote into an escaped one.
+// Check both zero-width boundaries and the placeholders for visible edits.
+priv fn maskEditedEscape(text: str, boundaries: Set<u64>) -> bool {
+    let slash = false
+    let edit = false
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if slash && c == 1 { edit = true; continue }
+        if slash && (c == 34 || c == 39) && (edit || boundaries.contains(i)) { return true }
+        slash = c == 92
+        edit = false
+    }
+    false
+}
+
+// A line of empty delimiters cannot satisfy a private field. Look
+// only for content, without matching or interpreting any wrappers.
+priv fn maskValueContent(text: str, start: u64) -> u64 {
+    let i = maskSpaces(text, start)
+    while i < text.len() {
+        match text.byte(i) {
+            34 | 39 | 40 | 41 | 44 | 58 | 59 | 61 | 91 | 93 | 123 | 125 | 38 => i = maskSpaces(text, i + 1),
+            _ => break,
+        }
+    }
+    i
+}
