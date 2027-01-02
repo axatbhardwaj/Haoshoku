@@ -121,6 +121,36 @@ test "backup preserves checkout directory default outside Omarchy and removes mi
     }
 }
 
+test "fresh MIME backup limits checkout permissions to the live mode plus owner write" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close()?
+        let root = temp.path()
+        let probe = std.sys.Fs.open_mode_os(std.path.OsPath.from_str("$root/reference"), .CreateNew, 0o666)?
+        defer std.sys.Fs.close(move probe)?
+        let probeMode = haoshoku_files.settingMode(std.sys.Fs.stat_fd(probe)?)
+        let content = b"[Default Applications]\napplication/pdf=reader.desktop\n"
+        for liveMode in [0o600u32, 0o640u32, 0o444u32] {
+            let fixture = mimeBackupFixture("$root/$liveMode")?
+            std.sys.Fs.write(fixture.live, content.to_vec())?
+            mimeFixtureMode(fixture.live, liveMode)?
+            assert haoshoku_files.settingEntry(fixture.repo)?.is_none()
+
+            checkMimeWritten(runMimeBackup(fixture, true))
+            let published = std.sys.Fs.lstat(fixture.repo)?
+            let expectedMode = ((liveMode & 0o666) | 0o200) & probeMode
+            assert haoshoku_files.settingMode(published) == expectedMode
+            assert (haoshoku_files.settingMode(published) & 0o200) == 0o200
+            checkMimeBytes(fixture.repo, content)?
+
+            let rerun = runMimeBackup(fixture, true)
+            assert rerun.complete && rerun.warnings.is_empty() && rerun.success.is_empty()
+            checkMimeInode(fixture.repo, published)?
+            assert haoshoku_files.settingMode(std.sys.Fs.lstat(fixture.repo)?) == expectedMode
+        }
+    }
+}
+
 test "follows live links in read-only folders and follows a linked checkout folder" {
     provide { std.sys.Host } {
         let temp = std.r#test.TempDir.new()?
