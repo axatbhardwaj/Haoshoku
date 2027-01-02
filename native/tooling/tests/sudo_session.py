@@ -1,0 +1,81 @@
+"""Run with python3 -B tests/sudo_session.py from the offline Blood environment."""
+import os
+from pathlib import Path
+import shutil
+import signal
+import subprocess as sp
+import tempfile
+import time
+import unittest
+
+CALLER = r"""
+namespace fixture
+pub fn main() -> u8 {
+    provide { std.sys.SystemProcess, std.sys.Clock.Live } {
+        let result = haoshoku_tooling.withLiveSudoSession(.None, 1, { _, _ => haoshoku_runtime.Outcome { code: 0 } },
+            ["/bin/sh", "fake sudo"]) { =>
+            std.sys.Clock.sleep(std.time.millis(30000))
+            0u8
+        }
+        result ?? 1
+    }
+}
+"""
+
+
+class Session(unittest.TestCase):
+    def test_interruption_during_blocking_setup(self):
+        for sig in (signal.SIGINT, signal.SIGTERM):
+            with self.subTest(signal=sig), tempfile.TemporaryDirectory() as home:
+                marker = Path(home, "ticks")
+                Path(home, "fake sudo").write_text(
+                    'echo "$$" >> ticks\necho unexpected\necho unexpected >&2\nexit 1\n')
+                with sp.Popen([fixture], cwd=home, stdout=sp.PIPE, stderr=sp.PIPE,
+                              start_new_session=True) as child:
+                    try:
+                        deadline = time.monotonic() + 5
+                        while not marker.exists() or not marker.stat().st_size:
+                            self.assertIsNone(child.poll())
+                            self.assertLess(time.monotonic(), deadline)
+                            time.sleep(0.02)
+                        group = int(Path(f"/proc/{child.pid}/task/{child.pid}/children").read_text())
+                        self.assertEqual(os.getpgid(group), group)
+                        child.send_signal(sig)
+                        self.assertEqual(child.wait(timeout=2), -sig)
+                        self.assertEqual(child.communicate(timeout=2), (b"", b""))
+                        ticks = marker.read_bytes()
+                        time.sleep(1.1)
+                        self.assertEqual(marker.read_bytes(), ticks)
+                        for stat in Path("/proc").glob("[0-9]*/stat"):
+                            try:
+                                state, _, pgid, *_ = stat.read_bytes().rsplit(b") ", 1)[1].split()
+                            except FileNotFoundError:
+                                continue
+                            if int(pgid) == group:
+                                self.assertEqual(state, b"Z", str(stat))
+                    finally:
+                        if child.poll() is None:
+                            child.kill()
+
+
+if __name__ == "__main__":
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        workspace = shutil.copytree(Path(__file__).resolve().parents[2], root / "native")
+        app = workspace / "fixture"
+        app.mkdir()
+        (app / "main.blood").write_text(CALLER)
+        (app / "package.blood").write_text("""
+Package {
+    name: "fixture"
+    caps: [.Process, .Clock, .Stdio, .Env, .Fs, .Net, .Tty]
+    deps: [
+        Dep { name: "haoshoku_tooling", caps: [.Process, .Clock, .Stdio, .Env, .Fs, .Net, .Tty], allow_ffi: true },
+        Dep { name: "haoshoku_runtime", caps: [.Process, .Clock, .Stdio, .Env, .Fs, .Net, .Tty], allow_ffi: true }
+    ]
+}
+""")
+        fixture = root / "fixture"
+        sp.run(["blood", "build", "fixture.main", "-o", fixture],
+               cwd=workspace, check=True, env=dict(os.environ, BLOOD_DB=str(root / "db")))
+        unittest.main()
