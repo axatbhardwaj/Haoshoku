@@ -1,0 +1,168 @@
+namespace haoshoku_server
+
+priv const NARROW_INSPECT_CMD: str = "docker inspect executor-selfhost --format '{{json .HostConfig.PortBindings}} {{json .State.Running}}'"
+
+test "Hermes probe failures, missing python, and timeouts include safe manual commands" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let modes: Vec<(str, str)> = [
+            ("telegram-credentials", "TELEGRAM_BOT_TOKEN"),
+            ("telegram-identity", "TELEGRAM_ALLOWED_USERS"),
+            ("gateway-activity", "hermes gateway install"),
+        ]
+        for (mode, wantGuidance) in modes {
+            for kind in ["fail", "timeout", "missing-py"] {
+                if kind == "missing-py" && mode != "telegram-credentials" { continue }
+                let fx = makeFixture(tmp.join("$mode-$kind")?)?
+                let inputs = baseInputs(fx)
+                let pyPath = if kind == "missing-py" { std.path.join(fx.hermesHome, "missing-python") } else { fx.python.clone() }
+                inputs.pythonCandidates = .Some([pyPath.clone()])
+                let errors: Vec<str> = []
+                assert !configureHermesRelay(inputs, whichHermes,
+                    { argv, _ =>
+                        if argv[1] == "--version" { return haoshoku_runtime.Outcome { code: 0 } }
+                        if argv[3] == mode { return noisyOut(1, kind == "timeout") }
+                        probeOut(argv[3], ProbeReplies {})
+                    },
+                    { _ => assert false }, { msg => errors.push(msg.clone()) }, { _ => assert false })
+                assert errors.len() == 1
+                let msg = errors[0]
+                if kind != "timeout" { assert msg.contains(wantGuidance) }
+                if mode == "telegram-credentials" {
+                    assert msg.contains("test -s ${std.path.join(fx.hermesHome, ".env")} && $pyPath --version")
+                } else if mode == "telegram-identity" {
+                    assert msg.contains("$pyPath -c \"import yaml; print('yaml ok')\" && test -s ${std.path.join(fx.hermesHome, "config.yaml")}")
+                } else {
+                    assert msg.contains("hermes gateway status")
+                }
+                assert !msg.contains("HERMES_PROBE") && !msg.contains("userId")
+                assertClean([], errors, [])
+            }
+        }
+    }
+}
+
+test "Executor stat failure includes manual stat command distinct from ownership mismatch" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let dir = tmp.join("stat-fail")?
+        execMakeManaged(dir)?
+        let dataDir = std.path.join(dir, "data")
+        let noneRes = readExecutorDeployment(dir, TEST_EXEC_ORIGIN, { _ => .None })
+        assert noneRes is .Conflict(msg) && msg.contains("stat -c %u:%g -- $dataDir")
+        let badRes = readExecutorDeployment(dir, TEST_EXEC_ORIGIN, { _ => .Some((1000u32, EXECUTOR_GID)) })
+        assert badRes is .Conflict(msg) && msg == "Executor data directory ownership is incompatible."
+
+        let errors: Vec<str> = []
+        let inputs = ExecutorInputs { origin: TEST_EXEC_ORIGIN, deploymentDir: dir.clone(), uid: 0 }
+        assert !configureExecutorServer(inputs, execMockWhich,
+            { argv, _ =>
+                if argv[0] == "stat" { return execRunOut(TEST_EXEC_SECRET_OUT, 1) }
+                if argv[0] == "ss" { return execRunOut("") }
+                if argv[1] == "info" { return execRunOut("\"28.0.0\"") }
+                if argv[1] == "compose" { return execRunOut("2.35.0") }
+                execRunOut("")
+            },
+            { _ => () }, { _ => assert false }, { msg => errors.push(msg.clone()) }, { _ => assert false })
+        assert errors.len() == 1 && errors[0].contains("stat -c %u:%g -- $dataDir")
+        assertNoExecLeaks(errors, [], TEST_EXEC_ORIGIN)
+    }
+}
+
+test "deployment conflict or invalid record preserves preflight failure and timeout details" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        for kind in ["conflict-ps-fail", "invalid-ss-timeout"] {
+            let dir = tmp.join(kind)?
+            let recordPath = std.path.join(dir, "haoshoku-executor.json")
+            if kind == "invalid-ss-timeout" {
+                execMakeManaged(dir)?
+                std.sys.write_text(recordPath, "{bad")?
+            } else {
+                std.sys.Fs.create_dir_mode(dir, 0o755)?
+                std.sys.write_text(std.path.join(dir, ".env"), "keep")?
+            }
+            let errors: Vec<str> = []
+            let inputs = ExecutorInputs { origin: TEST_EXEC_ORIGIN, deploymentDir: dir.clone(), uid: 0 }
+            assert !configureExecutorServer(inputs, execMockWhich,
+                { argv, _ =>
+                    if argv[0] == "ss" { return execRunOut(TEST_EXEC_SECRET_OUT, 1, kind == "invalid-ss-timeout") }
+                    if argv[1] == "info" { return execRunOut("\"28.0.0\"") }
+                    if argv[1] == "compose" { return execRunOut("2.35.0") }
+                    if argv[1] == "ps" { return if kind == "conflict-ps-fail" { execRunOut(TEST_EXEC_SECRET_OUT, 1) } else { execRunOut("") } }
+                    execRunOut("")
+                },
+                { _ => () }, { _ => assert false }, { msg => errors.push(msg.clone()) }, { _ => assert false })
+            assert errors.len() == 1
+            if kind == "conflict-ps-fail" {
+                assert errors[0].contains("unmanaged or incomplete") && errors[0].contains("docker ps -a --format '{{json .}}'")
+            } else {
+                assert errors[0].contains(recordPath) && errors[0].contains("not confirmed") && errors[0].contains("ss -H -ltn 'sport = :4788'")
+            }
+            assertNoExecLeaks(errors, [], TEST_EXEC_ORIGIN)
+        }
+    }
+}
+
+test "partial compose up failure stops only fresh container while pre-existing running containers are never stopped" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        for mode in ["partial-stop-ok", "partial-stop-fail", "unstarted", "preexisting-exposed", "preexisting-loopback"] {
+            let dir = tmp.join(mode)?
+            let compose = std.path.join(dir, "docker-compose.yml")
+            let stopCmd = "docker compose -p haoshoku-executor -f $compose stop"
+            let upCmd = "docker compose -p haoshoku-executor -f $compose up -d --pull never"
+            let calls: Vec<Vec<str>> = []
+            let errors: Vec<str> = []
+            let upRan = false
+            let preExisting = mode == "preexisting-exposed" || mode == "preexisting-loopback"
+            let inputs = ExecutorInputs { origin: TEST_EXEC_ORIGIN, deploymentDir: dir.clone(), uid: 0 }
+            assert !configureExecutorServer(inputs, execMockWhich,
+                { argv, _ =>
+                    calls.push(argv.clone())
+                    if argv[0] == "chown" { return execRunOut("") }
+                    if argv[0] == "ss" {
+                        if mode == "preexisting-exposed" || (upRan && mode != "unstarted") { return execRunOut("LISTEN 0 4096 0.0.0.0:4788 0.0.0.0:*") }
+                        return execRunOut(if mode == "preexisting-loopback" { TEST_SS_LOOPBACK } else { "" })
+                    }
+                    if argv[1] == "info" { return execRunOut("\"28.0.0\"") }
+                    if argv[1] == "compose" && argv[2] == "version" { return execRunOut("2.35.0") }
+                    if argv[1] == "pull" { return execRunOut("") }
+                    if argv[1] == "ps" {
+                        if mode == "preexisting-exposed" || (upRan && mode != "unstarted") { return execRunOut(r#"{"Names":"executor-selfhost","Ports":"0.0.0.0:4788->4788/tcp"}"#) }
+                        return execRunOut(if mode == "preexisting-loopback" { TEST_PS_LOOPBACK } else { "" })
+                    }
+                    if argv[1] == "image" {
+                        let fmt = argv[argv.len() - 1]
+                        if fmt.contains("RepoDigests") { return execRunOut("[\"$TEST_EXEC_DIGEST\"]") }
+                        if fmt.contains("User") { return execRunOut("65532:65532") }
+                        return execRunOut(r#"{"/data":{}}"#)
+                    }
+                    if argv[1] == "compose" && argv.contains("up") { upRan = true; return execRunOut(TEST_EXEC_SECRET_OUT, 1) }
+                    if argv[1] == "compose" && argv.contains("stop") { return execRunOut(TEST_EXEC_SECRET_OUT, if mode == "partial-stop-fail" { 1 } else { 0 }) }
+                    execRunOut(TEST_EXEC_SECRET_OUT, 1)
+                },
+                { _ => () }, { _ => () }, { msg => errors.push(msg.clone()) }, { _ => assert false })
+            assert errors.len() == 1
+            let stopCount: u64 = 0
+            for a in calls { if a.contains("stop") { stopCount += 1 } }
+            if preExisting {
+                assert stopCount == 0 && !upRan && !std.sys.Fs.exists(dir)?
+                if mode == "preexisting-exposed" { assert errors[0].contains("left untouched") && errors[0].contains("docker stop executor-selfhost") }
+            } else if mode == "unstarted" {
+                assert stopCount == 0 && std.sys.Fs.exists(compose)? && errors[0].contains(upCmd)
+            } else if mode == "partial-stop-ok" {
+                assert stopCount == 1 && std.sys.Fs.exists(compose)? && errors[0].contains("Stopped the freshly started container") && errors[0].contains(upCmd)
+            } else {
+                assert stopCount == 1 && std.sys.Fs.exists(compose)? && (errors[0].find("Stopping the freshly started Executor container failed") ?? 9999) == 0
+                assert errors[0].contains(stopCmd) && !errors[0].contains("$stopCmd.") && errors[0].contains(upCmd)
+            }
+            assertNoExecLeaks(errors, [], TEST_EXEC_ORIGIN)
+        }
+        assert NARROW_INSPECT_CMD.contains("--format") && !NARROW_INSPECT_CMD.contains(".Config.Env")
+    }
+}
