@@ -54,5 +54,7 @@ cd /tmp/repo
 cp -R /opt/haoshoku/native /opt/haoshoku/package.json /opt/haoshoku/scripts .
 mkdir common
 cp /opt/haoshoku/common/omarchy-plugins.json common/
+mkdir configs
+cp -R /opt/haoshoku/configs/worktree-cleanup configs/
 bash scripts/native-ci/regressions.sh
 exec bash scripts/native-ci/test.sh
