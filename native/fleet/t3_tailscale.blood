@@ -1,0 +1,259 @@
+namespace haoshoku_fleet
+
+pub enum T3PortStatus { Free, Occupied { address: str, processName: str }, Unconfirmed(str) }
+pub enum T3FunnelStatus { Closed, PublicT3 { hostPort: str, closeCommand: str }, NotConfirmed(str) }
+
+priv const T3_SERVE_STATUS: Vec<str> = ["tailscale", "serve", "status", "--json"]
+priv const T3_FUNNEL_UNKNOWN: str = "T3 Funnel status is not confirmed. Inspect tailscale serve status --json."
+
+priv fn t3ProbeOptions(env: Vec<str>) -> haoshoku_runtime.Options {
+    haoshoku_runtime.Options { env: .Some(env.clone()), ignoreInput: true, timeoutMs: 6000, stdout: .Quiet, stderr: .Quiet }
+}
+
+priv fn t3ProbeJson(result: haoshoku_runtime.Outcome) -> Option<std.json.Value> {
+    if !fleetProbeSucceeded(result) || result.stdout.len() > 65536 { return .None }
+    let doc = std.json.Value.parse(result.stdout) ?? return .None
+    if doc is .Object { .. } { .Some(doc) } else { .None }
+}
+
+priv fn t3OptionalText(doc: std.json.Value, key: str) -> Option<str> {
+    if doc.get_view(key) is .Some(value) { value.as_str() } else { .Some("") }
+}
+
+pub fn ensureTailscaleOperator(user: str, retryFlag: str, env: Vec<str>,
+    runner: (Vec<str>, haoshoku_runtime.Options) -> haoshoku_runtime.Outcome, warn: str -> ()) -> bool {
+    let opts = t3ProbeOptions(env)
+    let prefs: Vec<str> = ["tailscale", "debug", "prefs"]
+    let operator = "--operator=$user"
+    if t3ProbeJson(runner(prefs.clone(), opts.clone())) is .Some(doc) &&
+        t3OptionalText(doc, "OperatorUser") is .Some(old) {
+        if old == user { return true }
+        if !old.is_empty() { warn("Replacing Tailscale operator $old with $user.") }
+        if fleetProbeSucceeded(runner(["sudo", "-n", "tailscale", "set", operator.clone()], opts.clone())) &&
+            t3ProbeJson(runner(prefs.clone(), opts.clone())) is .Some(updated) &&
+            t3OptionalText(updated, "OperatorUser") == .Some(user.clone()) { return true }
+    }
+    warn("Tailscale operator configuration failed. Run sudo tailscale set $operator, then retry haoshoku $retryFlag.")
+    false
+}
+
+priv fn t3PortNumber(digits: str) -> Option<u16> {
+    let port = digits.parse_u64() ?? return .None
+    if port == 0 || port > 65535 || digits != "$port" { return .None }
+    .Some(port.to_u16())
+}
+
+// An empty owner result means every reported PID belongs to the unit.
+priv fn t3ForeignProcess(users: str, ownedPids: Vec<u64>) -> Option<str> {
+    let unknown = Option<str>.Some("unidentified process")
+    let entries = users.strip_prefix("users:((") ?? return unknown
+    let entries = entries.strip_suffix("))") ?? return unknown
+    for entry in entries.split("),(") {
+        let quoted = entry.strip_prefix("\"") ?? return unknown
+        let std.text.Pair { before: name, after: details } = std.text.split_once(quoted, "\",pid=") ?? return unknown
+        let std.text.Pair { before: pidText, after: fd } = std.text.split_once(details, ",fd=") ?? return unknown
+        let pid = pidText.parse_u64() ?? return unknown
+        let _ = fd.parse_u64() ?? return unknown
+        if name.is_empty() || pid == 0 || pidText != "$pid" { return unknown }
+        if !ownedPids.contains(pid) { return .Some(name) }
+    }
+    .None
+}
+
+priv fn t3ListenerAddress(fields: Vec<str>) -> Option<str> {
+    if fields.len() < 5 || fields[0] != "LISTEN" || !fields[4].contains(":") { return .None }
+    let _ = fields[1].parse_u64() ?? return .None
+    let _ = fields[2].parse_u64() ?? return .None
+    if fields[3] != "*:3773" {
+        let (host, port) = t3Authority(fields[3]) ?? return .None
+        if host.is_empty() || port != 3773 { return .None }
+    }
+    .Some(fields[3].clone())
+}
+
+pub fn checkT3PortAvailable(ownedPids: Vec<u64>, env: Vec<str>,
+    runner: (Vec<str>, haoshoku_runtime.Options) -> haoshoku_runtime.Outcome) -> T3PortStatus {
+    let result = runner(["ss", "-Hltpn", "sport = :3773"], t3ProbeOptions(env))
+    let unknown = T3PortStatus.Unconfirmed("T3 listener ownership is not confirmed. Inspect ss -Hltpn 'sport = :3773'.")
+    if !fleetProbeSucceeded(result) || result.stdout.len() > 65536 { return unknown }
+    let occupied = T3PortStatus.Free
+    for row in result.stdout.split("\n") {
+        let line = row.trim()
+        if line.is_empty() { continue }
+        let address = t3ListenerAddress(std.text.split_whitespace(line)) ?? return unknown
+        let users = (std.text.split_once(line, "users:") ?? std.text.Pair { before: "", after: "" }).after
+        if t3ForeignProcess("users:$users", ownedPids) is .Some(processName) && occupied is .Free {
+            occupied = .Occupied { address, processName }
+        }
+    }
+    occupied
+}
+
+priv fn t3Authority(authority: str) -> Option<(str, u16)> {
+    let std.text.Pair { before: host, after: digits } = std.text.rsplit_once(authority, ":") ?? std.text.Pair { before: "", after: authority.clone() }
+    let port = t3PortNumber(digits) ?? return .None
+    if host.starts_with("[") {
+        let address = host[1..host.len()].strip_suffix("]") ?? return .None
+        let ip = std.sys.Ipv6Addr.parse(address) ?? return .None
+        return .Some((ip.text(), port))
+    }
+    for i in 0..host.len() {
+        let b = host.byte(i)
+        if !(std.text.is_ascii_alnum(b) || b == '.' || b == '-') { return .None }
+    }
+    .Some((std.text.ascii_lower_str(host), port))
+}
+
+priv fn t3Loopback(host: str) -> bool {
+    if host == "::1" { return true }
+    let ipv4 = std.sys.Ipv4Addr.parse(host) ?? return false
+    ipv4.octets()[0] == 127
+}
+
+priv fn t3AuthorityEnd(target: str) -> u64 {
+    std.num.min(target.find("/") ?? target.len(), std.num.min(target.find("?") ?? target.len(), target.find("#") ?? target.len()))
+}
+
+priv fn t3ProxyTarget(target: str) -> Option<bool> {
+    let split = target.find("://") ?? target.len()
+    let address = if split < t3AuthorityEnd(target) { target[split + 3..target.len()].clone() } else { target.clone() }
+    let (host, port) = t3Authority(address[0..t3AuthorityEnd(address)]) ?? return .None
+    .Some(port == 3773 && (t3Loopback(host) || host == "localhost" || host == "" || host == "0.0.0.0" || host == "::"))
+}
+
+priv fn t3Map(doc: std.json.Value, key: str) -> Option<std.json.Value> {
+    let value = doc.get_view(key) ?? return .Some(std.json.object().finish())
+    if value is .Object { .. } { .Some(value.to_owned()) } else { .None }
+}
+
+priv fn t3WebTarget(web: std.json.Value) -> Option<bool> {
+    let .Object { values: handlers, .. } = web.get_view("Handlers") ?? .Null else { return .None }
+    if handlers.len() == 0 { return .None }
+    let local = false
+    for i in 0..handlers.len() {
+        let handler = handlers[i]
+        if !(handler is .Object { .. }) { return .None }
+        let proxy = t3OptionalText(handler, "Proxy") ?? return .None
+        if !proxy.is_empty() {
+            local = (t3ProxyTarget(proxy) ?? return .None) || local
+        } else if (t3OptionalText(handler, "Path") ?? "").is_empty() &&
+            (t3OptionalText(handler, "Text") ?? "").is_empty() &&
+            (t3OptionalText(handler, "Redirect") ?? "").is_empty() { return .None }
+    }
+    .Some(local)
+}
+
+priv fn t3FunnelEntry(tcp: std.json.Value, web: std.json.Value, hostPort: str) -> Option<T3FunnelStatus> {
+    let (host, port) = t3Authority(hostPort) ?? return .None
+    if host.is_empty() { return .None }
+    let mode = ""
+    let hasForward = false
+    if tcp.get_view("$port") is .Some(listener) {
+        if !(listener is .Object { .. }) { return .None }
+        let forward = t3OptionalText(listener, "TCPForward") ?? return .None
+        hasForward = !forward.is_empty()
+        if hasForward {
+            let tls = t3OptionalText(listener, "TerminateTLS") ?? return .None
+            if !forward.starts_with("unix:") && (t3ProxyTarget(forward) ?? return .None) {
+                mode = if tls.is_empty() { "tcp" } else { "tls-terminated-tcp" }
+            }
+        }
+    }
+    if web.get_view(hostPort) is .Some(server) {
+        let local = t3WebTarget(server) ?? return .None
+        if local && mode.is_empty() { mode = "https" }
+    } else if !hasForward { return .None }
+    .Some(if mode.is_empty() { .Closed } else { .PublicT3 {
+        hostPort: hostPort.clone(), closeCommand: "tailscale funnel --$mode=$port off",
+    } })
+}
+
+priv fn t3FunnelScope(scope: std.json.Value) -> Option<T3FunnelStatus> {
+    if !(scope is .Object { .. }) { return .None }
+    let tcp = t3Map(scope, "TCP") ?? return .None
+    let web = t3Map(scope, "Web") ?? return .None
+    let .Object { keys, values } = t3Map(scope, "AllowFunnel") ?? .Null else { return .None }
+    let found = T3FunnelStatus.Closed
+    for i in 0..keys.len() {
+        if !(values[i].as_bool() ?? return .None) { continue }
+        let entry = t3FunnelEntry(tcp, web, keys[i]) ?? return .None
+        if found is .Closed { found = entry }
+    }
+    .Some(found)
+}
+
+priv fn t3FunnelDocument(doc: std.json.Value) -> T3FunnelStatus {
+    let unknown = T3FunnelStatus.NotConfirmed(T3_FUNNEL_UNKNOWN)
+    let found = t3FunnelScope(doc) ?? return unknown
+    let .Object { values: sessions, .. } = t3Map(doc, "Foreground") ?? .Null else { return unknown }
+    for i in 0..sessions.len() {
+        let foreground = t3FunnelScope(sessions[i]) ?? return unknown
+        if found is .Closed { found = foreground }
+    }
+    found
+}
+
+pub fn checkT3FunnelClosed(env: Vec<str>,
+    runner: (Vec<str>, haoshoku_runtime.Options) -> haoshoku_runtime.Outcome) -> T3FunnelStatus {
+    let doc = t3ProbeJson(runner(T3_SERVE_STATUS, t3ProbeOptions(env))) ?? return .NotConfirmed(T3_FUNNEL_UNKNOWN)
+    t3FunnelDocument(doc)
+}
+
+priv fn t3VerifyBind(opts: haoshoku_runtime.Options,
+    runner: (Vec<str>, haoshoku_runtime.Options) -> haoshoku_runtime.Outcome, warn: str -> ()) -> bool {
+    let bind = runner(["ss", "-Hltn", "sport = :3773"], opts)
+    let missing = std.sys.IoKind.NotFound.message()
+    if bind.code == 127 && bind.stderr.trim() == "Cannot execute ss ($missing)" {
+        warn("T3 loopback binding is not confirmed because ss is unavailable.")
+        return true
+    }
+    if fleetProbeSucceeded(bind) && !bind.stdout.trim().is_empty() && bind.stdout.len() <= 65536 {
+        for row in bind.stdout.split("\n") {
+            if row.trim().is_empty() { continue }
+            let address = t3ListenerAddress(std.text.split_whitespace(row)) ?? ""
+            let (host, _) = t3Authority(address) ?? ("", 0u16)
+            if t3Loopback(host) { continue }
+            warn("T3 listener $address could not be verified as loopback.")
+            return false
+        }
+        return true
+    }
+    warn("T3 loopback binding is not confirmed. Inspect ss -Hltn 'sport = :3773'.")
+    false
+}
+
+pub fn waitForT3Tailscale(servePort: u16, env: Vec<str>, maxAttempts: u64,
+    runner: (Vec<str>, haoshoku_runtime.Options) -> haoshoku_runtime.Outcome,
+    sleep: u64 -> (), info: str -> (), warn: str -> ()) -> bool {
+    let opts = t3ProbeOptions(env)
+    let limit = if maxAttempts == 0 { 30 } else { std.num.min(maxAttempts, 30) }
+    let reason = T3_FUNNEL_UNKNOWN.clone()
+    for attempt in 0..limit {
+        if t3ProbeJson(runner(T3_SERVE_STATUS, opts)) is .Some(doc) {
+            match t3FunnelDocument(doc) {
+                .PublicT3 { hostPort, closeCommand } => {
+                    warn("T3 is public via $hostPort. Close it with: $closeCommand")
+                    return false
+                },
+                .NotConfirmed(note) => { reason = note },
+                .Closed => {
+                    reason = "Tailscale HTTPS is not ready. Inspect tailscale serve status --json and tailnet HTTPS settings."
+                    if t3ServeHttpsUrl(doc, servePort) is .Some(url) {
+                        let query: Vec<str> = ["--proto", "=https", "--max-redirs", "0", "--max-time", "5",
+                            "-fsS", "-o", "/dev/null", "-w", "%{http_code}", url.clone()]
+                        let result = haoshoku_shared.runCurl("curl", query, opts, runner)
+                        let code = result.stdout.trim().parse_u64() ?? 0
+                        if fleetProbeSucceeded(result) && code >= 200 && code < 300 {
+                            if !t3VerifyBind(opts, runner, warn) { return false }
+                            info("T3 Code service and Tailscale HTTPS are ready: $url")
+                            return true
+                        }
+                    }
+                },
+            }
+        } else { reason = T3_FUNNEL_UNKNOWN.clone() }
+        if attempt + 1 < limit { sleep(2000) }
+    }
+    warn(reason)
+    false
+}
