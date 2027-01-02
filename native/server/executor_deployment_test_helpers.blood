@@ -1,0 +1,122 @@
+namespace haoshoku_server
+
+const TEST_EXEC_ORIGIN: str = "https://gateway.example:8444"
+const TEST_EXEC_DIGEST: str = "ghcr.io/usefulsoftwareco/executor-selfhost@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+const TEST_EXEC_SECRET_OUT: str = "SYNTHETIC_DOCKER_STDOUT_SECRET"
+const TEST_EXEC_SECRET_ERR: str = "SYNTHETIC_DOCKER_STDERR_SECRET"
+const TEST_PS_LOOPBACK: str = r#"{"Names":"executor-selfhost","Ports":"127.0.0.1:4788->4788/tcp"}"#
+const TEST_SS_LOOPBACK: str = "LISTEN 0 4096 127.0.0.1:4788 0.0.0.0:*"
+
+fn execDefaultOwner(_path: str) -> Option<(u32, u32)> {
+    .Some((EXECUTOR_UID, EXECUTOR_GID))
+}
+
+fn execChownOk(_path: str, _uid: u32, _gid: u32) -> bool { true }
+
+fn execPopulateData(dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let data = std.path.join(dir, "data")
+    for name in ["data.db", "secret.key", "auth-secret.key"] {
+        std.sys.write_text(std.path.join(data, name), "fixture-$name")?
+    }
+}
+
+fn execMakeManaged(dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let res = createExecutorDeployment(dir, TEST_EXEC_ORIGIN, TEST_EXEC_DIGEST, execChownOk)
+    assert res is .Created
+    execPopulateData(dir)?
+}
+
+fn execSnapshotEntry(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let st = std.sys.Fs.lstat(path)?
+    let mode = st.mode.to_u32() & 0o777
+    if st.kind is .Symlink { return "L:$mode:${std.sys.Fs.read_link(path)?}" }
+    if st.kind is .Dir { return "D:$mode" }
+    let raw = std.sys.Fs.read(path)?
+    let sum: u64 = 0
+    for b in raw { sum = sum * 31 + b.to_u64() }
+    "F:$mode:${raw.len()}:$sum"
+}
+
+fn execSnapshotTree(dir: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out: Vec<str> = []
+    let st = try std.sys.Fs.lstat(dir)
+    match st {
+        .Err(_) => return out,
+        .Ok(info) => {
+            out.push(".=${execSnapshotEntry(dir)?}")
+            if !(info.kind is .Dir) { return out }
+        },
+    }
+    let top = std.sys.Fs.list_lossless(dir)?
+    let names: Vec<str> = [e.name.clone() for e in top.entries]
+    names.sort()
+    for name in names {
+        let p = std.path.join(dir, name)
+        out.push("$name=${execSnapshotEntry(p)?}")
+        if (try std.sys.Fs.lstat(p)) is .Ok(sub) && sub.kind is .Dir {
+            let inner = std.sys.Fs.list_lossless(p)?
+            let subs: Vec<str> = [e.name.clone() for e in inner.entries]
+            subs.sort()
+            for child in subs {
+                let cp = std.path.join(p, child)
+                out.push("$name/$child=${execSnapshotEntry(cp)?}")
+            }
+        }
+    }
+    out
+}
+
+fn execValidInspect(dir: str) -> str {
+    let src = std.json.encode(std.path.join(dir, "data"))
+    let img = std.json.encode(TEST_EXEC_DIGEST)
+    "{\"image\":$img,\"user\":\"65532:65532\",\"running\":true,\"ports\":{\"4788/tcp\":[{\"HostIp\":\"127.0.0.1\",\"HostPort\":\"4788\"}]},\"mounts\":[{\"Type\":\"bind\",\"Source\":$src,\"Destination\":\"/data\",\"RW\":true}],\"labels\":{\"com.docker.compose.project\":\"haoshoku-executor\",\"com.docker.compose.service\":\"executor\"}}"
+}
+
+fn execRunOut(stdout: str, code: u8 = 0, timedOut: bool = false) -> haoshoku_runtime.Outcome {
+    haoshoku_runtime.Outcome {
+        code, timedOut, stdout: stdout.clone(), stderr: TEST_EXEC_SECRET_ERR.clone(),
+    }
+}
+
+fn execPreflightDetail(res: ExecutorPreflightResult) -> str {
+    match res {
+        .Ok => "",
+        .Exposed(d) => d.clone(),
+        .Conflict(d) => d.clone(),
+        .TimedOut(d) => d.clone(),
+    }
+}
+
+layer NoDataReadFs(dataDir: str): std.sys.Fs needs { std.sys.Fs } {
+    fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } {
+        assert !path.starts_with("$dataDir/")
+        std.sys.Fs.open(path, how)?
+    }
+    fn read(path: str) -> Vec<u8> fails { std.sys.IoError } {
+        assert !path.starts_with("$dataDir/")
+        std.sys.Fs.read(path)?
+    }
+    fn read_text(path: str) -> str fails { std.sys.IoError, std.Malformed } {
+        assert !path.starts_with("$dataDir/")
+        std.sys.Fs.read_text(path)?
+    }
+    ..
+}
+
+layer RaceDataFs(dataDir: str): std.sys.Fs needs { std.sys.Fs } {
+    fn create_dir_mode(path: str, mode: u32) fails { std.sys.IoError } {
+        std.sys.Fs.create_dir_mode(path, mode)?
+        if path == dataDir {
+            std.sys.write_text(std.path.join(path, "secret.key"), "preserve-new-secret")?
+        }
+    }
+    ..
+}
+
+layer DenyOpenFs(denyPath: str): std.sys.Fs needs { std.sys.Fs } {
+    fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } {
+        if path == denyPath { fail std.sys.io(.Denied, path) }
+        std.sys.Fs.open(path, how)?
+    }
+    ..
+}
