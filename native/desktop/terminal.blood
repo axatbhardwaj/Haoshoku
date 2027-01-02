@@ -25,6 +25,25 @@ priv fn checkDesktopCompanion(asset: str, companion: str, allowRefusal: bool = f
     if alias { fail std.sys.io(.Invalid, "$asset: aliases $companion") }
 }
 
+priv fn desktopSettingRefusal(path: str) -> Option<haoshoku_files.SettingRefusal>
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let inspection = haoshoku_files.inspectSetting(path) catch {
+        std.sys.IoError { kind: .NotFound, .. } => return .None,
+        std.sys.IoError { kind, path: failed } => fail std.sys.io(kind, failed),
+    }
+    if inspection is .Refused(reason) { .Some(reason) } else { .None }
+}
+
+priv fn wouldActivateChain(refusal: haoshoku_files.SettingRefusal, companion: str) -> bool
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !(refusal.reason is .BrokenChain) { return false }
+    let dest = haoshoku_files.physicalSettingEntry(companion)?
+    let target = refusal.path
+    if target == dest || target == "$dest.haoshoku-first-capture" ||
+        target == "$dest.bak" || target.starts_with("$dest.bak.") { return true }
+    presentDesktopCompanion(companion, true)? is .Some(setting) && setting.target == target
+}
+
 priv fn desktopBackupMessage(dest: str, backup: str) -> str {
     let name = std.path.file_name(dest) ?? dest.clone()
     "Backed up existing $name to $backup"
@@ -41,13 +60,12 @@ priv enum DesktopAssetCopy { Changed, Unchanged, ReadOnly }
 
 priv fn copyDesktopAssetWithInfo(source: str, dest: str, info: str -> ()) -> DesktopAssetCopy
     needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
-    let notice = ""
-    let result = copyDesktopAsset(source, dest, info, { message => notice = message.clone() })?
-    if !notice.is_empty() { info(notice) }
+    let (result, notices) = copyDesktopAsset(source, dest)?
+    for notice in notices { info(notice) }
     result
 }
 
-priv fn copyDesktopAsset(source: str, dest: str, info: str -> (), skipped: str -> ()) -> DesktopAssetCopy
+priv fn copyDesktopAsset(source: str, dest: str) -> (DesktopAssetCopy, Vec<str>)
     needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
     let shipped = haoshoku_files.followSettingPath(source)?
     if !(shipped.kind is .File) { fail std.sys.io(.Invalid, source) }
@@ -69,28 +87,25 @@ priv fn copyDesktopAsset(source: str, dest: str, info: str -> (), skipped: str -
             .Live(_) => .Live,
         }
         if kind != location.kind || path.target != location.target {
-            skipped(desktopSettingNotice(dest, .ChangedSinceRead { target: path.target, backup: .None }))
-            return .ReadOnly
+            return (.ReadOnly, [desktopSettingNotice(dest, .ChangedSinceRead { target: path.target.clone(), backup: .None })])
         }
         let publication: haoshoku_files.SettingDestination = if path.state is .BrokenLink(_) { .CreateLinkedTarget } else { .Target }
         haoshoku_files.publishSettingBytes(path, b"", bytes, .Some(haoshoku_files.settingMode(shipped)), publication)?
-        return .Changed
+        return (.Changed, [])
     }
     match outcome {
         .Written { target, backup, splitHardLinks } => {
+            let notices: Vec<str> = []
             if backup is .Some(saved) {
                 let message = desktopBackupMessage(dest, saved)
-                if target == physical { info(message) }
-                else { info("$message. Updated linked setting $dest at $target.") }
+                if target == physical { notices.push(message) }
+                else { notices.push("$message. Updated linked setting $dest at $target.") }
             }
-            if splitHardLinks { info(desktopHardLinkWarning(dest)) }
-            .Changed
+            if splitHardLinks { notices.push(desktopHardLinkWarning(dest)) }
+            (DesktopAssetCopy.Changed, notices)
         },
-        .Unchanged => {
-            info("${std.path.file_name(dest) ?? dest.clone()} unchanged — skipping")
-            .Unchanged
-        },
-        _ => { skipped(desktopSettingNotice(dest, outcome)); .ReadOnly },
+        .Unchanged => (DesktopAssetCopy.Unchanged, ["${std.path.file_name(dest) ?? dest.clone()} unchanged — skipping"]),
+        _ => (DesktopAssetCopy.ReadOnly, [desktopSettingNotice(dest, outcome)]),
     }
 }
 

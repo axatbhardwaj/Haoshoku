@@ -12,6 +12,7 @@ pub struct SettingLocation {
     pub target: str,
     pub fileId: Option<std.sys.FileId>,
     pub mode: Option<u32>,
+    pub isLink: bool,
 }
 pub struct SettingInput { pub location: SettingLocation, pub before: Vec<u8> }
 pub enum SettingInspection {
@@ -49,19 +50,15 @@ priv fn settingLocation(path: SettingPath) -> SettingLocation {
         .BrokenLink(_) => (.MissingTarget, .None, .None),
         .Live(stat) => (.Live, .Some(identity(stat)), .Some(settingMode(stat))),
     }
-    SettingLocation { kind: kind, target: path.target.clone(), fileId: fileId, mode: mode }
+    let isLink = path.entry is .Some(entry) && entry.kind is .Symlink
+    SettingLocation { kind: kind, target: path.target.clone(), fileId: fileId, mode: mode, isLink: isLink }
 }
 
 pub fn inspectSetting(path: str) -> SettingInspection
     needs { std.sys.Fs } fails { std.sys.IoError } {
     let snapshot = inspectSettingSnapshot(path) catch {
         SettingRefusal { reason, path: refused } => return .Refused(SettingRefusal { reason: reason, path: refused }),
-        std.sys.IoError { kind, path: failed } => {
-            if kind is .NotFound {
-                return .Refused(SettingRefusal { reason: .BrokenChain, path: failed })
-            }
-            fail std.sys.io(kind, failed)
-        },
+        std.sys.IoError { kind, path: failed } => fail std.sys.io(kind, failed),
     }
     if snapshot.state is .Live(file) {
         let fd = std.sys.Fs.open(snapshot.target, .ReadNonBlockNoFollow) catch {
@@ -122,12 +119,7 @@ pub fn updateSetting(path: str, options: SettingOptions,
     needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, E } {
     let snapshot = inspectSettingSnapshot(path) catch {
         SettingRefusal { reason, path: refused } => return .Refused(SettingRefusal { reason: reason, path: refused }),
-        std.sys.IoError { kind, path: failed } => {
-            if kind is .NotFound {
-                return .Refused(SettingRefusal { reason: .BrokenChain, path: failed })
-            }
-            fail std.sys.io(kind, failed)
-        },
+        std.sys.IoError { kind, path: failed } => fail std.sys.io(kind, failed),
     }
     let target = snapshot.target.clone()
     let observed = readSetting(snapshot) catch {
