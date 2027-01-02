@@ -1,0 +1,33 @@
+namespace haoshoku_fleet
+
+/// Whether UFW is already on, and whether standard input is a terminal to ask in.
+@derive(Copy)
+pub struct FirewallPromptState { pub active: bool, pub isTty: bool }
+
+/// Explain a firewall risk and ask whether to go on, before setupFirewall changes anything. The answer no is preselected.
+/// Without a terminal nobody is asked and the answer is no.
+pub fn firewallRiskConfirm(
+    addresses: Vec<str>,
+    risk: FirewallRisk,
+    state: FirewallPromptState,
+    warn: str -> (),
+    prompt: (str, bool) -> haoshoku_runtime.Confirmation,
+) -> Option<haoshoku_runtime.Confirmation> {
+    let address = addresses[0].clone()
+    match risk.route {
+        .TailscalePort22 | .LocalConsole => (),
+        .RiskyAddress => warn("This SSH connection does not use a Tailscale address of this machine. The firewall may cut it off."),
+        .RiskyPort => warn("This SSH connection does not use port 22. Setup allows SSH over Tailscale on port 22 only, so the firewall may block your port unless a rule allows it."),
+        .Unknown => warn("Setup could not tell how you are connected. The firewall may cut off your access."),
+    }
+    if risk.block is .Some(rule) {
+        warn("The UFW rule \"${rule.text}\" blocks or might block SSH over Tailscale. Setup does not remove it, so SSH over Tailscale may not work afterwards.")
+    }
+    if !state.isTty {
+        warn("There is no terminal to ask you in, so the firewall step is skipped and nothing is changed. Later, connect with ssh $address or use a local console, and $FIREWALL_RETRY in a terminal.")
+        return .Some(.Declined)
+    }
+    warn(if state.active { "UFW is already on, so every change applies right away." } else { "UFW is off now. The changes take effect when setup turns it on at the end." })
+    warn("Keep this session open. Afterwards, test ssh $address in a second session before you close this one.")
+    .Some(prompt("Change the firewall and turn UFW on anyway?", false))
+}
