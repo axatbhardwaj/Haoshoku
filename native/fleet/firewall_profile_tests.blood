@@ -1,0 +1,62 @@
+namespace haoshoku_fleet
+
+test "firewall stops with the profile name when its report is missing or unclear" {
+    let name = "Web app.v2+TLS"
+    let good = ufwProfileText(name, "80/tcp")
+    let none: Option<str> = .None
+    for report in [none, .Some("Profile: $name\nTitle: Web\n"), .Some(ufwProfileText("Other", "80/tcp")),
+        .Some("$good${ufwProfileText("OpenSSH", "22/tcp")}"), .Some("Profile: $name\n$good"), .Some(good.replace("Profile: $name\n", "")),
+        .Some("${good}Ports:\n  80/tcp\n"), .Some(ufwProfileText(name, "not-ports")), .Some(ufwProfileText(name, "22/tcp bad/udp")),
+        .Some(ufwProfileText(name, "")), .Some(ufwProfileText(name, "0/tcp")), .Some(ufwProfileText(name, "65536/tcp")),
+        .Some(ufwProfileText(name, "99999999999999999999/tcp")), .Some(ufwProfileText(name, "443:80/tcp"))] {
+        for (status, added) in [("Status: inactive\n", ufwAddedText("ufw allow '$name'")), (ufwStatusText("$name   ALLOW   Anywhere"), ufwAddedText("(None)"))] {
+            let asked: Vec<str> = []
+            let answer = ufwAnswer(status, added, name, report, mut asked)
+            assert ufwRefused(answer) && answer.contains("profile $name ") && asked == [name.clone()]
+        }
+    }
+}
+
+test "firewall never looks up an invalid profile name" {
+    for name in ["Web;touch /tmp/escape", "Web$(id)", "Web`id`", "-all", "all", "Web\nPorts: 80/tcp", "Wéb", " Web", ""] {
+        let asked: Vec<str> = []
+        assert ufwRefused(ufwAnswer("Status: inactive\n", ufwAddedText("ufw allow '$name'"), name, .Some(ufwProfileText(name, "80/tcp")), mut asked))
+        assert asked.is_empty()
+    }
+}
+
+test "firewall judges a profile by its ports and not by its name" {
+    for (name, ports, expected) in [("Nginx Full", "80,443/tcp", "clean"), ("Apache Full", "80/tcp 443/tcp", "clean"), ("Postfix", "25/tcp", "clean"),
+        ("UDP and web", "22/udp 80,443/tcp", "clean"), ("HTTP", "80/tcp 22/tcp", "public"), ("https", "22/tcp 80/tcp", "public"),
+        ("Out of band", "22/tcp", "public"), ("Out of band", "80,22,443/tcp", "public"), ("Out of band", "20:25/tcp", "public"),
+        ("Out of band", "22/udp 20:25/tcp", "public"), ("Out of band", "22", "public")] {
+        let report: Option<str> = .Some(ufwProfileText(name, ports))
+        for (row, rule) in [("", "ufw allow to any app '$name'"), ("", "ufw allow log-all from any to 203.0.113.5 app \"$name\""),
+            ("", "ufw limit in on eth0 to any app '$name'"), ("$name   ALLOW   Anywhere", "(None)"),
+            ("$name (v6)   LIMIT   Anywhere (v6)", "(None)"), ("203.0.113.5 $name   ALLOW   Anywhere", "(None)")] {
+            let asked: Vec<str> = []
+            assert ufwAnswer(ufwStatusText(row), ufwAddedText(rule), name, report, mut asked) == expected && asked == [name.clone()]
+        }
+    }
+}
+
+test "firewall remembers profile answers for one run and never a failed lookup" {
+    let profiles = FirewallProfiles.new()
+    let asked: u64 = 0
+    let report: Option<str> = .None
+    let added = ufwAddedText("ufw allow 'Nginx Full'\nufw allow in on eth0 to any app 'Nginx Full'")
+    let status = ufwStatusText("Nginx Full   ALLOW   Anywhere\nNginx Full (v6)   ALLOW   Anywhere (v6)")
+    for (next, calls) in [(false, 1u64), (false, 2), (true, 3), (true, 3)] {
+        if next { report = .Some(ufwProfileText("Nginx Full", "80,443/tcp")) }
+        let result = try readFirewall(status, added, mut profiles) { _ =>
+            asked += 1
+            report.clone()
+        }
+        assert result.is_ok() == next && asked == calls
+    }
+    let _ = readActiveFirewall(status, mut FirewallProfiles.new(), { _ =>
+        asked += 1
+        report.clone()
+    })?
+    assert asked == 4
+}

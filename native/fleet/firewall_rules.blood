@@ -1,0 +1,51 @@
+namespace haoshoku_fleet
+
+@derive(Copy, Eq)
+pub enum FirewallAction { Allow, Limit, Deny, Reject }
+
+/// Unstated is a saved rule without an address. It normally covers both families, but UFW writes a rule for only one the same way.
+@derive(Copy, Eq)
+pub enum FirewallFamily { Ipv4, Ipv6, Unstated }
+
+/// One incoming rule that covers TCP 22, or might. Whether another rule comes first is for the caller to judge.
+pub struct FirewallRule {
+    pub action: FirewallAction,
+    pub family: FirewallFamily,
+    /// Empty for every interface, or if it is not certain. A + at the end stands for any ending, so tailscale+ includes tailscale0.
+    pub interface: str = "",
+    /// Only for some source or destination addresses, or only from some source ports.
+    pub limited: bool = false,
+    /// The profile could not be read or the row has two meanings, so it may or may not cover SSH. Never proof of SSH.
+    pub unclear: bool = false,
+    /// The whole line from the report with its comment, safe to print.
+    pub text: str = "",
+}
+
+/// The SSH rules of each report in its own order, the only source for the answers below. Active rows follow the order in the kernel.
+/// UFW saves IPv4 rules first and leaves out IPv6 rules with the same text, so the saved order is certain for IPv4 only.
+pub struct FirewallView { pub active: bool, pub activeRules: Vec<FirewallRule>, pub savedRules: Vec<FirewallRule> }
+
+pub fn FirewallRule.permits(rule: FirewallRule) -> bool { rule.action == .Allow || rule.action == .Limit }
+
+/// Whether an incoming allow or limit rule outside tailscale0 covers SSH in either report. Blocks do not change this answer.
+pub fn FirewallView.publicSsh(view: FirewallView) -> bool {
+    view.activeRules.any({ rule => rule.permits() && !rule.unclear && rule.interface != "tailscale0" }) ||
+        view.savedRules.any({ rule => rule.permits() && !rule.unclear && rule.interface != "tailscale0" })
+}
+
+/// Whether an active allow or limit rule for SSH on tailscale0 exists for this family. It does not prove a working connection.
+pub fn FirewallView.tailnetSsh(view: FirewallView, family: FirewallFamily) -> bool {
+    view.activeRules.any({ rule => rule.permits() && !rule.unclear && rule.interface == "tailscale0" && rule.family == family })
+}
+
+priv fn ufwAction(word: str) -> Option<FirewallAction> {
+    for (name, action) in [("allow", FirewallAction.Allow), ("limit", .Limit), ("deny", .Deny), ("reject", .Reject)] { if word == name { return .Some(action) } }
+    .None
+}
+
+/// A malformed line stops, and so does an allow that cannot be read. A complete block that cannot be read stays in the list as a possible block.
+priv fn ufwUnread(mut rule: FirewallRule, reason: str, unread: bool) -> bool fails { UfwRefusal } {
+    if rule.permits() || !unread { fail UfwRefusal { reason: reason.clone(), unread } }
+    rule.unclear = true
+    true
+}

@@ -1,0 +1,117 @@
+namespace haoshoku_fleet
+
+/// Words of a saved command up to its comment. Quotes group a name and cannot touch other text.
+priv fn ufwWords(line: str) -> Vec<str> fails { UfwRefusal } {
+    let text = line.trim()
+    let words: Vec<str> = []
+    let at: u64 = 0
+    while at < text.len() {
+        let mark = text.byte(at)
+        let quoted = mark == '\'' || mark == '"'
+        let start = if quoted { at + 1 } else { at }
+        let end = std.text.skip_bytes(text, start, { b => if quoted { b != mark } else { !std.text.is_ascii_space(b) && b != '\'' && b != '"' } })
+        if quoted && end == text.len() { fail UfwRefusal { reason: "unclear quoting" } }
+        let word = text[start..end].clone()
+        at = if quoted { end + 1 } else { end }
+        if at < text.len() && !std.text.is_ascii_space(text.byte(at)) { fail UfwRefusal { reason: "unclear quoting" } }
+        if word == "comment" {
+            // UFW ends the line with a comment in single quotes. An open quote means that the text goes on in the next line.
+            let rest = text[at..text.len()].trim()
+            if rest == "'" || (rest.starts_with("'") && !rest.ends_with("'")) { fail UfwRefusal { reason: "its comment contains a line break, so remove or rewrite the comment" } }
+            break
+        }
+        words.push(word)
+        at = std.text.skip_bytes(text, at, { b => std.text.is_ascii_space(b) })
+    }
+    words
+}
+
+/// The word at a position, or an empty text after the end.
+priv fn ufwWord(words: Vec<str>, at: u64) -> str { words.get_cloned(at) ?? "" }
+
+priv fn ufwInterfaceName(name: str) -> bool {
+    if name.is_empty() || name.len() > 15 || name == "." || name == ".." { return false }
+    for c in name.chars() {
+        if c > 127 || !(std.text.is_ascii_alnum(c.to_u8()) || "_-.+,=%@".contains(std.text.from_scalar(c))) { return false }
+    }
+    true
+}
+
+/// One saved rule, or none if it does not cover incoming SSH.
+priv fn ufwSavedRule(line: str, mut profiles: FirewallProfiles, lookup: str -> Option<str>) -> Option<FirewallRule> fails { UfwRefusal } {
+    let words = ufwWords(line)?
+    let routed = ufwWord(words, 1) == "route"
+    let at: u64 = if routed { 2 } else { 1 }
+    let .Some(action) = ufwAction(ufwWord(words, at)) else { fail UfwRefusal { reason: "unknown command" } }
+    if ufwWord(words, 0) != "ufw" { fail UfwRefusal { reason: "unknown command" } }
+    at += 1
+    let rule = FirewallRule { action, family: .Unstated }
+    let covers = ufwSavedSsh(words, at, routed, mut rule, mut profiles, lookup) catch { UfwRefusal { reason, unread } => ufwUnread(mut rule, reason, unread)? }
+    if covers { .Some(rule) } else { .None }
+}
+
+/// Fill in the rule from the words after its action. True if it covers incoming SSH. Other rules need a complete form too.
+priv fn ufwSavedSsh(words: Vec<str>, start: u64, routed: bool, mut rule: FirewallRule, mut profiles: FirewallProfiles, lookup: str -> Option<str>) -> bool fails { UfwRefusal } {
+    let at = start
+    let incoming = !routed
+    if incoming && ufwWord(words, at) == "out" && at + 1 == words.len() { fail UfwRefusal { reason: "out can be a direction or a profile name", unread: true } }
+    for side in ["in", "out"] {
+        if ufwWord(words, at) != side { continue }
+        at += 1
+        incoming = incoming && side == "in"
+        if ufwWord(words, at) != "on" { continue }
+        rule.interface = ufwWord(words, at + 1)
+        if !ufwInterfaceName(rule.interface) { fail UfwRefusal { reason: "invalid interface name" } }
+        at += 2
+    }
+    if ufwOneOf(ufwWord(words, at), ["log", "log-all"]) { at += 1 }
+    if at == words.len() && !rule.interface.is_empty() { return incoming }
+    let first = ufwWord(words, at)
+    if ufwOneOf(first, ["from", "to", "proto"]) { return ufwFullRule(words, at, incoming, mut rule, mut profiles, lookup)? }
+    if at + 1 != words.len() || !rule.interface.is_empty() { fail UfwRefusal { reason: "missing or unknown words" } }
+    incoming && ufwOpensSsh(first, true, mut profiles, lookup)?
+}
+
+/// The from, to and proto parts, each at most once and in any order.
+priv fn ufwFullRule(words: Vec<str>, start: u64, incoming: bool, mut rule: FirewallRule, mut profiles: FirewallProfiles, lookup: str -> Option<str>) -> bool fails { UfwRefusal } {
+    let at = start
+    let seen: Vec<str> = []
+    let protocol = "any"
+    let port = "any"
+    let (profile, app, ports) = (false, false, false)
+    while at < words.len() {
+        let part = words[at].clone()
+        if !ufwOneOf(part, ["from", "to", "proto"]) || seen.contains(part) { fail UfwRefusal { reason: "unknown or repeated words" } }
+        seen.push(part.clone())
+        let value = ufwWord(words, at + 1)
+        at += 2
+        if part == "proto" {
+            protocol = value
+            continue
+        }
+        let bits = ufwAddressBits(value)?
+        if value != "any" && bits == 0 { fail UfwRefusal { reason: "invalid address" } }
+        if bits == 128 { rule.family = .Ipv6 } else if bits == 32 && rule.family != .Ipv6 { rule.family = .Ipv4 }
+        if bits > 0 && !value.ends_with("/0") { rule.limited = true }
+        let kind = ufwWord(words, at)
+        if kind != "port" && kind != "app" { continue }
+        let name = ufwWord(words, at + 1)
+        at += 2
+        if name.is_empty() { fail UfwRefusal { reason: "missing port or profile" } }
+        if kind == "app" { app = true } else if name != "any" {
+            if name.contains("/") || ufwPorts(name)?.is_none() { fail UfwRefusal { reason: "invalid port" } }
+            ports = true
+        }
+        if part == "to" {
+            port = name
+            profile = kind == "app"
+        } else if name != "any" { rule.limited = true }
+    }
+    if app && protocol != "any" { fail UfwRefusal { reason: "a profile cannot have a protocol" } }
+    if !ufwProtocol(protocol, rule.family == .Ipv6, ports)? || !incoming { return false }
+    if !profile { return ufwOpensSsh(port, false, mut profiles, lookup)? }
+    // A profile rule on tailscale0 was never looked up before and must not become a new stop.
+    let open = try ufwProfile(port, mut profiles, lookup)
+    rule.unclear = open is .Err(problem) && problem.unread && rule.interface == "tailscale0"
+    if rule.unclear { true } else { open? }
+}

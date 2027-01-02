@@ -1,0 +1,109 @@
+namespace haoshoku_fleet
+
+priv struct UfwRow { action: FirewallAction, to: str, from: str, incoming: bool }
+
+/// The two lines above the rules, in the C locale.
+priv fn ufwTableHead(line: str) -> bool {
+    let words = line.split_whitespace()
+    words == ["To", "Action", "From"] || words == ["--", "------", "----"]
+}
+
+/// The first action word after a destination separates the columns. All three columns have to be there.
+priv fn ufwRow(line: str) -> Option<UfwRow> {
+    let at: u64 = 0
+    while at < line.len() {
+        let start = std.text.skip_bytes(line, at, { b => std.text.is_ascii_space(b) })
+        let end = std.text.skip_bytes(line, start, { b => !std.text.is_ascii_space(b) })
+        let word = line[start..end].clone()
+        let to = line[0..start].trim()
+        if !to.is_empty() && word == std.text.ascii_upper_str(word) && ufwAction(std.text.ascii_lower_str(word)) is .Some(action) {
+            let from = line[end..line.len()].trim()
+            let direction = from.split_whitespace().get_cloned(0) ?? ""
+            if ufwOneOf(direction, ["IN", "OUT", "FWD"]) { from = from[direction.len()..from.len()].trim() }
+            return if from.is_empty() { .None } else { .Some(UfwRow { action, to, from, incoming: direction != "OUT" && direction != "FWD" }) }
+        }
+        at = end
+    }
+    .None
+}
+
+/// Split a destination from its interface, which is empty without one. UFW writes the (v6) mark before the interface.
+priv fn ufwInterface(text: str) -> (str, str) fails { UfwRefusal } {
+    let mark = text.rfind(" (v6)") ?? text.len()
+    let on = if mark < text.len() { mark + 5 } else { text.rfind(" on ") ?? mark }
+    if on == text.len() { return (text[0..mark].trim(), "") }
+    let name = if text[on..text.len()].starts_with(" on ") { text[on + 4..text.len()].trim() } else { "" }
+    if ufwInterfaceName(name) { return (text[0..std.num.min(mark, on)].trim(), name) }
+    if mark < text.len() { fail UfwRefusal { reason: "invalid interface name" } }
+    (text.clone(), "")
+}
+
+/// Split a protocol from the end of a column. A number after the slash is a prefix length.
+priv fn ufwSuffix(text: str) -> (str, str) {
+    let at = text.rfind("/") ?? return (text.clone(), "any")
+    let last = text[at + 1..text.len()].clone()
+    if ufwDigits(last) || last.contains(" ") { return (text.clone(), "any") }
+    (text[0..at].clone(), last)
+}
+
+/// One column without its mark and interface. The port is any, a port list or a profile name.
+priv struct UfwSide { bits: u64, port: str, profile: bool, protocol: str }
+
+/// A column counts only as a whole: Anywhere, or an address, a port list or profile, or both.
+priv fn ufwSide(text: str) -> UfwSide fails { UfwRefusal } {
+    let (place, protocol) = ufwSuffix(text)
+    let first = place.split_whitespace().get_cloned(0) ?? ""
+    let bits = ufwAddressBits(first)?
+    let port = if bits > 0 { place[first.len()..place.len()].trim() } else { place }
+    if (bits > 0 && port.is_empty()) || (bits == 0 && std.text.eq_ignore_ascii_case(port, "anywhere")) { port = "any" }
+    let profile = port != "any" && ufwPorts(port)?.is_none()
+    if port.contains("/") || (profile && !ufwProfileName(port)) { fail UfwRefusal { reason: "unknown address, port or profile" } }
+    UfwSide { bits, port, profile, protocol }
+}
+
+/// Whether a saved rule or an earlier row already named this target. Ports and the SSH names need no lookup.
+priv fn ufwNamedBefore(side: UfwSide, profiles: FirewallProfiles) -> bool {
+    !side.profile || ufwOneOf(std.text.ascii_lower_str(side.port), ["openssh", "ssh"]) || profiles.ssh.contains(side.port)
+}
+
+/// One active row without its comment, or none if it does not cover incoming SSH.
+priv fn ufwStatusRule(line: str, mut profiles: FirewallProfiles, lookup: str -> Option<str>) -> Option<FirewallRule> fails { UfwRefusal } {
+    let .Some(row) = ufwRow(line) else { fail UfwRefusal { reason: "unknown line" } }
+    if !row.incoming { return .None }
+    let rule = FirewallRule { action: row.action, family: .Unstated }
+    let covers = ufwStatusSsh(row, mut rule, mut profiles, lookup) catch { UfwRefusal { reason, unread } => ufwUnread(mut rule, reason, unread)? }
+    if covers { .Some(rule) } else { .None }
+}
+
+/// Fill in the rule from the columns of its row. True if it covers SSH.
+priv fn ufwStatusSsh(row: UfwRow, mut rule: FirewallRule, mut profiles: FirewallProfiles, lookup: str -> Option<str>) -> bool fails { UfwRefusal } {
+    let source = row.from.clone()
+    for mark in [" (log)", " (log-all)"] { if source.ends_with(mark) { source = source[0..source.len() - mark.len()].trim() } }
+    let marked = source.ends_with(" (v6)") || row.to.contains(" (v6)")
+    if source.ends_with(" (v6)") { source = source[0..source.len() - 5].trim() }
+    let from = ufwSide(source)?
+    let (target, interface) = ufwInterface(row.to)?
+    let read = try ufwSide(target)
+    // "Mail on LAN" is a profile on an interface or one longer name. The names already asked for decide. A marked row is never a name.
+    let second = ""
+    let longer = try ufwSide(row.to)
+    if !interface.is_empty() && longer is .Ok(whole) && (read.is_err() || ufwNamedBefore(whole, profiles)) {
+        if read is .Ok(side) && ufwNamedBefore(side, profiles) { second = whole.port.clone() } else { read = .Ok(whole.clone()) }
+        interface = ""
+    }
+    let to = read?
+    rule.interface = interface
+    // An address on either side decides the family. UFW can leave out the (v6) mark beside an address.
+    rule.family = if to.bits == 128 || from.bits == 128 || (marked && to.bits + from.bits == 0) { .Ipv6 } else { .Ipv4 }
+    rule.limited = to.bits > 0 || from.bits > 0 || from.port != "any"
+    // With a source port the protocol is shown under From only.
+    let protocol = if to.protocol == "any" { from.protocol.clone() } else { to.protocol.clone() }
+    if from.protocol != "any" && from.protocol != protocol { fail UfwRefusal { reason: "conflicting protocols" } }
+    if protocol != "any" && (to.profile || from.profile) { fail UfwRefusal { reason: "a profile cannot have a protocol" } }
+    let ports = ufwPorts(to.port)?.is_some() || ufwPorts(from.port)?.is_some()
+    if !ufwProtocol(protocol, rule.family == .Ipv6, ports)? { return false }
+    if second.is_empty() { return ufwOpensSsh(to.port, false, mut profiles, lookup)? }
+    let readings = [try ufwOpensSsh(to.port, false, mut profiles, { _ => .None }), try ufwOpensSsh(second, false, mut profiles, { _ => .None })]
+    rule.unclear = readings.any({ open => !(open is .Ok(false)) })
+    rule.unclear
+}

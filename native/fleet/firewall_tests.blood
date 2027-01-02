@@ -1,0 +1,139 @@
+namespace haoshoku_fleet
+
+priv const UFW_TAILNET_ROWS: str = "OpenSSH on tailscale0       ALLOW       Anywhere\nOpenSSH (v6) on tailscale0  ALLOW       Anywhere (v6)\n"
+priv const UFW_WEB_ROWS: str = "80/tcp                     ALLOW       Anywhere\n443/tcp (v6)               ALLOW       Anywhere (v6)\n"
+
+priv fn ufwStatusText(rows: str) -> str {
+    "Status: active\n\nTo                         Action      From\n--                         ------      ----\n$rows\n"
+}
+
+priv fn ufwAddedText(rules: str) -> str { "$UFW_ADDED_HEADER\n$rules\n" }
+
+priv fn ufwProfileText(name: str, ports: str) -> str {
+    "Profile: $name\nTitle: Fixture\nDescription: Fixture ports\n\nPorts:\n  ${ports.replace(" ", "\n  ")}\n"
+}
+
+/// One answer from synthetic text: clean, public, or the refusal message. Notes every profile asked for.
+priv fn ufwAnswer(status: str, added: str, asked_name: str, report: Option<str>, mut asked: Vec<str>) -> str {
+    let profiles = FirewallProfiles.new()
+    let view = readFirewall(status, added, mut profiles, { name =>
+        asked.push(name.clone())
+        if name == asked_name { report.clone() } else { .None }
+    }) catch { FirewallProblem { message } => return message }
+    if view.publicSsh() { "public" } else { "clean" }
+}
+
+priv fn ufwPlainAnswer(status: str, added: str) -> str {
+    let asked: Vec<str> = []
+    ufwAnswer(status, added, "", .None, mut asked)
+}
+
+/// The saved and the active view of one rule, each with the other view clean and no profile known.
+priv fn ufwSavedAnswer(rule: str) -> str { ufwPlainAnswer("Status: inactive\n", ufwAddedText(rule)) }
+priv fn ufwActiveAnswer(row: str) -> str { ufwPlainAnswer(ufwStatusText(row), ufwAddedText("(None)")) }
+
+priv fn noUfwProfile(_name: str) -> Option<str> { .None }
+
+priv fn ufwRefused(answer: str) -> bool { answer.starts_with("Cannot verify ") && answer.ends_with("; operator inspection required") }
+
+test "firewall reports public SSH from every saved rule form" {
+    for rule in ["ufw allow OpenSSH", "ufw allow ssh", "ufw allow 22/tcp", "ufw limit 22/tcp", "ufw allow 22", "ufw allow 22/TCP",
+        "ufw allow from 0.0.0.0/0 to any port 22 proto tcp", "ufw allow from ::/0 to any port 22 proto tcp",
+        "ufw allow in on eth0 to any port 22 proto tcp", "ufw allow 20:25/tcp", "ufw allow 22,80,443/tcp", "ufw allow from any",
+        "ufw allow log 22/tcp", "ufw allow in 22/tcp", "ufw allow 80/tcp\nufw allow 22/tcp\nufw allow 443/tcp"] {
+        assert ufwSavedAnswer(rule) == "public"
+    }
+}
+
+test "firewall keeps web, tailnet, UDP, outgoing, denied and routed rules clean" {
+    assert ufwSavedAnswer("(None)") == "clean"
+    for rule in ["ufw allow in on tailscale0 to any app OpenSSH", "ufw allow http", "ufw allow https/tcp", "ufw allow out 22/tcp",
+        "ufw allow 22/udp", "ufw deny 22/tcp", "ufw reject 22/tcp", "ufw route allow from any to any port 22", "ufw allow 23:80/tcp",
+        "ufw allow 80/tcp comment 'SSH 22/tcp stays on tailscale0'", "ufw allow in on tailscale0 to any port 22 proto tcp"] {
+        assert ufwSavedAnswer(rule) == "clean"
+    }
+    for action in ["DENY", "DENY IN", "REJECT", "ALLOW OUT", "LIMIT OUT", "ALLOW FWD"] { assert ufwActiveAnswer("22/tcp   $action   Anywhere") == "clean" }
+}
+
+test "firewall keeps a saved public rule when the active rules are clean" {
+    let clean = ufwStatusText("$UFW_TAILNET_ROWS$UFW_WEB_ROWS")
+    let public = ufwStatusText("$UFW_TAILNET_ROWS${"22/tcp (v6)                ALLOW       Anywhere (v6)"}")
+    let safe = ufwAddedText("ufw allow in on tailscale0 to any app OpenSSH")
+    let open = ufwAddedText("ufw allow 22/tcp\nufw allow in on tailscale0 to any app OpenSSH")
+    for _ in 0..2 {
+        let profiles = FirewallProfiles.new()
+        for (status, active) in [(clean.clone(), false), (public.clone(), true), ("Status: inactive\n", false)] {
+            for (added, saved) in [(open.clone(), true), (safe.clone(), false)] {
+                assert readFirewall(status, added, mut profiles, noUfwProfile)?.publicSsh() == (active || saved)
+            }
+        }
+        // The check after the changes sees active rules only and never clears the earlier answer by itself.
+        assert !readActiveFirewall(clean, mut profiles, noUfwProfile)?.publicSsh()
+        assert readActiveFirewall(public, mut profiles, noUfwProfile)?.publicSsh()
+    }
+}
+
+test "firewall needs active SSH rules on tailscale0 for both address families" {
+    let rows = UFW_TAILNET_ROWS.split("\n")
+    for (status, active, ipv4, ipv6) in [(ufwStatusText(UFW_TAILNET_ROWS), true, true, true), (ufwStatusText(rows[0]), true, true, false),
+        (ufwStatusText(rows[1]), true, false, true), (ufwStatusText(UFW_WEB_ROWS), true, false, false),
+        (ufwStatusText("80/tcp on tailscale0 ALLOW Anywhere\n80/tcp (v6) on tailscale0 ALLOW Anywhere (v6)"), true, false, false),
+        (ufwStatusText(UFW_TAILNET_ROWS.replace("ALLOW      ", "DENY IN    ")), true, false, false),
+        (ufwStatusText(UFW_TAILNET_ROWS.replace("ALLOW      ", "ALLOW IN   ")), true, true, true),
+        ("Status: active\n", true, false, false), ("Status: inactive\n", false, false, false)] {
+        let profiles = FirewallProfiles.new()
+        let view = readActiveFirewall(status, mut profiles, noUfwProfile)?
+        assert view.active == active && !view.publicSsh() && view.tailnetSsh(.Ipv4) == ipv4 && view.tailnetSsh(.Ipv6) == ipv6
+    }
+}
+
+test "firewall refuses an unclear state, header or line and shows the bad rule safely" {
+    let asked: Vec<str> = []
+    for status in ["", "Status: active\nStatus: inactive\n", "Status: active\nStatus: active\n", "Status: unknown\n", " Status: active\n",
+        ufwStatusText("nonsense"), ufwStatusText("22/tcp OPEN Anywhere"), ufwStatusText("80/tcp allow Anywhere"), ufwStatusText("ALLOW Anywhere")] {
+        assert ufwRefused(ufwAnswer(status, ufwAddedText("(None)"), "", .None, mut asked))
+    }
+    for added in ["", "ufw allow 80/tcp\n", "ufw status\n(None)\n", "\n$UFW_ADDED_HEADER\n(None)\n", "$UFW_ADDED_HEADER ufw allow 22/tcp\n(None)\n",
+        ufwAddedText("nonsense"), ufwAddedText("(None)\nufw allow 80/tcp"), ufwAddedText("ufw open 22/tcp"), ufwAddedText("other allow 80/tcp"), ufwAddedText("ufw allow 80/tcp 22/tcp"),
+        ufwAddedText("ufw allow to any port 80 port 22"), ufwAddedText("ufw allow to any port 80 to any port 22"),
+        ufwAddedText("ufw allow 'Web"), ufwAddedText("ufw allow 80/tcp'comment'"), ufwAddedText("ufw allow to any port"), ufwAddedText("ufw allow from any app")] {
+        assert ufwRefused(ufwAnswer("Status: inactive\n", added, "", .None, mut asked))
+    }
+    assert asked.is_empty()
+    let bad = "ufw allow in on \u{1b}[31mw\u{7}g/0\u{9b}2J\u{202e}\u{7f}\r"
+    assert ufwSavedAnswer(bad) ==
+        "Cannot verify the saved UFW rule \"ufw allow in on [31mwg/02J\": invalid interface name; operator inspection required"
+    assert ufwActiveAnswer("22/\u{1b}]0;x\u{7}esp ALLOW Anywhere") ==
+        "Cannot verify the active UFW rule \"22/]0;xesp ALLOW Anywhere\": invalid protocol or port and address combination; operator inspection required"
+}
+
+test "firewall never reads a comment as part of a rule" {
+    for (row, public, ipv4, ipv6) in [("22/tcp on tailscale0   ALLOW   Anywhere\n22/tcp on tailscale0   ALLOW   10.0.0.0/8 # also (v6)", false, true, false),
+        ("22/tcp (v6) on tailscale0   ALLOW   Anywhere (v6) # \"(v6)\"", false, false, true), ("22/tcp   DENY   Anywhere # ALLOW IN", false, false, false),
+        ("22/tcp   ALLOW   Anywhere # on tailscale0", true, false, false), ("80/tcp   ALLOW   Anywhere # 22/tcp", false, false, false),
+        ("Anywhere   ALLOW   Anywhere # 53/udp", true, false, false)] {
+        let view = readActiveFirewall(ufwStatusText(row), mut FirewallProfiles.new(), noUfwProfile)?
+        assert view.active && view.publicSsh() == public && view.tailnetSsh(.Ipv4) == ipv4 && view.tailnetSsh(.Ipv6) == ipv6
+    }
+    assert ufwActiveAnswer("Anywhere # web on tailscale0   ALLOW   Anywhere") ==
+        "Cannot verify the active UFW rule \"Anywhere # web on tailscale0   ALLOW   Anywhere\": unknown line; operator inspection required"
+    assert ufwSavedAnswer("ufw allow 80/tcp comment '(v6) ALLOW in on tailscale0 \"22/tcp\"'") == "clean"
+    assert ufwSavedAnswer("ufw allow 22/tcp comment '(v6) DENY in on tailscale0 \"80/udp'") == "public"
+    for next in ["second", "ufw allow out 80/tcp comment x"] {
+        assert ufwPlainAnswer(ufwStatusText("80/tcp   ALLOW   Anywhere # first\n$next"), ufwAddedText("ufw allow 80/tcp comment 'first\n$next'")) ==
+            "Cannot verify the saved UFW rule \"ufw allow 80/tcp comment 'first\": its comment contains a line break, so remove or rewrite the comment; operator inspection required"
+    }
+}
+
+test "firewall accepts the line forms that UFW writes" {
+    let rows: Vec<str> = ["80/tcp                     ALLOW       Anywhere                   (log) # say \"hi\"", "25 on eth0                 DENY        10.0.0.0/8",
+        "Nginx Full (v6) on eth1    LIMIT       Anywhere (v6)              (log-all)", "2001:db8::5 Nginx Full     REJECT      Nginx Full (v6)", "",
+        "22/tcp                     ALLOW OUT   Anywhere on eth0", "", "10.0.0.0/8 22 on eth1      ALLOW FWD   Anywhere on eth0", "2001:db8:1:2:3:4:5:6 80/tcp ALLOW       2001:db8::/32 1024:65535/tcp"]
+    let rules: Vec<str> = ["ufw allow log 80/tcp comment 'say \"hi\"'", "ufw deny from 10.0.0.0/8 to any port 25", "ufw limit in on eth1 log-all to any app 'Nginx Full'",
+        "ufw reject from any app 'Nginx Full' to 2001:db8::5 app 'Nginx Full'", "ufw allow out on eth0 to any port 22 proto tcp", "ufw allow out log 22/tcp",
+        "ufw route allow in on eth0 out on eth1 to 10.0.0.0/8 port 22", "ufw allow from 2001:db8::/32 port 1024:65535 to 2001:db8:1:2:3:4:5:6 port 80 proto tcp",
+        "ufw allow 'Nginx Full'", "ufw allow in on eth0 from 10.0.0.1 proto udp", "ufw allow from any app 'Nginx Full' to any port 80"]
+    let asked: Vec<str> = []
+    assert ufwAnswer(ufwStatusText(std.text.join(rows, "\n")), ufwAddedText(std.text.join(rules, "\n")), "Nginx Full",
+        .Some(ufwProfileText("Nginx Full", "80,443/tcp")), mut asked) == "clean" && asked == ["Nginx Full"]
+}

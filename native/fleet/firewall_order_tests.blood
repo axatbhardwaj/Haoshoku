@@ -1,0 +1,110 @@
+namespace haoshoku_fleet
+
+/// A short form of the list, one rule per entry, such as "deny ipv4 tailscale0 limited".
+priv fn ufwOrder(rules: Vec<FirewallRule>) -> Vec<str> {
+    let list: Vec<str> = []
+    for rule in rules {
+        let action = match rule.action { .Allow => "allow", .Limit => "limit", .Deny => "deny", .Reject => "reject" }
+        let family = match rule.family { .Ipv4 => "ipv4", .Ipv6 => "ipv6", .Unstated => "unstated" }
+        let interface = if rule.interface.is_empty() { "all" } else { rule.interface.clone() }
+        list.push("$action $family $interface${if rule.limited { " limited" } else { "" }}${if rule.unclear { " unclear" } else { "" }}")
+    }
+    list
+}
+
+/// The list of both reports, with one known profile.
+priv fn ufwOrders(rows: Vec<str>, rules: Vec<str>, name: str, ports: str) -> (Vec<str>, Vec<str>) fails { FirewallProblem } {
+    let view = readFirewall(ufwStatusText(std.text.join(rows, "\n")), ufwAddedText(std.text.join(rules, "\n")), mut FirewallProfiles.new(), { asked =>
+        if asked == name { .Some(ufwProfileText(name, ports)) } else { .None }
+    })?
+    (ufwOrder(view.activeRules), ufwOrder(view.savedRules))
+}
+
+test "firewall lists one rule with its action, family, interface and limits" {
+    for (row, rule, active, saved) in [("22/tcp   ALLOW   Anywhere", "ufw allow 22/tcp", "allow ipv4 all", "allow unstated all"),
+        ("22/tcp (v6)   LIMIT IN   Anywhere (v6)", "ufw limit OpenSSH", "limit ipv6 all", "limit unstated all"),
+        ("22   DENY   Anywhere", "ufw deny log 20:25/tcp", "deny ipv4 all", "deny unstated all"),
+        ("Anywhere (v6)   REJECT   Anywhere (v6) (log)", "ufw reject to any", "reject ipv6 all", "reject unstated all"),
+        ("OpenSSH on tailscale0   DENY   Anywhere", "ufw deny in on tailscale0", "deny ipv4 tailscale0", "deny unstated tailscale0"),
+        ("Anywhere on tailscale+   REJECT IN   Anywhere", "ufw reject in on tailscale+ log-all proto tcp", "reject ipv4 tailscale+", "reject unstated tailscale+"),
+        ("22/tcp on tailscale0   DENY   10.0.0.0/8", "ufw deny in on tailscale0 from 10.0.0.0/8 to any port 22 proto tcp", "deny ipv4 tailscale0 limited", "deny ipv4 tailscale0 limited"),
+        ("22/tcp   ALLOW   2001:db8::/32", "ufw allow from 2001:db8::/32 to any port 22 proto tcp", "allow ipv6 all limited", "allow ipv6 all limited"),
+        ("203.0.113.5 22/tcp on eth0   ALLOW   Anywhere", "ufw allow in on eth0 to 203.0.113.5 port 22 proto tcp", "allow ipv4 eth0 limited", "allow ipv4 eth0 limited"),
+        ("2001:db8::5/tcp   DENY   Anywhere (v6)", "ufw deny to 2001:db8::5 proto tcp", "deny ipv6 all limited", "deny ipv6 all limited"),
+        ("Anywhere   REJECT   53/tcp", "ufw reject from any port 53 to any proto tcp", "reject ipv4 all limited", "reject unstated all limited"),
+        ("22   ALLOW   Nginx Full", "ufw allow from any app 'Nginx Full' to any port 22", "allow ipv4 all limited", "allow unstated all limited"),
+        ("Anywhere/tcp   DENY   Anywhere/tcp", "ufw deny from 0.0.0.0/0 to any port 22", "deny ipv4 all", "deny ipv4 all"),
+        ("22 (v6)   ALLOW   Anywhere (v6) # limited", "ufw allow from ::/0 to any port 22 comment 'limited'", "allow ipv6 all", "allow ipv6 all")] {
+        let (first, second) = ufwOrders([row.clone()], [rule.clone()], "", "")?
+        assert first == [active.clone()] && second == [saved.clone()]
+    }
+}
+
+test "firewall keeps the order of each report and leaves out rules without incoming SSH" {
+    let rows: Vec<str> = ["22/tcp on tailscale0   DENY   Anywhere", "80/tcp   DENY   Anywhere", "25/tcp on tailscale0   DENY   Anywhere", "OpenSSH on tailscale0   ALLOW   Anywhere", "22/udp   DENY   Anywhere",
+        "22/tcp (v6) on tailscale0   ALLOW   Anywhere (v6)", "Nginx Full   REJECT   Anywhere", "Anywhere (v6)   REJECT   Anywhere (v6)", "22/tcp   DENY OUT   Anywhere", "22/tcp   REJECT FWD   Anywhere"]
+    let rules: Vec<str> = ["ufw allow in on tailscale0 to any port 22", "ufw deny 80/tcp", "ufw deny 25/tcp", "ufw reject 22/tcp", "ufw reject 'Nginx Full'", "ufw limit from 10.0.0.1",
+        "ufw deny out 22/tcp", "ufw route deny to any port 22", "ufw deny 22/udp", "ufw deny from ::/0"]
+    let active: Vec<str> = ["deny ipv4 tailscale0", "allow ipv4 tailscale0", "allow ipv6 tailscale0", "reject ipv6 all"]
+    let saved: Vec<str> = ["allow unstated tailscale0", "reject unstated all", "limit ipv4 all limited", "deny ipv6 all"]
+    assert ufwOrders(rows, rules, "Nginx Full", "80,443/tcp")? == (active.clone(), saved.clone())
+    let back = ([rows[rows.len() - 1 - i].clone() for i in 0..rows.len()], [rules[rules.len() - 1 - i].clone() for i in 0..rules.len()])
+    assert ufwOrders(back.0, back.1, "Nginx Full", "80,443/tcp")? ==
+        ([active[active.len() - 1 - i].clone() for i in 0..active.len()], [saved[saved.len() - 1 - i].clone() for i in 0..saved.len()])
+}
+
+test "firewall works out its answers from the two lists and never mixes them" {
+    let allow = "ufw allow in on tailscale0 to any port 22"
+    for (status, added, active, saved, public) in [
+        (ufwStatusText("22 on tailscale0   ALLOW   Anywhere\n22   DENY   Anywhere"), "ufw deny 22\n$allow", "allow ipv4 tailscale0, deny ipv4 all", "deny unstated all, allow unstated tailscale0", false),
+        ("Status: inactive\n", "$allow\nufw deny 22", "", "allow unstated tailscale0, deny unstated all", false),
+        ("Status: inactive\n", "ufw deny 22\nufw limit 22", "", "deny unstated all, limit unstated all", true),
+        (ufwStatusText("22   REJECT   Anywhere\n22 on tailscale01   LIMIT   Anywhere"), "(None)", "reject ipv4 all, limit ipv4 tailscale01", "", true),
+        (ufwStatusText("22 on tailscale0   DENY   Anywhere\n22   REJECT   Anywhere"), "ufw deny 22", "deny ipv4 tailscale0, reject ipv4 all", "deny unstated all", false)] {
+        let view = readFirewall(status, ufwAddedText(added), mut FirewallProfiles.new(), noUfwProfile)?
+        assert std.text.join(ufwOrder(view.activeRules), ", ") == active && std.text.join(ufwOrder(view.savedRules), ", ") == saved
+        assert view.publicSsh() == public && view.tailnetSsh(.Ipv4) == active.contains("allow ipv4 tailscale0") && !view.tailnetSsh(.Ipv6)
+        assert readActiveFirewall(status, mut FirewallProfiles.new(), noUfwProfile)?.savedRules.is_empty()
+    }
+}
+
+test "firewall lists an unreadable block as unclear and still refuses an unreadable public allow" {
+    for (row, rule) in [("Mail   DENY   Anywhere", "ufw deny Mail"), ("Mail (v6) on eth0   REJECT   Anywhere (v6)", "ufw reject in on eth0 to any app Mail")] {
+        let (active, saved) = ufwOrders([row.clone()], [rule.clone()], "", "")?
+        assert active.len() == 1 && active[0].ends_with(" unclear") && saved.len() == 1 && saved[0].ends_with(" unclear")
+        assert ufwRefused(ufwActiveAnswer(row.replace("DENY", "ALLOW").replace("REJECT", "LIMIT")))
+        assert ufwRefused(ufwSavedAnswer(rule.replace("deny", "allow").replace("reject", "limit")))
+    }
+    // A saved profile rule on tailscale0 was never looked up before. It must not become a new stop.
+    let rule: Vec<str> = ["ufw allow in on tailscale0 to any app OpenSSH"]
+    assert ufwOrders([], rule, "", "")?.1 == ["allow unstated tailscale0 unclear"]
+    assert ufwOrders([], rule, "OpenSSH", "22/tcp")?.1 == ["allow unstated tailscale0"] && ufwOrders([], rule, "OpenSSH", "2222/tcp")?.1.is_empty()
+    // The commands part can ask for the real ports of the profile that it is about to allow.
+    for (ports, expected) in [("22/tcp", true), ("2222/tcp", false), ("22/udp", false)] {
+        assert ufwProfile("OpenSSH", mut FirewallProfiles.new(), { name => .Some(ufwProfileText(name, ports)) })? == expected
+    }
+}
+
+test "firewall stops at a bare out and shows every rule with its comment" {
+    for action in ["allow", "limit"] {
+        assert ufwSavedAnswer("ufw $action out comment 'x'") ==
+            "Cannot verify the saved UFW rule \"ufw $action out comment 'x'\": out can be a direction or a profile name; operator inspection required"
+    }
+    assert ufwOrders([], ["ufw deny out"], "", "")?.1 == ["deny unstated all unclear"]
+    for rule in ["ufw allow out 22/tcp", "ufw allow out on eth0", "ufw allow out to any", "ufw limit out log 22", "ufw deny out OpenSSH"] { assert ufwOrders([], [rule.clone()], "", "")?.1.is_empty() }
+    let view = readFirewall(ufwStatusText("22/tcp   DENY   Anywhere   # my \u{1b}[31mnote\u{202e}"), ufwAddedText("ufw deny 22/tcp comment 'my \u{7}note'"), mut FirewallProfiles.new(), noUfwProfile)?
+    assert view.activeRules[0].text == "22/tcp   DENY   Anywhere   # my [31mnote" && view.savedRules[0].text == "ufw deny 22/tcp comment 'my note'"
+}
+
+test "firewall takes the family from an address and only otherwise from the v6 mark" {
+    // UFW leaves out the mark when an IPv6 rule has an address on one side only.
+    for (action, name) in [("ALLOW", "allow"), ("DENY", "deny")] {
+        for (to, from, family) in [("22/tcp", "2001:db8::/32", "ipv6 tailscale0 limited"), ("22/tcp", "10.0.0.0/8", "ipv4 tailscale0 limited"),
+            ("2001:db8::5 22/tcp", "Anywhere (v6)", "ipv6 tailscale0 limited"), ("Anywhere", "2001:db8::5 53/tcp", "ipv6 tailscale0 limited"),
+            ("22/tcp (v6)", "Anywhere (v6)", "ipv6 tailscale0"), ("22/tcp", "Anywhere", "ipv4 tailscale0")] {
+            let view = readActiveFirewall(ufwStatusText("$to on tailscale0   $action   $from"), mut FirewallProfiles.new(), noUfwProfile)?
+            assert ufwOrder(view.activeRules) == ["$name $family"] && !view.publicSsh()
+            assert view.tailnetSsh(.Ipv4) == (name == "allow" && family.contains("ipv4")) && view.tailnetSsh(.Ipv6) == (name == "allow" && family.contains("ipv6"))
+        }
+    }
+}
