@@ -1,0 +1,84 @@
+namespace haoshoku_tooling
+
+test "Arch setup skips uosc and Bluetooth on both worker device types" {
+    provide { std.sys.Host } {
+        for device in haoshoku_shared.DEVICE_TYPES[2..4] {
+            assert installUosc(device, .Some("/fixture/curl"), .None,
+                { _, _ => assert false; haoshoku_runtime.Outcome { code: 1 } },
+                { _ => assert false }, { _ => assert false })
+            assert enableBluetooth(device, { _, _ => assert false; .Some(true) }, .None,
+                { _, _ => assert false; haoshoku_runtime.Outcome { code: 1 } },
+                { _ => assert false }, { _ => assert false }) is .Skipped
+        }
+    }
+}
+
+test "Arch uosc uses its installer URL and warns without running a partial download" {
+    provide { std.sys.Host } {
+        for device in ["pc", "laptop"] {
+            for downloaded in [false, true] {
+                let calls: Vec<Vec<str>> = []
+                let infos: Vec<str> = []
+                let warnings: Vec<str> = []
+                let installed = installUosc(device, .Some("/fixture/curl"), .None, { argv, _ =>
+                    calls.push(argv.clone())
+                    if calls.len() == 1 {
+                        assert argv[0] == "/fixture/curl"
+                        assert argv[11] == "https://raw.githubusercontent.com/tomasklaen/uosc/HEAD/installers/unix.sh"
+                        std.sys.write_text(argv[10], "fixture script") ?? assert false
+                        haoshoku_runtime.Outcome { code: if downloaded { 0 } else { 1 } }
+                    } else {
+                        assert downloaded && argv == ["bash", calls[0][10].clone()]
+                        haoshoku_runtime.Outcome { code: 0 }
+                    }
+                }, { line => infos.push(line.clone()) }, { line => warnings.push(line.clone()) })
+                assert installed == downloaded
+                assert infos == ["Installing uosc for MPV..."]
+                assert calls.len() == (if downloaded { 2 } else { 1 })
+                assert warnings.len() == (if downloaded { 0 } else { 1 })
+            }
+        }
+    }
+}
+
+test "Arch Bluetooth distinguishes cancellation, decline, enabled and failed" {
+    let answers: Vec<Option<bool>> = [.None, .Some(false), .Some(true)]
+    for answer in answers {
+        for outcome in [
+            haoshoku_runtime.Outcome { code: 0 },
+            haoshoku_runtime.Outcome { code: 1 },
+            haoshoku_runtime.Outcome { code: 0, signal: 15 },
+            haoshoku_runtime.Outcome { code: 0, timedOut: true },
+        ] {
+            let calls: Vec<Vec<str>> = []
+            let infos: Vec<str> = []
+            let warnings: Vec<str> = []
+            let env: Option<Vec<str>> = .Some(["HOME=/fixture"])
+            let prompted: Vec<str> = []
+            let result = enableBluetooth("pc", { question, default =>
+                assert !default
+                prompted.push(question.clone())
+                answer
+            }, env, { argv, opts =>
+                assert opts.env == env && opts.ignoreInput
+                calls.push(argv.clone())
+                outcome.clone()
+            }, { line => infos.push(line.clone()) }, { line => warnings.push(line.clone()) })
+            assert prompted == ["Enable Bluetooth?"]
+            if answer is .Some(true) {
+                assert calls == [["sudo", "-n", "systemctl", "enable", "--now", "bluetooth"]]
+                assert infos == ["Enabling Bluetooth service..."]
+                if outcome.code == 0 && outcome.signal == 0 && !outcome.timedOut {
+                    assert result is .Enabled && warnings.is_empty()
+                } else {
+                    let .Failed(message) = result else { assert false; return }
+                    assert warnings == [message]
+                }
+            } else {
+                assert calls.is_empty() && infos.is_empty() && warnings.is_empty()
+                if answer.is_none() { assert result is .Cancelled }
+                else { assert result is .Declined }
+            }
+        }
+    }
+}
