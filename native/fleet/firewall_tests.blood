@@ -23,16 +23,14 @@ priv fn ufwAnswer(status: str, added: str, asked_name: str, report: Option<str>,
     if view.publicSsh() { "public" } else { "clean" }
 }
 
-/// The saved and the active view of one rule, each with the other view clean and no profile known.
-priv fn ufwSavedAnswer(rule: str) -> str {
+priv fn ufwPlainAnswer(status: str, added: str) -> str {
     let asked: Vec<str> = []
-    ufwAnswer("Status: inactive\n", ufwAddedText(rule), "", .None, mut asked)
+    ufwAnswer(status, added, "", .None, mut asked)
 }
 
-priv fn ufwActiveAnswer(row: str) -> str {
-    let asked: Vec<str> = []
-    ufwAnswer(ufwStatusText(row), ufwAddedText("(None)"), "", .None, mut asked)
-}
+/// The saved and the active view of one rule, each with the other view clean and no profile known.
+priv fn ufwSavedAnswer(rule: str) -> str { ufwPlainAnswer("Status: inactive\n", ufwAddedText(rule)) }
+priv fn ufwActiveAnswer(row: str) -> str { ufwPlainAnswer(ufwStatusText(row), ufwAddedText("(None)")) }
 
 priv fn noUfwProfile(_name: str) -> Option<str> { .None }
 
@@ -95,7 +93,7 @@ test "firewall refuses an unclear state, header or line and shows the bad rule s
         ufwStatusText("nonsense"), ufwStatusText("22/tcp OPEN Anywhere"), ufwStatusText("80/tcp allow Anywhere"), ufwStatusText("ALLOW Anywhere")] {
         assert ufwRefused(ufwAnswer(status, ufwAddedText("(None)"), "", .None, mut asked))
     }
-    for added in ["", "ufw allow 80/tcp\n", "\n$UFW_ADDED_HEADER\n(None)\n", "$UFW_ADDED_HEADER ufw allow 22/tcp\n",
+    for added in ["", "ufw allow 80/tcp\n", "ufw status\n(None)\n", "\n$UFW_ADDED_HEADER\n(None)\n", "$UFW_ADDED_HEADER ufw allow 22/tcp\n(None)\n",
         ufwAddedText("nonsense"), ufwAddedText("(None)\nufw allow 80/tcp"), ufwAddedText("ufw open 22/tcp"), ufwAddedText("other allow 80/tcp"), ufwAddedText("ufw allow 80/tcp 22/tcp"),
         ufwAddedText("ufw allow to any port 80 port 22"), ufwAddedText("ufw allow to any port 80 to any port 22"),
         ufwAddedText("ufw allow 'Web"), ufwAddedText("ufw allow 80/tcp'comment'"), ufwAddedText("ufw allow to any port"), ufwAddedText("ufw allow from any app")] {
@@ -122,14 +120,13 @@ test "firewall never reads a comment as part of a rule" {
     assert ufwSavedAnswer("ufw allow 80/tcp comment '(v6) ALLOW in on tailscale0 \"22/tcp\"'") == "clean"
     assert ufwSavedAnswer("ufw allow 22/tcp comment '(v6) DENY in on tailscale0 \"80/udp'") == "public"
     for next in ["second", "ufw allow out 80/tcp comment x"] {
-        let asked: Vec<str> = []
-        assert ufwAnswer(ufwStatusText("80/tcp   ALLOW   Anywhere # first\n$next"), ufwAddedText("ufw allow 80/tcp comment 'first\n$next'"), "", .None, mut asked) ==
+        assert ufwPlainAnswer(ufwStatusText("80/tcp   ALLOW   Anywhere # first\n$next"), ufwAddedText("ufw allow 80/tcp comment 'first\n$next'")) ==
             "Cannot verify the saved UFW rule \"ufw allow 80/tcp comment 'first\": its comment contains a line break, so remove or rewrite the comment; operator inspection required"
     }
 }
 
 test "firewall accepts the line forms that UFW writes" {
-    let rows: Vec<str> = ["80/tcp                     ALLOW       Anywhere                   (log) # say \"hi\"", "25                         DENY        10.0.0.0/8 on eth0",
+    let rows: Vec<str> = ["80/tcp                     ALLOW       Anywhere                   (log) # say \"hi\"", "25 on eth0                 DENY        10.0.0.0/8",
         "Nginx Full (v6) on eth1    LIMIT       Anywhere (v6)              (log-all)", "2001:db8::5 Nginx Full     REJECT      Nginx Full (v6)", "",
         "22/tcp                     ALLOW OUT   Anywhere on eth0", "", "10.0.0.0/8 22 on eth1      ALLOW FWD   Anywhere on eth0", "2001:db8:1:2:3:4:5:6 80/tcp ALLOW       2001:db8::/32 1024:65535/tcp"]
     let rules: Vec<str> = ["ufw allow log 80/tcp comment 'say \"hi\"'", "ufw deny from 10.0.0.0/8 to any port 25", "ufw limit in on eth1 log-all to any app 'Nginx Full'",
