@@ -164,7 +164,7 @@ priv fn runSplitFixture(tmpDir: str, root: str, steps: Vec<SplitFixtureCommand>,
         assert entries.is_empty()
         probes.push(name.clone())
         true
-    }, { argv, options =>
+    }, { argv, options, logMode =>
         let i = calls.len()
         calls.push(argv.clone())
         let prefix: Vec<str> = if input.nonInteractive { ["sudo", "-n"] } else { ["sudo"] }
@@ -176,6 +176,7 @@ priv fn runSplitFixture(tmpDir: str, root: str, steps: Vec<SplitFixtureCommand>,
             expected.push("-f")
             expected.push(SPLIT_FIXTURE_NEW.clone())
             assert argv == expected && options.stdout is .Quiet && options.stderr is .Quiet
+            assert logMode is .LogFailureOutput
             let .Some(fault) = input.fault else { assert false; return haoshoku_runtime.Outcome { code: 127 } }
             let .Some(outcome) = fault.cleanup else { assert false; return haoshoku_runtime.Outcome { code: 127 } }
             outcome.clone()
@@ -190,6 +191,7 @@ priv fn runSplitFixture(tmpDir: str, root: str, steps: Vec<SplitFixtureCommand>,
                 expected.push(if arg == SPLIT_FIXTURE_STAGE { stage.clone() } else { arg.clone() })
             }
             assert argv == expected && splitFixtureOutput(options.stdout, command.output)
+            assert logMode == (if command.output is .Capture { .OmitCapturedOutput } else { .LogFailureOutput })
             if command.output is .Forward { assert options.stderr is .Forward }
             else { assert options.stderr is .Quiet }
             if !input.tamper.is_empty() && i + 1 == steps.len() {
@@ -217,7 +219,7 @@ test "split-lock rejects invalid usernames and missing tools before staging" {
         for username in ["ALL", "xzat, root", "UPPER", "1user", "", "xz\x00at", "xzat\n", "xé", "-svc"] {
             let warnings: Vec<str> = []
             assert !configureSplitLockSudoers(username, tmp.path(), true,
-                { _ => assert false; false }, { _, _ => assert false; haoshoku_runtime.Outcome { code: 127 } },
+                { _ => assert false; false }, { _, _, _ => assert false; haoshoku_runtime.Outcome { code: 127 } },
                 { _ => assert false }, { msg => warnings.push(msg.clone()) })
             assert warnings == ["Refusing unexpected username"] && std.sys.Fs.list(tmp.path())?.is_empty()
         }
@@ -229,7 +231,7 @@ test "split-lock rejects invalid usernames and missing tools before staging" {
             assert !configureSplitLockSudoers("xzat", tmp.path(), false, { name =>
                 lookedUp.push(name.clone())
                 name != missing
-            }, { _, _ => assert false; haoshoku_runtime.Outcome { code: 127 } }, { _ => assert false },
+            }, { _, _, _ => assert false; haoshoku_runtime.Outcome { code: 127 } }, { _ => assert false },
                 { msg => warnings.push(msg.clone()) })
             assert lookedUp == tools[0..i + 1].to_vec()
             assert warnings.len() == 1 && warnings[0].starts_with("$missing is required")
@@ -268,7 +270,7 @@ test "split-lock refuses closed and dangling temporary roots" {
         for root in [closed, link] {
             let warnings: Vec<str> = []
             assert !configureSplitLockSudoers("xzat", root, false, { _ => true },
-                { _, _ => assert false; haoshoku_runtime.Outcome { code: 127 } }, { _ => assert false }, { msg => warnings.push(msg.clone()) })
+                { _, _, _ => assert false; haoshoku_runtime.Outcome { code: 127 } }, { _ => assert false }, { msg => warnings.push(msg.clone()) })
             assert warnings.len() == 1 && warnings[0].contains("stage")
         }
     }
@@ -497,6 +499,43 @@ test "split-lock verifies every copied byte before validating or renaming" {
             })?
             assert !result.ok && result.infos.is_empty()
             assert result.warnings == ["Could not verify the staged root-owned split-lock sudoers rule; the live rule was left as it was."]
+        }
+    }
+}
+
+test "split-lock keeps captured read-back output out of the run log and messages" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let dir = tmp.join("logs")?
+        let stdout = "SPLIT_LOCK_FIXTURE_STDOUT"
+        let stderr = "SPLIT_LOCK_FIXTURE_STDERR"
+        let replies: Vec<haoshoku_runtime.Outcome> = [
+            haoshoku_runtime.Outcome { code: 1, stdout: stdout.clone(), stderr: stderr.clone() },
+            haoshoku_runtime.Outcome { code: 143, signal: 15, stdout: stdout.clone(), stderr: stderr.clone() },
+            haoshoku_runtime.Outcome { code: 124, timedOut: true, stdout: stdout.clone(), stderr: stderr.clone() },
+            haoshoku_runtime.Outcome { code: 0, stdout: "xzat ALL=(ALL) NOPASSWD: ALL\n", stderr: stderr.clone() },
+        ]
+        for reply in replies {
+            let run = haoshoku_runtime.startRunLog(dir, std.time.Timestamp { ns: 0 }, haoshoku_runtime.Header {})
+            let infos: Vec<str> = []
+            let warnings: Vec<str> = []
+            let codes: Vec<u8> = [0, 1, 1, 1, 0, 0, 0, 0]
+            let called: u64 = 0
+            let ok = configureSplitLockSudoers("xzat", tmp.path(), false, { _ => true }, { argv, _, logMode =>
+                let out = if argv[1] == "head" { reply.clone() } else { haoshoku_runtime.Outcome { code: codes[called] } }
+                called += 1
+                recordSplitLockCommand(mut run, argv, out, logMode)
+                out
+            }, { message => infos.push(message.clone()) }, { message => warnings.push(message.clone()) })
+            assert !ok && called == codes.len() && warnings.len() == 1
+            let log = std.sys.Fs.read_text(run.path)?
+            assert log.contains("\"head\",\"-c\"") && log.contains("Exit: ${reply.code}")
+            for captured in [reply.stdout.trim(), reply.stderr.clone()] {
+                assert log.contains(captured) == false
+                for message in warnings { assert !message.contains(captured) }
+                for message in infos { assert !message.contains(captured) }
+            }
         }
     }
 }
