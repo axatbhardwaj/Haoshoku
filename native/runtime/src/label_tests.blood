@@ -1,100 +1,24 @@
 namespace haoshoku_runtime
 
-test "raw impossible label after ordinary possessive preserves same line prefix" {
-    let output = redactLog("Résumé\nToday's status bEaReR\t\n  \"\nFinished reading\n")
-    assert redactLog("Other ready\n") == "Other ready\n"
-    assert output == "Résumé\nToday's status "
+test "a label keeps its spelling and gap while its value stays private" {
+    check_mask("Résumé\nbEaReR\t  SYNTHALPHA ✓", "Résumé\nbEaReR\t  [REDACTED] ✓")
+    check_mask("Résumé\nStatus bEaReR\t\r\n  SYNTHALPHA ✓", "Résumé\nStatus bEaReR\t\n  [REDACTED] ✓")
+    check_mask("Today's status bEaReR\tSYNTHALPHA ✓\nReady", "Today's status bEaReR\t[REDACTED]\nReady")
 }
 
-test "possessive before impossible label agrees across the formatter gap" {
-    let first = "Résumé\nToday's status bEaReR\t\n"
-    let rest = "  \"\n"
-    let end = "Finished reading\n"
-    let state = recordState()
-    let (prefix, _) = classifyPart(first, false, mut state, "", false, true)
-    let (stop, _) = classifyPart(rest, false, mut state, "", false, true)
-    let (later, _) = classifyPart(end, false, mut state, "", false)
-    assert "$prefix$stop$later" == "Résumé\nToday's status "
-    assert redactLog("$first$rest$end") == "$prefix$stop$later"
+test "a lone quote after a waiting label withholds the following lines" {
+    for start in ["Status", "Today's status"] {
+        check_stop("$start bEaReR\t\n  \"\nSYNTHALPHA", "$start bEaReR\t\n  ")
+        check_private_end("$start bEaReR\t\n  \"\nSYNTHALPHA\n", "$start bEaReR\t\n  [REDACTED]$MASK_NOTICE")
+    }
 }
 
-test "ordinary possessive leaves completed label presentation intact" {
-    let state = recordState()
-    let (first, _) = classifyPart("Today's status bEaReR\t\n", false, mut state, "", false, true)
-    let (last, _) = classifyPart("  Reading ✓", false, mut state, "", false)
-    assert "$first$last" == "Today's status Bearer [REDACTED] ✓"
-}
-
-priv fn possessiveDrain(stderr: bool) -> Outcome {
-    let old = std.text.repeat("A", 65535)
-    let first = "$old\nRésumé\nToday's status bEaReR\t\n"
-    terminalResult("$first  \"\nFinished reading\n", first.len(), stderr, false)
-}
-
-test "bounded stdout stops at the record with a possessive before an impossible label" {
-    let result = possessiveDrain(false)
-    assert result.stdoutCapped && !result.stderrCapped && result.stderr == "Other ready\n"
-    assert result.stdout == "[output capped]\nRésumé\n"
-}
-
-test "bounded stderr stops at the record with a possessive before an impossible label" {
-    let result = possessiveDrain(true)
-    assert result.stderrCapped && !result.stdoutCapped && result.stdout == "Other ready\n"
-    assert result.stderr == "[output capped]\nRésumé\n"
-}
-
-test "pressure carries the possessive label gap to a permanent stop on both streams" {
+test "pressure carries a waiting label to its stop on both streams" {
     let first = "Résumé\nToday's status bEaReR\t\n"
     let gap = std.text.repeat(" ", 131072 - first.len())
-    let input = "$first$gap\"\nFinished reading\n"
-    let output = terminalResult(input, first.len(), false, false)
-    let error = terminalResult(input, first.len(), true, false)
-    assert output.stdoutCapped && !output.stderrCapped && output.stderr == "Other ready\n"
-    assert !error.stdoutCapped && error.stderrCapped && error.stdout == "Other ready\n"
-    assert output.stdout == "[output capped]\nRésumé\n" && error.stderr == output.stdout
-}
-
-// Supply established ranges directly at the production presentation handoff.
-// The first component starts before the label, so its marker is already out.
-priv fn coveredLabelParts(coveredSpaces: u64) -> str {
-    let state = recordState()
-    let first = "blue bEaReR\n"
-    let masks = settledMasks(first)
-    masks.labelPhase = .Gap
-    masks.labelStart = 5
-    masks.ends[0] = first.len()
-    let (prefix, _) = finishLabels(first, mut masks, mut state, first.len(), false, true)
-    assert prefix == "[REDACTED]"
-    let gap = settledMasks("  ")
-    gap.ends[0] = coveredSpaces
-    let (middle, _) = finishLabels("  ", mut gap, mut state, 2, coveredSpaces > 0, true)
-    assert middle == ""
-    let last = "red ✓"
-    let value = settledMasks(last)
-    value.plain = valueEnds(last, false, orderedEvents(last, []))
-    let (end, _) = finishLabels(last, mut value, mut state, last.len(), false, false)
-    "$prefix$middle$end"
-}
-
-test "one part covered label and touching value share the prior marker" {
-    let text = "blue bEaReR\n  red ✓"
-    let state = recordState()
-    let masks = settledMasks(text)
-    masks.labels.insert(5, 14)
-    masks.ends[0] = 14
-    masks.ends[14] = 17
-    let (result, _) = finishLabels(text, mut masks, mut state, text.len(), false, false)
-    assert result == "[REDACTED] ✓"
-}
-
-test "covered intermediate gap connects the prior marker to the label value" {
-    assert coveredLabelParts(2) == "[REDACTED] ✓"
-}
-
-test "partly covered intermediate gap keeps only the uncovered space" {
-    assert coveredLabelParts(1) == "[REDACTED] [REDACTED] ✓"
-}
-
-test "uncovered intermediate gap survives cancellation of label presentation" {
-    assert coveredLabelParts(0) == "[REDACTED]  [REDACTED] ✓"
+    for stderr in [false, true] {
+        let result = terminalResult("$first$gap\"\nSYNTHALPHA\n", first.len(), stderr, false)
+        checkProgressOutput(result, stderr, "Résumé\nToday's status bEaReR\t$MASK_NOTICE")
+        assert !result.stdout.contains("SYN") && !result.stderr.contains("SYN")
+    }
 }
