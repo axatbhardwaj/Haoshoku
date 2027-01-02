@@ -144,3 +144,46 @@ test "serialized JSON without a private key stays readable" {
         check_mask("$line\nReady", "$line\nReady", [])
     }
 }
+
+test "a YAML tag or anchor behind any gap withholds the lines below it" {
+    for (key, tag) in [("api_token:  ", "&tok |"), ("token:\t", "&anch"), ("api_token :  ", "&tok"), ("api_token:  ", "!vault |"),
+        ("api_token:  ", "!!str"), ("token:\t", "!secret"), ("token: \t ", "&a !!str >-"), ("\"password\":  ", "!vault |")] {
+        check_mask("$key$tag\n  SYNTH_VAL", "$key[REDACTED]$MASK_NOTICE", ["SYN", "VAL"])
+    }
+    for (gap, tag) in [("  ", "!vault |"), ("\t", "&tok |"), ("  ", "&tok"), ("  - ", "!vault |"), ("  - ", "&tok |"), ("  - ", "&tok")] {
+        let safe = redactLog("password:\n$gap$tag\n    SYNTH_VAL")
+        assert safe.starts_with("password:\n") && safe.ends_with("[REDACTED]$MASK_NOTICE") && !safe.contains("SYN") && !safe.contains("VAL")
+    }
+    for start in ["token=", "--token ", "Bearer "] {
+        check_mask("$start&tok\nSYNTH_VAL", "$start[REDACTED]$MASK_NOTICE", ["SYN", "VAL"])
+    }
+    // Without a YAML key a leading mark is part of an ordinary value.
+    for start in ["token=", "--password "] {
+        check_mask("$start!SYNTH_VAL ok\nReady", "$start[REDACTED] ok\nReady", ["SYN", "VAL"])
+    }
+}
+
+test "only the matching bracket closes a command substitution" {
+    for value in ["$$(echo }", "$${var:-)", "$$(echo $${a)", "$${a:-$$(b}", "$$( (a) b", "$$(echo ')' x", "$$(echo '\\'; echo ')'", "$$(a \"$$(b \"c)d\" e"] {
+        check_mask("token=$value\nSYNTH_VAL", "token=[REDACTED]$MASK_NOTICE", ["SYN", "VAL"])
+    }
+    for value in ["$$(echo SYNTH_VAL)", "$${var:-SYNTH_VAL}", "$$(echo $${a:-SYNTH_VAL})", "$$( (echo SYNTH_VAL) )", "$$(echo \"SYNTH_VAL)\")",
+        "\"$$(echo SYNTH_VAL)\""] {
+        check_mask("token=$value keep\nnext", "token=[REDACTED]\nnext", ["SYN", "VAL"])
+    }
+}
+
+test "escaped and quoted backticks cannot close a later one" {
+    for (before, value) in [("", "foo\\\\`cat"), ("echo \\`foo ", "`cat"), ("echo '`' ", "`cat"), ("echo \"`\" ", "`cat"),
+        ("echo '\\`' ", "`cat"), ("don't '`' ", "`cat"), ("echo `a` '`' ", "`cat"), ("", "`echo '`' x"), ("", "`echo \\` x"), ("", "\\`cat"),
+        ("", "foo\\\x1b[0m`cat")] {
+        check_mask("${before}token=$value\nSYNTH_VAL`", "${before}token=[REDACTED]$MASK_NOTICE", ["SYN", "VAL"])
+    }
+}
+
+test "a closed backtick command keeps the next line readable" {
+    for (before, after) in [("echo `cmd token=", "SYNTH_VAL` keep"), ("\"run `cmd token=", "SYNTH_VAL` keep\""), ("it's `cmd token=", "SYNTH_VAL` keep"),
+        ("echo `a` token=", "`SYNTH_VAL` keep"), ("echo '`' `cmd token=", "SYNTH_VAL` '`' keep"), ("token=", "`echo \\`SYNTH_VAL\\`` keep")] {
+        check_mask("$before$after\nnext", "$before[REDACTED]\nnext", ["SYN", "VAL"])
+    }
+}
