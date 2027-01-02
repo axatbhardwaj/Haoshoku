@@ -123,58 +123,100 @@ test "Zed export leaves linked themes intact with both names and continues regul
     }
 }
 
-test "Zed export refuses aliases to raw settings before any affected transfer writes" {
+priv fn expectZedAliasRefusal(root: str, paths: ZedPaths, sync: bool, first: str, second: str, target: str)
+    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, std.Malformed } {
+    let before = parityTree(root)?
+    for _ in 0..2 {
+        let warnings: Vec<str> = []
+        let receipts: Vec<str> = []
+        if sync { syncZedConfigWithWarnings(paths, { msg => warnings.push(msg.clone()) })? }
+        else {
+            backupZedConfigWithInfo(paths, { msg => warnings.push(msg.clone()) }, { msg => receipts.push(msg.clone()) })?
+        }
+        assertSameParityTree(root, before)?
+        assert warnings.len() == 1 && receipts.is_empty()
+        assert zedNoteHas(warnings, [first.clone(), second.clone(), target.clone()])
+        assert !warnings[0].contains("synthetic-private")
+    }
+}
+
+test "Zed export refuses an alias anywhere before publishing settings or assets" {
     provide { std.sys.Host } {
         let temp = std.r#test.TempDir.new()?
         defer temp.close()?
-        for scenario in ["keymap-link", "theme-hard-link", "legacy-original", "hard-linked-original",
-            "sanitized-output", "settings-to-keymap", "same-export"] {
+        for (scenario, left, right) in [
+            ("keymap-link", "live/settings.json", "live/keymap.json"),
+            ("theme-hard-link", "live/settings.json", "live/themes/raw.json"),
+            ("legacy-original", "live/settings.json", "saved/settings.json.orig"),
+            ("hard-linked-original", "live/settings.json", "saved/settings.json.orig"),
+            ("sanitized-output", "saved/settings.json", "saved/keymap.json"),
+            ("settings-to-keymap", "live/keymap.json", "saved/settings.json"),
+            ("same-export", "live/settings.json", "saved/settings.json"),
+            ("missing-target", "saved/settings.json", "saved/keymap.json"),
+        ] {
             let root = temp.join(scenario)?
             let paths = zedFixturePaths(root)
             let live = paths.zedConfigDir
             let saved = paths.backupDir
+            let first = "$root/$left"
+            let second = "$root/$right"
             let raw = r#"{"token":"synthetic-private-value","keep":1}"#
-            let original = "$live/settings.json"
-            let copy = "$saved/settings.json"
-            desktopFixture(original, raw, 0o600)?
             desktopFixture("$live/themes/independent.json", "independent")?
-            std.sys.Fs.make_dir_all("$saved/themes")?
-            match scenario {
-                "keymap-link" => std.sys.Fs.symlink(original, "$live/keymap.json")?,
-                "theme-hard-link" => std.sys.Fs.link_os(std.path.OsPath.from_str(original),
-                    std.path.OsPath.from_str("$live/themes/raw.json"))?,
-                "legacy-original" | "hard-linked-original" => {
-                    desktopFixture("$root/target", "prior")?
-                    std.sys.Fs.symlink("$root/target", copy)?
-                    if scenario == "legacy-original" { std.sys.Fs.symlink(original, "$copy.orig")? }
-                    else { std.sys.Fs.link_os(std.path.OsPath.from_str(original), std.path.OsPath.from_str("$copy.orig"))? }
-                },
-                "settings-to-keymap" => {
-                    desktopFixture("$live/keymap.json", "personal keymap", 0o600)?
-                    std.sys.Fs.symlink("$live/keymap.json", copy)?
-                },
-                "sanitized-output" => {
-                    desktopFixture(copy, r#"{"keep":0}"#)?
-                    desktopFixture("$live/keymap.json", "new keymap")?
-                    std.sys.Fs.symlink(copy, "$saved/keymap.json")?
-                },
-                _ => std.sys.Fs.symlink(original, copy)?,
+            if scenario == "keymap-link" {
+                desktopFixture("$root/raw-settings", raw, 0o600)?
+                std.sys.Fs.symlink("$root/raw-settings", "$live/settings.json")?
+            } else {
+                desktopFixture("$live/settings.json", raw, 0o600)?
+                desktopFixture("$live/keymap.json", "personal keymap", 0o600)?
             }
-            let notes: Vec<str> = []
-            backupZedConfig(paths, { msg => notes.push(msg.clone()) })?
-            assert !std.text.join(notes, "\n").contains("synthetic-private")
-            assert zedNoteHas(notes, ["aliases"]) || zedNoteHas(notes, ["same file"]) || zedNoteHas(notes, ["backup could not be saved"])
-            assert std.sys.Fs.read_text(original)? == raw
-            assert std.sys.Fs.read_text("$saved/themes/independent.json")? == "independent"
-            assert !std.sys.Fs.exists("$saved/themes/raw.json")?
-            assert !std.sys.Fs.exists("$copy.haoshoku-first-capture")?
-            if scenario == "settings-to-keymap" {
-                assert std.sys.Fs.read_text("$live/keymap.json")? == "personal keymap"
-                assert !std.sys.Fs.exists("$copy.bak")?
-            } else if scenario.ends_with("-original") { assert std.sys.Fs.read_text("$root/target")? == "prior" }
-            else if scenario == "same-export" { assert std.sys.Fs.read_link(copy)? == original }
-            else { assert !std.sys.Fs.read_text(copy)?.contains("synthetic-private") }
+            if right.starts_with("saved/") { std.sys.Fs.make_dir_all(saved)? }
+            if scenario.ends_with("-original") {
+                desktopFixture("$root/prior-export", "prior")?
+                std.sys.Fs.symlink("$root/prior-export", "$saved/settings.json")?
+            } else if scenario == "sanitized-output" { desktopFixture(first, r#"{"keep":0}"#)? }
+            if scenario == "missing-target" {
+                std.sys.Fs.symlink("./themes/missing", first)?
+                std.sys.Fs.symlink("$saved/themes/missing", second)?
+            } else if scenario.starts_with("hard-linked") || scenario == "theme-hard-link" {
+                std.sys.Fs.link_os(std.path.OsPath.from_str(first), std.path.OsPath.from_str(second))?
+            } else { std.sys.Fs.symlink(first, second)? }
+
+            let target = if scenario == "missing-target" { "$saved/themes/missing" } else { std.sys.Fs.resolve(first)? }
+            expectZedAliasRefusal(root, paths, false, first, second, target)?
+            if scenario == "keymap-link" {
+                std.sys.Fs.remove(second)?
+                backupZedConfig(paths, { _ => () })?
+                assert std.sys.Fs.read_text("$saved/themes/independent.json")? == "independent"
+                assert !std.sys.Fs.read_text("$saved/settings.json")?.contains("synthetic-private")
+            }
         }
+    }
+}
+
+test "Zed sync refuses a theme alias to live settings before syncing any file" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close()?
+        let root = temp.path()
+        let paths = zedFixturePaths(root)
+        let live = paths.zedConfigDir
+        let saved = paths.backupDir
+        let theme = "$saved/themes/linked.json"
+        let target = "$root/live-settings"
+        desktopFixture(target, "personal settings", 0o600)?
+        std.sys.Fs.make_dir_all(live)?
+        std.sys.Fs.symlink(target, "$live/settings.json")?
+        desktopFixture("$saved/settings.json", "shipped settings")?
+        desktopFixture("$saved/keymap.json", "shipped keymap")?
+        desktopFixture("$saved/themes/independent.json", "shipped theme")?
+        std.sys.Fs.symlink("$live/settings.json", theme)?
+
+        expectZedAliasRefusal(root, paths, true, "$live/settings.json", theme, target)?
+        std.sys.Fs.remove(theme)?
+        syncZedConfig(paths)?
+        assert std.sys.Fs.read_text(target)? == "shipped settings"
+        assert std.sys.Fs.read_text("$live/keymap.json")? == "shipped keymap"
+        assert std.sys.Fs.read_text("$live/themes/independent.json")? == "shipped theme"
     }
 }
 
