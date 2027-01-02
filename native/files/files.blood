@@ -6,13 +6,13 @@ pub struct CopyOptions {
     pub timestamp: Option<i64> = .None
 }
 
-/// Save a live file's bytes beside the requested entry and return the reserved backup path.
-pub fn backupFile(path: str) -> Option<str>
+/// Save the bytes the caller already read and checked beside `path` and return the reserved
+/// backup path. The file is not read again, because another program may have changed it since.
+/// `mode` is the mode of the file those bytes came from, never that of a link.
+pub fn backupFile(path: str, bytes: [u8], mode: u32) -> str
     needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
-    if fileTarget(path)?.is_none() { return .None }
-    let (bytes, mode) = readBackupSource(path)?
     let stamp = std.sys.Clock.wall().ns / 1000000
-    .Some(backups(path, bytes, mode & 0o666, stamp)?)
+    backups(path, bytes, mode & 0o666, stamp)?
 }
 
 pub fn safeCopyFile(src: str, dest: str, options: CopyOptions) -> bool
@@ -186,7 +186,7 @@ priv fn readBackupSource(path: str) -> (Vec<u8>, u32)
     (contents.into_vec(), std.sys.Fs.stat_fd(fd)?.mode.to_u32())
 }
 
-priv fn backups(dest: str, previous: Vec<u8>, mode: u32, stamp: i64) -> str
+priv fn backups(dest: str, previous: [u8], mode: u32, stamp: i64) -> str
     needs { std.sys.Fs } fails { std.sys.IoError } {
     let capture = "${dest}.haoshoku-first-capture"
     if entryId(capture)?.is_none() {
@@ -210,7 +210,7 @@ priv fn backups(dest: str, previous: Vec<u8>, mode: u32, stamp: i64) -> str
 }
 
 /// Only EEXIST from exclusive creation means a different writer won.
-priv fn reserve(path: str, bytes: Vec<u8>, mode: u32) -> bool
+priv fn reserve(path: str, bytes: [u8], mode: u32) -> bool
     needs { std.sys.Fs } fails { std.sys.IoError } {
     let name = std.path.OsPath.from_str(path)
     let fd = std.sys.Fs.open_mode_os(name, .CreateNew, 0o600) catch {

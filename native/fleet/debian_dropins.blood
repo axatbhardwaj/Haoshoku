@@ -13,7 +13,22 @@ priv struct DebianDropIn {
     name: str,
     bytes: Option<Vec<u8>>,
     before: Option<Vec<u8>>,
+    beforeMode: u32,
     entry: Option<std.sys.Stat>,
+}
+
+// Read the bytes and their mode from the same descriptor. A link entry's own mode is always open.
+priv fn readDebianDropIn(path: str) -> Option<(Vec<u8>, u32)>
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .ReadNonBlock) catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is .NotFound { return .None }
+            fail std.sys.io(kind, "")
+        }
+    }
+    defer std.sys.Fs.close(move fd)?
+    let bytes = std.sys.Fs.read_regular_bounded_fd(fd, std.u64.MAX)?.into_vec()
+    .Some((bytes, std.sys.Fs.stat_fd(fd)?.mode.to_u32()))
 }
 
 priv fn publishDebianDropIn(path: str, bytes: Vec<u8>, mode: Option<u32>, createMode: u32)
@@ -55,15 +70,21 @@ priv fn configureDebianDropIns(home: str, uid: u64, tailscaleContent: str,
                 return .Some("Cannot read T3 drop-in $name: a folder occupies the name. Check the service directory before retrying.")
             }
             action = "read T3 drop-in $name"
-            let before = if name == T3_SERVE_DROP_IN {
+            let before: Option<Vec<u8>> = .None
+            let beforeMode: u32 = 0
+            if name == T3_SERVE_DROP_IN {
                 match readT3ServeDropIn(home) {
-                    .Read(bytes, _) => {
+                    .Read(bytes, mode) => {
                         if bytes != expectedTailscale { return .Some(serveChanged.clone()) }
-                        bytes.clone()
+                        before = bytes.clone()
+                        beforeMode = mode ?? 0
                     },
                     .Held(reason) => return .Some(reason.clone()),
                 }
-            } else { readDebianFile(path)? }
+            } else if readDebianDropIn(path)? is .Some((bytes, mode)) {
+                before = .Some(bytes)
+                beforeMode = mode
+            }
             let link = if entry is .Some(stat) { stat.kind is .Symlink } else { false }
             if link && before.is_none() {
                 action = "resolve the link for T3 drop-in $name"
@@ -80,7 +101,7 @@ priv fn configureDebianDropIns(home: str, uid: u64, tailscaleContent: str,
                 let fd = std.sys.Fs.open(path, .ReadWriteNoFollow)?
                 std.sys.Fs.close(move fd)?
             }
-            edits.push(DebianDropIn { name: name.clone(), bytes, before, entry })
+            edits.push(DebianDropIn { name: name.clone(), bytes, before, beforeMode, entry })
         }
         match readT3ServeDropIn(home) {
             .Read(bytes, mode) => {
@@ -90,14 +111,11 @@ priv fn configureDebianDropIns(home: str, uid: u64, tailscaleContent: str,
             .Held(reason) => return .Some(reason.clone()),
         }
         for edit in edits {
-            if edit.before.is_none() { continue }
-            let saved = haoshoku_files.backupFile("$dir/${edit.name}") catch {
+            let .Some(prior) = edit.before else { continue }
+            let saved = haoshoku_files.backupFile("$dir/${edit.name}", prior, edit.beforeMode) catch {
                 std.sys.IoError { kind, .. } => return .Some("Cannot back up T3 drop-in ${edit.name}: ${kind.message()}. Check the service directory before retrying.")
             }
-            let .Some(path) = saved else {
-                return .Some("No backup was saved for T3 drop-in ${edit.name}. Inspect the service directory before retrying.")
-            }
-            info("Backed up T3 service drop-in to ${std.path.OsPath.from_str(path).display_safe()}")
+            info("Backed up T3 service drop-in to ${std.path.OsPath.from_str(saved).display_safe()}")
         }
         for edit in edits {
             let path = "$dir/${edit.name}"

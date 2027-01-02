@@ -23,9 +23,9 @@ test "backupFile saves regular bytes and returns a fresh collision suffix on rer
         let liveId = entryId(path)?
         let origId = entryId(orig)?
 
-        assert backupFile(path)? == .Some(slot.clone())
+        assert backupFile(path, bytes, 0o600)? == slot
         fixture("${slot}.1", "occupied", 0o640)?
-        assert backupFile(path)? == .Some("${slot}.2")
+        assert backupFile(path, bytes, 0o600)? == "${slot}.2"
         for saved in ["${path}.bak", slot.clone(), "${slot}.2"] {
             assert std.sys.Fs.read(saved)? == bytes
             assert permissions(saved)? == 0o600
@@ -41,7 +41,7 @@ test "backupFile saves regular bytes and returns a fresh collision suffix on rer
     }
 }
 
-test "backupFile saves target bytes beside a link in a linked folder" {
+test "backupFile saves target bytes without execute bits beside a link in a linked folder" {
     provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed } {
         let tmp = std.r#test.TempDir.new()?
         defer tmp.close()?
@@ -52,16 +52,16 @@ test "backupFile saves target bytes beside a link in a linked folder" {
         std.sys.Fs.symlink("storage", "$root/prefs")?
         std.sys.Fs.symlink("../bridge", path)?
         std.sys.Fs.symlink("target", "$root/bridge")?
-        fixture(target, "linked settings", 0o640)?
+        fixture(target, "linked settings", 0o755)?
         let linkId = entryId(path)?
         let targetId = entryId(target)?
         let stamp = std.sys.Clock.wall().ns / 1000000
 
-        assert backupFile(path)? == .Some("${path}.bak.$stamp")
+        assert backupFile(path, b"linked settings", 0o755)? == "${path}.bak.$stamp"
         for suffix in [".bak.$stamp", ".bak", ".haoshoku-first-capture"] {
             let saved = "$root/storage/settings$suffix"
             assert std.sys.Fs.read_text(saved)? == "linked settings"
-            assert permissions(saved)? == 0o640
+            assert permissions(saved)? == 0o644
         }
         assert !std.sys.Fs.exists("${target}.bak")?
         assert entryId(path)? == linkId && entryId(target)? == targetId
@@ -69,31 +69,7 @@ test "backupFile saves target bytes beside a link in a linked folder" {
         assert std.sys.Fs.read_link("$root/bridge")? == "target"
         assert std.sys.Fs.read_link("$root/prefs")? == "storage"
         assert std.sys.Fs.read_text(target)? == "linked settings"
-        assert permissions(target)? == 0o640
-    }
-}
-
-test "backupFile skips absent targets and rejects non-files without writing" {
-    provide { std.sys.Host } {
-        let tmp = std.r#test.TempDir.new()?
-        defer tmp.close()?
-        let root = tmp.path()
-        std.sys.Fs.symlink("missing", "$root/dangling")?
-        std.sys.Fs.symlink("loop", "$root/loop")?
-        std.sys.Fs.make_dir_all("$root/dir")?
-        std.sys.Fs.symlink("dir", "$root/dir-link")?
-        for name in ["missing", "dangling", "loop"] {
-            assert backupFile("$root/$name")? == .None
-        }
-        for path in ["$root/dir", "$root/dir-link"] {
-            let result = try backupFile(path)
-            assert result is .Err(std.sys.IoError { kind: .Invalid, path: label }) && label == path
-        }
-        assert std.sys.Fs.read_link("$root/dangling")? == "missing"
-        assert std.sys.Fs.read_link("$root/loop")? == "loop"
-        assert std.sys.Fs.read_link("$root/dir-link")? == "dir"
-        assert std.sys.Fs.list("$root/dir")?.is_empty()
-        assert std.sys.Fs.list(root)?.len() == 4
+        assert permissions(target)? == 0o755
     }
 }
 
@@ -110,7 +86,7 @@ test "backupFile leaves the source and existing backups alone when first capture
         fixture(occupied, "occupied", 0o600)?
         std.sys.Fs.make_dir_all(orig)?
         let originalId = entryId(path)?
-        let result = try backupFile(path)
+        let result = try backupFile(path, b"personal", 0o640)
         assert result is .Err(std.sys.IoError { kind: .Invalid, path: label }) && label == orig
         assert entryId(path)? == originalId && permissions(path)? == 0o640
         assert std.sys.Fs.read_text(path)? == "personal"
