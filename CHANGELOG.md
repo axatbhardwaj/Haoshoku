@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 13.5.1 - 2027-01-02
 
 Includes security and privacy fixes, please update.
 
