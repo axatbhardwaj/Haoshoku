@@ -1,0 +1,290 @@
+namespace haoshoku_tooling
+
+pub struct FishSetupInputs {
+    pub home: str,
+    pub projectRoot: str,
+    pub osReleasePath: str,
+    pub shellsPath: str,
+    pub username: str,
+    pub curl: Option<str>,
+    pub env: Option<Vec<str>>,
+}
+
+@derive(Copy)
+pub struct FishSetupResult {
+    pub complete: bool,
+    pub shellChanged: bool,
+    pub cancelled: bool,
+}
+
+pub fn configureFishShell(inputs: FishSetupInputs, hasCommand: str -> bool,
+    whichFish: () -> str, prompt: (str, bool) -> Option<bool>,
+    runner: (Vec<str>, haoshoku_runtime.Options) -> haoshoku_runtime.Outcome,
+    info: str -> (), warn: str -> ()) -> FishSetupResult needs { std.sys.Fs, std.sys.Clock } {
+    let fishInstalled = installDebianFish(inputs, hasCommand, runner, info, warn)
+    let .Some(changeShell) = prompt("Set Fish as the default shell?", true) else {
+        return FishSetupResult { complete: false, shellChanged: false, cancelled: true }
+    }
+    let fish = whichFish()
+    let pathValid = validFishShellPath(fish)
+    let loginIssue: Option<str> =
+        if changeShell { fishLoginIssue(inputs, fishInstalled, fish, pathValid) } else { .None }
+    let fishStarted = pathValid && setupStepSucceeded(runner([fish.clone(), "-c", "true"],
+        haoshoku_runtime.Options { env: inputs.env.clone(), ignoreInput: true, timeoutMs: 10000 }))
+    let shellChanged = changeShell && changeFishLogin(inputs, fish, loginIssue, fishStarted, runner, info, warn)
+    let configDir = std.path.join(inputs.home, ".config")
+    let fishDir = std.path.join(configDir, "fish")
+    let fisher = installFishPlugins(inputs, fishDir, fishStarted, runner, info, warn)
+    let starship = configureFishStarship(inputs, configDir, hasCommand, runner, info, warn)
+    let config = configureFishAsset(inputs.projectRoot, fishDir, info, warn)
+    FishSetupResult {
+        complete: fishInstalled && (!changeShell || shellChanged) && fisher && starship && config,
+        shellChanged: shellChanged, cancelled: false,
+    }
+}
+
+priv fn isUbuntuFamily(path: str) -> bool needs { std.sys.Fs } {
+    let content = std.sys.Fs.read_text(path) ?? ""
+    for line in content.split("\n") {
+        let fields = line.split("=")
+        if fields.len() != 2 || (fields[0] != "ID" && fields[0] != "ID_LIKE") { continue }
+        let value = std.text.trim(fields[1])
+        let quoted = value.len() >= 2 &&
+            ((value.starts_with("\"") && value.ends_with("\"")) ||
+            (value.starts_with("'") && value.ends_with("'")))
+        let unquoted = if quoted { value[1..value.len() - 1].clone() } else { value.clone() }
+        let id = std.text.ascii_lower_str(unquoted)
+        if fields[0] == "ID" && id == "ubuntu" { return true }
+        if fields[0] == "ID_LIKE" && ubuntuInIdList(id) { return true }
+    }
+    false
+}
+
+priv fn ubuntuInIdList(ids: str) -> bool {
+    let start: u64 = 0
+    let index: u64 = 0
+    while index < ids.len() {
+        let char = std.text.decode_char(ids, index)
+        if std.text.is_whitespace(char.c) {
+            if ids[start..index] == "ubuntu" { return true }
+            start = index + char.len
+        }
+        index += char.len
+    }
+    ids[start..ids.len()] == "ubuntu"
+}
+
+priv fn installDebianFish(inputs: FishSetupInputs, hasCommand: str -> bool,
+    runner: (Vec<str>, haoshoku_runtime.Options) -> haoshoku_runtime.Outcome,
+    info: str -> (), warn: str -> ()) -> bool needs { std.sys.Fs } {
+    if hasCommand("fish") { return true }
+    info("Installing Fish shell...")
+    let options = haoshoku_runtime.Options {
+        env: inputs.env.clone(), stdout: .Forward, stderr: .Forward,
+    }
+    if hasCommand("add-apt-repository") && isUbuntuFamily(inputs.osReleasePath) {
+        if !setupStepSucceeded(runner(["sudo", "apt-add-repository", "-y", "ppa:fish-shell/release-3"], options)) {
+            warn("Could not add the Fish package repository.")
+        }
+        if !setupStepSucceeded(runner(["sudo", "apt", "update"], options)) {
+            warn("Could not refresh the package lists for Fish.")
+        }
+    } else {
+        info("Not an Ubuntu host (or add-apt-repository missing). Installing fish from default repositories (might be older version).")
+    }
+    if setupStepSucceeded(runner(["sudo", "apt", "install", "-y", "fish"], options)) { return true }
+    warn("Could not install Fish.")
+    false
+}
+
+priv fn validFishShellPath(path: str) -> bool {
+    if !path.starts_with("/") { return false }
+    let offset: u64 = 0
+    while offset < path.len() {
+        let char = std.text.decode_char(path, offset)
+        if char.c < 0x20 || (char.c >= 0x7f && char.c <= 0x9f) || std.text.is_whitespace(char.c) {
+            return false
+        }
+        offset += char.len
+    }
+    true
+}
+
+priv fn fishLoginIssue(inputs: FishSetupInputs, fishInstalled: bool, fish: str, pathValid: bool)
+    -> Option<str> needs { std.sys.Fs } {
+    if !fishInstalled { return .Some("Fish installation did not complete.") }
+    if !pathValid { return .Some("Fish was not found at a valid absolute path.") }
+    let username = inputs.username
+    if username.is_empty() || username.starts_with("-") {
+        return .Some("No safe login name was resolved.")
+    }
+    for i in 0..username.len() {
+        let byte = username.byte(i)
+        if !std.text.is_ascii_alnum(byte) && byte != '-' && byte != '.' && byte != '_' {
+            return .Some("No safe login name was resolved.")
+        }
+    }
+    let shells = std.sys.Fs.read_text(inputs.shellsPath) catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => return .Some("Could not read the valid login shells list."),
+    }
+    for line in shells.split("\n") {
+        if std.text.trim(line) == fish { return .None }
+    }
+    .Some("The Fish path is missing from the valid login shells list.")
+}
+
+priv fn changeFishLogin(inputs: FishSetupInputs, fish: str, issue: Option<str>, fishStarted: bool,
+    runner: (Vec<str>, haoshoku_runtime.Options) -> haoshoku_runtime.Outcome,
+    info: str -> (), warn: str -> ()) -> bool {
+    if issue is .Some(reason) {
+        warn("$reason Login shell was not changed.")
+        return false
+    }
+    if !fishStarted {
+        warn("Fish did not start successfully. Login shell was not changed.")
+        return false
+    }
+    if !setupStepSucceeded(runner(["sudo", "chsh", "-s", fish.clone(), inputs.username.clone()],
+        haoshoku_runtime.Options { env: inputs.env.clone(), stdout: .Forward, stderr: .Forward })) {
+        let command = "sudo chsh -s ${std.os.shell_quote(fish)} ${inputs.username}"
+        warn("chsh failed. Login shell was not changed. To retry manually, run $command")
+        return false
+    }
+    info("Fish was set as the default shell.")
+    true
+}
+
+priv fn installFishPlugins(inputs: FishSetupInputs, dir: str, fishStarted: bool,
+    runner: (Vec<str>, haoshoku_runtime.Options) -> haoshoku_runtime.Outcome,
+    info: str -> (), warn: str -> ()) -> bool needs { std.sys.Fs } {
+    info("Installing Fisher and plugins...")
+    try {
+        std.sys.Fs.make_dir_all(dir)?
+        let fd = std.sys.Fs.open(dir, .Read)?
+        std.sys.Fs.close(move fd)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            warn("Could not access $dir (${kind.message()}). Skipping Fisher and plugins.")
+            return false
+        },
+    }
+    if !fishStarted {
+        warn("Fish is unavailable or did not start. Skipping Fisher and plugins.")
+        return false
+    }
+    match downloadAndRunInstaller(inputs.curl, "https://raw.githubusercontent.com/jorgebucaran/fisher/main/functions/fisher.fish",
+        { path => ["fish", "-c", r#"source $argv[1] && fisher install jorgebucaran/fisher"#, "--", path.clone()] },
+        inputs.env, runner) {
+        .Ok => (),
+        .MissingCurl(message) | .DownloadFailed(message) | .RunFailed(message) => {
+            warn("Fisher installation failed. Skipping plugins. $message")
+            return false
+        },
+    }
+    let complete = true
+    for plugin in ["meaningful-ooo/sponge", "jorgebucaran/nvm.fish", "franciscolourenco/done", "joseluisq/gitnow@2.12.0"] {
+        if !setupStepSucceeded(runner(["fish", "-c", r#"fisher install $argv[1]"#, "--", plugin.clone()],
+            haoshoku_runtime.Options { env: inputs.env.clone(), stdout: .Forward, stderr: .Forward })) {
+            warn("Could not install Fisher plugin $plugin.")
+            complete = false
+        }
+    }
+    complete
+}
+
+priv fn configureFishStarship(inputs: FishSetupInputs, dir: str, hasCommand: str -> bool,
+    runner: (Vec<str>, haoshoku_runtime.Options) -> haoshoku_runtime.Outcome,
+    info: str -> (), warn: str -> ()) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let installed = true
+    if !hasCommand("starship") {
+        info("Installing Starship...")
+        match downloadAndRunInstaller(inputs.curl, "https://starship.rs/install.sh",
+            { path => ["sh", path.clone(), "-y"] }, inputs.env, runner) {
+            .Ok => (),
+            .MissingCurl(message) | .DownloadFailed(message) | .RunFailed(message) => {
+                warn("Starship installation failed. $message")
+                installed = false
+            },
+        }
+    }
+    info("Configuring Starship prompt...")
+    let preset = runner(["starship", "preset", "nerd-font-symbols"],
+        haoshoku_runtime.Options { env: inputs.env.clone(), ignoreInput: true })
+    if !setupStepSucceeded(preset) || preset.stdout.is_empty() || preset.stdoutCapped {
+        warn("Could not read a complete Starship preset. The Starship config was left unchanged.")
+        return false
+    }
+    let saved = writeFishSetting(std.path.join(dir, "starship.toml"), std.bytes.of_str(preset.stdout),
+        .None, info, warn)
+    installed && saved
+}
+
+priv fn configureFishAsset(root: str, dir: str, info: str -> (), warn: str -> ()) -> bool
+    needs { std.sys.Fs, std.sys.Clock } {
+    let source = std.path.join(root, "configs/fish/config.fish")
+    let (shipped, bytes) = try {
+        let shipped = haoshoku_files.followSettingPath(source)?
+        if !(shipped.kind is .File) { fail std.sys.io(.Invalid, source) }
+        (shipped, std.sys.Fs.read(source)?)
+    } catch {
+        std.sys.IoError { kind: .NotFound, .. } => return true,
+        std.sys.IoError { kind, .. } => {
+            warn("Could not read $source (${kind.message()}).")
+            return false
+        },
+    }
+    writeFishSetting(std.path.join(dir, "config.fish"), bytes,
+        .Some(haoshoku_files.settingMode(shipped)), info, warn)
+}
+
+priv fn fishTargetLabel(dest: str, target: str) -> str {
+    if target == dest { dest.clone() } else { "$dest at $target" }
+}
+
+priv fn writeFishSetting(dest: str, bytes: Vec<u8>, packagedMode: Option<u32>,
+    info: str -> (), warn: str -> ()) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let label = dest.clone()
+    let result = try {
+        std.sys.Fs.make_dir_all(std.path.parent(dest) ?? "")?
+        let path = haoshoku_files.inspectSettingPath(dest)?
+        label = fishTargetLabel(dest, path.target)
+        if packagedMode.is_some() {
+            if !(path.state is .Live(_)) {
+                let publication: haoshoku_files.SettingDestination =
+                    if path.state is .BrokenLink(_) { .CreateLinkedTarget } else { .Target }
+                haoshoku_files.publishSettingBytes(path, b"", bytes, packagedMode, publication)?
+                info("Updated $label.")
+                return true
+            }
+        }
+        haoshoku_files.updateSetting(dest,
+            haoshoku_files.SettingOptions { publication: .SwapOrInPlaceForLink, backup: .Versioned },
+            { _ => .Some(bytes.clone()) })?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            warn("Could not update $label (${kind.message()}).")
+            return false
+        },
+    }
+    match result {
+        .Written { target, backup, splitHardLinks } => {
+            let label = fishTargetLabel(dest, target)
+            if backup is .Some(saved) { info("Backed up $label to ${std.path.OsPath.from_str(saved).display_safe()}") }
+            if splitHardLinks { warn("Updating $dest split a hard link at $target.") }
+            info("Updated $label.")
+            true
+        },
+        .Unchanged => true,
+        .Denied { target } => {
+            warn("Skipped read-only setting ${fishTargetLabel(dest, target ?? dest.clone())}.")
+            false
+        },
+        .ChangedSinceRead { target, backup } | .WriteFailed { target, backup, .. } => {
+            let label = fishTargetLabel(dest, target)
+            if backup is .Some(saved) { info("Backed up $label to ${std.path.OsPath.from_str(saved).display_safe()}") }
+            warn("Could not finish updating $label.")
+            false
+        },
+        .Refused(_) => { warn("Could not safely update $label."); false },
+    }
+}
