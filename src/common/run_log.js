@@ -11,6 +11,7 @@ const MASK = "[REDACTED]";
 const WITHHELD = "[remaining output withheld]";
 // Noncharacters that stand in for other characters while text is scanned.
 const GLUE = "\ufdd0"; // a separator that does not end a value
+const COVERED = "\ufdd1"; // a character inside a masked range
 
 // A truncated control sequence must not take the first letter of these.
 const START =
@@ -53,7 +54,8 @@ const LABEL =
 const AUTHORITY = /[^\s/?#"'`\\]*/y;
 const PORT = /^\d*[.,)\];!:>}|`&]*$/;
 const WORD = /[^\s&;]*/y;
-const STRUCTURED = /["'`\\$]/;
+const STRUCTURED = /["'`\\$]/g;
+const SPACE = /\s/g;
 const BLOCK_SCALAR = /^[|>][-+\d]*$/;
 const LIST_STRING =
 	/(?:"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*')(?=\s*(?:[,\]]|$))/my;
@@ -112,36 +114,102 @@ function firstFrom(marks, position) {
 	return low;
 }
 
-/** Whether a line's quoting or trailing escape runs on past its end. */
-function continuesPast(text, from, to, isPrivate) {
-	const line = text.slice(from, to);
-	if (/(?<!\\)(?:\\\\)*\\$/.test(line)) return true;
-	let open = "";
-	let depth = 0;
-	for (const match of line.matchAll(/(?<!\\)(\\*)(["'`])/g)) {
-		const slashes = match[1].length;
-		const quote = match[2];
-		const at = match.index + slashes;
-		const apostrophe =
-			quote === "'" && /^\w'\w$/.test(line.slice(Math.max(0, at - 1), at + 2));
-		if (apostrophe && !isPrivate(from + at)) continue;
+/** Locate quotes, each linked to the previous one of its kind on its line. */
+function findQuotes(text) {
+	const quotes = [];
+	let previous = new Map();
+	let scanned = 0;
+	for (const match of text.matchAll(/(?<!\\)(\\*)(["'`])/g)) {
+		const { index } = match;
+		const depth = match[1].length;
+		const at = index + depth;
+		if (text.slice(scanned, index).includes("\n")) previous = new Map();
+		scanned = at;
+		const before = text[index - 1] ?? "\n";
+		const after = text[at + 1] ?? "\n";
+		const quote = {
+			index,
+			at,
+			depth,
+			mark: match[2],
+			apostrophe: match[2] === "'" && /\w'\w/.test(text.slice(at - 1, at + 2)),
+			// As in b'...', rather than can't.
+			prefixed: /(?:^|\W)\w{1,2}$/.test(text.slice(Math.max(0, at - 3), at)),
+			opens: /[\s=:,;(<>[{]/.test(before) && !/\s/.test(after),
+			closes: /[\s,;:.!?)\]}>]/.test(after) && !/\s/.test(before),
+			previous: previous.get(match[0]),
+		};
+		previous.set(match[0], quote);
+		quotes.push(quote);
+	}
+	return quotes;
+}
+
+/** Whether a quote ends a string that was opened before a field's value. */
+function encloses(quote, start) {
+	return (
+		quote.index !== start &&
+		quote.closes &&
+		quote.previous?.opens &&
+		quote.previous.at < start
+	);
+}
+
+/** Whether quoting read from a position is still open at the limit. */
+function staysOpen(quotes, start, limit, isPrivate, seen) {
+	let open;
+	for (let i = firstFrom(quotes, start); quotes[i]?.at < limit; i++) {
+		const quote = quotes[i];
+		if (quote.apostrophe) {
+			if (!isPrivate(quote.at)) continue;
+			// An apostrophe, an opener and a closer can all look the same here.
+			if (open ? open.mark === "'" : !quote.prefixed) return true;
+		}
 		if (!open) {
+			// The rest was already read from an earlier position.
+			if (encloses(quote, start) || seen.has(i)) return false;
+			seen.add(i);
 			open = quote;
-			depth = slashes;
-		} else if (quote === open) {
+		} else if (quote.mark === open.mark) {
 			// A closer repeats its opener's escaping, after any escaped backslashes.
-			if (slashes % (2 * (depth + 1)) === depth) open = "";
+			if (quote.depth % (2 * (open.depth + 1)) === open.depth) open = undefined;
 			// Shells and JSON disagree about these, so assume the quote is open.
-			else if (quote === "'" || slashes < depth) return true;
+			else if (quote.mark === "'" || quote.depth < open.depth) return true;
 		}
 	}
-	return open !== "";
+	return open !== undefined;
+}
+
+/** Blank out masked ranges, sorting them, without moving the other text. */
+function cover(text, ranges) {
+	let covered = "";
+	let at = 0;
+	for (const { start, end } of ranges.sort((a, b) => a.start - b.start)) {
+		if (end <= at) continue;
+		const from = Math.max(start, at);
+		covered += text.slice(at, from) + COVERED.repeat(end - from);
+		at = end;
+	}
+	return covered + text.slice(at);
+}
+
+/** Find the next match at or after positions that are asked for in order. */
+function finder(pattern, text) {
+	let found = -1;
+	return (from) => {
+		if (found < from) {
+			pattern.lastIndex = from;
+			found = pattern.exec(text)?.index ?? Number.POSITIVE_INFINITY;
+		}
+		return found;
+	};
 }
 
 /** Locate masked ranges, and the first line whose value may run past it. */
 function scan({ text, gaps, hidden }) {
+	const quotes = findQuotes(text);
 	const ranges = [];
-	const words = [];
+	const starts = [];
 	let lineFrom = 0;
 	let lineEnd = -1;
 	let blockEnd = Number.POSITIVE_INFINITY;
@@ -153,41 +221,38 @@ function scan({ text, gaps, hidden }) {
 		}
 		return lineEnd;
 	};
-	const add = (start, end, wordEnd = end) => {
-		ranges.push({ start, end });
-		words.push({ start, end: wordEnd });
-	};
 	const hides = (from, to) => hidden[firstFrom(hidden, from)]?.at <= to;
 	let valueFrom = 0;
 	let valueEnd = 0;
 	const addValue = (start, from = start, inList = false) => {
 		if (matchAt(ALREADY_MASKED, text, start)) return;
 		const item = inList && matchAt(LIST_STRING, text, start);
+		if (!item) starts.push(start);
 		// The value of a label inside a masked value is masked already.
 		if (valueFrom <= start && start < valueEnd) return;
 		if (item) {
-			add(start + 1, start + item.length - 1);
+			ranges.push({ start: start + 1, end: start + item.length - 1 });
 			return;
 		}
 		const word = matchAt(WORD, text, start);
 		const wordEnd = start + word.length;
-		const structured = STRUCTURED.test(word) || hides(from, wordEnd);
+		const structured = /["'`\\$]/.test(word) || hides(from, wordEnd);
 		if (!word && !structured) return;
 		valueFrom = start;
 		valueEnd = structured ? endOfLine(start) : wordEnd;
-		add(start, valueEnd, wordEnd);
+		ranges.push({ start, end: valueEnd });
 		if (BLOCK_SCALAR.test(word))
 			blockEnd = Math.min(blockEnd, endOfLine(start));
 	};
 
 	for (const { index, 0: token } of text.matchAll(TOKEN))
-		add(index, index + token.length);
+		ranges.push({ start: index, end: index + token.length });
 	let tokenEnd = 0;
 	for (const start of gaps) {
 		const token = start >= tokenEnd && matchAt(SPLIT_TOKEN, text, start);
 		if (!token) continue;
 		tokenEnd = start + token.length;
-		add(start, tokenEnd);
+		ranges.push({ start, end: tokenEnd });
 	}
 	let pending = false;
 	for (const match of text.matchAll(LABEL)) {
@@ -209,7 +274,8 @@ function scan({ text, gaps, hidden }) {
 		const at = authority.lastIndexOf("@");
 		const colon = authority.indexOf(":");
 		if (at > 0) {
-			if (authority.slice(0, at) !== MASK) add(start, start + at);
+			if (authority.slice(0, at) !== MASK)
+				ranges.push({ start, end: start + at });
 		} else if (
 			colon >= 0 &&
 			!authority.startsWith("[") &&
@@ -218,24 +284,32 @@ function scan({ text, gaps, hidden }) {
 			addValue(start + colon + 1);
 	}
 	for (const { index, 0: link } of text.matchAll(LOGIN_URL))
-		add(index, index + link.length);
+		ranges.push({ start: index, end: index + link.length });
 
-	ranges.sort((a, b) => a.start - b.start);
-	words.sort((a, b) => a.start - b.start);
-
-	const isPrivate = (index) =>
-		words.some(({ start, end }) => start <= index && index < end);
+	const view = cover(text, ranges);
+	const isPrivate = (index) => view[index] === COVERED;
+	starts.sort((a, b) => a - b);
+	const nextStructured = finder(STRUCTURED, text);
+	const nextSpace = finder(SPACE, text);
+	const seen = new Set();
+	let nextStart = 0;
 	let checked = -1;
-	for (const { start } of words) {
+	for (const { start } of ranges) {
 		if (start <= checked) continue;
 		const from = text.lastIndexOf("\n", start - 1) + 1;
 		checked = endOfLine(start);
-		if (
+		let open =
 			checked >= blockEnd ||
 			hides(from, checked) ||
-			continuesPast(text, from, checked, isPrivate)
-		)
-			return { ranges, cut: checked, pending };
+			/(?<!\\)(?:\\\\)*\\$/.test(text.slice(from, checked)) ||
+			staysOpen(quotes, from, checked, isPrivate, seen);
+		// An earlier quote may have paired with one that opens a later value.
+		for (; !open && starts[nextStart] <= checked; nextStart++) {
+			const value = starts[nextStart];
+			if (value >= from && nextStructured(value) < nextSpace(value))
+				open = staysOpen(quotes, value, checked, isPrivate, seen);
+		}
+		if (open) return { ranges, cut: checked, pending };
 	}
 	return { ranges, cut: -1, pending };
 }
