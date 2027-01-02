@@ -1,0 +1,445 @@
+namespace haoshoku_scripts
+
+priv const CLEANUP_HINT_TEST: str =
+    "systemctl --user daemon-reload && systemctl --user enable --now disk-cleanup.timer"
+priv const OLD_TIMER_TEST: str = "defi-worktree-cleanup.timer"
+priv const OLD_SERVICE_TEST: str = "defi-worktree-cleanup.service"
+
+priv struct CleanupFixtureFile {
+    name: str,
+    bytes: u64,
+    checksum: str,
+    gitExecutable: bool,
+    unit: bool = false,
+}
+
+priv fn shippedCleanupFiles() -> Vec<CleanupFixtureFile> {
+    [
+        CleanupFixtureFile { name: "cleanup-worktrees.sh", bytes: 18792, gitExecutable: true,
+            checksum: "e3fbaf0e85aa943208e7f36c4bc656d47dbe71f7c7827bb6dabfa709ad696082" },
+        CleanupFixtureFile { name: "cleanup-disk.sh", bytes: 463, gitExecutable: true,
+            checksum: "d6afd8de0ed1ed2ba7a21584742cb71d58ca397bb970b687393ddbcbb9835c34" },
+        CleanupFixtureFile { name: "cleanup-temp.sh", bytes: 855, gitExecutable: true,
+            checksum: "d8591441502ff4827eade97082da7734311a306555af7513159f13e537e0c771" },
+        CleanupFixtureFile { name: "report.sh", bytes: 7925, gitExecutable: false,
+            checksum: "5f09a1da6fe1d33843798fe822285753e29fa5688d2dd5b61b9f42014c2aac83" },
+        CleanupFixtureFile { name: "caches.sh", bytes: 5420, gitExecutable: false,
+            checksum: "55b5fb8dff94048230a4661e95e2ab208466842f5ab26503bcab95e84d9e6f8d" },
+        CleanupFixtureFile { name: "branches.sh", bytes: 4538, gitExecutable: false,
+            checksum: "c9c043befed3cf13a51e52811876b8b02d2ad6b14cfc133f80c87c79c96c0697" },
+        CleanupFixtureFile { name: "discovery.sh", bytes: 1421, gitExecutable: false,
+            checksum: "e3cc4720a8850bd83066255c6ef00c9ba9acc944c87632c5ebc0d1ba8f6ac76e" },
+        CleanupFixtureFile { name: "prune.sh", bytes: 3208, gitExecutable: false,
+            checksum: "1f43eb62c69c09d6b2d2f529b78aad4d95beb34c7e01d28f20023b5d2876f7a0" },
+        CleanupFixtureFile { name: "disk-cleanup-tmpfiles.conf", bytes: 130, gitExecutable: false,
+            checksum: "f954bd67f4dc5f2a73d4d6064308c7d468eb1c72da2d34ef1202e652d69ebe97" },
+        CleanupFixtureFile { name: "disk-cleanup.service", bytes: 221, gitExecutable: false, unit: true,
+            checksum: "09986fa99a4f995950db7ceed26cd2fec57ac805fae4299c98953fd36c0e6ccd" },
+        CleanupFixtureFile { name: "disk-cleanup.timer", bytes: 141, gitExecutable: false, unit: true,
+            checksum: "86254b546e0cd2142dea3fdf8567f63904f8c5f634c2314d13252d15f9c4359c" },
+    ]
+}
+
+priv fn cleanupRepoFixture(root: str) -> str { "$root/project/configs/worktree-cleanup" }
+priv fn cleanupScriptsFixture(root: str) -> str { "$root/home/.local/share/disk-cleanup" }
+priv fn cleanupUnitsFixture(root: str) -> str { "$root/home/.config/systemd/user" }
+
+priv fn cleanupFixtureMode(path: str) -> u32 needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.lstat(path)?.mode.to_u32() & 0o777
+}
+
+priv fn seedCleanup(path: str, bytes: [u8], mode: u32) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(haoshoku_files.settingParent(path)?)?
+    std.sys.Fs.write(path, bytes.to_vec())?
+    chmodFixture(path, mode)?
+}
+
+priv fn matchesShipped(path: str, file: CleanupFixtureFile, expectedMode: u32, mask: u32) -> bool
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let stat = std.sys.Fs.lstat(path)?
+    let sum = std.enc.hex_32(std.crypto.sha256(std.sys.Fs.read(path)?))
+    stat.kind is .File && stat.len == file.bytes && sum == file.checksum &&
+        stat.mode.to_u32() & mask == expectedMode
+}
+
+priv struct CleanupRun {
+    commands: Vec<Vec<str>>,
+    notes: Vec<str>,
+    warnings: Vec<str>,
+    successes: Vec<str>,
+    failure: Option<str>,
+}
+
+priv fn runCleanup(root: str, step: str = "", code: u8 = 0, signal: u8 = 0, timedOut: bool = false)
+    -> CleanupRun needs { std.sys.Fs, std.sys.Clock } {
+    let commands: Vec<Vec<str>> = []
+    let notes: Vec<str> = []
+    let warnings: Vec<str> = []
+    let successes: Vec<str> = []
+    let failure: Option<str> = try {
+        syncWorktreeCleanup("$root/home", "$root/project", { argv =>
+            commands.push(argv.clone())
+            if argv[2] == step { CleanupOutcome { code: code, signal: signal, timedOut: timedOut } }
+            else { CleanupOutcome { code: 0 } }
+        }, { msg => notes.push(msg.clone()) }, { msg => warnings.push(msg.clone()) },
+           { msg => successes.push(msg.clone()) })?
+        .None
+    } catch { std.sys.IoError { path, .. } => .Some(path) }
+    CleanupRun { commands, notes, warnings, successes, failure }
+}
+
+priv fn timerCommands() -> Vec<Vec<str>> {
+    [["systemctl", "--user", "--version"], ["systemctl", "--user", "daemon-reload"],
+     ["systemctl", "--user", "enable", "--now", "disk-cleanup.timer"]]
+}
+
+test "worktree cleanup checks shipped bytes and modes before and after deployment" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close()?
+        let root = temp.path()
+        let repo = cleanupRepoFixture(root)
+        let shipped = if std.sys.Fs.exists("../configs/worktree-cleanup")? { "../configs/worktree-cleanup" }
+            else { "configs/worktree-cleanup" }
+        let files = shippedCleanupFiles()
+        let deployedModes: Vec<u32> = []
+        for file in files {
+            let from = "$shipped/${file.name}"
+            let mode = cleanupFixtureMode(from)?
+            // Git tracks owner execute. The checkout or archive's umask determines the other bits.
+            let executable: u32 = if file.gitExecutable { 0o100 } else { 0 }
+            assert matchesShipped(from, file, executable, 0o100)?
+            let copy = "$repo/${file.name}"
+            seedCleanup(copy, std.sys.Fs.read(from)?, mode)?
+            assert matchesShipped(copy, file, mode, 0o777)?
+            // Deployment sets script/config modes and keeps the mode of each checked-in unit.
+            if file.unit { assert mode & 0o111 == 0 }
+            deployedModes.push(if file.unit { mode } else if file.name.ends_with(".sh") { 0o755 } else { 0o644 })
+        }
+        for name in ["AGENTS.md", "test-cleanup.sh", "tests/fixture.sh"] {
+            seedCleanup("$repo/$name", std.sys.Fs.read("$shipped/$name")?, cleanupFixtureMode("$shipped/$name")?)?
+        }
+
+        let sample = "$repo/cleanup-worktrees.sh"
+        let sampleMode = cleanupFixtureMode(sample)?
+        let data = std.sys.Fs.read(sample)?
+        let corrupt = data.clone()
+        corrupt[0] = corrupt[0] ^ 1
+        seedCleanup(sample, corrupt, sampleMode)?
+        assert !matchesShipped(sample, files[0], sampleMode, 0o777)?
+        seedCleanup(sample, data, sampleMode & 0o677)?
+        assert !matchesShipped(sample, files[0], sampleMode, 0o777)?
+        seedCleanup(sample, data, sampleMode)?
+
+        let scripts = cleanupScriptsFixture(root)
+        let units = cleanupUnitsFixture(root)
+        let identities: Vec<Option<std.sys.FileId>> = []
+        for run in 0..2 {
+            let observed = runCleanup(root)
+            assert observed.failure.is_none() && observed.warnings.is_empty()
+            assert observed.commands == timerCommands()
+            if run == 1 { assert observed.notes.is_empty() }
+            for i in 0..files.len() {
+                let file = files[i]
+                let before = "$shipped/${file.name}"
+                let copy = "$repo/${file.name}"
+                let after = if file.unit { "$units/${file.name}" } else { "$scripts/${file.name}" }
+                assert matchesShipped(copy, file, cleanupFixtureMode(before)?, 0o777)?
+                assert matchesShipped(after, file, deployedModes[i], 0o777)?
+                let id = std.sys.Fs.lstat(after)?.file_id()
+                if run == 0 { identities.push(id) }
+                else { assert identities[i] == id }
+            }
+            assert std.sys.Fs.list(scripts)?.len() == 9
+            assert std.sys.Fs.list(units)?.len() == 2
+            for name in ["AGENTS.md", "test-cleanup.sh", "tests"] {
+                assert !std.sys.Fs.exists("$scripts/$name")? && !std.sys.Fs.exists("$units/$name")?
+            }
+        }
+    }
+}
+
+test "worktree cleanup backs up original bytes and private modes with real numbered paths" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close()?
+        let stamp = std.sys.Clock.wall().ns / 1000000
+        for mode in [0o600u32, 0o640] {
+            let root = "${temp.path()}/$mode"
+            let scripts = cleanupScriptsFixture(root)
+            let units = cleanupUnitsFixture(root)
+            let repo = cleanupRepoFixture(root)
+            let raw: Vec<u8> = [0xff, 0xfe]
+            let target = "$root/personal"
+            let script = "$scripts/cleanup-disk.sh"
+            let unit = "$units/disk-cleanup.service"
+            std.sys.Fs.make_dir_all(scripts)?
+            std.sys.Fs.symlink(target, script)?
+            seedCleanup(target, "old script", mode)?
+            seedCleanup(unit, "old unit", mode)?
+            seedCleanup("$repo/cleanup-disk.sh", raw, 0o755)?
+            seedCleanup("$repo/disk-cleanup.service", "new unit", 0o644)?
+            for path in [script.clone(), unit.clone()] {
+                seedCleanup("${path}.bak.$stamp", "occupied", 0o600)?
+            }
+            for run in 0..2 {
+                let observed = runCleanup(root)
+                assert observed.failure.is_none() && observed.warnings.is_empty()
+                if run == 0 {
+                    assert observed.notes.contains("Backed up existing $script (linked to $target) to ${script}.bak.${stamp}.1")
+                    assert observed.notes.contains("Backed up existing $unit to ${unit}.bak.${stamp}.1")
+                } else { assert observed.notes.is_empty() }
+                assert std.sys.Fs.read_link(script)? == target
+                assert std.sys.Fs.read(target)? == raw && cleanupFixtureMode(target)? == 0o755
+                assert std.sys.Fs.read_text(unit)? == "new unit" && cleanupFixtureMode(unit)? == 0o644
+                for path in [script.clone(), unit.clone()] {
+                    let before = if path == script { "old script" } else { "old unit" }
+                    for suffix in [".bak", ".haoshoku-first-capture", ".bak.${stamp}.1"] {
+                        assert cleanupFixtureMode("$path$suffix")? == mode
+                        assert std.sys.Fs.read_text("$path$suffix")? == before
+                    }
+                    assert std.sys.Fs.read_text("${path}.bak.$stamp")? == "occupied"
+                }
+                let unitEntries = std.sys.Fs.list(units)?
+                assert unitEntries.len() == 5
+                for entry in unitEntries {
+                    if entry.name == "disk-cleanup.service" { continue }
+                    assert !entry.name.ends_with(".service") && !entry.name.ends_with(".timer") && !entry.name.ends_with(".conf")
+                }
+            }
+        }
+    }
+}
+
+test "worktree cleanup leaves linked read-only targets untouched" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close()?
+        let root = temp.path()
+        let dir = cleanupScriptsFixture(root)
+        let cases: Vec<(str, str, u32)> = [("cleanup-disk.sh", "shipped", 0o555),
+            ("cleanup-temp.sh", "shipped", 0o444), ("report.sh", "personal", 0o555)]
+        for (name, original, mode) in cases {
+            let target = "$root/$name"
+            seedCleanup("${cleanupRepoFixture(root)}/$name", "shipped", 0o755)?
+            seedCleanup(target, original, mode)?
+            std.sys.Fs.make_dir_all(dir)?
+            std.sys.Fs.symlink(target, "$dir/$name")?
+            let before = std.sys.Fs.lstat(target)?
+            for _run in 0..2 {
+                let observed = runCleanup(root)
+                assert observed.failure.is_none() && observed.notes.is_empty()
+                let after = std.sys.Fs.lstat(target)?
+                assert after.file_id() == before.file_id() && after.changed == before.changed
+                assert std.sys.Fs.read_link("$dir/$name")? == target
+                assert cleanupFixtureMode(target)? == mode && std.sys.Fs.read_text(target)? == original
+                if name == "cleanup-disk.sh" { assert observed.warnings.is_empty() }
+                else { assert observed.warnings.contains("Skipped linked worktree-cleanup file $dir/$name (linked to $target) because it is read-only.") }
+            }
+        }
+        assert std.sys.Fs.list(dir)?.len() == 3
+    }
+}
+
+// Historical Git blob 31de9b4c87ba471aa23bd5154bcbb3e76ffddbfd. This fixture is data only.
+priv const OLD_TIMER_BYTES: str = r#"[Unit]
+Description=Weekly ~/defi git worktree cleanup (Fridays 18:00)
+
+[Timer]
+OnCalendar=Fri 18:00
+# If the machine was off at the scheduled time, run on next boot/login.
+Persistent=true
+# Spread load / avoid an exact-minute thundering herd.
+RandomizedDelaySec=300
+
+[Install]
+WantedBy=timers.target
+"#
+
+// Historical Git blob 7f91a769a05b070fba802fbdbe68802bed7d6a17. This fixture is data only.
+priv const OLD_SERVICE_BYTES: str = r#"[Unit]
+Description=Clean up merged/stale git worktrees under ~/defi
+Documentation=file:///home/xzat/defi/.worktree-cleanup/cleanup-worktrees.sh
+
+[Service]
+Type=oneshot
+# User services get a minimal PATH; make sure git and gh resolve.
+Environment=PATH=/usr/local/bin:/usr/bin:/bin
+# --apply actually removes the provably-safe worktrees. Switch to --dry-run for
+# a report-only week (then `systemctl --user daemon-reload`).
+ExecStart=/home/xzat/defi/.worktree-cleanup/cleanup-worktrees.sh --apply
+# Be a good citizen on a desktop.
+Nice=10
+IOSchedulingClass=idle
+"#
+
+test "worktree cleanup retires only shipped legacy units after a confirmed stop" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close()?
+        for ending in ["\n", "\r\n"] {
+            let root = "${temp.path()}/${ending.len()}"
+            let units = cleanupUnitsFixture(root)
+            std.sys.Fs.make_dir_all(cleanupRepoFixture(root))?
+            seedCleanup("$units/$OLD_TIMER_TEST", OLD_TIMER_BYTES.replace("\n", ending), 0o644)?
+            seedCleanup("$units/$OLD_SERVICE_TEST", OLD_SERVICE_BYTES.replace("\n", ending), 0o644)?
+            for run in 0..2 {
+                let observed = runCleanup(root)
+                let expected = timerCommands()
+                if run == 0 { expected.insert(0, ["systemctl", "--user", "disable", "--now", OLD_TIMER_TEST, OLD_SERVICE_TEST])? }
+                assert observed.failure.is_none() && observed.warnings.is_empty() && observed.commands == expected
+                assert std.sys.Fs.list(units)?.is_empty()
+            }
+        }
+    }
+}
+
+test "worktree cleanup skips custom, linked, directory and unreadable legacy units" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close()?
+        for kind in ["custom", "symlink", "directory", "unreadable"] {
+            let root = "${temp.path()}/$kind"
+            let units = cleanupUnitsFixture(root)
+            std.sys.Fs.make_dir_all(cleanupRepoFixture(root))?
+            let service = "$units/$OLD_SERVICE_TEST"
+            seedCleanup("$units/$OLD_TIMER_TEST", OLD_TIMER_BYTES, 0o644)?
+            if kind == "custom" { seedCleanup(service, "$OLD_SERVICE_BYTES# local change\n", 0o644)? }
+            if kind == "directory" { seedCleanup("$service/keep", "owner data", 0o644)? }
+            if kind == "symlink" {
+                seedCleanup("$root/target", OLD_SERVICE_BYTES, 0o644)?
+                std.sys.Fs.symlink("$root/target", service)?
+            }
+            if kind == "unreadable" { seedCleanup(service, OLD_SERVICE_BYTES, 0o000)? }
+            let original = std.sys.Fs.lstat(service)?
+            for run in 0..2 {
+                let observed = runCleanup(root)
+                let expected = timerCommands()
+                if run == 0 { expected.insert(0, ["systemctl", "--user", "disable", "--now", OLD_TIMER_TEST])? }
+                assert observed.failure.is_none() && observed.commands == expected
+                assert observed.warnings.len() == 1 && observed.warnings[0].contains(service)
+                let after = std.sys.Fs.lstat(service)?
+                assert after.file_id() == original.file_id() && after.mode == original.mode && after.changed == original.changed
+                assert std.sys.Fs.list(units)?.len() == 1
+            }
+            if kind == "custom" { assert std.sys.Fs.read_text(service)? == "$OLD_SERVICE_BYTES# local change\n" }
+            if kind == "directory" { assert std.sys.Fs.read_text("$service/keep")? == "owner data" }
+            if kind == "symlink" { assert std.sys.Fs.read_link(service)? == "$root/target" }
+        }
+    }
+}
+
+test "worktree cleanup retains both old units after disable exits nonzero, is signalled, or times out" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close()?
+        let outcomes: Vec<(u8, u8, bool)> = [(1, 0, false), (0, 15, false), (0, 0, true)]
+        for i in 0..outcomes.len() {
+            let (code, signal, timedOut) = outcomes[i]
+            let root = "${temp.path()}/$i"
+            let units = cleanupUnitsFixture(root)
+            seedCleanup("${cleanupRepoFixture(root)}/disk-cleanup.timer", "new timer", 0o644)?
+            seedCleanup("$units/$OLD_TIMER_TEST", OLD_TIMER_BYTES, 0o644)?
+            seedCleanup("$units/$OLD_SERVICE_TEST", OLD_SERVICE_BYTES, 0o644)?
+            for _run in 0..2 {
+                let observed = runCleanup(root, "disable", code, signal, timedOut)
+                assert observed.failure.is_some()
+                assert observed.commands == [["systemctl", "--user", "disable", "--now", OLD_TIMER_TEST, OLD_SERVICE_TEST]]
+                assert std.sys.Fs.read_text("$units/$OLD_TIMER_TEST")? == OLD_TIMER_BYTES
+                assert std.sys.Fs.read_text("$units/$OLD_SERVICE_TEST")? == OLD_SERVICE_BYTES
+                assert std.sys.Fs.list(units)?.len() == 2
+            }
+        }
+    }
+}
+
+test "worktree cleanup warns at each failed timer step and reports clean enable" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close()?
+        let root = temp.path()
+        std.sys.Fs.make_dir_all(cleanupRepoFixture(root))?
+        for _run in 0..2 {
+            for step in ["--version", "daemon-reload", "enable", "success"] {
+                let observed = runCleanup(root, step, 1)
+                assert observed.failure.is_none()
+                let expected: Vec<Vec<str>> = if step == "--version" { [["systemctl", "--user", "--version"]] } else { timerCommands() }
+                assert observed.commands == expected
+                let enabled = observed.successes.contains("Enabled disk-cleanup.timer (systemctl --user)")
+                assert enabled == (step == "success")
+                if enabled { assert observed.warnings.is_empty() }
+                else { assert observed.warnings.len() == 1 && observed.warnings[0].contains(CLEANUP_HINT_TEST) }
+            }
+        }
+    }
+}
+
+priv fn backupCleanupFixture(root: str, mut notes: Vec<str>, mut warnings: Vec<str>)
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    backupWorktreeCleanup("$root/home", "$root/project", { msg => notes.push(msg.clone()) },
+        { msg => warnings.push(msg.clone()) }, { _ => () })?
+}
+
+test "worktree cleanup skips absent source and live directories without writing" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close()?
+        let root = temp.path()
+        for _run in 0..2 {
+            let observed = runCleanup(root)
+            assert observed.failure.is_none() && observed.commands.is_empty()
+            assert observed.warnings.len() == 1 && observed.warnings[0].contains(cleanupRepoFixture(root))
+            let warnings: Vec<str> = []
+            let notes: Vec<str> = []
+            backupCleanupFixture(root, mut notes, mut warnings)?
+            assert warnings == ["No live worktree-cleanup dir found at ${cleanupScriptsFixture(root)} — skipping"]
+            assert std.sys.Fs.list(root)?.is_empty()
+        }
+    }
+}
+
+test "worktree cleanup backup writes raw live data atomically and refuses same-inode aliases" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close()?
+        let root = temp.path()
+        let scripts = cleanupScriptsFixture(root)
+        let units = cleanupUnitsFixture(root)
+        let repo = cleanupRepoFixture(root)
+        let raw: Vec<u8> = [0xff, 0xfe]
+        let current = "$repo/cleanup-temp.sh"
+        let unit = "$repo/disk-cleanup.timer"
+        seedCleanup("$scripts/cleanup-temp.sh", raw, 0o640)?
+        seedCleanup("$units/disk-cleanup.timer", "live unit", 0o600)?
+        seedCleanup("$units/$OLD_TIMER_TEST", "personal unit", 0o644)?
+        seedCleanup(current, "old checkout bytes", 0o755)?
+        std.sys.Fs.link_os(std.path.OsPath.from_str(current), std.path.OsPath.from_str("$root/original"))?
+        let warnings: Vec<str> = []
+        for run in 0..2 {
+            let before = std.sys.Fs.lstat(current)?
+            let notes: Vec<str> = []
+            backupCleanupFixture(root, mut notes, mut warnings)?
+            assert warnings.is_empty()
+            if run == 1 { assert notes.is_empty() }
+            let after = std.sys.Fs.lstat(current)?
+            assert (after.file_id() == before.file_id()) == (run == 1)
+            assert std.sys.Fs.read(current)? == raw && cleanupFixtureMode(current)? == 0o640
+            assert std.sys.Fs.read_text(unit)? == "live unit" && cleanupFixtureMode(unit)? == 0o600
+            assert std.sys.Fs.read_text("$root/original")? == "old checkout bytes"
+            assert std.sys.Fs.list(repo)?.len() == 2
+        }
+        for alias in ["hard", "symbolic"] {
+            std.sys.Fs.remove(unit)?
+            if alias == "hard" {
+                std.sys.Fs.link_os(std.path.OsPath.from_str("$units/disk-cleanup.timer"), std.path.OsPath.from_str(unit))?
+            }
+            else { std.sys.Fs.symlink("$units/disk-cleanup.timer", unit)? }
+            for _run in 0..2 {
+                let notes: Vec<str> = []
+                assert (try backupCleanupFixture(root, mut notes, mut warnings)) is .Err(_)
+                assert std.sys.Fs.read_text("$units/disk-cleanup.timer")? == "live unit"
+                assert std.sys.Fs.read(current)? == raw && std.sys.Fs.list(repo)?.len() == 2
+            }
+        }
+    }
+}
