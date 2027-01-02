@@ -72,3 +72,89 @@ test "masking spends only spare bytes on the notice" {
     assert maskBounded(full) == full
     assert maskBounded("${full}A") == "$full\n[output capped]"
 }
+
+test "masking covers a value behind any interrupted code" {
+    for label in ["Bearer", "--token", "--password"] {
+        for code in ["\x1b[31", "\x1b[?25", "\x1b", "\x1b(", "\x1bO", "\x1bN", "\u{8f}"] {
+            check_mask("$label$code SYNTH_STEP see docs", "$label[REDACTED] see docs", ["YNT", "STE", "TEP"])
+        }
+    }
+}
+
+test "masking treats a terminal code behind an option as its space" {
+    for flag in ["--token", "--password"] {
+        check_mask("$flag\x1b[31mSYNTHPRIVATE ok", "$flag[REDACTED] ok", ["SYN", "PRI", "ATE"])
+        check_mask("$flag\x1b[0m=SYNTHPRIVATE ok", "$flag=[REDACTED] ok", ["SYN", "PRI", "ATE"])
+        check_mask("$flag\x1b[32m SYNTHPRIVATE ok", "$flag [REDACTED] ok", ["SYN", "PRI", "ATE"])
+        check_mask("$flag\x1b[31m\"first\nSECOND\" ok", "$flag[REDACTED]$MASK_NOTICE", ["fir", "SEC", "OND"])
+    }
+    check_mask("Usage: [--token\x1b[0m]\nReady", "Usage: [--token]\nReady", [])
+    check_mask("[\"--token\x1b[0m\", \"SYNTHALPHA\"]\nReady", "[\"--token\", [REDACTED]\nReady")
+}
+
+test "masking follows escaped single quotes across lines" {
+    for key in ["password=", "token=", "Bearer "] {
+        check_mask("$key\\'first\nSECOND\\' keep", "$key[REDACTED]$MASK_NOTICE", ["fir", "SEC", "OND"])
+        check_mask("$key\\'first\\' keep\nnext", "$key[REDACTED]\nnext", ["fir"])
+    }
+}
+
+test "masking checks every private value on a quoted line" {
+    for value in ["\\\"first\nSECOND\\\"", "x'first\nSECOND'", "\"first\nSECOND\"", "b'first\nSECOND'", "r\"first\nSECOND\""] {
+        for before in ["token=abc", "token=\"abc\"", "token=[REDACTED]", "token=abc display 5\""] {
+            check_mask("$before password=$value keep", "token=[REDACTED]$MASK_NOTICE", ["fir", "SEC", "OND"])
+        }
+        check_mask("https://u:p@host/p password=$value keep", "https://[REDACTED]$MASK_NOTICE", ["fir", "SEC", "OND"])
+        check_mask("[REDACTED] password=$value keep", "[REDACTED] password=[REDACTED]$MASK_NOTICE", ["fir", "SEC", "OND"])
+    }
+    check_mask("token=abc display 5\" \"--token\", x\"first\nSECOND\" keep", "token=[REDACTED]$MASK_NOTICE", ["fir", "SEC"])
+}
+
+test "masking stops when a nested value reopens its outer quote" {
+    for lead in ["", "_", "-", "/", "!", "@", ":", "a\""] {
+        check_mask("password=\"my token=\"${lead}first\nSECOND\" keep", "password=[REDACTED]$MASK_NOTICE", ["fir", "SEC", "OND"])
+    }
+    check_mask("password=\"my token=abc\" keep\nOK", "password=[REDACTED]\nOK", ["abc"])
+}
+
+test "masking stops when a closing quote runs into more of the value" {
+    for value in ["'don't", "'it's_secret", "'a'b", "b'don't", "\"a\"b", "\\'don\\'t", "'a'\x07b", "'a':b", "x''b"] {
+        for before in ["", "msg=a\"b ", "msg=a'b "] {
+            check_mask("${before}password=$value\nSECOND' keep", "${before}password=[REDACTED]$MASK_NOTICE", ["SEC", "OND"])
+        }
+    }
+    for closed in ["'first'", "'first',", "'first';", "'first')"] {
+        check_mask("token=$closed keep\nnext", "token=[REDACTED]\nnext", ["fir"])
+    }
+}
+
+test "masking stops when a label or pair hides which quote ends a value" {
+    check_mask("Bearer \"a\" first\nSECOND\" keep", "Bearer [REDACTED]$MASK_NOTICE", ["fir", "SEC", "OND"])
+    check_mask("\"--token\", 'a' first\nSECOND' keep", "\"--token\", [REDACTED]$MASK_NOTICE", ["fir", "SEC", "OND"])
+    check_mask("\"Authorization\": \"Bearer first\", \"ok\": 1", "\"Authorization\": \"Bearer [REDACTED]$MASK_NOTICE", ["fir"])
+}
+
+test "masking stops at a quoted URL login without an end" {
+    for login in ["user:\"", "user:'", "user:p\"", "u'x:", "u'x:\\'", "user:\\\""] {
+        let shown = if login.starts_with("user") { "user:" } else { "" }
+        for before in ["", "\"", "token "] {
+            check_mask("${before}https://${login}SYNTHPASS\nSECOND@safe.example/p", "${before}https://$shown[REDACTED]$MASK_NOTICE",
+                ["SYN", "PAS", "SEC", "OND"])
+        }
+    }
+    check_mask("https://u'x:SYNTHPASS'@safe.example/p", "https://[REDACTED]$MASK_NOTICE", ["SYN", "PAS"])
+    for address in ["\"https://safe.example:80\" ready", "{\"https://safe.example\":\"ok\"}", "'https://safe.example' it's: ok"] {
+        check_mask("$address\nOK", "$address\nOK", [])
+    }
+}
+
+test "masking stops at a block whose lines follow the field" {
+    for before in ["", "token=abc ", "token=\"abc\" "] {
+        for block in ["|", "|-", ">+2", "| # note", "!!str |"] {
+            let shown = if before.is_empty() { "password: " } else if before.contains("\"") { "token=" } else { "token=[REDACTED] password: " }
+            let safe = maskByLine("${before}password: $block\n  SYNTHALPHA\n  SYNTHBETA")
+            assert safe.starts_with("$shown[REDACTED]") && safe.ends_with(MASK_NOTICE) && !safe.contains("SYN")
+        }
+    }
+    check_mask("password:\n  - SYNTHPRIVATE ok", "password:\n  [REDACTED] [REDACTED] ok", ["SYN", "PRI"])
+}
