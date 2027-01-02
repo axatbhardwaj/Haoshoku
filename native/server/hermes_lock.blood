@@ -1,0 +1,151 @@
+namespace haoshoku_server
+
+priv const HERMES_INSTALLER_URL: str = "https://hermes-agent.nousresearch.com/install.sh"
+const CHECK_TIMEOUT_MS: u64 = 60000
+priv const LOCK_FILE_LIMIT: u64 = 65536
+
+struct HermesRuntimeLock { installer: str, commit: str }
+
+fn quietOpts(env: Vec<str>, timeoutMs: u64) -> haoshoku_runtime.Options {
+    haoshoku_runtime.Options { env: .Some(env.clone()), ignoreInput: true, timeoutMs, stdout: .Quiet, stderr: .Quiet }
+}
+
+fn envValue(env: Vec<str>, key: str) -> Option<str> {
+    let prefix = "$key="
+    let found: Option<str> = .None
+    for entry in env {
+        if entry.starts_with(prefix) {
+            let value = entry[prefix.len()..entry.len()].clone()
+            found = if value.is_empty() { .None } else { .Some(value) }
+        }
+    }
+    found
+}
+
+fn withEnv(env: Vec<str>, key: str, value: str) -> Vec<str> {
+    let prefix = "$key="
+    let out: Vec<str> = [entry.clone() for entry in env if !entry.starts_with(prefix)]
+    out.push("$prefix$value")
+    out
+}
+
+fn executableAt(candidate: str) -> Option<str> needs { std.sys.Fs } {
+    if candidate.is_empty() { return .None }
+    let info = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(candidate)) catch {
+        std.sys.IoError { .. } => return .None,
+    }
+    if info.kind is .File && (info.mode.to_u32() & 0o111) != 0 { .Some(candidate.clone()) } else { .None }
+}
+
+fn findExecutable(command: str, candidates: Vec<str>, which: str -> Option<str>) -> Option<str>
+    needs { std.sys.Fs } {
+    if which(command) is .Some(found) && !found.is_empty() { return .Some(found) }
+    for candidate in candidates { if executableAt(candidate) is .Some(path) { return .Some(path) } }
+    .None
+}
+
+fn isRegularFileFollow(path: str) -> bool needs { std.sys.Fs } {
+    let info = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) catch {
+        std.sys.IoError { .. } => return false,
+    }
+    info.kind is .File
+}
+
+priv fn isLowerHex40(value: str) -> bool {
+    if value.len() != 40 { return false }
+    for i in 0..40 {
+        let b = value.byte(i)
+        if !((b >= 48 && b <= 57) || (b >= 97 && b <= 102)) { return false }
+    }
+    true
+}
+
+fn isAsciiDigits(value: str) -> bool {
+    if value.is_empty() { return false }
+    for i in 0..value.len() { if !std.text.is_ascii_digit(value.byte(i)) { return false } }
+    true
+}
+
+fn failureStatus(outcome: haoshoku_runtime.Outcome) -> str {
+    if outcome.signal != 0 { "signal ${outcome.signal}" } else { "exit ${outcome.code}" }
+}
+
+priv fn readBoundedRegularFile(path: str, limit: u64) -> Vec<u8>
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .ReadNonBlock)?
+    defer std.sys.Fs.close(move fd)?
+    if !(std.sys.Fs.stat_fd(fd)?.kind is .File) { fail std.sys.io(.Invalid, path) }
+    std.sys.Fs.read_regular_bounded_fd(fd, limit)?.into_vec()
+}
+
+// Value.parse accepts lone UTF-16 surrogates; verify escape pairs after JSON validation.
+priv fn pairedSurrogates(text: str) -> bool {
+    let i: u64 = 0
+    let pending = false
+    while i < text.len() {
+        if i + 6 <= text.len() && text.byte(i) == 92 && text.byte(i + 1) == 117 &&
+            std.text.ascii_lower(text.byte(i + 2)) == 100 {
+            let n = std.text.ascii_lower(text.byte(i + 3))
+            if n >= 99 && n <= 102 {
+                if !pending { return false }
+                pending = false
+                i += 6
+                continue
+            }
+            if !pending && ((n >= 56 && n <= 57) || n == 97 || n == 98) {
+                pending = true
+                i += 6
+                continue
+            }
+        }
+        if pending { return false }
+        i += if text.byte(i) == 92 { 2 } else { 1 }
+    }
+    !pending
+}
+
+priv fn uniqueKeys(value: std.json.Value) -> bool {
+    if value is .Object { keys, values } {
+        let seen: Map<str, bool> = Map.new()
+        for i in 0..keys.len() {
+            if seen.get(keys[i]) ?? false { return false }
+            seen.insert(keys[i].clone(), true)
+            if !uniqueKeys(values[i]) { return false }
+        }
+    }
+    let idx: u64 = 0
+    while value.at_view(idx) is .Some(item) {
+        if !uniqueKeys(item) { return false }
+        idx += 1
+    }
+    true
+}
+
+fn parseJsonObject(text: str) -> Option<std.json.Value> {
+    let root = std.json.Value.parse(text) catch { std.json.Bad { .. } => return .None }
+    if !root.is_object() || !pairedSurrogates(text) || !uniqueKeys(root) { return .None }
+    .Some(root)
+}
+
+priv fn parseRuntimeLock(text: str) -> Option<HermesRuntimeLock> {
+    let .Some(doc) = parseJsonObject(text) else { return .None }
+    let .Some(version) = doc.get_view("version") else { return .None }
+    let .Some(installer) = doc.get_view("installer") else { return .None }
+    let .Some(commit) = doc.get_view("commit") else { return .None }
+    let .Some(url) = installer.as_str() else { return .None }
+    let .Some(sha) = commit.as_str() else { return .None }
+    if version.as_f64() != .Some(1.0) || url != HERMES_INSTALLER_URL || !isLowerHex40(sha) { return .None }
+    .Some(HermesRuntimeLock { installer: url.clone(), commit: sha.clone() })
+}
+
+fn readHermesRuntimeLock(projectRoot: str, error: str -> ()) -> Option<HermesRuntimeLock>
+    needs { std.sys.Fs } {
+    let lockPath = std.path.join(projectRoot, "configs/hermes-relay/hermes-runtime.json")
+    let msg = "Invalid Hermes runtime lock $lockPath; leaving it untouched."
+    let text = try { std.text.from_utf8(readBoundedRegularFile(lockPath, LOCK_FILE_LIMIT)?)? } catch {
+        std.sys.IoError { .. } => { error(msg); return .None },
+        std.Malformed { .. } => { error(msg); return .None },
+    }
+    let .Some(lock) = parseRuntimeLock(text) else { error(msg); return .None }
+    .Some(lock)
+}
