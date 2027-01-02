@@ -1,0 +1,286 @@
+namespace haoshoku_fleet
+
+priv const SSH_INCLUDE: str = "Include config.d/haoshoku-fleet\n"
+priv const SSH_CHECKED: str = "status debug status"
+priv const SSH_TURNED_ON: str = "status debug status set debug status"
+priv const SSH_STAYS_ON: str = "Tailscale SSH was already on and stays on."
+priv const SSH_LEFT_OFF: str = "Tailscale SSH was not turned on."
+
+/// Generated files of an earlier run, read-only as well, and a config with this text and mode.
+priv fn sshReadOnlyHome(text: str, mode: u32, linked: bool) -> str needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    let home = sshTemp()?
+    sshLayout(home, [(".ssh/", "", 0o755), (".ssh/config.d/", "", 0o755), ("dotfiles/", "", 0o755),
+        (".ssh/$SSH_BLOCKS", SSH_OLD_BLOCK.clone(), 0o444), (".ssh/$SSH_CACHE", SSH_OLD_KEYS.clone(), 0o400)])?
+    if linked { sshLayout(home, [("dotfiles/ssh", text.clone(), mode), (".ssh/config", "-> ../dotfiles/ssh", 0)])? }
+    else { sshLayout(home, [(".ssh/config", text.clone(), mode)])? }
+    home
+}
+
+/// The one message for a config that needs the Include but cannot be written.
+priv fn sshReadOnlyNote(home: str, linked: bool, state: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let behind = if linked { " The file behind it is ${std.sys.Fs.resolve("$home/.ssh/config")?}." } else { "" }
+    let line = "By hand, add the line Include config.d/haoshoku-fleet. It must come first in the file and appear only once, in this spelling."
+    let advice = "$line Then retry haoshoku --fleet-ssh."
+    let rest = "Fleet SSH is not finished. Without an Include that loads them, the generated files are not in use. $state"
+    "Skipped $home/.ssh/config: it is read-only for this user, so it was left alone. $advice$behind $rest"
+}
+
+/// Both generated files are current and private, and no backup or temporary file is next to any file.
+priv fn checkSshGenerated(home: str, linked: bool) needs { std.sys.Fs, std.sys.Process }
+    fails { std.sys.IoError, std.Malformed, haoshoku_shared.FleetError } {
+    for (name, text) in [(SSH_BLOCKS.clone(), fleetSshBlocks(sshFleet()?, "io")), (SSH_CACHE.clone(), SSH_KEYS.clone())] {
+        assert std.sys.Fs.read_text("$home/.ssh/$name")? == text && sshMode("$home/.ssh/$name")? == 0o600
+    }
+    let counts = [std.sys.Fs.list("$home/$name")?.len() for name in [".ssh", ".ssh/config.d", "dotfiles"]]
+    assert counts == [3, 1, if linked { 1 } else { 0 }]
+}
+
+test "fleetSshReadOnly config that is already right stays as it is without a message" {
+    provide { std.sys.Host } {
+        for mode in [0o400u32, 0o440, 0o444, 0o555] {
+            for linked in [false, true] {
+                for on in [false, true] {
+                    let home = sshReadOnlyHome("$SSH_INCLUDE$SSH_USER", mode, linked)?
+                    let before = sshState("$home/.ssh/config")
+                    for _ in 0..2 {
+                        let run = setUpSsh(home, on)
+                        assert run.outcome is .Configured && run.warnings.is_empty()
+                        assert std.text.join(run.trace, " ") == (if on { SSH_CHECKED } else { SSH_TURNED_ON })
+                        assert sshState("$home/.ssh/config") == before
+                        checkSshGenerated(home, linked)?
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "fleetSshReadOnly config that needs the Include is left alone and Tailscale SSH stays as it was" {
+    provide { std.sys.Host } {
+        let texts: Vec<str> = [SSH_USER.clone(), "", "# top\n$SSH_INCLUDE", "$SSH_INCLUDE$SSH_USER\n$SSH_INCLUDE",
+            "INCLUDE  config.d/haoshoku-fleet\n$SSH_USER"]
+        for text in texts {
+            for linked in [false, true] {
+                for on in [false, true] {
+                    for (hostname, standalone) in [("io", false), ("io", true), ("iobox", false)] {
+                        let home = sshReadOnlyHome(text, 0o444, linked)?
+                        let path = "$home/.ssh/config"
+                        let before = sshState(path)
+                        let prefs: Vec<str> = if on { [SSH_ON.clone()] } else { [SSH_OFF.clone(), SSH_ON.clone()] }
+                        for _ in 0..2 {
+                            let run = runSsh(sshRequest(home, hostname, standalone), [sshPeers()], prefs)
+                            assert run.outcome is .Configured && std.text.join(run.trace, " ") == SSH_CHECKED
+                            // The report has no peer for io, which only iobox looks for.
+                            let others = [text.clone() for text in run.warnings if text != "Skipping fleet keys for io: 0 matching peers."]
+                            assert others == [sshReadOnlyNote(home, linked, if on { SSH_STAYS_ON } else { SSH_LEFT_OFF })?]
+                            assert run.warnings.len() == (if hostname == "io" { 1 } else { 2 })
+                            assert sshState(path) == before
+                        }
+                        if hostname != "io" { continue }
+                        checkSshGenerated(home, linked)?
+                        // Following the message is enough, and so is making the file writable.
+                        sshLayout(home, [(".ssh/config", "", 0o644)])?
+                        if standalone { std.sys.write_text(std.sys.Fs.resolve(path)?, "$SSH_INCLUDE# by hand\n")? }
+                        sshLayout(home, [(".ssh/config", "", if standalone { 0o444 } else { 0o644 })])?
+                        let run = setUpSsh(home, on)
+                        assert run.outcome is .Configured && run.warnings.is_empty()
+                        assert std.text.join(run.trace, " ") == (if on { SSH_CHECKED } else { SSH_TURNED_ON })
+                        assert std.sys.Fs.read_text(path)? == (if standalone { "$SSH_INCLUDE# by hand\n" } else { sshIncluded(text) })
+                        assert sshMode(std.sys.Fs.resolve(path)?)? == (if standalone { 0o444 } else { 0o600 })
+                        checkSshGenerated(home, linked)?
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "fleetSshReadOnly message does not call files unused that an Include already loads" {
+    provide { std.sys.Host } {
+        for text in ["$SSH_INCLUDE$SSH_USER\n$SSH_INCLUDE", "INCLUDE  config.d/haoshoku-fleet\n$SSH_USER", "Include config.d/*\n$SSH_USER"] {
+            for linked in [false, true] {
+                let home = sshReadOnlyHome(text, 0o440, linked)?
+                let before = sshState("$home/.ssh/config")
+                let run = setUpSsh(home, true)
+                // The first line of the config still loads the fragment, which is current now.
+                checkSshGenerated(home, linked)?
+                assert sshState("$home/.ssh/config") == before && run.warnings.len() == 1
+                assert !run.warnings[0].contains("until then") && run.warnings[0].contains("read-only for this user, so it was left alone")
+                assert run.warnings == [sshReadOnlyNote(home, linked, SSH_STAYS_ON)?]
+            }
+        }
+    }
+}
+
+test "fleetSshReadOnly config that is shared or a key keeps its own reason" {
+    provide { std.sys.Host } {
+        let key = "$SSH_KEY_LINE me\n"
+        // Text, mode, whether known_hosts leads to the config, the reason and whether the Include is missing.
+        let cases: Vec<(str, u32, bool, str, bool)> = [(SSH_USER.clone(), 0o444, true, "known_hosts is the same file", true),
+            ("$SSH_INCLUDE$SSH_USER", 0o444, true, "known_hosts is the same file", false),
+            (SSH_USER.clone(), 0o644, true, "known_hosts is the same file", false), (key, 0o400, false, "fleet SSH did not write", true)]
+        for (text, mode, shared, reason, missing) in cases {
+            for on in [false, true] {
+                let home = sshReadOnlyHome(text, mode, false)?
+                if shared { sshLayout(home, [(".ssh/known_hosts", "-> config", 0)])? }
+                let before = sshState("$home/.ssh/config")
+                let run = setUpSsh(home, on)
+                assert run.outcome is .Configured && run.warnings.len() == 1 && run.warnings[0].contains(reason)
+                assert !run.warnings[0].contains("add the line") && run.warnings[0].contains("Fleet SSH is not finished") == missing
+                assert run.warnings[0].ends_with(if on { SSH_STAYS_ON } else { SSH_LEFT_OFF }) == missing
+                assert std.text.join(run.trace, " ") == (if on || missing { SSH_CHECKED } else { SSH_TURNED_ON })
+                assert sshState("$home/.ssh/config") == before
+            }
+        }
+    }
+}
+
+test "fleetSshReadOnly generated files are kept only when setup did not write them" {
+    provide { std.sys.Host } {
+        for name in [SSH_BLOCKS, SSH_CACHE] {
+            for mode in [0o644u32, 0o444] {
+                let home = sshReadOnlyHome(SSH_USER, mode, false)?
+                let path = "$home/.ssh/$name"
+                sshLayout(home, [(".ssh/$name", "", 0o600)])?
+                std.sys.write_text(path, "# mine\n")?
+                sshLayout(home, [(".ssh/$name", "", 0o444)])?
+                let before = sshState(path)
+                let run = setUpSsh(home)
+                assert run.outcome is .Configured && run.warnings[0].starts_with("Skipped $path: it has content")
+                assert run.warnings.slice(1, run.warnings.len()) ==
+                    (if mode == 0o444 { [sshReadOnlyNote(home, false, SSH_LEFT_OFF)?] } else { [] })
+                let other = if name == SSH_BLOCKS { SSH_CACHE } else { SSH_BLOCKS }
+                assert sshState(path) == before && sshMode("$home/.ssh/$other")? == 0o600
+                assert std.sys.Fs.read_text("$home/.ssh/config")? == (if mode == 0o444 { SSH_USER.clone() } else { "$SSH_INCLUDE$SSH_USER" })
+            }
+        }
+    }
+}
+
+test "fleetSshReadOnly config does not hide an earlier failure" {
+    provide { std.sys.Host } {
+        let cases: Vec<(str, str, str)> = [("", SSH_OFF.clone(), "status"), (sshPeers(), "{}", "status debug"),
+            (sshBadReport(), SSH_OFF.clone(), SSH_CHECKED.clone()), (sshBadReport(), SSH_ON.clone(), SSH_CHECKED.clone())]
+        for (report, prefs, trace) in cases {
+            let home = sshReadOnlyHome(SSH_USER, 0o444, false)?
+            let before = sshTree(home)?
+            let run = runSsh(sshRequest(home, "io", true), [report.clone()], [prefs.clone()])
+            assert sshFailure(run).stopsSetup && sshAdvice(sshFailure(run)) == "" && run.warnings.is_empty()
+            assert std.text.join(run.trace, " ") == trace && sshTree(home)? == before
+        }
+        // Nobody can tell whether a config that cannot be read needs the line.
+        let home = sshReadOnlyHome(SSH_USER, 0o200, false)?
+        let run = setUpSsh(home)
+        assert sshFailure(run).step == "Fleet SSH config" && run.trace.len() == 3 && sshMode("$home/.ssh/config")? == 0o200
+        assert std.sys.Fs.read_text("$home/.ssh/$SSH_BLOCKS")? == SSH_OLD_BLOCK
+    }
+}
+
+/// Refuse writes like a read-only mount (30) or an immutable file (1), or change the mode of the config
+/// when setup creates config.d or has written the fragment.
+priv layer SshReadOnlyFault(kind: str, home: str, mode: u32): std.sys.Fs needs { std.sys.Fs } {
+    fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } {
+        if how is .ReadWriteNoFollow && path.ends_with("/config") {
+            if kind == "mount" { fail std.sys.io(.Other { code: 30 }, path) }
+            if kind == "immutable" { fail std.sys.io(.NotPermitted, path) }
+            if kind == "broken" { fail std.sys.io(.Other { code: 5 }, path) }
+        }
+        std.sys.Fs.open(path, how)?
+    }
+    fn create_dir_mode(path: str, bits: u32) fails { std.sys.IoError } {
+        std.sys.Fs.create_dir_mode(path, bits)?
+        if kind == "folder" && path.ends_with("config.d") { sshLayout(home, [(".ssh/config", "", mode)])? }
+    }
+    fn rename_os(from_: std.path.OsPath, to: std.path.OsPath) fails { std.sys.IoError } {
+        std.sys.Fs.rename_os(from_, to)?
+        if kind == "fragment" && (to.to_str() ?? "").ends_with(SSH_BLOCKS) { sshLayout(home, [(".ssh/config", "", mode)])? }
+    }
+    ..
+}
+
+priv fn setUpReadOnly(home: str, kind: str, mode: u32, on: bool) -> SshRun needs { std.sys.Fs, std.sys.Process } {
+    provide { SshReadOnlyFault(kind, home, mode) } { setUpSsh(home, on) }
+}
+
+test "fleetSshReadOnly mounts and protected files count even when the mode allows writing" {
+    provide { std.sys.Host } {
+        for kind in ["mount", "immutable"] {
+            for text in [SSH_USER.clone(), "$SSH_INCLUDE$SSH_USER"] {
+                let home = sshReadOnlyHome(text, 0o644, false)?
+                let before = sshState("$home/.ssh/config")
+                let run = setUpReadOnly(home, kind, 0, false)
+                let expected: Vec<str> = if text == SSH_USER { [sshReadOnlyNote(home, false, SSH_LEFT_OFF)?] } else { [] }
+                assert run.outcome is .Configured && run.warnings == expected && sshState("$home/.ssh/config") == before
+                assert std.text.join(run.trace, " ") == (if text == SSH_USER { SSH_CHECKED } else { SSH_TURNED_ON })
+            }
+        }
+        // Any other error is a failure and never read as read-only.
+        let home = sshReadOnlyHome(SSH_USER, 0o644, false)?
+        let before = sshTree(home)?
+        let run = setUpReadOnly(home, "broken", 0, false)
+        assert sshFailure(run).step == "Fleet SSH config" && run.trace.len() == 3 && sshTree(home)? == before
+    }
+}
+
+test "fleetSshReadOnly config that becomes writable gets the Include but setup does not claim to be finished" {
+    provide { std.sys.Host } {
+        for linked in [false, true] {
+            let home = sshTemp()?
+            sshLayout(home, [(".ssh/", "", 0o700), ("dotfiles/", "", 0o755)])?
+            if linked { sshLayout(home, [("dotfiles/ssh", SSH_USER.clone(), 0o444), (".ssh/config", "-> ../dotfiles/ssh", 0)])? }
+            else { sshLayout(home, [(".ssh/config", SSH_USER.clone(), 0o444)])? }
+            let run = setUpReadOnly(home, "folder", 0o644, false)
+            assert run.outcome is .Configured && std.text.join(run.trace, " ") == SSH_CHECKED
+            assert std.sys.Fs.read_text("$home/.ssh/config")? == "$SSH_INCLUDE$SSH_USER"
+            assert run.warnings == ["Tailscale SSH was not turned on, because $home/.ssh/config was read-only when this run started. Fleet SSH is not finished. Retry haoshoku --fleet-ssh."]
+            // The next ordinary run turns it on and has nothing else to do.
+            checkSshSetup(home, SSH_USER)?
+            checkSshGenerated(home, linked)?
+        }
+    }
+}
+
+test "fleetSshReadOnly permissions that are lost during setup never lead to a write" {
+    provide { std.sys.Host } {
+        // Whether Tailscale SSH was on and what the message says about it.
+        let now = "Tailscale SSH is now on, because this run turned it on. To turn it off, run tailscale set --ssh=false."
+        for (on, state) in [(false, now), (true, SSH_STAYS_ON.clone())] {
+            let home = sshTemp()?
+            sshLayout(home, [(".ssh/", "", 0o700), (".ssh/config", SSH_USER.clone(), 0o644)])?
+            let run = setUpReadOnly(home, "folder", 0o444, on)
+            assert run.outcome is .Configured && run.warnings == [sshReadOnlyNote(home, false, state)?]
+            assert std.text.join(run.trace, " ") == (if on { SSH_CHECKED } else { SSH_TURNED_ON })
+            assert std.sys.Fs.read_text("$home/.ssh/config")? == SSH_USER && sshMode("$home/.ssh/config")? == 0o444
+        }
+    }
+}
+
+test "fleetSshReadOnly config that loses write access after the last plan keeps its mode and content" {
+    provide { std.sys.Host } {
+        // The Include would be written next, or is there already and only the mode would be set.
+        for text in [SSH_USER.clone(), "$SSH_INCLUDE$SSH_USER"] {
+            for linked in [false, true] {
+                for on in [false, true] {
+                    let home = sshReadOnlyHome(text, 0o644, linked)?
+                    let path = "$home/.ssh/config"
+                    let file = std.sys.Fs.resolve(path)?
+                    let inode = std.sys.Fs.lstat(file)?.inode
+                    let run = setUpReadOnly(home, "fragment", 0o440, on)
+                    assert sshMode(file)? == 0o440 && std.sys.Fs.read_text(path)? == text
+                    assert std.sys.Fs.resolve(path)? == file && std.sys.Fs.lstat(file)?.inode == inode
+                    checkSshGenerated(home, linked)?
+                    if text == SSH_USER {
+                        assert sshFailure(run).message.contains("$path changed after setup read it") && run.warnings.is_empty()
+                        continue
+                    }
+                    let behind = if linked { " The file behind it is $file." } else { "" }
+                    assert run.outcome is .Configured && run.warnings ==
+                        ["Skipped $path: it became read-only while setup ran, so its permissions were left alone.$behind"]
+                    // The Include was there already, so the next run has nothing to say.
+                    sshStable(home)?
+                    assert setUpSsh(home, on).warnings.is_empty()
+                }
+            }
+        }
+    }
+}
