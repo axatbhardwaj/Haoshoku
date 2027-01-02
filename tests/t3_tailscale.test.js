@@ -2,6 +2,7 @@ import { expect, test } from "bun:test";
 import {
 	meetsT3Floor,
 	ensureTailscaleOperator,
+	waitForT3Tailscale,
 } from "../src/helpers/t3_tailscale.js";
 
 function fixture(initial, verified = '{"OperatorUser":"xzat"}') {
@@ -103,4 +104,44 @@ test.each([
 	["0.1.0 extra", false],
 ])("requires a stable CLI independently: %s", (version, accepted) => {
 	expect(meetsT3Floor(version)).toBe(accepted);
+});
+
+test.each([
+	[443, undefined, "https://host.tail123.ts.net"],
+	[443, 443, "https://host.tail123.ts.net"],
+	[8443, 8443, "https://host.tail123.ts.net:8443"],
+	[443, 8443, null],
+	[8443, 443, null],
+	[8443, undefined, null],
+])("matches Serve port %j against expected port %j", async (port, expectedPort, url) => {
+	const urls = [];
+	const failures = [];
+	const ready = await waitForT3Tailscale({
+		probe: async (command) =>
+			command === "tailscale serve status --json"
+				? JSON.stringify({
+						TCP: { [port]: { HTTPS: true } },
+						Web: {
+							[`host.tail123.ts.net:${port}`]: {
+								Handlers: { "/": { Proxy: "http://127.0.0.1:3773" } },
+							},
+						},
+					})
+				: "LISTEN 0 128 127.0.0.1:3773 0.0.0.0:*",
+		fetchImpl: async (target) => {
+			urls.push(target);
+			return new Response("ready");
+		},
+		sleepImpl: async () => {},
+		maxReadinessAttempts: 1,
+		logger: { success() {}, info() {}, warning() {} },
+		fail: (message) => {
+			failures.push(message);
+			return false;
+		},
+		expectedPort,
+	});
+	expect(ready).toBe(url !== null);
+	expect(urls).toEqual(url === null ? [] : [url]);
+	expect(failures).toHaveLength(url === null ? 1 : 0);
 });
