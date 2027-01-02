@@ -1,0 +1,14 @@
+namespace haoshoku_packages
+
+/// Filter repository-relative Git paths for the resources shared by both layouts.
+pub fn packageResources(tracked: Vec<str>) -> Vec<str> {
+    let resources: Vec<str> = []
+    for path in tracked {
+        if path.starts_with("configs/") || path.starts_with("common/") ||
+            path.starts_with("deskback/") || path.starts_with("icons/") ||
+            path == "src/helpers/kde_connect_commands_writer.qml" {
+            resources.push(path.clone())
+        }
+    }
+    resources
+}

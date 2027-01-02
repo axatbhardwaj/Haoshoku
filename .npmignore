@@ -20,3 +20,4 @@ video/wallpapers/
 
 # Historical design artifacts are retained in Git, not shipped at runtime
 /docs/superpowers/
+/native/packages/
