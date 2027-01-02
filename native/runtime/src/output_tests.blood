@@ -13,8 +13,11 @@ test "sanitized flags hide the entire argument from failures and printed summari
         run.recordNextStep("repair", "Bearer\x1b[31 SYNTH_STEP see docs")
         run.finish(7)
         for text in [std.sys.Fs.read_text(run.path)?, std.sys.Stdio.Capture.stdout_text()?] {
-            assert !text.contains("SYNTH_") && !text.contains("tail")
-            assert text.contains("safe-argument") && text.contains("retry") && text.contains("see docs")
+            let shown = text.replace(run.path, "")
+            for piece in ["SYNTH_", "YNT", "STEP", "tail"] { assert !shown.contains(piece) }
+            // The quoted value also hides its line suffix.
+            assert text.contains("cmd \"token=[REDACTED]") && !text.contains("retry")
+            assert text.contains("safe-argument") && text.contains("Bearer[REDACTED] see docs")
             assert text.contains(run.path) && text.contains("8 failed commands/steps")
         }
     }
@@ -61,7 +64,8 @@ test "unavailable prompts and progress sanitize labels" {
         assert promptUser("retry token=SYNTH_PROMPT now?", true) is .Declined
         assert withProgress("Bearer\x1b[31 SYNTH_PROGRESS done", { => 3u8 }) == 3
         let text = std.sys.Stdio.Capture.stderr_text()?
-        assert text.contains("retry") && text.contains("done") && !text.contains("YNTH_")
+        assert text.contains("retry") && text.contains("Bearer[REDACTED] done")
+        assert !text.contains("YNT") && !text.contains("PRO")
     }
 }
 
