@@ -1,14 +1,17 @@
 namespace haoshoku_cli
 
-// Check availability before starting a log, reading device settings or prompting.
-fn unavailable(mode: haoshoku_arguments.Mode, args: Vec<str>) -> bool {
-    if args.is_empty() { return true }
-    match mode {
+// Check availability before starting a log or reading device settings.
+fn unavailable(decision: haoshoku_arguments.Decision, args: Vec<str>, host: haoshoku_arguments.Host) -> bool {
+    match decision.mode {
+        .Setup | .ConfirmSetup => !(decision.target is .Arch),
+        .Cancelled => !(host.os is .Arch),
+        .SelectOS | .GamingSplitLock | .BraveManagedPolicies => false,
         .Help | .Version | .OmarchyDoctor | .Vicinae | .GhStack | .DeviceType | .Scripts |
         .WorktreeCleanup | .WorktreeCleanupBackup | .KdeConnectCommands | .OmarchyBar |
         .OmarchyAppearance | .IconTheme => false,
         // The parser can reject a standalone switch on host or operand checks first.
         .Refused => {
+            if args.is_empty() { return !host.tty }
             if args.len() == 1 {
                 return match args[0] {
                     "--ardia" | "--fleet-ssh" | "--tailscale-t3" | "--darkline" |
@@ -21,6 +24,46 @@ fn unavailable(mode: haoshoku_arguments.Mode, args: Vec<str>) -> bool {
         },
         _ => true,
     }
+}
+
+fn ghStack(options: haoshoku_runtime.Options,
+    runner: (Vec<str>, haoshoku_runtime.Options) -> haoshoku_runtime.Outcome) -> haoshoku_tooling.GhStackResult
+    needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, Journal } {
+    haoshoku_tooling.installGhStack(options, haoshoku_runtime.commandExists,
+        { argv, options => .Completed(runner(argv, options)) },
+        { level, message => match level {
+            .Info => info(message), .Success => success(message), .Warning => warn(message),
+        } }, { step, message => Journal.nextStep(step, message) })
+}
+
+fn worktreeCleanup(ctx: Context, options: haoshoku_runtime.Options,
+    runner: (Vec<str>, haoshoku_runtime.Options) -> haoshoku_runtime.Outcome)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, Journal } fails { std.sys.IoError } {
+    let _ = haoshoku_scripts.syncWorktreeCleanup(ctx.home, ctx.root, { argv =>
+        let out = runner(argv, options)
+        haoshoku_scripts.CleanupOutcome { code: out.code, signal: out.signal, timedOut: out.timedOut }
+    }, info, warn, success)?
+}
+
+fn deployBar(ctx: Context,
+    runner: (Vec<str>, haoshoku_runtime.Options) -> haoshoku_runtime.Outcome) -> haoshoku_omarchy.BarDeployResult
+    needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, Journal } {
+    let options = haoshoku_omarchy.BarDeployOptions {
+        repoRoot: ctx.root.clone(), liveShellPath: std.path.join(ctx.home, ".config/omarchy/shell.json"),
+        env: ctx.env.clone(),
+    }
+    haoshoku_omarchy.configureOmarchyBar(options, haoshoku_shared.omarchyWhich, runner,
+        { ms => std.sys.Clock.sleep(std.time.millis(ms.to_i64())) }, warn, success)
+}
+
+fn appearance(ctx: Context,
+    runner: (Vec<str>, haoshoku_runtime.Options) -> haoshoku_runtime.Outcome) -> haoshoku_omarchy.AppearanceResult
+    needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.os.Libc, std.sys.Stdio, Journal } {
+    let request = haoshoku_omarchy.AppearanceRequest {
+        home: ctx.home.clone(), env: ctx.env.clone(), assets: .Root(ctx.root.clone()),
+    }
+    haoshoku_omarchy.configureOmarchyAppearance(request, runner,
+        haoshoku_shared.omarchyWhich, success, warn)
 }
 
 fn action(ctx: Context, decision: haoshoku_arguments.Decision,
@@ -37,19 +80,11 @@ fn action(ctx: Context, decision: haoshoku_arguments.Decision,
                 { name => std.sys.which(name, .AllowScripts) }, info, warn)?
         },
         .GhStack => {
-            let result = haoshoku_tooling.installGhStack(haoshoku_runtime.Options {}, haoshoku_runtime.commandExists,
-                { argv, options => .Completed(runner(argv, options)) },
-                { level, message => match level {
-                    .Info => info(message), .Success => success(message), .Warning => warn(message),
-                } }, { step, message => Journal.nextStep(step, message) })
+            let result = ghStack(haoshoku_runtime.Options {}, runner)
             return result.standaloneExitCode()
         },
-        .WorktreeCleanup => {
-            let _ = haoshoku_scripts.syncWorktreeCleanup(home, root, { argv =>
-                let out = runner(argv, haoshoku_runtime.Options {})
-                haoshoku_scripts.CleanupOutcome { code: out.code, signal: out.signal, timedOut: out.timedOut }
-            }, info, warn, success)?
-        },
+        .BraveManagedPolicies => return if bravePolicies(ctx, false, runner)? { 0 } else { 1 },
+        .WorktreeCleanup => { worktreeCleanup(ctx, haoshoku_runtime.Options {}, runner)? },
         .WorktreeCleanupBackup => { let _ = haoshoku_scripts.backupWorktreeCleanup(home, root, info, warn, success)? },
         .DeviceType => {
             let input = haoshoku_shared.DeviceInputs {
@@ -65,20 +100,11 @@ fn action(ctx: Context, decision: haoshoku_arguments.Decision,
             if !result.failed.is_empty() { return 1 }
         },
         .OmarchyBar => {
-            let options = haoshoku_omarchy.BarDeployOptions {
-                repoRoot: root.clone(), liveShellPath: std.path.join(home, ".config/omarchy/shell.json"),
-                env: ctx.env.clone(),
-            }
-            let result = haoshoku_omarchy.configureOmarchyBar(options, haoshoku_shared.omarchyWhich, runner,
-                { ms => std.sys.Clock.sleep(std.time.millis(ms.to_i64())) }, warn, success)
+            let result = deployBar(ctx, runner)
             if result.status is .Refused { return 1 }
         },
         .OmarchyAppearance => {
-            let request = haoshoku_omarchy.AppearanceRequest {
-                home: home.clone(), env: ctx.env.clone(), assets: .Root(root.clone()),
-            }
-            let result = haoshoku_omarchy.configureOmarchyAppearance(request, runner,
-                haoshoku_shared.omarchyWhich, success, warn)
+            let result = appearance(ctx, runner)
             if !(result.status is .Configured) { return 1 }
         },
         .IconTheme => {
