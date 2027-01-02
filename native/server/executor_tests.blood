@@ -3,7 +3,7 @@ namespace haoshoku_server
 struct ExecMock {
     dir: str, origin: str = TEST_EXEC_ORIGIN, started: bool = false,
     calls: Vec<RecordedCall> = [], probeFiles: Vec<str> = [],
-    errors: Vec<str> = [], successes: Vec<str> = [], sleeps: Vec<u64> = [],
+    infos: Vec<str> = [], errors: Vec<str> = [], successes: Vec<str> = [], sleeps: Vec<u64> = [],
     infoOut: str = "\"28.0.0\"", composeVer: str = "2.35.0", repoDigests: str = "",
     imageUser: str = "65532:65532", imageVolumes: str = r#"{"/data":{}}"#,
     psPre: str = "", ssPre: str = "", psStarted: str = TEST_PS_LOOPBACK,
@@ -74,11 +74,13 @@ fn assertNoExecLeaks(errors: Vec<str>, successes: Vec<str>, origin: str) {
 fn runExecMock(inputs: ExecutorInputs, mut m: ExecMock, which: str -> Option<str>) -> bool
     needs { std.sys.Env, std.sys.Fs } {
     let sleeps: Vec<u64> = []
+    let infos: Vec<str> = []
     let errors: Vec<str> = []
     let successes: Vec<str> = []
     let ok = configureExecutorServer(inputs, which, { argv, opts => execMockRun(mut m, argv, opts) },
-        { ms => sleeps.push(ms) }, { msg => errors.push(msg.clone()) }, { msg => successes.push(msg.clone()) })
-    m.sleeps = sleeps; m.errors = errors; m.successes = successes
+        { ms => sleeps.push(ms) }, { msg => infos.push(msg.clone()) },
+        { msg => errors.push(msg.clone()) }, { msg => successes.push(msg.clone()) })
+    m.sleeps = sleeps; m.infos = infos; m.errors = errors; m.successes = successes
     ok
 }
 
