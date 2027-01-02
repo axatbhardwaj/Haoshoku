@@ -1,0 +1,51 @@
+namespace haoshoku_fleet
+
+@derive(Copy) pub enum T3OpEnvironment { Absent, Invalid, Valid }
+@derive(Copy) pub enum T3OpSetup { SkippedNonWorker, SkippedAbsent, SkippedInvalid, Configured(bool), Held }
+
+priv const T3_OP_ENV: str = ".config/op/service-account.env"
+priv const T3_OP_FIX: str = "~/.config/op/service-account.env: use a regular file owned by your user, mode 0600, containing only OP_SERVICE_ACCOUNT_TOKEN=<token> (one trailing newline allowed)."
+
+pub fn checkOpEnvironment(home: str, uid: u64) -> T3OpEnvironment needs { std.sys.Fs, std.os.Libc } {
+    let path = "$home/$T3_OP_ENV"
+    try {
+        let entry = haoshoku_files.settingEntry(path)? ?? return .Absent
+        if !(entry.kind is .File) || entry.mode.to_u32() & 0o7777 != 0o600 { return .Invalid }
+        let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
+        defer std.sys.Fs.close(move fd)?
+        let actual = fd.fstat()?
+        if std.sys.stat_uid(actual).to_u64() != uid || std.sys.stat_mode(actual) != entry.mode { return .Invalid }
+        let text = std.sys.Fs.read_regular_bounded_fd(fd, std.u64.MAX)?.to_str()?
+        let token = (text.strip_suffix("\n") ?? text).strip_prefix("OP_SERVICE_ACCOUNT_TOKEN=") ?? return .Invalid
+        if token.is_empty() { return .Invalid }
+        for c in token.chars() {
+            if c == 0 || c == 0xfeff || std.text.is_whitespace(c) { return .Invalid }
+        }
+        .Valid
+    } catch { std.sys.IoError { .. } | std.os.Errno { .. } | std.Malformed { .. } => .Invalid }
+}
+
+pub fn configureT3Op(home: str, uid: u64, worker: bool, info: str -> (), warn: str -> ())
+    -> T3OpSetup needs { std.sys.Fs, std.sys.Clock, std.os.Libc } {
+    if !worker { return .SkippedNonWorker }
+    info("Token rotation or later creation requires: systemctl --user restart t3code")
+    let status = checkOpEnvironment(home, uid)
+    if status is .Absent { info("Create $T3_OP_FIX"); return .SkippedAbsent }
+    if status is .Invalid { warn("Fix $T3_OP_FIX"); return .SkippedInvalid }
+    let path = "${debianServiceUnit(home)}.d/haoshoku-op.conf"
+    let changed: Option<bool> = try {
+        std.sys.Fs.make_dir_all(std.path.parent(path)?)?
+        if haoshoku_files.settingEntry(path)? is .Some(entry) && !(entry.kind is .File) { fail std.sys.io(.Invalid, path) }
+        match haoshoku_files.updateSetting(path, haoshoku_files.SettingOptions {}, { input =>
+            if input.location.isLink { fail std.sys.io(.Invalid, path) }
+            .Some(std.bytes.of_str("[Service]\nEnvironmentFile=-%h/$T3_OP_ENV\n"))
+        })? {
+            .Unchanged => .Some(false),
+            .Written { .. } => .Some(true),
+            _ => .None,
+        }
+    } catch { std.sys.IoError { .. } | NotFound { .. } => .None }
+    if changed is .Some(written) { return .Configured(written) }
+    warn("Cannot save haoshoku-op.conf. Check the T3 service drop-in directory before retrying.")
+    .Held
+}
