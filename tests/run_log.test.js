@@ -614,6 +614,28 @@ test.each([
 	expect(performance.now() - started).toBeLessThan(2000);
 });
 
+test("formats zero-byte separated variables like separate lines", () => {
+	const entries = [
+		["API_TOKEN=SYNTH_BEFORE", `API_TOKEN=${MASK}`],
+		["USER=alice", "USER=alice"],
+		["DB_PASSWORD=SYNTH_MIDDLE_NAME", `DB_PASSWORD=${MASK}`],
+		["PLAIN_VAL=ghp_SYNTH_MIDDLE_VALUE", `PLAIN_VAL=${MASK}`],
+		["PATH=/usr/bin", "PATH=/usr/bin"],
+		["AUTH_TOKEN=SYNTH_AFTER_NAME", `AUTH_TOKEN=${MASK}`],
+		["HOME=/home/alice", "HOME=/home/alice"],
+		[
+			"NOTE=https://user:SYNTH_AFTER_PASS@example.com/path",
+			`NOTE=https://${MASK}@example.com/path`,
+		],
+	];
+	const join = (column, separator) =>
+		entries.map((entry) => entry[column] + separator).join("");
+	const text = redactLog(join(0, "\0"));
+	expect(text).toBe(join(1, "\n"));
+	expect(text).toBe(redactLog(join(0, "\n")));
+	expect(text).not.toContain("SYNTH");
+});
+
 test("header and summary format flag values consistently", async () => {
 	const f = fixture();
 	const result = await cli(f, [
