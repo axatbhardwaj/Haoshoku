@@ -55,8 +55,8 @@ priv fn prepareInstallerStage(hermesHome: str) -> (str, str)
 }
 
 priv fn bootstrapHermes(inputs: HermesInputs, hermesHome: str, which: str -> Option<str>,
-    runner: (Vec<str>, haoshoku_runtime.Options) -> haoshoku_runtime.Outcome, error: str -> ())
-    -> bool needs { std.sys.Fs } {
+    runner: (Vec<str>, haoshoku_runtime.Options) -> haoshoku_runtime.Outcome,
+    info: str -> (), error: str -> ()) -> bool needs { std.sys.Fs } {
     let .Some(lock) = readHermesRuntimeLock(inputs.projectRoot, error) else { return false }
     let .Some(curlPath) = findExecutable("curl", ["/usr/bin/curl"], which) else {
         error("Hermes bootstrap requires curl. Install it with: sudo apt-get install -y curl, then retry.")
@@ -74,16 +74,17 @@ priv fn bootstrapHermes(inputs: HermesInputs, hermesHome: str, which: str -> Opt
         },
     }
     defer { std.sys.Fs.remove_tree(tempDir) ?? () }
+    let curlCmd = "curl --proto =https --proto-redir =https -fsSL ${lock.installer} -o <installer-path>"
     let fetched = haoshoku_shared.runCurl(curlPath,
         ["--proto", "=https", "--proto-redir", "=https", "--max-time", "60", "-fsSL", "-o",
             installer.clone(), lock.installer.clone()],
         quietOpts(inputs.env, CHECK_TIMEOUT_MS), runner)
     if fetched.timedOut || (fetched.signal == 0 && fetched.code == 28) {
-        error("Hermes installer download timed out after 60 seconds; status is not confirmed and installer was not run.")
+        error("Hermes installer download timed out after 60 seconds; status is not confirmed and installer was not run. Run by hand to inspect: $curlCmd")
         return false
     }
     if fetched.code != 0 || fetched.signal != 0 {
-        error("Pinned Hermes bootstrap failed while fetching the installer (${failureStatus(fetched)}).")
+        error("Pinned Hermes bootstrap failed while fetching the installer (${failureStatus(fetched)}). Run by hand to inspect: $curlCmd")
         return false
     }
     let stat = std.sys.Fs.lstat(installer) catch {
@@ -96,10 +97,13 @@ priv fn bootstrapHermes(inputs: HermesInputs, hermesHome: str, which: str -> Opt
         error("Pinned Hermes installer download was incomplete or empty; refusing to run a partial installer.")
         return false
     }
-    let installed = runner([bashPath, installer, "--commit", lock.commit, "--skip-setup",
+    info("Running the Hermes installer — this can take several minutes, no progress is shown.")
+    let installed = runner([bashPath, installer, "--commit", lock.commit.clone(), "--skip-setup",
         "--skip-browser", "--skip-computer-use", "--non-interactive"], quietOpts(inputs.env, 0))
     if installed.timedOut || installed.code != 0 || installed.signal != 0 {
-        error("Pinned Hermes bootstrap failed (${failureStatus(installed)}); configuration is incomplete.")
+        let how = if installed.timedOut { "timed out" } else { failureStatus(installed) }
+        let bashCmd = "bash <installer-path> --commit ${lock.commit} --skip-setup --skip-browser --skip-computer-use --non-interactive"
+        error("Pinned Hermes bootstrap failed ($how); configuration is incomplete. Download ${lock.installer} and run by hand to inspect: $bashCmd")
         return false
     }
     true
@@ -108,7 +112,7 @@ priv fn bootstrapHermes(inputs: HermesInputs, hermesHome: str, which: str -> Opt
 /// Bootstraps Hermes only when absent and verifies Telegram transport readiness without mutating live config.
 pub fn configureHermesRelay(inputs: HermesInputs, which: str -> Option<str>,
     runner: (Vec<str>, haoshoku_runtime.Options) -> haoshoku_runtime.Outcome,
-    error: str -> (), success: str -> ()) -> bool needs { std.sys.Fs } {
+    info: str -> (), error: str -> (), success: str -> ()) -> bool needs { std.sys.Fs } {
     let hermesHome = envValue(inputs.env, "HERMES_HOME") ?? std.path.join(inputs.home, ".hermes")
     let hermesCandidates = inputs.hermesCandidates ?? [
         std.path.join(inputs.home, ".local/bin/hermes"), "/usr/local/bin/hermes",
@@ -119,7 +123,7 @@ pub fn configureHermesRelay(inputs: HermesInputs, which: str -> Option<str>,
     ]
     let hermes = findExecutable("hermes", hermesCandidates, which)
     if hermes.is_none() {
-        if !bootstrapHermes(inputs, hermesHome, which, runner, error) { return false }
+        if !bootstrapHermes(inputs, hermesHome, which, runner, info, error) { return false }
         hermes = findExecutable("hermes", hermesCandidates, which)
         if hermes.is_none() {
             error("Hermes installer completed, but its CLI is unavailable; configuration is incomplete.")
@@ -127,13 +131,13 @@ pub fn configureHermesRelay(inputs: HermesInputs, which: str -> Option<str>,
         }
     }
     let .Some(hermesPath) = hermes else { return false }
-    let version = runner([hermesPath, "--version"], quietOpts(inputs.env, CHECK_TIMEOUT_MS))
+    let version = runner([hermesPath.clone(), "--version"], quietOpts(inputs.env, CHECK_TIMEOUT_MS))
     if version.timedOut {
-        error("Hermes CLI version check timed out after 60 seconds; readiness is not confirmed and the existing CLI was not upgraded or replaced.")
+        error("Hermes CLI version check timed out after 60 seconds; readiness is not confirmed and the existing CLI was not upgraded or replaced. Run by hand to inspect: $hermesPath --version")
         return false
     }
     if version.code != 0 || version.signal != 0 {
-        error("The existing Hermes CLI is not usable (${failureStatus(version)}); it was not upgraded or replaced.")
+        error("The existing Hermes CLI is not usable (${failureStatus(version)}); it was not upgraded or replaced. Run by hand to inspect: $hermesPath --version")
         return false
     }
     let configPath = std.path.join(hermesHome, "config.yaml")
