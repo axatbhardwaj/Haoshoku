@@ -351,3 +351,306 @@ test("conflicting Axstack modes still record the CLI error", async () => {
 	expect(result.exitCode).toBe(2);
 	expect(readLog(f).text).toContain("mutually exclusive");
 });
+
+const MASK = "[REDACTED]";
+const WITHHELD = "[remaining output withheld]";
+
+test.each([
+	['{"token": "SYNTH_VAL", "password": "SYNTH_VAL"}', `{"token": ${MASK}`],
+	["{'password': 'SYNTH_VAL'}", `{'password': ${MASK}`],
+	['{\\"token\\":\\"SYNTH_VAL\\"}', `{\\"token\\":${MASK}`],
+	['token="a\\"SYNTH_VAL" SYNTH_VAL', `token=${MASK}`],
+	["password='x' $(SYNTH_VAL)", `password=${MASK}`],
+	["token=$(printf SYNTH_VAL)", `token=${MASK}`],
+	["token=`printf SYNTH_VAL`", `token=${MASK}`],
+	["password=a\\ SYNTH_VAL", `password=${MASK}`],
+	['Authorization: Bearer "a SYNTH_VAL"', `Authorization: Bearer ${MASK}`],
+	[
+		"OP_SERVICE_ACCOUNT_TOKEN=SYNTH_VAL ok",
+		`OP_SERVICE_ACCOUNT_TOKEN=${MASK} ok`,
+	],
+	["S3_TOKEN=SYNTH_VAL ok", `S3_TOKEN=${MASK} ok`],
+	["DB_PASSWORD: SYNTH_VAL; ok", `DB_PASSWORD: ${MASK}; ok`],
+	["token: password: SYNTH_VAL", `token: ${MASK} ${MASK}`],
+	["token:\n  SYNTH_VAL\nok", `token:\n  ${MASK}\nok`],
+	["['--password', 'SYNTH_VAL', 'ok']", `['--password', '${MASK}', 'ok']`],
+	['["--token", "a\\"SYNTH_VAL", "ok"]', `["--token", "${MASK}", "ok"]`],
+])("formats structured fields in %j", (input, expected) => {
+	expect(redactLog(input)).toBe(expected);
+	expect(redactLog(redactLog(input))).toBe(expected);
+});
+
+test.each([
+	['token="first\nSYNTH_VAL"\nSYNTH_VAL', `token=${MASK}\n${WITHHELD}`],
+	["password='first\r\nSYNTH_VAL'", `password=${MASK}\n${WITHHELD}`],
+	["token=first\\\nSYNTH_VAL", `token=${MASK}\n${WITHHELD}`],
+	["run --token \\\n  SYNTH_VAL", `run --token ${MASK}\n${WITHHELD}`],
+	["password=x'first\nSYNTH_VAL'", `password=${MASK}\n${WITHHELD}`],
+	[
+		'{\\"token\\": \\"first\nSYNTH_VAL\\"}',
+		`{\\"token\\": ${MASK}\n${WITHHELD}`,
+	],
+	['note "token=first\nSYNTH_VAL"', `note "token=${MASK}\n${WITHHELD}`],
+	["password: |\n  SYNTH_VAL", `password: ${MASK}\n${WITHHELD}`],
+])("ends output after an unfinished field in %j", (input, expected) => {
+	expect(redactLog(input)).toBe(expected);
+});
+
+test.each([
+	[
+		"can't read token=SYNTH_VAL\nnext line",
+		`can't read token=${MASK}\nnext line`,
+	],
+	['token="a\\"SYNTH_VAL" x\nnext line', `token=${MASK}\nnext line`],
+	['"open quote\nnext line', '"open quote\nnext line'],
+	["path C:\\\nnext line", "path C:\\\nnext line"],
+])("keeps ordinary following lines in %j", (input, expected) => {
+	expect(redactLog(input)).toBe(expected);
+});
+
+test.each([
+	[
+		"A=1\0API_TOKEN=SYNTH_VAL\0PATH=/bin\0",
+		`A=1\nAPI_TOKEN=${MASK}\nPATH=/bin\n`,
+	],
+	["to\u001b[1mken\u001b[0m=SYNTH\u001b[31m_VAL ok", `token=${MASK} ok`],
+	["one\rtoken=SYNTH_VAL\rtwo", `one\ntoken=${MASK}\ntwo`],
+	["\u001b]0;title\u0007token=SYNTH_VAL ok", `token=${MASK} ok`],
+	["--token\u001fSYNTH_VAL ok", `--token ${MASK} ok`],
+	['token=\u001b]0;"\u0007first\nSYNTH_VAL', `token=${MASK}\n${WITHHELD}`],
+	['token=first\u001b[1"q\nSYNTH_VAL', `token=${MASK}\n${WITHHELD}`],
+])("normalizes control sequences in %j", (input, expected) => {
+	expect(redactLog(input)).toBe(expected);
+});
+
+test.each([
+	["https://u:SYNTH_VAL@1@host/x", `https://${MASK}@host/x`],
+	["https://user:a@SYNTH_VAL@host/path ok", `https://${MASK}@host/path ok`],
+	["https://user:SYNTH_VAL ok", `https://user:${MASK} ok`],
+	["see http://localhost:3000, ok", "see http://localhost:3000, ok"],
+	["http://[::1]:1200/x", "http://[::1]:1200/x"],
+	["https://host/a:b?c:d#e:f", "https://host/a:b?c:d#e:f"],
+])("formats URL authorities in %j", (input, expected) => {
+	expect(redactLog(input)).toBe(expected);
+});
+
+test.each([
+	['{"token": "[REDACTED] SYNTH_VAL"}', `{"token": ${MASK}`],
+	['["--token", "[REDACTED] SYNTH_VAL"]', `["--token", "${MASK}"]`],
+	['token="[REDACTED] SYNTH_VAL"', `token=${MASK}`],
+	["token='[REDACTED]' $(SYNTH_VAL)", `token=${MASK}`],
+	['token=[REDACTED]"SYNTH_VAL', `token=${MASK}`],
+	['token=[REDACTED]"\nSYNTH_VAL', `token=${MASK}\n${WITHHELD}`],
+	['token=[REDACTED]","SYNTH_VAL"', `token=${MASK}`],
+])("formats text after an earlier mask in %j", (input, expected) => {
+	expect(redactLog(input)).toBe(expected);
+});
+
+test.each([
+	"token=[REDACTED]",
+	'["--token", "[REDACTED]", "ok"]',
+	'["--token=[REDACTED]","ok"]',
+	'Command \'["tool","--password=[REDACTED]","ok"]\' failed\nnext line',
+	"https://[REDACTED]@host/path\nnext line",
+])("leaves formatted text unchanged in %j", (input) => {
+	expect(redactLog(input)).toBe(input);
+});
+
+test.each([
+	['curl https://user:"SYNTH_VAL"@host/path', `curl https://${MASK}@host/path`],
+	["curl https://user:'SYNTH_VAL'@host/path", `curl https://${MASK}@host/path`],
+	['https://user:1234"SYNTH_VAL"@host/path', `https://${MASK}@host/path`],
+	["https://user:1234\\SYNTH_VAL@host/path", `https://${MASK}@host/path`],
+	["https://user:`SYNTH_VAL`@host/path", `https://${MASK}@host/path`],
+	["https://user:12?SYNTH_VAL@host/path", `https://${MASK}@host/path`],
+	["https://user:12#SYNTH_VAL@host/path", `https://${MASK}@host/path`],
+	["https://token=a/b;SYNTH_VAL@host ok", `https://${MASK}@host ok`],
+	[
+		'https://user:"first\nSYNTH_VAL"@host/path',
+		`https://user:${MASK}\n${WITHHELD}`,
+	],
+	[
+		'https://user:1234"\nSYNTH_VAL"@host/path',
+		`https://user:${MASK}\n${WITHHELD}`,
+	],
+	['https://user:12" SYNTH_VAL"@host/path', `https://user:${MASK}`],
+	['https://user:"a@b SYNTH_VAL"@host/path', `https://${MASK}`],
+	['https://user:"a@SYNTH_VAL"', `https://${MASK}`],
+	["https://user:12&SYNTH_VAL ok", `https://user:${MASK} ok`],
+])("formats quoted URL authorities in %j", (input, expected) => {
+	expect(redactLog(input)).toBe(expected);
+});
+
+test.each([
+	'"http://localhost:3000"\nnext line',
+	'{"url":"http://localhost:3000","name":"a:b"}\nnext line',
+	'{\\"url\\":\\"http://localhost:3000\\"}\nnext line',
+	"see `http://localhost:3000`, ok",
+	'<a href="http://localhost:3000">',
+	"https://[::1]:1200",
+	"https://host/path:details",
+])("keeps quoted ports and paths in %j", (input) => {
+	expect(redactLog(input)).toBe(input);
+});
+
+test.each([
+	[
+		"{'token': 'ok', 'password': b'first\nSYNTH_VAL'}",
+		`{'token': ${MASK}\n${WITHHELD}`,
+	],
+	["password=$(echo x'first\nSYNTH_VAL')", `password=${MASK}\n${WITHHELD}`],
+	["password=\"a b\"x'first\nSYNTH_VAL'", `password=${MASK}\n${WITHHELD}`],
+])("ends output after a prefixed quote in %j", (input, expected) => {
+	expect(redactLog(input)).toBe(expected);
+});
+
+test.each([
+	["--token\u001b[31mSYNTH_VAL\u001b[0m ok", `--token${MASK} ok`],
+	["--password\u001b[0m\u001b[31mSYNTH_VAL ok", `--password${MASK} ok`],
+	['--token\u001b[31m"SYNTH_VAL x"', `--token${MASK}`],
+	["Bearer\u001b[31mSYNTH_VAL ok", `Bearer${MASK} ok`],
+	["\u001b[1m--token\u001b[0m=SYNTH_VAL ok", `--token=${MASK} ok`],
+	["\u001b[1m--token\u001b[0m SYNTH_VAL ok", `--token ${MASK} ok`],
+	["--to\u001b[1mken\u001b[0m SYNTH_VAL ok", `--token ${MASK} ok`],
+	["--token-file path", "--token-file path"],
+	['to\u001b]0;"\u0007ken=SYNTH_VAL ok', `token=${MASK} ok`],
+	["\u001b[31password=SYNTH_VAL ok", `password=${MASK} ok`],
+	["\u001bpassword=SYNTH_VAL ok", `password=${MASK} ok`],
+	["token=first\u001fSYNTH_VAL ok", `token=${MASK} ok`],
+	["\u001b]0;my token=\u0007SYNTH_VAL ok", `token=${MASK} ok`],
+	['\u001b]0;my token="a b\u0007SYNTH_VAL" ok', `token=${MASK}`],
+	["\u001b]0;my https://user:\u0007SYNTH_VAL@host", `://${MASK}@host`],
+	["password\u001b[38:2::1mSYNTH_VAL ok", `password:${MASK} ok`],
+])("formats styled option values in %j", (input, expected) => {
+	expect(redactLog(input)).toBe(expected);
+});
+
+test.each([
+	['token="A" password=|\n  SYNTH_VAL', `token=${MASK}\n${WITHHELD}`],
+	["token=$A password: >-\n  SYNTH_VAL", `token=${MASK}\n${WITHHELD}`],
+	["token=password=|\n  SYNTH_VAL", `token=${MASK}\n${WITHHELD}`],
+	['token=a"b password="B\nSYNTH_VAL', `token=${MASK}\n${WITHHELD}`],
+	[
+		'token="http://host https://user:$(echo "a\nSYNTH_VAL',
+		`token=${MASK}\n${WITHHELD}`,
+	],
+	['5" disk password="B\nSYNTH_VAL', `5" disk password=${MASK}\n${WITHHELD}`],
+	['token=a"b password=x"B\nSYNTH_VAL', `token=${MASK}\n${WITHHELD}`],
+	['token=a"b https://user:"B\nSYNTH_VAL"@host', `token=${MASK}\n${WITHHELD}`],
+])("ends output after a later field in %j", (input, expected) => {
+	expect(redactLog(input)).toBe(expected);
+});
+
+test.each([
+	["password='don't\nSYNTH_VAL'", `password=${MASK}\n${WITHHELD}`],
+	["password=\"a\" can't'\nSYNTH_VAL'", `password=${MASK}\n${WITHHELD}`],
+	["{'password': 'can't\nSYNTH_VAL'}", `{'password': ${MASK}\n${WITHHELD}`],
+	["token='a' password='don't\nSYNTH_VAL'", `token=${MASK}\n${WITHHELD}`],
+])("ends output after an inner apostrophe in %j", (input, expected) => {
+	expect(redactLog(input)).toBe(expected);
+});
+
+test.each([
+	["token=SYNTH_VAL # can't\nnext line", `token=${MASK} # can't\nnext line`],
+	['token="don\'t SYNTH_VAL"\nnext line', `token=${MASK}\nnext line`],
+	["{'token': b'SYNTH_VAL'}\nnext line", `{'token': ${MASK}\nnext line`],
+	[
+		'curl -H "Authorization: Bearer SYNTH_VAL" host\nnext line',
+		`curl -H "Authorization: Bearer ${MASK}\nnext line`,
+	],
+	[
+		'["tool","--token=SYNTH_VAL","ok"]\nnext line',
+		`["tool","--token=${MASK}\nnext line`,
+	],
+	[
+		'curl -d \'{"password":"SYNTH_VAL"}\' host\nnext line',
+		`curl -d '{"password":${MASK}\nnext line`,
+	],
+	[
+		'"https://user:SYNTH_VAL@host/x"\nnext line',
+		`"https://${MASK}@host/x"\nnext line`,
+	],
+])("keeps lines after an enclosed field in %j", (input, expected) => {
+	expect(redactLog(input)).toBe(expected);
+});
+
+test.each([
+	["Bearer a;SYNTH_VAL&SYNTH_VAL ok", `Bearer ${MASK} ok`],
+	["--token : SYNTH_VAL ok", `--token : ${MASK} ok`],
+	["token=first\0SYNTH_VAL", `token=${MASK}`],
+	["token=first\0\0SYNTH_VAL", `token=${MASK}`],
+	["tool\0--token\0SYNTH_VAL\0OK=1\0", `tool --token ${MASK}\nOK=1\n`],
+	['disk-a "x"sk-SYNTH_VAL', `disk-a "x"${MASK}`],
+	["disk-a disk-ghp_SYNTH_VAL", `disk-a disk-${MASK}`],
+	["one\u0007sk-SYNTH_VAL ok", `one${MASK} ok`],
+	["https://login.tailscale.com/a/http://''@SYNTH_VAL ok", `${MASK} ok`],
+	["tskey-https://login.tailscale.com/a/http://''@SYNTH_VAL ok", `${MASK} ok`],
+	["https://login.tailscale.com/a/ ok", "https://login.tailscale.com/a/ ok"],
+	['token=\u001b[1"q:, SYNTH_VAL" ok', `token=:${MASK}`],
+])("formats whole field values in %j", (input, expected) => {
+	expect(redactLog(input)).toBe(expected);
+});
+
+test.each([
+	"\\",
+	"'",
+	'"',
+	"-",
+	"_",
+	"token",
+	"token=",
+	'"--token","a",',
+	"token\u001b[4:3m",
+	'token="',
+	'token="a" ',
+	"token='a\" ",
+	"token=a'b ",
+	"://",
+	"http://a:1' ",
+	"\u001b]",
+])("formats long runs of %j promptly", (unit) => {
+	const started = performance.now();
+	redactLog(`token=x ${unit.repeat(100_000 / unit.length)}`);
+	expect(performance.now() - started).toBeLessThan(2000);
+});
+
+test("formats zero-byte separated variables like separate lines", () => {
+	const entries = [
+		["API_TOKEN=SYNTH_BEFORE", `API_TOKEN=${MASK}`],
+		["USER=alice", "USER=alice"],
+		["DB_PASSWORD=SYNTH_MIDDLE_NAME", `DB_PASSWORD=${MASK}`],
+		["PLAIN_VAL=ghp_SYNTH_MIDDLE_VALUE", `PLAIN_VAL=${MASK}`],
+		["PATH=/usr/bin", "PATH=/usr/bin"],
+		["AUTH_TOKEN=SYNTH_AFTER_NAME", `AUTH_TOKEN=${MASK}`],
+		["HOME=/home/alice", "HOME=/home/alice"],
+		[
+			"NOTE=https://user:SYNTH_AFTER_PASS@example.com/path",
+			`NOTE=https://${MASK}@example.com/path`,
+		],
+	];
+	const join = (column, separator) =>
+		entries.map((entry) => entry[column] + separator).join("");
+	const text = redactLog(join(0, "\0"));
+	expect(text).toBe(join(1, "\n"));
+	expect(text).toBe(redactLog(join(0, "\n")));
+	expect(text).not.toContain("SYNTH");
+});
+
+test("header and summary format flag values consistently", async () => {
+	const f = fixture();
+	const result = await cli(f, [
+		"--token=SYNTH_VAL SYNTH_VAL",
+		"--password",
+		"SYNTH_VAL",
+		"--token",
+		"SYNTH_VAL",
+		"safe-value",
+	]);
+	expect(result.exitCode).not.toBe(0);
+	const { text } = readLog(f);
+	expect(text).toContain(
+		`"--token=${MASK}","--password","${MASK}","--token","${MASK}","safe-value"]`,
+	);
+	expect(text).toContain("Runtime: source");
+	expect(text).not.toContain("SYNTH_VAL");
+});
