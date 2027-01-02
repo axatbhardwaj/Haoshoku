@@ -61,6 +61,21 @@ test "gaming config keeps unknown JSON bytes and updates the last escaped key" {
     }
 }
 
+test "gaming config changes the first boolean without changing the later fields or comma spacing" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close()?
+        let home = temp.path()
+        let path = gamingTestConfig(home)
+        let spaced = r#"{ "steamAutostart" : true  , "omakadeAutostart" : false }"#
+        for source in [GAMING_DEFAULT_JSON, spaced] {
+            gamingFixture(path, std.bytes.of_str(source), 0o600)?
+            assert setGamingConfig(home, .Steam(false), gamingTestWrite, { _ => () })
+            assert std.sys.Fs.read_text(path)? == source.replace("true", "false")
+        }
+    }
+}
+
 test "gaming config fixes a wide mode without changing bytes and a rerun keeps the inode" {
     provide { std.sys.Host } {
         let temp = std.r#test.TempDir.new()?
@@ -91,6 +106,23 @@ test "gaming config skips a requested edit to a read-only file and accepts a no-
         assert ensureGamingConfig(home, gamingTestWrite, { _ => assert false })
         let notices: Vec<str> = []
         assert !setGamingConfig(home, .Steam(false), gamingTestWrite, { message => notices.push(message.clone()) })
+        assert std.sys.Fs.read(path)? == bytes && std.sys.Fs.lstat(path)? == before
+        assert notices.len() == 1 && notices[0].contains(path) && notices[0].contains("read-only")
+        assert std.sys.Fs.list(haoshoku_files.settingParent(path)?)?.len() == 1
+    }
+}
+
+test "gaming config leaves a complete read-only policy with wide permissions untouched" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close()?
+        let home = temp.path()
+        let path = gamingTestConfig(home)
+        let bytes = std.bytes.of_str(GAMING_DEFAULT_JSON)
+        gamingFixture(path, bytes, 0o444)?
+        let before = std.sys.Fs.lstat(path)?
+        let notices: Vec<str> = []
+        assert !ensureGamingConfig(home, gamingTestWrite, { message => notices.push(message.clone()) })
         assert std.sys.Fs.read(path)? == bytes && std.sys.Fs.lstat(path)? == before
         assert notices.len() == 1 && notices[0].contains(path) && notices[0].contains("read-only")
         assert std.sys.Fs.list(haoshoku_files.settingParent(path)?)?.len() == 1
@@ -235,6 +267,7 @@ test "gaming sync preserves old hard-link bytes and reports the real backup only
             if entry.name.starts_with("workspaces.lua.bak.") { break "$folder/${entry.name}" }
         } else { "" }
         assert !saved.is_empty() && std.sys.Fs.read(saved)? == bytes
+        assert haoshoku_files.settingMode(std.sys.Fs.lstat(saved)?) == 0o640
         assert messages[0].contains(path) && messages[0].contains(saved) && messages[2].contains("hard links")
         assert std.sys.Fs.read(path)? == applyGamingAutostartToText(bytes, GamingPolicy {})
         let count = std.sys.Fs.list(folder)?.len()
@@ -295,7 +328,7 @@ test "gaming Lua requests link replacement, names the target and backup, and rec
             let source = "$header\nreturn M\n"
             assert isOwnWorkspacesLua(std.bytes.of_str(source)) == owned
             let sync = syncDeployedGamingAutostart(home, { request, edit =>
-                assert request.path == path && request.replaceLink && request.allowReadOnlyOwned
+                assert request.path == path && request.replaceLink && request.readOnly == .ReplaceOwnWorkspaces
                 assert request.backup is .Versioned && request.freshMode == 0o666 && request.modeCeiling.is_none()
                 let result = runGamingTestEdit(gamingSeamInput(target, source, 0o400, .Live, true), edit)
                 if !owned { assert result.is_none(); return .Unchanged }
@@ -316,7 +349,43 @@ test "gaming Lua requests link replacement, names the target and backup, and rec
     }
 }
 
+test "gaming Lua requires ownership when file access denies writes despite writable mode bits" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close()?
+        let home = temp.path()
+        let path = gamingTestOverlay(home)
+        let target = "$home/target.lua"
+        std.sys.Fs.make_dir_all(haoshoku_files.settingParent(path)?)?
+        for owned in [false, true] {
+            let header = if owned { "-- Haoshoku workspaces for Omarchy 4.6" } else { "-- Custom config" }
+            let source = "$header\nreturn M\n"
+            let published: Option<Vec<u8>> = .None
+            let notices: Vec<str> = []
+            let sync = syncDeployedGamingAutostart(home, { request, edit =>
+                let input = gamingSeamInput(target, source, 0o644, .Live, true)
+                let .Some(after) = runGamingTestEdit(input, edit) else { return .Unchanged }
+                // Model a file whose ownership or ACL denies writes with these mode bits.
+                if !allowGamingReadOnly(request.readOnly, input.before) {
+                    return .Denied { target: .Some(target.clone()) }
+                }
+                published = .Some(after)
+                .Written { target: target.clone(), backup: .None, splitHardLinks: false }
+            }, { message => notices.push(message.clone()) })
+            assert sync.ok == owned && sync.changed == owned && sync.skipped != owned
+            if owned {
+                let expected = "$source${haoshoku_shared.STEAM_AUTOSTART_LINE}\n"
+                assert published == .Some(std.bytes.of_str(expected))
+            } else {
+                assert published.is_none()
+                assert notices.len() == 1 && notices[0].contains(path) && notices[0].contains(target)
+            }
+        }
+    }
+}
+
 test "gaming JSON requests private link replacement with no read-only override" {
+    assert !allowGamingReadOnly(.Refuse, b"-- Haoshoku workspace\n")
     provide { std.sys.Host } {
         let temp = std.r#test.TempDir.new()?
         defer temp.close()?
@@ -324,7 +393,7 @@ test "gaming JSON requests private link replacement with no read-only override" 
         let path = gamingTestConfig(home)
         let target = "$home/old settings"
         let ok = ensureGamingConfig(home, { request, edit =>
-            assert request.path == path && request.replaceLink && !request.allowReadOnlyOwned
+            assert request.path == path && request.replaceLink && request.readOnly == .Refuse
             assert request.backup is .None && request.freshMode == 0o600 && request.modeCeiling == .Some(0o600)
             let planned = runGamingTestEdit(gamingSeamInput(target, "", 0o600, .MissingTarget, true), edit)
             assert planned == .Some(std.bytes.of_str(GAMING_DEFAULT_JSON))
