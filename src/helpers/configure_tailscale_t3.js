@@ -17,6 +17,8 @@ import {
 	ensureTailscaleOperator,
 	latestT3Stable,
 	parseJson,
+	resolveServeDropIn,
+	SERVE_DROP_IN,
 	SERVICE_ACTIVE_COMMAND,
 	shellQuote,
 	waitForT3Tailscale,
@@ -58,8 +60,14 @@ export async function configureTailscaleT3({
 			throw new Error(`Failed: ${command}`);
 	};
 
-	let step = "Tailscale";
+	let step = "T3 Serve drop-in";
 	try {
+		const serve = resolveServeDropIn(
+			home,
+			'[Service]\nEnvironment="T3CODE_TAILSCALE_SERVE=true"\n',
+			fsImpl,
+		);
+		step = "Tailscale";
 		if ((await probe("pacman -Q tailscale")) === null) {
 			await run("sudo -n pacman -S --needed --noconfirm tailscale");
 		}
@@ -173,8 +181,8 @@ export async function configureTailscaleT3({
 		step = "T3 service";
 		let changed = writeServiceDropIn(
 			home,
-			"axstack-tailscale.conf",
-			'[Service]\nEnvironment="T3CODE_TAILSCALE_SERVE=true"\n',
+			SERVE_DROP_IN,
+			serve.content,
 			fsImpl,
 		);
 		changed =
@@ -232,6 +240,7 @@ export async function configureTailscaleT3({
 			fail,
 			retryFlag: "--tailscale-t3",
 			tailnetOnly: true,
+			expectedPort: serve.servePort,
 		});
 		if (ready && isEngineeringWorker(deviceType)) {
 			step = "1Password token drop-in";
