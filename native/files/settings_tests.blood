@@ -341,3 +341,24 @@ test "updateSetting reports the saved backup when publication detects a same-siz
         assert std.sys.Fs.list(tmp.path())?.len() == 4
     }
 }
+
+test "settings identify a final link separately from a linked folder" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let root = tmp.path()
+        fixture("$root/file", "old", 0o640)?
+        std.sys.Fs.symlink("file", "$root/live")?
+        std.sys.Fs.symlink("missing", "$root/dangling")?
+        std.sys.Fs.symlink(".", "$root/folder")?
+        for (name, linked) in [("file", false), ("live", true), ("dangling", true), ("folder/file", false)] {
+            let path = "$root/$name"
+            let .Ready(location) = inspectSetting(path)? else { assert false; return }
+            assert location.isLink == linked
+            assert updateSetting(path, SettingOptions {}) { input =>
+                assert input.location.isLink == linked
+                .None
+            }? is .Unchanged
+        }
+    }
+}
