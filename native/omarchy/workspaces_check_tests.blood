@@ -163,12 +163,16 @@ test "workspace checks use shipped replacements and keep a symlink alias until d
             ("$overlay/workspaces.lua", "omarchy/haoshoku/workspaces.lua", "local workspaces = {}\n"),
             ("$bin/haoshoku-gaming-workspace", "scripts/haoshoku-gaming-workspace", "#!/bin/sh\nexit 0\n"),
         ]
-        let archive = (try std.sys.Fs.lstat("../configs")) is .Err(std.sys.IoError { kind: .NotFound, .. })
+        let present: u64 = 0
+        for (_, asset, _) in fixtures {
+            if haoshoku_files.settingEntry("../configs/$asset")? is .Some(_) { present += 1 }
+        }
+        assert present == 0 || present == fixtures.len()
         let stale = "-- haoshoku-special-workspace\nrequire('hypr.haoshoku.voa_desk')\n"
         let planned: Vec<WorkspacePlannedFile> = []
         for (path, asset, fallback) in fixtures {
             std.sys.write_text(path, stale)?
-            let bytes = if archive { fallback.clone().into_bytes().into_vec() }
+            let bytes = if present == 0 { fallback.clone().into_bytes().into_vec() }
                 else { std.sys.Fs.read("../configs/$asset")? }
             planned.push(WorkspacePlannedFile { path: path.clone(), bytes })
         }
