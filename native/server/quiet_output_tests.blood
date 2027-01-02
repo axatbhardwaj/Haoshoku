@@ -1,0 +1,170 @@
+namespace haoshoku_server
+
+priv const NOTICE_TEXT: str = "this can take several minutes, no progress is shown"
+
+priv fn appendTrace(path: str, line: str) needs { std.sys.Fs } {
+    let prev = std.sys.Fs.read_text(path) ?? ""
+    std.sys.write_text(path, "${prev}${line}\n") catch { _ => assert false }
+}
+
+test "Hermes emits pre-step notice before bash installer and skips notice when already installed" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let fx = makeFixture(tmp.join("hermes-notice")?)?
+        let trace = tmp.join("hermes.trace")?
+        let hermesBin = std.path.join(fx.home, ".local/bin/hermes")
+        let inputs = baseInputs(fx)
+        inputs.hermesCandidates = .Some([hermesBin.clone()])
+        let infos: Vec<str> = []
+        let errors: Vec<str> = []
+        let successes: Vec<str> = []
+        assert configureHermesRelay(inputs, whichTools,
+            { argv, _ =>
+                appendTrace(trace, "run:${argv[0]}")
+                if argv[0] == "/mock/curl" {
+                    std.sys.write_text(argv[10], "#!/bin/sh\n") catch { _ => assert false }
+                    return noisyOut(0)
+                }
+                if argv[0] == "/mock/bash" {
+                    writeFileMode(hermesBin, "#!/bin/sh\n", 0o755) catch { _ => assert false }
+                    return noisyOut(0)
+                }
+                if argv[1] == "--version" { return haoshoku_runtime.Outcome { code: 0 } }
+                probeOut(argv[3], ProbeReplies {})
+            },
+            { msg => appendTrace(trace, "info"); infos.push(msg.clone()) },
+            { msg => errors.push(msg.clone()) }, { msg => successes.push(msg.clone()) })
+        assert infos.len() == 1 && infos[0].contains(NOTICE_TEXT) && errors.is_empty() && successes.len() == 1
+        assert std.sys.Fs.read_text(trace)?.contains("run:/mock/curl\ninfo\nrun:/mock/bash\n")
+        assertClean([], infos, successes)
+
+        let rerunInfos: Vec<str> = []
+        let rerunCalls: Vec<RecordedCall> = []
+        assert configureHermesRelay(inputs, whichNone,
+            { argv, opts => handleReadOnly(argv, opts, fx.python, ProbeReplies {}, mut rerunCalls) },
+            { msg => rerunInfos.push(msg.clone()) }, { _ => assert false }, { _ => () })
+        assert rerunInfos.is_empty()
+    }
+}
+
+test "Hermes quiet command failures include safe manual commands without private values" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let curlCmd = "curl --proto =https --proto-redir =https -fsSL $TEST_URL -o <installer-path>"
+        let bashCmd = "bash <installer-path> --commit $TEST_COMMIT --skip-setup --skip-browser --skip-computer-use --non-interactive"
+        let cases: Vec<(str, str, bool)> = [
+            ("curl-fail", curlCmd.clone(), false),
+            ("curl-timeout", curlCmd, false),
+            ("bash-fail", bashCmd.clone(), false),
+            ("bash-timeout", bashCmd, false),
+            ("version-fail", "/mock/hermes --version", true),
+            ("version-timeout", "/mock/hermes --version", true),
+        ]
+        for (mode, wantCmd, hasHermes) in cases {
+            let fx = makeFixture(tmp.join(mode)?)?
+            let errors: Vec<str> = []
+            let infos: Vec<str> = []
+            assert !configureHermesRelay(baseInputs(fx),
+                { cmd => if hasHermes { whichHermes(cmd) } else { whichTools(cmd) } },
+                { argv, _ =>
+                    if argv[0] == "/mock/curl" {
+                        if mode == "curl-fail" { return noisyOut(22) }
+                        if mode == "curl-timeout" { return noisyOut(124, true) }
+                        std.sys.write_text(argv[10], "#!/bin/sh\n") catch { _ => assert false }
+                        return haoshoku_runtime.Outcome { code: 0 }
+                    }
+                    if argv[0] == "/mock/bash" { return noisyOut(1, mode == "bash-timeout") }
+                    noisyOut(2, mode == "version-timeout")
+                },
+                { msg => infos.push(msg.clone()) }, { msg => errors.push(msg.clone()) }, { _ => assert false })
+            assert errors.len() == 1 && errors[0].contains(wantCmd)
+            if mode == "curl-fail" || mode == "curl-timeout" || hasHermes { assert infos.is_empty() }
+            assertClean([], errors, infos)
+        }
+    }
+}
+
+test "Executor emits pre-step notice before docker pull and skips notice on managed rerun" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let dir = tmp.join("exec-notice")?
+        let trace = tmp.join("exec.trace")?
+        let m = ExecMock { dir: dir.clone() }
+        let infos: Vec<str> = []
+        let errors: Vec<str> = []
+        let successes: Vec<str> = []
+        let inputs = ExecutorInputs { origin: TEST_EXEC_ORIGIN, deploymentDir: dir.clone(), uid: 0 }
+        assert configureExecutorServer(inputs, execMockWhich,
+            { argv, opts =>
+                if argv.len() >= 2 && argv[0] == "docker" && argv[1] == "pull" { appendTrace(trace, "pull") }
+                execMockRun(mut m, argv, opts)
+            },
+            { _ => () }, { msg => appendTrace(trace, "info"); infos.push(msg.clone()) },
+            { msg => errors.push(msg.clone()) }, { msg => successes.push(msg.clone()) })
+        assert infos.len() == 1 && infos[0].contains(NOTICE_TEXT) && errors.is_empty() && successes.len() == 1
+        assert std.sys.Fs.read_text(trace)? == "info\npull\n"
+        assertNoExecLeaks(infos, successes, TEST_EXEC_ORIGIN)
+        assertFilesRemoved(m.probeFiles)?
+
+        let rerun = ExecMock { dir: dir.clone(), started: true }
+        assert runExecMock(inputs, mut rerun, execMockWhich) && rerun.infos.is_empty()
+    }
+}
+
+test "Executor quiet command failures include safe manual commands without origin or secrets" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let kinds: Vec<str> = ["info", "compose-ver", "pull", "no-digest", "bad-user", "bad-vol", "chown", "up", "probe"]
+        for kind in kinds {
+            let dir = tmp.join(kind)?
+            let compose = std.path.join(dir, "docker-compose.yml")
+            let m = ExecMock { dir: dir.clone() }
+            if kind == "no-digest" { m.repoDigests = "[]" }
+            else if kind == "bad-user" { m.imageUser = "0:0" }
+            else if kind == "bad-vol" { m.imageVolumes = "{}" }
+            else { m.failOp = kind.clone() }
+            let inputs = ExecutorInputs { origin: TEST_EXEC_ORIGIN, deploymentDir: dir.clone(), uid: 0 }
+            assert !runExecMock(inputs, mut m, execMockWhich) && m.errors.len() == 1
+            let msg = m.errors[0]
+            if kind == "info" { assert msg.contains("docker info --format '{{json .ServerVersion}}'") }
+            else if kind == "compose-ver" { assert msg.contains("docker compose version --short") }
+            else if kind == "pull" { assert msg.contains("docker pull ghcr.io/usefulsoftwareco/executor-selfhost:latest") }
+            else if kind == "no-digest" { assert msg.contains("docker image inspect ghcr.io/usefulsoftwareco/executor-selfhost:latest --format '{{json .RepoDigests}}'") }
+            else if kind == "bad-user" || kind == "bad-vol" { assert msg.contains("docker image inspect <pinned-digest> --format '{{.Config.User}} {{json .Config.Volumes}}'") }
+            else if kind == "chown" { assert msg.contains("chown -h 65532:65532 -- ${std.path.join(dir, "data")}") }
+            else if kind == "up" { assert msg.contains("docker compose -p haoshoku-executor -f $compose up -d --pull never") }
+            else if kind == "probe" {
+                assert msg.contains("curl -q --proto =http --noproxy 127.0.0.1 -i http://127.0.0.1:4788/api/health")
+                assert msg.contains("curl -q --proto =https -i <https-origin>/.well-known/oauth-authorization-server")
+            }
+            assertNoExecLeaks(m.errors, m.infos, TEST_EXEC_ORIGIN)
+        }
+    }
+}
+
+test "Executor preflight command failures and timeouts include safe manual commands" {
+    let dir = "/srv/executor"
+    for timedOut in [false, true] {
+        let psRes = preflightExecutorRuntime(dir, .None, { _, _ => execRunOut(TEST_EXEC_SECRET_OUT, 1, timedOut) })
+        let psMsg = execPreflightDetail(psRes)
+        assert psMsg.contains("docker ps -a --format '{{json .}}'") && !psMsg.contains(TEST_EXEC_SECRET_OUT) && !psMsg.contains(TEST_EXEC_SECRET_ERR)
+
+        let ssRes = preflightExecutorRuntime(dir, .None, { argv, _ =>
+            if argv[0] == "ss" { execRunOut(TEST_EXEC_SECRET_OUT, 1, timedOut) } else { execRunOut("") }
+        })
+        let ssMsg = execPreflightDetail(ssRes)
+        assert ssMsg.contains("ss -H -ltn 'sport = :4788'") && !ssMsg.contains(TEST_EXEC_SECRET_OUT) && !ssMsg.contains(TEST_EXEC_SECRET_ERR)
+
+        let inspRes = preflightExecutorRuntime(dir, .Some(TEST_EXEC_DIGEST), { argv, _ =>
+            if argv[0] == "ss" { execRunOut(TEST_SS_LOOPBACK) }
+            else if argv[1] == "ps" { execRunOut(TEST_PS_LOOPBACK) }
+            else { execRunOut(TEST_EXEC_SECRET_OUT, 1, timedOut) }
+        })
+        let inspMsg = execPreflightDetail(inspRes)
+        assert inspMsg.contains("docker inspect executor-selfhost --format '{{json .HostConfig.PortBindings}} {{json .State.Running}}'") && !inspMsg.contains(".Config.Env") && !inspMsg.contains(TEST_EXEC_SECRET_OUT) && !inspMsg.contains(TEST_EXEC_SECRET_ERR)
+    }
+}

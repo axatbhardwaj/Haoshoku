@@ -113,10 +113,10 @@ fn runDenied(inputs: HermesInputs, useLayer: bool, denyRead: str, denyDir: str, 
     if useLayer {
         provide { DenyFs(denyRead, denyDir, "") } {
             configureHermesRelay(inputs, whichTools, { _, _ => assert false; haoshoku_runtime.Outcome { code: 0 } },
-                { msg => errors.push(msg.clone()) }, { _ => assert false })
+                { _ => () }, { msg => errors.push(msg.clone()) }, { _ => assert false })
         }
     } else {
         configureHermesRelay(inputs, whichTools, { _, _ => assert false; haoshoku_runtime.Outcome { code: 0 } },
-            { msg => errors.push(msg.clone()) }, { _ => assert false })
+            { _ => () }, { msg => errors.push(msg.clone()) }, { _ => assert false })
     }
 }

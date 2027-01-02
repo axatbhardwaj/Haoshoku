@@ -73,15 +73,19 @@ print(json.dumps(result, separators=(",", ":")))
 
 priv enum ProbeOutcome { TimedOut, Failed, Json(str) }
 
-priv fn runHermesProbe(mode: str, hermesHome: str, pythonCandidates: Vec<str>, env: Vec<str>,
-    runner: (Vec<str>, haoshoku_runtime.Options) -> haoshoku_runtime.Outcome) -> ProbeOutcome
-    needs { std.sys.Fs } {
-    let python: Option<str> = .None
-    for candidate in pythonCandidates {
-        if executableAt(candidate) is .Some(found) { python = .Some(found); break }
+priv fn probeManualCmd(mode: str, hermesHome: str, python: Option<str>, pythonCandidates: Vec<str>) -> str {
+    let py = python ?? (if !pythonCandidates.is_empty() { pythonCandidates[0].clone() } else { "python3" })
+    if mode == "telegram-credentials" { return "test -s ${std.path.join(hermesHome, ".env")} && $py --version" }
+    if mode == "telegram-identity" {
+        return "$py -c \"import yaml; print('yaml ok')\" && test -s ${std.path.join(hermesHome, "config.yaml")}"
     }
+    "hermes gateway status"
+}
+
+priv fn runHermesProbe(mode: str, hermesHome: str, python: Option<str>, env: Vec<str>,
+    runner: (Vec<str>, haoshoku_runtime.Options) -> haoshoku_runtime.Outcome) -> ProbeOutcome {
     let .Some(pythonPath) = python else { return .Failed }
-    let out = runner([pythonPath, "-c", HERMES_PROBE, mode.clone(), hermesHome.clone()],
+    let out = runner([pythonPath.clone(), "-c", HERMES_PROBE, mode.clone(), hermesHome.clone()],
         haoshoku_runtime.Options { env: .Some(withEnv(env, "HERMES_HOME", hermesHome)),
             ignoreInput: true, timeoutMs: CHECK_TIMEOUT_MS, stdout: .Capture, stderr: .Quiet })
     if out.timedOut { return .TimedOut }
@@ -92,10 +96,18 @@ priv fn runHermesProbe(mode: str, hermesHome: str, pythonCandidates: Vec<str>, e
 fn checkProbe(mode: str, hermesHome: str, pythonCandidates: Vec<str>, env: Vec<str>,
     runner: (Vec<str>, haoshoku_runtime.Options) -> haoshoku_runtime.Outcome,
     validate: str -> bool, guidance: str, error: str -> ()) -> bool needs { std.sys.Fs } {
-    match runHermesProbe(mode, hermesHome, pythonCandidates, env, runner) {
-        .TimedOut => { error("Hermes $mode check timed out after 60 seconds; readiness is not confirmed."); false },
+    let python: Option<str> = .None
+    for candidate in pythonCandidates {
+        if executableAt(candidate) is .Some(found) { python = .Some(found); break }
+    }
+    let manual = probeManualCmd(mode, hermesHome, python, pythonCandidates)
+    match runHermesProbe(mode, hermesHome, python, env, runner) {
+        .TimedOut => {
+            error("Hermes $mode check timed out after 60 seconds; readiness is not confirmed. Run by hand to inspect: $manual")
+            false
+        },
         .Json(body) => { if validate(body) { true } else { error(guidance); false } },
-        .Failed => { error(guidance); false },
+        .Failed => { error("$guidance Run by hand to inspect: $manual"); false },
     }
 }
 

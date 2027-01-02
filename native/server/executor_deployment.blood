@@ -163,7 +163,10 @@ pub fn readExecutorDeployment(dir: str, origin: str,
     if !(dataStat.kind is .Dir) || (dataStat.mode.to_u32() & 0o777) != 0o700 {
         return .Conflict("Executor data directory permissions or type are incompatible.")
     }
-    if dataOwner(dataDir.clone()) != .Some((EXECUTOR_UID, EXECUTOR_GID)) {
+    let .Some(owner) = dataOwner(dataDir.clone()) else {
+        return .Conflict("Cannot read Executor data directory ownership. Run by hand to inspect: stat -c %u:%g -- $dataDir")
+    }
+    if owner != (EXECUTOR_UID, EXECUTOR_GID) {
         return .Conflict("Executor data directory ownership is incompatible.")
     }
     let dataListing = std.sys.Fs.list_lossless(dataDir) catch {
