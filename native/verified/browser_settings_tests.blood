@@ -7,7 +7,7 @@ const SEEDED: str = "info Seeded Haoshoku setup configuration."
 const FLAGS_WRITTEN: str = "success Brave Origin flags written."
 
 priv fn bytesOf(text: str) -> Vec<u8> { text.clone().into_bytes().into_vec() }
-priv fn builtinFlags() -> str { planBraveOriginFlags(true, .Missing, .None, .None).bytes ?? "" }
+priv fn builtinFlags() -> str { planBraveOriginFlags(.Missing, .None, .None).bytes ?? "" }
 priv fn seededText() -> str { planChromiumProfiles(.Missing, .Missing).bytes ?? "" }
 
 priv fn browserFixture(path: str, bytes: [u8], mode: u32 = 0o600) needs { std.sys.Fs } fails { std.sys.IoError } {
