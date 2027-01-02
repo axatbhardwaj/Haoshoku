@@ -1,0 +1,136 @@
+namespace haoshoku_server
+
+priv const PS_EXPOSED_4788: str = r#"{"Names":"executor-selfhost","Ports":"0.0.0.0:4788->4788/tcp"}"#
+priv const PS_EXPOSED_OTHER: str = r#"{"Names":"executor-selfhost","Ports":"0.0.0.0:9090->9090/tcp"}"#
+priv const SS_EXPOSED_4788: str = "LISTEN 0 4096 0.0.0.0:4788 0.0.0.0:*"
+
+priv fn countCalls(calls: Vec<RecordedCall>, pred: Vec<str> -> bool) -> u64 {
+    let n: u64 = 0
+    for c in calls { if pred(c.argv) { n += 1 } }
+    n
+}
+
+priv fn assertUntouchedExposed(m: ExecMock) {
+    assert m.errors.len() == 1 && m.successes.is_empty()
+    assert m.errors[0].contains("reachable from outside 127.0.0.1")
+    assert m.errors[0].contains("left untouched") && m.errors[0].contains("docker stop executor-selfhost")
+    assert countCalls(m.calls, { a => a.contains("stop") || a.contains("up") || (a.len() >= 2 && a[1] == "pull") || a[0] == TEST_CURL }) == 0
+    assertNoExecLeaks(m.errors, m.successes, TEST_EXEC_ORIGIN)
+}
+
+test "invalid deployment record is left untouched, named in error, and still reports exposed runtime" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        for mode in ["quiet", "exposed"] {
+            let dir = tmp.join("invalid-$mode")?
+            execMakeManaged(dir)?
+            let recordPath = std.path.join(dir, "haoshoku-executor.json")
+            std.sys.write_text(recordPath, "{bad-json")?
+            let before = execSnapshotTree(dir)?
+            let m = ExecMock { dir: dir.clone() }
+            if mode == "exposed" { m.psPre = PS_EXPOSED_4788.clone() }
+            let inputs = ExecutorInputs { origin: TEST_EXEC_ORIGIN, deploymentDir: dir.clone(), uid: 0 }
+            assert !runExecMock(inputs, mut m, execMockWhich)
+            assert execSnapshotTree(dir)? == before
+            assert m.errors.len() == 1 && m.successes.is_empty()
+            assert m.errors[0].contains(recordPath) && m.errors[0].contains("incomplete")
+            assert countCalls(m.calls, { a => a.contains("stop") || a.contains("up") || (a.len() >= 2 && a[1] == "pull") || a[0] == TEST_CURL }) == 0
+            if mode == "exposed" {
+                assert m.errors[0].contains("reachable from outside 127.0.0.1") && m.errors[0].contains("docker stop executor-selfhost")
+            }
+            assertNoExecLeaks(m.errors, m.successes, TEST_EXEC_ORIGIN)
+        }
+    }
+}
+
+test "deployment conflict still runs runtime preflight and reports pre-existing exposed container untouched" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        for kind in ["exposed-4788", "exposed-non4788"] {
+            let dir = tmp.join(kind)?
+            std.sys.Fs.create_dir_mode(dir, 0o755)?
+            std.sys.write_text(std.path.join(dir, ".env"), "PRIVATE_USER_FILE=keep")?
+            let before = execSnapshotTree(dir)?
+            let m = ExecMock {
+                dir: dir.clone(),
+                psPre: if kind == "exposed-4788" { PS_EXPOSED_4788.clone() } else { PS_EXPOSED_OTHER.clone() },
+            }
+            let inputs = ExecutorInputs { origin: TEST_EXEC_ORIGIN, deploymentDir: dir.clone(), uid: 0 }
+            assert !runExecMock(inputs, mut m, execMockWhich)
+            assert execSnapshotTree(dir)? == before
+            assert countCalls(m.calls, { a => a.len() >= 2 && a[0] == "docker" && a[1] == "ps" }) == 1
+            assertUntouchedExposed(m)
+        }
+    }
+}
+
+test "pre-existing exposed container on absent or managed deployment is never stopped" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let absentDir = tmp.join("absent-exposed")?
+        let m1 = ExecMock { dir: absentDir.clone(), ssPre: SS_EXPOSED_4788.clone() }
+        assert !runExecMock(ExecutorInputs { origin: TEST_EXEC_ORIGIN, deploymentDir: absentDir.clone(), uid: 0 }, mut m1, execMockWhich)
+        assert !std.sys.Fs.exists(absentDir)?
+        assertUntouchedExposed(m1)
+
+        let managedDir = tmp.join("managed-exposed")?
+        execMakeManaged(managedDir)?
+        let before = execSnapshotTree(managedDir)?
+        let m2 = ExecMock { dir: managedDir.clone(), started: true, psStarted: PS_EXPOSED_4788.clone() }
+        assert !runExecMock(ExecutorInputs { origin: TEST_EXEC_ORIGIN, deploymentDir: managedDir.clone(), uid: 0 }, mut m2, execMockWhich)
+        assert execSnapshotTree(managedDir)? == before
+        assertUntouchedExposed(m2)
+    }
+}
+
+test "post-start exposure, conflict, or timeout stops only the freshly started container and keeps files" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        for mode in ["exposed", "conflict", "timeout"] {
+            let dir = tmp.join("post-$mode")?
+            let compose = std.path.join(dir, "docker-compose.yml")
+            let m = ExecMock { dir: dir.clone() }
+            if mode == "exposed" { m.psStarted = PS_EXPOSED_4788.clone() }
+            if mode == "conflict" { m.inspectStarted = execValidInspect(dir).replace("\"65532:65532\"", "\"0:0\"") }
+            if mode == "timeout" { m.failOp = "ps-post-timeout" }
+            let inputs = ExecutorInputs { origin: TEST_EXEC_ORIGIN, deploymentDir: dir.clone(), uid: 0 }
+            assert !runExecMock(inputs, mut m, execMockWhich)
+            let stopArgv: Vec<str> = ["docker", "compose", "-p", "haoshoku-executor", "-f", compose.clone(), "stop"]
+            assert countCalls(m.calls, { a => a == stopArgv }) == 1
+            assert countCalls(m.calls, { a => a.contains("down") || a.contains("rm") || a[0] == TEST_CURL }) == 0
+            assert std.sys.Fs.exists(compose)? && std.sys.Fs.exists(std.path.join(dir, "haoshoku-executor.json"))?
+            assert std.sys.Fs.exists(std.path.join(dir, "data/data.db"))?
+            assert m.errors.len() == 1 && m.successes.is_empty()
+            assert m.errors[0].contains("container startup") && m.errors[0].contains("Stopped the freshly started container")
+            assert m.errors[0].contains("kept all deployment files") && !m.errors[0].contains("left untouched")
+            assertNoExecLeaks(m.errors, m.successes, TEST_EXEC_ORIGIN)
+        }
+    }
+}
+
+test "post-start stop failure reports failure and open exposure first with exact stop command" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        for failMode in ["stop", "stop-timeout"] {
+            let dir = tmp.join("stop-fail-$failMode")?
+            let compose = std.path.join(dir, "docker-compose.yml")
+            let m = ExecMock { dir: dir.clone(), psStarted: PS_EXPOSED_4788.clone(), failOp: failMode.clone() }
+            let inputs = ExecutorInputs { origin: TEST_EXEC_ORIGIN, deploymentDir: dir.clone(), uid: 0 }
+            assert !runExecMock(inputs, mut m, execMockWhich)
+            assert std.sys.Fs.exists(compose)? && std.sys.Fs.exists(std.path.join(dir, "haoshoku-executor.json"))?
+            assert m.errors.len() == 1 && m.successes.is_empty()
+            let msg = m.errors[0]
+            let stopCmd = "docker compose -p haoshoku-executor -f $compose stop"
+            let failPos = msg.find("Stopping the freshly started Executor container failed") ?? 9999
+            let openPos = msg.find("may still be open from outside 127.0.0.1") ?? 9999
+            let cmdPos = msg.find(stopCmd) ?? 9999
+            assert failPos == 0 && failPos < openPos && openPos < cmdPos
+            assertNoExecLeaks(m.errors, m.successes, TEST_EXEC_ORIGIN)
+        }
+    }
+}
