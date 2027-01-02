@@ -22,6 +22,6 @@ test "firewall refuses malformed or cut off interface rules" {
         "ufw allow in on eth0:1", "ufw allow in on wg/0", "ufw allow in on 1234567890123456", "ufw allow in on 'wg 0'", "ufw allow in on 'wg;id'",
         "ufw allow in on wg0 nonsense", "ufw allow in on wg0 log log-all", "ufw allow in on wg0 proto", "ufw allow in on tailscale0 proto extra",
         "ufw allow in on tailscale0 nonsense", "ufw allow in on tailscale0 to any port 0"] {
-        assert ufwRefused(ufwSavedAnswer(rule))
+        assert ufwRefused(ufwSavedAnswer(rule)) && ufwRefused(ufwSavedAnswer(rule.replace("allow", "reject")))
     }
 }
