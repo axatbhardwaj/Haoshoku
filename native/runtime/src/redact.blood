@@ -182,6 +182,7 @@ priv fn scanField(mut m: LineMasks, s: str, key: str, events: Vec<Event>, bounda
     let active = Vec.filled(key.len() + 1, missing)
     let gap = false
     let closed = false
+    let escaped = false
     let assigned = false
     let pair = false
     let wrapper: u8 = 0
@@ -214,8 +215,11 @@ priv fn scanField(mut m: LineMasks, s: str, key: str, events: Vec<Event>, bounda
             // A closing key quote can precede JSON punctuation or an argv comma.
             assigned = (assigned && (optional || space)) || (flag && closed && c == 44) ||
                 (delimiter && (matched || (!flag && (gap || closed))))
-            if matched && (c == 34 || c == 39) { wrapper = c }
-            closed = (matched && (c == 34 || c == 39)) || (closed && (optional || space))
+            // Serialized JSON escapes the quote that closes a key.
+            let closes = (matched || escaped) && (c == 34 || c == 39)
+            if closes { wrapper = c }
+            closed = closes || (closed && (optional || space))
+            escaped = (matched || escaped) && c == 92
             gap = (space && (matched || gap)) || (optional && gap)
         }
         let boundary = flag || login || url || boundaries.contains(i) ||
