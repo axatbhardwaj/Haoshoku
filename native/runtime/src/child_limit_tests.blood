@@ -1,0 +1,42 @@
+namespace haoshoku_runtime
+
+// The child pads its own output, because one environment entry cannot
+// hold this much. Only complete lines within the limit are kept.
+priv fn padded(size: u64) -> str { "${fill(size)}; echo; $WRITE" }
+
+priv fn fill(size: u64) -> str { "head -c $size /dev/zero | tr '\\0' A" }
+
+test "a real child's private line stays masked after long output" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Capture,
+        std.sys.SystemProcess, std.sys.Net.Live, std.sys.Clock.Live,
+        std.sys.Poll.Live, std.sys.Signals.Live } {
+        checkChild(padded(140000), "Earlier ready\ntoken=SYNTH", "_ALPHA_9X&$BETA keep\nLater ready\n",
+            "Earlier ready\ntoken=[REDACTED] keep\nLater ready\n", true)?
+        checkChild(padded(140000), "Earlier ready\npassword=\"SYNTH", "_ALPHA_9X\n$BETA\" keep\nLater ready\n",
+            "Earlier ready\npassword=[REDACTED]$MASK_NOTICE", true)?
+    }
+}
+
+test "a real child's oversized private value never reaches the kept output" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Capture,
+        std.sys.SystemProcess, std.sys.Net.Live, std.sys.Clock.Live,
+        std.sys.Poll.Live, std.sys.Signals.Live } {
+        let emit = "printf %s \"$$FIRST\"; ${fill(100000)}; printf %s \"$$SECOND\""
+        checkChild(emit, "Earlier ready\ntoken=$ALPHA", "$BETA keep\nLater ready\n",
+            "Earlier ready\ntoken=[REDACTED] keep\nLater ready\n", true)?
+    }
+}
+
+// Put the first three label bytes before the limit and the rest after it,
+// at the kept size and at the working window, with a write break between.
+test "a real child's label split across an output limit hides its value" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Capture,
+        std.sys.SystemProcess, std.sys.Net.Live, std.sys.Clock.Live,
+        std.sys.Poll.Live, std.sys.Signals.Live } {
+        let first = "Earlier ready\ntok"
+        for limit in [65536u64, 131072u64] {
+            checkChild(padded(limit - first.len() - 1), first, "en=$ALPHA&$BETA keep\nLater ready\n",
+                "Earlier ready\ntoken=[REDACTED] keep\nLater ready\n", true)?
+        }
+    }
+}
