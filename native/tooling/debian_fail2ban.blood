@@ -26,7 +26,7 @@ pub fn configureFail2ban(
         target: .Fail2banJail,
         label: "Fail2ban SSH jail",
         content: FAIL2BAN_JAIL,
-        nonInteractiveSudo: false,
+        nonInteractiveSudo: true,
         preCheck: .None,
         postCheck: .Some(RootFileCheck {
             proves: "fail2ban-client -t accepted the configuration syntax",
@@ -41,7 +41,7 @@ pub fn configureFail2ban(
     }
 
     for action in ["enable", "restart"] {
-        let result = runner(["sudo", "systemctl", action.clone(), "fail2ban"], options, .LogFailureOutput)
+        let result = runner(["sudo", "-n", "systemctl", action.clone(), "fail2ban"], options, .LogFailureOutput)
         if !setupStepSucceeded(result) {
             let message = "Could not $action Fail2ban. $FAIL2BAN_UNCONFIRMED Check with sudo systemctl status fail2ban"
             warn(message)
