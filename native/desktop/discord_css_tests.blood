@@ -1,0 +1,141 @@
+namespace haoshoku_desktop
+
+test "Discord moves existing managed CSS entries once and reports the real backup" {
+    provide { std.sys.Host, std.os.Libc } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close()?
+        for shape in ["read-only", "private", "hard-link", "wrong-link", "dangling", "correct"] {
+            checkDiscordCssMove(discordFixture("${temp.path()}/$shape"), shape)?
+        }
+    }
+}
+
+priv fn checkDiscordCssMove(fixture: DiscordFixture, shape: str)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc, std.test.Asserts }
+    fails { std.sys.IoError, std.Malformed } {
+    let client = fixture.vesktop
+    let css = "$client/themes/$DISCORD_TEST_CSS"
+    let backups = "$client/theme-backups"
+    let other = "${fixture.home}/other.css"
+    let relative = "../../omarchy/themes/aurora/vencord/$DISCORD_TEST_CSS"
+    let pointer = if shape == "dangling" { "../../missing.css" } else { other.clone() }
+    discordTestWrite(fixture.source, "initial CSS")?
+    std.sys.Fs.make_dir_all("$client/themes")?
+    if shape == "correct" {
+        discordTestMode(fixture.source, 0o400)?
+        std.sys.Fs.symlink(relative, css)?
+    } else if shape == "wrong-link" || shape == "dangling" {
+        if shape == "wrong-link" {
+            discordTestWrite(other, "old CSS")?
+            discordTestMode(other, 0o440)?
+        }
+        std.sys.Fs.symlink(pointer, css)?
+    } else {
+        discordTestWrite(css, "old CSS")?
+        let mode: u32 = match shape { "read-only" => 0o400, "private" => 0o600, _ => 0o640 }
+        discordTestMode(css, mode)?
+        if shape == "hard-link" {
+            std.sys.Fs.link_os(std.path.OsPath.from_str(css), std.path.OsPath.from_str(other))?
+        }
+    }
+    let previous = "$backups/aurora-existing/$DISCORD_TEST_CSS"
+    if shape == "private" { discordTestWrite(previous, "previous CSS")? }
+    let prior = std.sys.Fs.lstat(css)?
+    let expectedLink = if shape == "correct" { relative } else { fixture.source.clone() }
+    for attempt in 0..2 {
+        let infos: Vec<str> = []
+        let warnings: Vec<str> = []
+        let result = configureDiscordTheme(discordRequest(fixture), { m => infos.push(m.clone()) },
+            { m => warnings.push(m.clone()) }, discordTestQuiet)?
+        assert result == .Configured(["Vesktop"])
+        assert std.sys.Fs.read_link(css)? == expectedLink
+        assert std.sys.Fs.read_text(css)? == (if attempt == 0 { "initial CSS" } else { "updated CSS" })
+        if shape == "correct" { assert !std.sys.Fs.exists(backups)? }
+        else {
+            let entries = std.sys.Fs.list(backups)?
+            assert entries.len() == (if shape == "private" { 2 } else { 1 })
+            if shape == "private" { assert std.sys.Fs.read_text(previous)? == "previous CSS" }
+            let name = if entries[0].name == "aurora-existing" { entries[1].name } else { entries[0].name }
+            let folder = "$backups/$name"
+            let saved = "$folder/$DISCORD_TEST_CSS"
+            let stat = std.sys.Fs.lstat(saved)?
+            assert stat.mode == prior.mode && stat.inode == prior.inode
+            assert std.sys.Fs.lstat(folder)?.mode & 0o777 == 0o700
+            if prior.kind is .Symlink { assert std.sys.Fs.read_link(saved)? == pointer }
+            else { assert std.sys.Fs.read_text(saved)? == "old CSS" }
+            let reports: u64 = 0
+            for message in infos { if message.contains(saved) { reports += 1 } }
+            assert reports == (if attempt == 0 { 1 } else { 0 })
+        }
+        if shape == "hard-link" && attempt == 0 {
+            assert warnings.len() == 1 && warnings[0].contains("other hard links")
+        } else { assert warnings.is_empty() }
+        if shape == "hard-link" || shape == "wrong-link" {
+            assert std.sys.Fs.read_text(other)? == "old CSS"
+        }
+        if attempt == 0 {
+            discordTestMode(fixture.source, 0o600)?
+            discordTestWrite(fixture.source, "updated CSS")?
+            if shape == "correct" { discordTestMode(fixture.source, 0o400)? }
+        }
+    }
+}
+
+test "Discord carries on after a CSS backup failure without editing that client's settings" {
+    provide { std.sys.Host, std.os.Libc } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close()?
+        let fixture = discordFixture(temp.path())
+        let client = fixture.vesktop
+        let css = "$client/themes/$DISCORD_TEST_CSS"
+        let settings = "$client/settings/settings.json"
+        discordTestWrite(fixture.source, "new CSS")?
+        discordTestWrite(css, "read-only CSS")?
+        discordTestMode(css, 0o400)?
+        discordTestWrite(settings, "{\"keep\":true}")?
+        discordTestWrite("$client/theme-backups", "blocked backup directory")?
+        std.sys.Fs.make_dir_all(fixture.vencord)?
+        let warnings: Vec<str> = []
+        let result = try configureDiscordTheme(discordRequest(fixture), discordTestQuiet,
+            { m => warnings.push(m.clone()) }, discordTestQuiet)
+        assert result.is_err()
+        assert warnings.len() == 1 && warnings[0].contains("Vesktop")
+        assert std.sys.Fs.read_text(css)? == "read-only CSS" && std.sys.Fs.lstat(css)?.kind is .File
+        assert std.sys.Fs.lstat(css)?.mode & 0o777 == 0o400
+        assert std.sys.Fs.read_text(settings)? == "{\"keep\":true}"
+        assert std.sys.Fs.read_link("${fixture.vencord}/themes/$DISCORD_TEST_CSS")? == fixture.source
+        assert std.sys.Fs.read_text("${fixture.vencord}/settings/settings.json")?.contains("\"aurora.theme.css\"")
+    }
+}
+
+test "Discord names the backup when a concurrent entry prevents installing and restoring a stylesheet link" {
+    provide { std.sys.Host, std.os.Libc } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close()?
+        let fixture = discordFixture(temp.path())
+        let client = fixture.vesktop
+        let css = "$client/themes/$DISCORD_TEST_CSS"
+        let root = "$client/theme-backups"
+        discordTestWrite(fixture.source, "new CSS")?
+        std.sys.Fs.make_dir_all("$client/themes")?
+        std.sys.Fs.symlink("../../old.css", css)?
+        let prior = std.sys.Fs.lstat(css)?
+        std.sys.Fs.make_dir_all(fixture.vencord)?
+        let warnings: Vec<str> = []
+        let result = try configureDiscordTheme(discordRequest(fixture), { msg =>
+            if msg.contains(root) {
+                discordTestWrite(css, "concurrent CSS") catch { std.sys.IoError { .. } => assert false }
+            }
+        }, { msg => warnings.push(msg.clone()) }, discordTestQuiet)
+        assert result.is_err() && warnings.len() == 1
+        let entries = std.sys.Fs.list(root)?
+        assert entries.len() == 1
+        let saved = "$root/${entries[0].name}/$DISCORD_TEST_CSS"
+        assert warnings[0].contains(saved) && std.sys.Fs.read_link(saved)? == "../../old.css"
+        let preserved = std.sys.Fs.lstat(saved)?
+        assert preserved.mode == prior.mode && preserved.inode == prior.inode
+        assert std.sys.Fs.read_text(css)? == "concurrent CSS"
+        assert !std.sys.Fs.exists("$client/settings/settings.json")?
+        assert std.sys.Fs.read_link("${fixture.vencord}/themes/$DISCORD_TEST_CSS")? == fixture.source
+    }
+}
