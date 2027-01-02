@@ -284,7 +284,8 @@ test "terminal preference refuses looping and capture-alias links" {
             for target in ["xdg-terminals.list", "xdg-terminals.list.haoshoku-first-capture"] {
                 std.sys.Fs.symlink(target, preference)?
                 if target.ends_with(".haoshoku-first-capture") { desktopFixture(capture, "original\n")? }
-                let refused = try configureXdgTerminalPreference(preference, "dev.example.Test.desktop")
+                let refused = try configureXdgTerminalPreferenceWithInfo(
+                    preference, "com.mitchellh.ghostty.desktop", { _ => () })
                 assert refused.is_err()
                 assert std.sys.Fs.read_link(preference)? == target
                 std.sys.Fs.remove(preference)?
