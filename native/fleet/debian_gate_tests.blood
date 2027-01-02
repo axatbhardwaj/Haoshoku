@@ -17,13 +17,13 @@ test "debianParity stops at the failing login Node registry desktop or Connect g
         defer tmp.close()?
         let cases: Vec<(str, Vec<str>, str)> = [
             ("logged-out", ["login"], "tailscale status"),
-            ("node-install-fails", ["login", "node", "node-install"], "node --version"),
-            ("registry-fails", ["login", "node", "stable"], "stable T3"),
-            ("desktop-held", ["login", "node", "stable", "desktop"], "desktop"),
-            ("masked", ["login", "node", "stable", "desktop"], "service directory"),
-            ("invalid-connect", ["login", "node", "stable", "desktop", "connect"], "connect status --json"),
-            ("unlink-fails", ["login", "node", "stable", "desktop", "connect", "unlink"], "connect unlink"),
-            ("unlink-lies", ["login", "node", "stable", "desktop", "connect", "unlink", "connect"], "not confirmed disabled"),
+            ("node-install-fails", ["login", "serve-status", "node", "node-install"], "node --version"),
+            ("registry-fails", ["login", "serve-status", "node", "stable"], "stable T3"),
+            ("desktop-held", ["login", "serve-status", "node", "stable", "desktop"], "desktop"),
+            ("masked", ["login", "serve-status", "node", "stable", "desktop"], "service directory"),
+            ("invalid-connect", ["login", "serve-status", "node", "stable", "desktop", "connect"], "connect status --json"),
+            ("unlink-fails", ["login", "serve-status", "node", "stable", "desktop", "connect", "unlink"], "connect unlink"),
+            ("unlink-lies", ["login", "serve-status", "node", "stable", "desktop", "connect", "unlink", "connect"], "not confirmed disabled"),
         ]
         for (mode, expected, guidance) in cases {
             let home = tmp.join(mode)?
@@ -49,7 +49,7 @@ test "debianParity accepts numeric service protocols three and four through the 
             parityServiceRecord(home, "{\"protocol\":$protocol,\"activeVersion\":\"0.1.4\"}")?
             let events: Vec<str> = []
             assert paritySetup(home, "normal", true, mut events) is .Ready
-            assert events == ["login", "node", "stable", "desktop", "connect", "unlink", "connect", "install", "is-active", "https"]
+            assert events == ["login", "serve-status", "node", "stable", "desktop", "connect", "unlink", "connect", "install", "is-active", "https"]
         }
     }
 }
@@ -81,7 +81,7 @@ test "debianParity refuses unknown newer and pending records before effectful ca
             let .Held(report, reason) = paritySetup(home, "normal", false, mut events) else { assert false; return }
             assert report.cli == .Some("0.1.4") && report.dropIns.is_empty()
             assert !reason.contains("invalid private record")
-            assert events == ["login", "node", "stable", "desktop"]
+            assert events == ["login", "serve-status", "node", "stable", "desktop"]
             assert std.sys.Fs.read_text(unit)? == "existing service"
         }
     }
