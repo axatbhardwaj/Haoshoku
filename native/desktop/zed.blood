@@ -1,0 +1,273 @@
+namespace haoshoku_desktop
+
+pub struct ZedPaths {
+    pub zedConfigDir: str,
+    pub backupDir: str,
+}
+
+pub fn resolveZedPaths(home: str, projectRoot: str,
+    zedConfigDir: Option<str> = .None, backupDir: Option<str> = .None) -> ZedPaths {
+    ZedPaths {
+        zedConfigDir: if zedConfigDir is .Some(dir) { dir.clone() } else { std.path.join(home, ".config/zed") },
+        backupDir: if backupDir is .Some(dir) { dir.clone() } else { std.path.join(projectRoot, "configs/zed") },
+    }
+}
+
+priv fn zedGuidanceTheme(name: str) -> bool {
+    let parts = name.split(".")
+    if parts.len() < 2 || (parts[0] != "AGENTS" && parts[0] != "CLAUDE") || parts[1] != "md" {
+        return false
+    }
+    let i: u64 = 2
+    while i < parts.len() {
+        let suffix = parts[i]
+        i += 1
+        if suffix == "orig" || suffix == "haoshoku-first-capture" { continue }
+        if suffix != "bak" { return false }
+        while i < parts.len() {
+            let part = parts[i]
+            if part.is_empty() { break }
+            let numeric = for digit in 0..part.len() {
+                if !std.text.is_ascii_digit(part.byte(digit)) { break false }
+            } else { true }
+            if !numeric { break }
+            i += 1
+        }
+    }
+    true
+}
+
+priv fn zedProtectedSkip(kind: std.sys.IoKind, path: str, warn: str -> ()) -> ()
+    fails { std.sys.IoError } {
+    if kind is .Denied || kind is .NotPermitted || (kind is .Other(code) && code == std.os.EROFS) {
+        warn("Skipped Zed setting at $path: file or folder is read-only.")
+    } else if kind is .NotFound || kind is .NotDir || kind is .Invalid ||
+        (kind is .Other(code) && code == std.os.ELOOP) {
+        warn("Skipped Zed setting at $path: file or link could not be used.")
+    } else if kind is .WouldBlock || kind is .Exists {
+        warn("Skipped Zed setting at $path: file changed during setup.")
+    } else {
+        fail std.sys.io(kind, path)
+    }
+}
+
+priv struct ZedPeers {
+    sources: Vec<str>,
+    destinations: Vec<str>,
+}
+
+priv fn zedCheckPeers(path: haoshoku_files.SettingPath, companions: [str], allowFollowingLink: bool)
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    for other in companions {
+        let companion = presentDesktopCompanion(other, true)?
+        let alias = if companion is .Some(snapshot) {
+            let follows = allowFollowingLink && snapshot.entry is .Some(entry) && entry.kind is .Symlink &&
+                snapshot.target == path.target
+            !follows && haoshoku_files.sameSettingDestination(path, snapshot)
+        } else { path.target == (haoshoku_files.physicalSettingEntry(other) ?? other.clone()) }
+        if alias { fail std.sys.io(.Invalid, "${path.requested} aliases $other") }
+    }
+}
+
+priv fn zedCheckAliases(inputs: [haoshoku_files.SettingPath], peers: ZedPeers, settings: bool)
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    for i in 0..inputs.len() {
+        let path = inputs[i]
+        for j in 0..i {
+            if haoshoku_files.sameSettingDestination(path, inputs[j]) {
+                fail std.sys.io(.Invalid, "${path.requested} aliases ${inputs[j].requested}")
+            }
+        }
+        // Settings can always be read for filtering. Other transfers must
+        // reject aliases to those settings before copying any unfiltered bytes.
+        if settings && i == 0 { continue }
+        let primary = settings && i == 1 && path.entry is .Some(entry) && entry.kind is .File
+        zedCheckPeers(path, peers.sources, false)?
+        zedCheckPeers(path, peers.destinations, primary)?
+    }
+}
+
+priv fn zedCheckTransfer(from: haoshoku_files.SettingPath, to: haoshoku_files.SettingPath,
+    peers: ZedPeers, settings: bool, saveBackup: bool)
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let inputs: Vec<haoshoku_files.SettingPath> = [from.clone(), to.clone()]
+    if saveBackup && haoshoku_files.settingEntry("${to.requested}.haoshoku-first-capture")?.is_none() {
+        if haoshoku_files.inspectPresentSettingPath("${to.requested}.orig")? is .Some(orig) {
+            inputs.push(orig)
+        }
+    }
+    zedCheckAliases(inputs, peers, settings)?
+}
+
+priv fn zedWriteExport(from: haoshoku_files.SettingPath, to: haoshoku_files.SettingPath,
+    data: Vec<u8>, ceiling: u32, synthesized: bool, saveBackup: bool, peers: ZedPeers,
+    warn: str -> (), info: str -> ()) -> bool
+    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    if !synthesized && !(to.state is .Live(_)) {
+        let publication: haoshoku_files.SettingDestination =
+            if to.state is .BrokenLink(_) { .CreateLinkedTarget } else { .Target }
+        haoshoku_files.verifySettingPath(from)?
+        haoshoku_files.publishSettingBytes(to, b"", data, .Some(ceiling), publication)?
+        return true
+    }
+    let options = haoshoku_files.SettingOptions {
+        backup: if saveBackup { .Versioned } else { .None },
+        publication: .SwapOrInPlaceForLink,
+        modeCeiling: .Some(ceiling),
+    }
+    let result = haoshoku_files.updateSetting(to.requested, options) { _ =>
+        haoshoku_files.verifySettingPath(from)?
+        haoshoku_files.verifySettingPath(to)?
+        zedCheckTransfer(from, to, peers, synthesized, saveBackup)?
+        .Some(data.clone())
+    }?
+    match result {
+        .Written { target, backup, splitHardLinks } => {
+            if backup is .Some(saved) {
+                info("Backed up linked Zed file ${to.requested} (target $target) to $saved")
+            }
+            if splitHardLinks { warn(desktopHardLinkWarning(to.requested)) }
+            true
+        },
+        .Unchanged => false,
+        .Denied { target: .Some(target) } => {
+            let label = if to.requested == target { target } else { "${to.requested} (target $target)" }
+            warn(desktopReadOnlyMessage(label))
+            false
+        },
+        _ => { warn(desktopSettingNotice(to.requested, result)); false },
+    }
+}
+
+priv fn transferZedFile(source: str, dest: str, name: str, sync: bool, peers: ZedPeers,
+    warn: str -> (), info: str -> ())
+    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let theme = name.starts_with("themes/")
+    let from = haoshoku_files.inspectSettingPath(source)?
+    let .Live(shipped) = from.state else {
+        if theme || from.state is .BrokenLink(_) { fail std.sys.io(.NotFound, source) }
+        return
+    }
+    if !sync && theme && haoshoku_files.settingEntry(dest)? is .Some(entry) && entry.kind is .Symlink {
+        let target = std.sys.Fs.resolve(dest) ?? std.sys.Fs.read_link(dest)?
+        warn("Skipped linked Zed theme $dest (target $target).")
+        return
+    }
+
+    let to = haoshoku_files.inspectSettingPath(dest)?
+    let settings = name == "settings.json"
+    zedCheckTransfer(from, to, peers, settings, false)?
+    let input = haoshoku_files.settingBytes(from)?
+    let synthesized = !sync && settings
+    let notices: Vec<str> = []
+    let data = if synthesized {
+        let filtered = sanitizedZedSettings(input, { notice => notices.push(notice.clone()) }) catch {
+            issue => {
+                let reason = match issue {
+                    .Malformed => "is malformed",
+                    .TooDeep => "exceeds 256 levels of nesting",
+                    .NonObject => "must contain a JSON object",
+                }
+                warn("Skipping Zed settings backup: $source $reason.")
+                return
+            }
+        }
+        filtered.into_bytes().into_vec()
+    } else { input }
+    let mode = haoshoku_files.settingMode(shipped)
+    let linked = to.entry is .Some(entry) && entry.kind is .Symlink
+    let saveBackup = if to.state is .Live(existing) {
+        let before = haoshoku_files.readSetting(to)?
+        let .Some(bytes) = before else {
+            let label = if linked { "$dest (target ${to.target})" } else { dest.clone() }
+            fail std.sys.io(.Denied, label)
+        }
+        let currentMode = haoshoku_files.settingMode(existing)
+        if bytes == data && (sync || (currentMode & mode) == currentMode) { return }
+        sync || (linked && bytes != data)
+    } else { false }
+    if saveBackup { zedCheckTransfer(from, to, peers, settings, true)? }
+    if sync {
+        haoshoku_files.verifySettingPath(from)?
+        haoshoku_files.verifySettingPath(to)?
+        let (result, notes) = copyDesktopAsset(source, dest)?
+        if !(result is .Unchanged) {
+            for notice in notes {
+                if linked && result is .ReadOnly { warn("$notice Target: ${to.target}.") }
+                else { warn(notice) }
+            }
+        }
+    } else if zedWriteExport(from, to, data, mode, synthesized, saveBackup, peers, warn, info)? {
+        for notice in notices { warn(notice) }
+        info("Backed up Zed $name to $dest")
+    }
+}
+
+priv fn zedThemeNames(dir: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let entries = std.sys.Fs.list(dir) catch {
+        std.sys.IoError { kind: .NotFound, .. } => return [],
+        std.sys.IoError { kind, path } => fail std.sys.io(kind, path),
+    }
+    let names = ["themes/${entry.name}" for entry in entries if !zedGuidanceTheme(entry.name)]
+    names.sort()
+    names
+}
+
+priv fn runZedTransfers(from: str, to: str, sync: bool, themesOnly: bool, warn: str -> (), info: str -> ())
+    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let themes = zedThemeNames("$from/themes") catch {
+        std.sys.IoError { kind, path } => { zedProtectedSkip(kind, path, warn)?; [] },
+    }
+    let names: Vec<str> = if themesOnly { [] } else { ["settings.json", "keymap.json"] }
+    for theme in themes { names.push(theme.clone()) }
+    std.sys.Fs.make_dir_all("$to/themes") catch {
+        std.sys.IoError { kind, path } => zedProtectedSkip(kind, path, warn)?,
+    }
+    for name in names {
+        let dest = "$to/$name"
+        let others = ["settings.json", "keymap.json"]
+        let sources: Vec<str> = ["$from/$peer" for peer in others if peer != name]
+        let destinations: Vec<str> = ["$to/$peer" for peer in others if peer != name]
+        for peer in themes {
+            if peer == name { continue }
+            sources.push("$from/$peer")
+            destinations.push("$to/$peer")
+        }
+        let peers = ZedPeers { sources: sources, destinations: destinations }
+        transferZedFile("$from/$name", dest, name, sync, peers, warn, info) catch {
+            std.sys.IoError { kind, path } => zedProtectedSkip(kind, path, warn)?,
+        }
+    }
+}
+
+pub fn backupZedConfig(paths: ZedPaths, warn: str -> ())
+    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    backupZedConfigWithInfo(paths, warn, { _ => () })?
+}
+
+pub fn backupZedConfigWithInfo(paths: ZedPaths, warn: str -> (), info: str -> ())
+    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    runZedTransfers(paths.zedConfigDir, paths.backupDir, false, false, warn, info)?
+}
+
+pub fn syncZedTheme(paths: ZedPaths) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    syncZedThemeWithWarnings(paths, { _ => () })?
+}
+
+pub fn syncZedThemeWithWarnings(paths: ZedPaths, warn: str -> ())
+    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    runZedTransfers(paths.backupDir, paths.zedConfigDir, true, true, warn, { _ => () })?
+}
+
+pub fn syncZedConfig(paths: ZedPaths) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    syncZedConfigWithWarnings(paths, { _ => () })?
+}
+
+pub fn syncZedConfigWithWarnings(paths: ZedPaths, warn: str -> ())
+    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    runZedTransfers(paths.backupDir, paths.zedConfigDir, true, false, warn, { _ => () })?
+}
+
+pub fn configureZed(paths: ZedPaths) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    syncZedConfig(paths)?
+}
