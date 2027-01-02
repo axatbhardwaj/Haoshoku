@@ -292,3 +292,39 @@ test "Bash never widens a linked legacy original capture beyond a narrower desti
         }?
     }
 }
+
+priv layer AppearOnAssetReinspection(dest: str, move visits: Atomic<u64>): std.sys.Fs needs { std.sys.Fs } {
+    fn stat(path: str) -> std.sys.Stat fails { std.sys.IoError } {
+        if path == dest && visits.fetch_add(1, .Relaxed) == 2 { desktopFixture(dest, "racing bytes", 0o640)? }
+        std.sys.Fs.stat(path)?
+    }
+    fn stat_os(path: std.path.OsPath) -> std.sys.Stat fails { std.sys.IoError } {
+        if (path.to_str() ?? "") == dest && visits.fetch_add(1, .Relaxed) == 2 { desktopFixture(dest, "racing bytes", 0o640)? }
+        std.sys.Fs.stat_os(path)?
+    }
+    ..
+}
+
+test "Bash skips an asset that appears on the second inspection and recovers on rerun" {
+    provide { std.sys.Host } {
+        withDesktopFixture(.Bash) { fixture =>
+            let dest = fixture.fragment
+            let startup = fixture.rc
+            desktopFixture(startup, "personal startup", 0o640)?
+            let visits = Atomic.new(0u64)
+            let notes: Vec<str> = []
+            provide { AppearOnAssetReinspection(dest, move visits) } {
+                let result = configureBashWithInfo(fixture.home, fixture.root, { msg => notes.push(msg.clone()) })?
+                assert !result.changed && !result.bashrcChanged
+            }
+            assertDesktopFile(dest, "racing bytes", 0o640)?
+            assertDesktopFile(startup, "personal startup", 0o640)?
+            assert parityTree(fixture.home)?.files.len() == 2
+            assert notes.len() == 1 && notes[0].contains(dest) && notes[0].contains("changed during setup")
+            let recovered = configureBash(fixture.home, fixture.root)?
+            assert recovered.changed && recovered.bashrcChanged
+            assertDesktopFile(dest, BASH_FIXTURE, 0o640)?
+            assertDesktopFile("$dest.bak", "racing bytes", 0o640)?
+        }?
+    }
+}
