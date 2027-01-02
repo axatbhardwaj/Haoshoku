@@ -332,3 +332,58 @@ test "Warp deploys tabs before preference and leaves theme and settings alone if
         assert std.sys.Fs.read_text(paths.settings)? == WARP_OLD
     }
 }
+
+priv fn checkWarpPreferenceLink(link: str, blocked: str)
+    needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { std.sys.IoError, std.Malformed } {
+    let tmp = std.r#test.TempDir.new()?
+    defer tmp.close()?
+    let root = tmp.path()
+    let paths = resolveWarpPaths(root)
+    let pref = paths.xdgTerminalPreference
+    let xdg = haoshoku_files.settingParent(pref)?
+    let closed = "$root/closed"
+    desktopFixture("$closed/terminal", "personal terminal\n", 0o640)?
+    desktopFixture("$root/configs/warp/tab_configs/one.toml", "title = 'one'\n")?
+    desktopFixture("$root/configs/warp/themes/elysian.yaml", "name: Elysian\n")?
+    std.sys.Fs.make_dir_all(xdg)?
+    std.sys.Fs.symlink("../absent", "$xdg/hop")?
+    std.sys.Fs.symlink(link, pref)?
+    let original = std.sys.Fs.lstat(pref)?
+    let fd = std.sys.Fs.open(closed, .Read)?
+    defer std.sys.Fs.close(move fd)?
+    for _ in 0..2 {
+        let notes: Vec<str> = []
+        std.sys.set_file_mode(fd, 0)?
+        let result = try configureWarp(root, root, { msg => notes.push(msg.clone()) }, { _ => () })
+        std.sys.set_file_mode(fd, 0o700)?
+        assert result.is_ok()
+        if blocked.is_empty() {
+            assert std.sys.Fs.read_text(pref)?.ends_with("dev.warp.Warp.desktop\n")
+            assert std.sys.Fs.read("$pref.haoshoku-first-capture")?.is_empty()
+        } else {
+            let notices = notes.filter({ msg => msg.contains(pref) })
+            assert notices.len() == 1 && notices[0].contains(blocked) && notices[0].contains("Warp was not selected")
+            assert std.sys.Fs.read_link(pref)? == link && haoshoku_files.sameSettingFile(original, std.sys.Fs.lstat(pref)?)
+            assert !std.sys.Fs.exists("$pref.haoshoku-first-capture")? && !std.sys.Fs.exists("$pref.bak")?
+        }
+        assert std.sys.Fs.read_link("$xdg/hop")? == "../absent"
+        assertDesktopFile("$closed/terminal", "personal terminal\n", 0o640)?
+        assert std.sys.Fs.read_text(paths.settings)?.contains("override_opacity = 77")
+        assert std.sys.Fs.read_text(paths.themePath)? == "name: Elysian\n"
+        assert std.sys.Fs.read_text(std.path.join(paths.tabConfigDir, "one.toml"))? == "title = 'one'\n"
+    }
+}
+
+test "Warp skips a terminal preference behind a closed folder" {
+    provide { std.sys.Host } { checkWarpPreferenceLink("../closed/terminal", "/closed/terminal")? }
+}
+
+test "Warp skips a broken terminal preference chain" {
+    provide { std.sys.Host } { checkWarpPreferenceLink("hop", "/absent")? }
+}
+
+test "Warp replaces single missing preference links including trailing slashes" {
+    provide { std.sys.Host } {
+        for link in ["absent/missing", "absent/", "absent/missing/"] { checkWarpPreferenceLink(link, "")? }
+    }
+}
