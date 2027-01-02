@@ -1,0 +1,307 @@
+namespace haoshoku_fleet
+
+priv const DESKTOP_PRIVATE: str = "SYNTHETIC_DESKTOP_PRIVATE"
+priv const DESKTOP_MISSING_UNIT: str = "LoadState=not-found\nEnvironment=\nExecStart=\nEnvironmentFiles=\n"
+priv const DESKTOP_STABLE_PREFS: str = "{\"localEnvironmentEnabled\":false,\"updateChannel\":\"latest\"}"
+priv const DESKTOP_MANAGED_OP: str = "[Service]\nEnvironmentFile=-%h/.config/op/service-account.env\n"
+
+priv fn desktopFixture(home: str, env: Vec<str> = [], cli: Option<PreparedT3Cli> = .None)
+    -> T3DesktopInputs needs { std.os.Libc } {
+    T3DesktopInputs { home: home.clone(), uid: (std.os.current_euid() ?? 0).to_u64(),
+        env: env.clone(), appArchives: ["$home/fixture.app.asar"],
+        systemApplications: "$home/system-applications", cli: cli.clone() }
+}
+
+priv fn preflightFixture(input: T3DesktopInputs, show: str = DESKTOP_MISSING_UNIT, command: str = "")
+    -> T3DesktopPreflight needs { std.sys.Fs, std.os.Libc } {
+    let calls: Vec<str> = []
+    let env = input.env
+    let result = preflightT3Desktop(input, { argv, options =>
+        assert argv == ["systemctl", "--user", "show", "t3code.service",
+            "--property=LoadState,Environment,ExecStart,EnvironmentFiles"]
+        assert options.env == .Some(env.clone()) && options.ignoreInput
+        assert options.stdout is .Capture && options.stderr is .Quiet
+        calls.push(argv[2].clone())
+        haoshoku_runtime.Outcome { code: 0, stdout: show.clone() }
+    }, { name =>
+        assert name == "t3code" || name == "t3code-nightly"
+        name == command
+    })
+    assert calls.len() <= 1
+    result
+}
+
+priv fn assertDesktopHeld(result: T3DesktopPreflight, label: str, action: str) {
+    let .Held(message) = result else { assert false; return }
+    assert message.contains(label) && message.contains(action)
+    assert !message.contains(DESKTOP_PRIVATE)
+}
+
+priv fn assertDesktopOk(result: T3DesktopPreflight, base: str, loaded: bool) {
+    let .Ok(desktop) = result else { assert false; return }
+    assert desktop.baseDir == base && desktop.serviceLoaded == loaded
+}
+
+priv fn writeDesktopFixture(path: str, text: str) needs { std.sys.Fs }
+    fails { std.sys.IoError, NotFound } {
+    std.sys.Fs.make_dir_all(std.path.parent(path)?)?
+    std.sys.write_text(path, text)?
+}
+
+priv fn withUnreadableDesktopFixture(path: str, check: () -> ())
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
+    defer std.sys.Fs.close(move fd)?
+    let mode = std.sys.Fs.stat_fd(fd)?.mode.to_u32() & 0o777
+    std.sys.set_file_mode(fd, 0o000)?
+    defer std.sys.set_file_mode(fd, mode)?
+    check()
+}
+
+test "T3 desktop preflight holds invalid environment before probing the service" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        for (key, value) in [("T3CODE_DEV_SERVER_URL", DESKTOP_PRIVATE),
+            ("T3CODE_DESKTOP_DEV_SERVER_URL", DESKTOP_PRIVATE),
+            ("T3CODE_HOME", DESKTOP_PRIVATE), ("T3CODE_HOME", "/$DESKTOP_PRIVATE%"),
+            ("T3CODE_HOME", "/$DESKTOP_PRIVATE\u{0}"), ("T3CODE_HOME", "/$DESKTOP_PRIVATE\r"),
+            ("T3CODE_HOME", "/$DESKTOP_PRIVATE\n"), ("T3CODE_HOME", "")] {
+            let result = preflightT3Desktop(desktopFixture(tmp.path(), ["$key=$value"]),
+                { _, _ => assert false; haoshoku_runtime.Outcome { code: 1 } },
+                { _ => assert false; false })
+            assertDesktopHeld(result, key, "retry")
+        }
+        let home = tmp.path()
+        assertDesktopOk(preflightFixture(desktopFixture(home,
+            ["T3CODE_HOME=~/chosen/../other", "T3CODE_DEV_SERVER_URL="])), "$home/other", false)
+    }
+}
+
+test "T3 desktop preflight selects a single loaded base from service properties" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let home = tmp.path()
+        let unit = "$home/.config/systemd/user/t3code.service"
+        let loaded = "LoadState=loaded\nEnvironment=\"T3CODE_HOME=%h/with space\" OTHER=$DESKTOP_PRIVATE\n"
+        assertDesktopOk(preflightFixture(desktopFixture(home), loaded), "$home/with space", true)
+        assertDesktopOk(preflightFixture(desktopFixture(home, ["T3CODE_HOME=~/with space"]), loaded),
+            "$home/with space", true)
+        assertDesktopOk(preflightFixture(desktopFixture(home)), "$home/.t3", false)
+        for show in ["LoadState=$DESKTOP_PRIVATE\n", "LoadState=loaded\n",
+            "LoadState=loaded\nEnvironment=T3CODE_HOME=%h/.t3 T3CODE_HOME=%h/.t3\n",
+            "LoadState=loaded\nEnvironment=T3CODE_HOME=$DESKTOP_PRIVATE\n",
+            "LoadState=loaded\nEnvironment=\"T3CODE_HOME=%h/.t3\n",
+            "LoadState=loaded\nEnvironment=T3CODE_HOME=%h/.t3\nEnvironment=OTHER=$DESKTOP_PRIVATE\n",
+            "LoadState=not-found\nEnvironment=OTHER=$DESKTOP_PRIVATE\n",
+            "LoadState=not-found\nExecStart=$DESKTOP_PRIVATE\n",
+            "LoadState=not-found\nEnvironmentFiles=$DESKTOP_PRIVATE\n",
+            "${loaded}ExecStart=t3 --base-dir /$DESKTOP_PRIVATE\n",
+            "${loaded}EnvironmentFiles=/$DESKTOP_PRIVATE\n"] {
+            assertDesktopHeld(preflightFixture(desktopFixture(home), show), unit, "retry")
+        }
+        assertDesktopHeld(preflightFixture(desktopFixture(home, ["T3CODE_HOME=/$DESKTOP_PRIVATE"]),
+            loaded), unit, "retry")
+        let unconfirmed = preflightT3Desktop(desktopFixture(home), { _, _ =>
+            haoshoku_runtime.Outcome { code: 0, stdout: loaded.clone(), stdoutCapped: true,
+                stderr: DESKTOP_PRIVATE }
+        }, { _ => assert false; false })
+        assertDesktopHeld(unconfirmed, unit, "retry")
+    }
+}
+
+test "T3 desktop preflight accepts matching linked operator settings and checks credentials" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let home = tmp.path()
+        let dir = "$home/.config/systemd/user/t3code.service.d"
+        let drop = "$dir/haoshoku-op.conf"
+        let target = "$home/saved.conf"
+        let credentials = "$home/.config/op/service-account.env"
+        std.sys.Fs.make_dir_all(dir)?
+        std.sys.Fs.symlink(target, drop)?
+        let linked = std.sys.Fs.lstat(drop)?.file_id()
+        let start = "LoadState=loaded\nEnvironment=T3CODE_HOME=%h/.t3\n"
+        let show = "${start}EnvironmentFiles=$credentials (ignore_errors=yes)\n"
+        assertDesktopHeld(preflightFixture(desktopFixture(home), show), drop, "retry")
+        std.sys.write_text(target, DESKTOP_MANAGED_OP)?
+        assertDesktopOk(preflightFixture(desktopFixture(home), show), "$home/.t3", true)
+        assertDesktopOk(preflightFixture(desktopFixture(home), "${start}EnvironmentFiles=$credentials\n"),
+            "$home/.t3", true)
+        assertDesktopHeld(preflightFixture(desktopFixture(home),
+            "${start}EnvironmentFiles=$credentials (ignore_errors=no)\n"), "t3code.service", "retry")
+        writeDesktopFixture(credentials, "OP_SERVICE_ACCOUNT_TOKEN=$DESKTOP_PRIVATE\n")?
+        setCliMode(credentials, 0o600)?
+        assertDesktopOk(preflightFixture(desktopFixture(home), show), "$home/.t3", true)
+        setCliMode(credentials, 0o644)?
+        assertDesktopHeld(preflightFixture(desktopFixture(home), show), credentials, "retry")
+        setCliMode(credentials, 0o600)?
+        std.sys.write_text(target, "EnvironmentFile=/$DESKTOP_PRIVATE\n")?
+        assertDesktopHeld(preflightFixture(desktopFixture(home), show), drop, "retry")
+        withUnreadableDesktopFixture(target, { =>
+            assertDesktopHeld(preflightFixture(desktopFixture(home), show), drop, "retry")
+        })?
+        assert std.sys.Fs.lstat(drop)?.file_id() == linked
+        assert std.sys.Fs.read_link(drop)? == target
+        assert std.sys.Fs.read_text(target)? == "EnvironmentFile=/$DESKTOP_PRIVATE\n"
+    }
+}
+
+test "T3 desktop preflight holds pending service edits with file-only guidance" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let home = tmp.path()
+        let unit = "$home/.config/systemd/user/t3code.service"
+        let drop = "$unit.d/pending.conf"
+        let expected = "[Service]\n Environment = \"T3CODE_HOME=%h/.t3\" OTHER=$DESKTOP_PRIVATE\n"
+        writeDesktopFixture(unit, expected)?
+        writeDesktopFixture(drop, expected)?
+        assertDesktopOk(preflightFixture(desktopFixture(home)), "$home/.t3", false)
+        for path in [unit, drop] {
+            for edit in [" EnvironmentFile = /$DESKTOP_PRIVATE\n", "EnvironmentFile=\n",
+                "ExecStart = /fixture/cmd --base-dir /$DESKTOP_PRIVATE\n",
+                "Environment = \"T3CODE_HOME=%h/$DESKTOP_PRIVATE new\"\n",
+                "Environment=T3CODE_HOME=$DESKTOP_PRIVATE\n",
+                "ExecStart=/fixture/cmd \\\n --base-dir /$DESKTOP_PRIVATE\n",
+                "Environment=OTHER=value \\\n # ignored\n T3CODE_HOME=/$DESKTOP_PRIVATE\n"] {
+                let text = "[Service]\n$edit"
+                std.sys.write_text(path, text)?
+                assertDesktopHeld(preflightFixture(desktopFixture(home)), path, "retry")
+                assert std.sys.Fs.read_text(path)? == text
+            }
+            std.sys.write_text(path, expected)?
+        }
+    }
+}
+
+test "T3 desktop preflight holds unreadable and broken pending service paths" {
+    provide { std.sys.Host, std.os.Libc } {
+        assert (std.os.current_euid() ?? 0).to_u64() != 0
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        for which in ["unit", "drop-in", "drop-in directory"] {
+            for state in ["unreadable", "broken link", "wrong kind"] {
+                let home = tmp.join("$which-$state")?
+                let unit = "$home/.config/systemd/user/t3code.service"
+                let dir = "$unit.d"
+                let path = if which == "unit" { unit.clone() }
+                    else if which == "drop-in" { "$dir/pending.conf" } else { dir.clone() }
+                std.sys.Fs.make_dir_all(std.path.parent(path)?)?
+                if state == "broken link" { std.sys.Fs.symlink("$home/missing", path)? }
+                else if (which == "drop-in directory") == (state == "unreadable") {
+                    std.sys.Fs.make_dir_all(path)?
+                } else { std.sys.write_text(path, "# pending edit\n")? }
+                if state == "unreadable" {
+                    withUnreadableDesktopFixture(path, { =>
+                        assertDesktopHeld(preflightFixture(desktopFixture(home)), path, "retry")
+                    })?
+                } else { assertDesktopHeld(preflightFixture(desktopFixture(home)), path, "retry") }
+            }
+        }
+        let home = tmp.join("ordinary link")?
+        let unit = "$home/.config/systemd/user/t3code.service"
+        let target = "$home/installed.conf"
+        writeDesktopFixture(target, "[Service]\nEnvironment=T3CODE_HOME=%h/.t3\n")?
+        std.sys.Fs.make_dir_all("$unit.d")?
+        std.sys.Fs.symlink(target, "$unit.d/known.conf")?
+        std.sys.Fs.symlink("$home/missing", "$unit.d/ignored.txt")?
+        assertDesktopOk(preflightFixture(desktopFixture(home)), "$home/.t3", false)
+    }
+}
+
+test "T3 desktop preflight names installed commands archives and launcher filenames" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        for kind in ["t3code", "t3code-nightly", "archive", "user launcher", "XDG launcher", "system launcher"] {
+            let home = tmp.join(kind)?
+            let xdg = "$home/xdg"
+            let launcher = match kind {
+                "user launcher" => "$home/.local/share/applications/appimage-COM.T3TOOLS.T3CODE.Desktop",
+                "XDG launcher" => "$xdg/applications/T3-Code.AppImage.desktop",
+                "system launcher" => "$home/system-applications/T3CODE.desktop",
+                _ => "",
+            }
+            let label = if !launcher.is_empty() {
+                writeDesktopFixture(launcher, DESKTOP_PRIVATE)?
+                setCliMode(launcher, 0o000)?
+                launcher.clone()
+            } else if kind == "archive" {
+                let path = "$home/fixture.app.asar"
+                writeDesktopFixture(path, DESKTOP_PRIVATE)?
+                path
+            } else { kind.clone() }
+            let command = if kind == "t3code" || kind == "t3code-nightly" { kind.clone() } else { "" }
+            let env: Vec<str> = ["XDG_DATA_HOME=$xdg"]
+            let .Held(message) = preflightFixture(desktopFixture(home, env),
+                DESKTOP_MISSING_UNIT, command) else { assert false; return }
+            assert message.contains(label) && message.contains("open") && message.contains("Local environment")
+            assert message.contains("Stable") && !message.contains(DESKTOP_PRIVATE)
+            let prefs = "$home/.t3/userdata/desktop-settings.json"
+            writeDesktopFixture(prefs, DESKTOP_STABLE_PREFS)?
+            assertDesktopOk(preflightFixture(desktopFixture(home, env), DESKTOP_MISSING_UNIT, command),
+                "$home/.t3", false)
+            if !launcher.is_empty() { assert std.sys.Fs.lstat(launcher)?.mode.to_u32() & 0o777 == 0 }
+        }
+    }
+}
+
+test "T3 desktop preflight checks settings without quoting private values" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let home = tmp.path()
+        let prefs = "$home/.t3/userdata/desktop-settings.json"
+        let chosen = "$home/other/userdata/desktop-settings.json"
+        for text in ["{\"localEnvironmentEnabled\":true,\"secret\":\"$DESKTOP_PRIVATE\"}",
+            "{\"localEnvironmentEnabled\":false,\"updateChannel\":\"$DESKTOP_PRIVATE\"}",
+            "{\"localEnvironmentEnabled\":false,\"updateChannel\":null}", "{}", "[]", "null",
+            "{\"localEnvironmentEnabled\":\"false\"}", "{\"unparseable\":$DESKTOP_PRIVATE"] {
+            writeDesktopFixture(prefs, text)?
+            let .Held(message) = preflightFixture(desktopFixture(home),
+                DESKTOP_MISSING_UNIT, "t3code-nightly") else { assert false; return }
+            assert message.contains(prefs) && message.contains("t3code-nightly")
+            assert message.contains("Local environment") && message.contains("Stable")
+            assert !message.contains(DESKTOP_PRIVATE) && std.sys.Fs.read_text(prefs)? == text
+        }
+        for text in [DESKTOP_STABLE_PREFS, "{\"localEnvironmentEnabled\":false}"] {
+            writeDesktopFixture(prefs, text)?
+            assertDesktopOk(preflightFixture(desktopFixture(home)), "$home/.t3", false)
+        }
+        withUnreadableDesktopFixture(prefs, { =>
+            assertDesktopHeld(preflightFixture(desktopFixture(home)), prefs, "retry")
+        })?
+        std.sys.Fs.make_dir_all(std.path.parent(chosen)?)?
+        std.sys.Fs.symlink("$home/missing.json", chosen)?
+        assertDesktopHeld(preflightFixture(desktopFixture(home),
+            "LoadState=loaded\nEnvironment=T3CODE_HOME=%h/other\n"), chosen, "retry")
+        assertDesktopHeld(preflightFixture(desktopFixture(home, ["T3CODE_HOME=~/other"])), prefs, "base")
+    }
+}
+
+test "T3 desktop preflight delegates known and unknown service records before effects" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let home = tmp.path()
+        let runtime = "$home/.t3/runtime/service-state.json"
+        let cli = PreparedT3Cli { executable: "$home/fixture-t3", latest: "0.1.4", version: "0.1.4", env: [] }
+        let show = "LoadState=loaded\nEnvironment=T3CODE_HOME=%h/.t3\n"
+        for protocol in [3u64, 4, 5] {
+            let record = "{\"protocol\":$protocol,\"activeVersion\":\"0.1.4\"}"
+            writeDesktopFixture(runtime, record)?
+            let before = std.sys.Fs.lstat(runtime)?.file_id()
+            let withCli = preflightFixture(desktopFixture(home, [], .Some(cli.clone())), show)
+            if protocol == 5 { assertDesktopHeld(withCli, "service record", "Inspect") }
+            else { assertDesktopOk(withCli, "$home/.t3", true) }
+            let .Ok(desktop) = preflightFixture(desktopFixture(home), show) else { assert false; return }
+            let recordResult = inspectDebianT3Record(desktop, cli)
+            assert if protocol == 5 { recordResult is .Held } else { recordResult is .Checked(false) }
+            assert std.sys.Fs.lstat(runtime)?.file_id() == before
+            assert std.sys.Fs.read_text(runtime)? == record
+        }
+    }
+}
