@@ -24,6 +24,7 @@ priv struct RootFileLayout {
     parent: Option<str>,
     stagePrefix: str, leaf: str,
     preCheckArgv: Option<(str, str)>,
+    postCheckArgv: Option<Vec<str>>,
 }
 
 priv fn rootFileLayout(target: RootFileTarget) -> RootFileLayout {
@@ -32,10 +33,15 @@ priv fn rootFileLayout(target: RootFileTarget) -> RootFileLayout {
         .LogindLidPolicy => ("/etc/systemd/logind.conf.d", "90-haoshoku-iosatellite.conf", "0644", "haoshoku-iosatellite"),
         .Fail2banJail => ("/etc/fail2ban", "jail.local", "0644", "haoshoku-fail2ban"),
     }
+    let postCheckArgv: Option<Vec<str>> = match target {
+        .LogindLidPolicy => .Some(["systemd-analyze", "cat-config", "systemd/logind.conf"]),
+        .Fail2banJail => .Some(["fail2ban-client", "-t"]),
+        .SplitLockRule => .None,
+    }
     // The dot prefix and .new suffix keep the sibling outside config discovery.
     RootFileLayout { path: "$parent/$leaf", pending: "$parent/.$leaf.new", mode, stagePrefix, leaf,
         parent: if target is .SplitLockRule { .None } else { .Some(parent) },
-        preCheckArgv: if target is .SplitLockRule { .Some(("visudo", "-cf")) } else { .None } }
+        preCheckArgv: if target is .SplitLockRule { .Some(("visudo", "-cf")) } else { .None }, postCheckArgv }
 }
 
 pub fn recordRootFileCommand(mut run: haoshoku_runtime.RunLog, argv: Vec<str>,
@@ -161,6 +167,7 @@ priv fn prepareRootFileParent(parent: str, createParent: bool,
     if !requireRootFileNonLink(parent, .None, run, warn) { return false }
     let status = rootFileProbe(run(["test", "-d", parent.clone()], .Quiet))
     if status is .Some(false) && createParent {
+        if !archCommandSucceeded(run(["test", "!", "-e", parent.clone()], .Quiet)) { warn("Could not confirm $parent is missing; not creating or changing it."); return false }
         let created = archCommandSucceeded(run(["install", "-d", "-o", "root", "-g", "root", "-m", "0755", parent.clone()], .Forward))
         if !created { warn("Could not create $parent.") }
         return created
@@ -222,7 +229,7 @@ priv fn rollbackRootFile(layout: RootFileLayout, restore: Option<(str, Vec<str>)
 }
 
 priv fn installStagedRootFile(spec: RootFileSpec, layout: RootFileLayout, stage: str, initial: std.sys.Stat,
-    run: (Vec<str>, haoshoku_runtime.OutputMode) -> haoshoku_runtime.Outcome, afterSwap: () -> bool,
+    run: (Vec<str>, haoshoku_runtime.OutputMode) -> haoshoku_runtime.Outcome, postCheckPasses: haoshoku_runtime.Outcome -> bool,
     info: str -> (), warn: str -> ()) -> RootFileOutcome needs { std.sys.Fs, std.sys.Clock } {
     if layout.preCheckArgv is .Some((tool, flag)) && spec.preCheck is .Some(pre) &&
         !archCommandSucceeded(run([tool.clone(), flag.clone(), stage.clone()], .Capture)) {
@@ -261,26 +268,33 @@ priv fn installStagedRootFile(spec: RootFileSpec, layout: RootFileLayout, stage:
     }
     let backup: Option<str> = if restore is .Some((source, _)) && source != layout.path { .Some(source.clone()) } else { .None }
     if !unchanged && !publishRootFile(spec, layout, stage, backup, run, warn) { return .Failed }
-    if spec.postCheck is .Some(post) && !afterSwap() {
-        let failure = "${post.failureMessage} Expected: ${post.proves}"
-        if unchanged { warn("$failure The existing file was left as it was. Check $ROOT_FILE_BACKUPS for any earlier backup.") }
-        else { rollbackRootFile(layout, restore, failure, run, warn) }
-        return .Failed
+    if spec.postCheck is .Some(post) && layout.postCheckArgv is .Some(argv) {
+        let out = run(argv, .Capture)
+        if !(archCommandSucceeded(out) && !out.stdoutCapped && !out.stderrCapped && postCheckPasses(out)) {
+            let failure = "${post.failureMessage} Expected: ${post.proves}"
+            if unchanged { warn("$failure The existing file was left as it was. Check $ROOT_FILE_BACKUPS for any earlier backup.") }
+            else { rollbackRootFile(layout, restore, failure, run, warn) }
+            return .Failed
+        }
     }
     if unchanged { .Unchanged } else { .Installed }
 }
 
 pub fn installRootFile(spec: RootFileSpec, tmpDir: str, which: str -> bool,
     runner: (Vec<str>, haoshoku_runtime.Options, RootFileLogMode) -> haoshoku_runtime.Outcome,
-    afterSwap: () -> bool, info: str -> (), warn: str -> ()) -> RootFileOutcome needs { std.sys.Fs, std.sys.Clock } {
+    postCheckPasses: haoshoku_runtime.Outcome -> bool, info: str -> (), warn: str -> ()) -> RootFileOutcome needs { std.sys.Fs, std.sys.Clock } {
     let layout = rootFileLayout(spec.target)
-    let missingPostCheck = layout.preCheckArgv.is_none() && spec.postCheck.is_none()
-    if layout.preCheckArgv.is_some() != spec.preCheck.is_some() || missingPostCheck {
-        warn(if missingPostCheck { "A post-swap check is required for ${spec.label}; not installed." }
-            else { "The pre-check for ${spec.label} does not match the target; not installed." })
+    if layout.preCheckArgv.is_some() != spec.preCheck.is_some() {
+        warn("The pre-check for ${spec.label} does not match the target; not installed.")
+        return .Failed
+    }
+    if layout.postCheckArgv.is_some() != spec.postCheck.is_some() {
+        warn(if spec.postCheck.is_none() { "A post-swap check is required for ${spec.label}; not installed." }
+            else { "The post-check for ${spec.label} does not match the target; not installed." })
         return .Failed
     }
     let tools: Vec<str> = if layout.mode == "0440" { ["cmp", "stat", "head", "sudo"] } else { ["cmp", "stat", "head", "sudo", "chmod"] }
+    if layout.postCheckArgv is .Some(argv) { tools.push(argv[0].clone()) }
     for tool in tools {
         if which(tool) { continue }
         warn("$tool is required to configure the ${spec.label}; not installed.")
@@ -300,6 +314,6 @@ pub fn installRootFile(spec: RootFileSpec, tmpDir: str, which: str -> bool,
                 else if output is .Quiet && (args[0] == "test" || args[0] == "cmp") { .Probe }
                 else { .LogFailureOutput }
             runner(argv, haoshoku_runtime.Options { stdout: output, stderr }, logMode)
-        }, afterSwap, info, warn)
+        }, postCheckPasses, info, warn)
     } catch { std.sys.IoError { .. } => { warn("Could not stage the ${spec.label}; not installed."); .Failed } }
 }
