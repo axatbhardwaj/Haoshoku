@@ -4,22 +4,46 @@ priv const AUDIO_DROP_IN_DIRS: [str; 3] = [
     "pipewire/pipewire.conf.d", "pipewire/pipewire-pulse.conf.d", "wireplumber/wireplumber.conf.d"
 ]
 
-priv fn audioDeviceAllowed(deviceType: Option<str>) -> bool {
+priv const WIREPLUMBER_AUDIO_MARKER: [u8] = b"# Managed by Haoshoku: device-routed WirePlumber drop-in\n"
+
+priv fn audioDeviceAllowed(deviceType: Option<str>, warn: str -> ()) -> bool {
     let .Some(device) = deviceType else { return true }
-    device == "pc" || device == "laptop"
+    if device == "pc" || device == "laptop" { return true }
+    if device == "iobox" || device == "iosatellite" || device == "axat-vps" {
+        warn("Audio configuration is not supported on $device.")
+    } else {
+        warn("Unknown audio deviceType '$device'. Choose pc or laptop.")
+    }
+    false
 }
 
 priv fn audioDropInNames(dir: str, warn: str -> ()) -> Option<Vec<str>> needs { std.sys.Fs } {
     let entries = std.sys.Fs.list(dir) catch {
-        std.sys.IoError { kind: .NotFound, .. } => [],
+        std.sys.IoError { kind: .NotFound, .. } => {
+            warn("No audio source directory found at $dir — skipping")
+            return .Some([])
+        },
         std.sys.IoError { kind, path } => {
             warn("Could not list audio directory $dir ($path): ${kind.message()}")
             return .None
         },
     }
-    let names = [entry.name.clone() for entry in entries if entry.name.ends_with(".conf")]
+    let names = [entry.name.clone() for entry in entries if !(entry.kind is .Dir) && entry.name.ends_with(".conf")]
+    if names.is_empty() { warn("Audio source directory $dir is empty — skipping") }
     names.sort()
     .Some(names)
+}
+
+priv fn wirePlumberAudioBytes(move bytes: Vec<u8>, backup: bool) -> Vec<u8> {
+    let marked = std.bytes.starts_with(bytes, WIREPLUMBER_AUDIO_MARKER)
+    if backup {
+        if marked { return bytes[WIREPLUMBER_AUDIO_MARKER.len()..bytes.len()].to_vec() }
+    } else if !marked {
+        let stamped = WIREPLUMBER_AUDIO_MARKER.to_vec()
+        for byte in bytes { stamped.push(byte) }
+        return stamped
+    }
+    bytes
 }
 
 priv fn checkAudioCheckoutLink(src: str, dest: str, file: std.sys.Stat, desired: [u8], warn: str -> ())
@@ -54,13 +78,14 @@ priv fn checkAudioCheckoutLink(src: str, dest: str, file: std.sys.Stat, desired:
     false
 }
 
-priv fn copyAudioDropIn(src: str, dest: str, backup: bool, info: str -> (), warn: str -> ())
+priv fn copyAudioDropIn(src: str, dest: str, backup: bool, wireplumber: bool, info: str -> (), warn: str -> ())
     -> bool needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
     let source = haoshoku_files.inspectSettingPath(src)?
     let .Live(file) = source.state else {
         fail std.sys.io(.Invalid, "$src (target ${source.target})")
     }
-    let desired = haoshoku_files.readSettingFile(source.target, file)?
+    let bytes = haoshoku_files.readSettingFile(source.target, file)?
+    let desired = if wireplumber { wirePlumberAudioBytes(move bytes, backup) } else { bytes }
     if backup && haoshoku_files.settingEntry(dest)? is .Some(entry) && entry.kind is .Symlink {
         return checkAudioCheckoutLink(src, dest, file, desired, warn)?
     }
@@ -75,8 +100,8 @@ priv fn copyAudioDropIn(src: str, dest: str, backup: bool, info: str -> (), warn
     }
     let refused = false
     let result = haoshoku_files.updateSetting(dest, options) { input =>
-        if backup && input.location.fileId == .Some(sourceId) {
-            warn("Cannot back up $src to $dest because both resolve to the same file.")
+        if input.location.fileId == .Some(sourceId) {
+            warn("Cannot copy $src to $dest because both resolve to the same file.")
             refused = true
             return .None
         }
@@ -115,68 +140,131 @@ priv fn copyAudioDropIn(src: str, dest: str, backup: bool, info: str -> (), warn
     false
 }
 
-priv fn retireAudioDropIn(home: str, path: str, name: str, info: str -> (), warn: str -> ())
+priv fn listAudioRetirementDir(dir: str) -> Vec<std.sys.DirEntry> needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.list(dir) catch {
+        std.sys.IoError { kind: .NotFound, .. } => [],
+        std.sys.IoError { kind, path } => fail std.sys.io(kind, path),
+    }
+}
+
+priv fn retireAudioDropIn(home: str, path: str, name: str, variants: [str], info: str -> (), warn: str -> ())
     -> bool needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
-    let .Some(file) = haoshoku_files.settingEntry(path)? else { return true }
+    let sources: Vec<(str, std.sys.Stat)> = []
+    for dir in variants {
+        let src = "$dir/$name"
+        if haoshoku_files.settingEntry(src)? is .Some(entry) && entry.kind is .File {
+            sources.push((src, entry))
+        }
+    }
+    if sources.is_empty() { return true }
+    let target = std.sys.Fs.resolve(path) catch {
+        std.sys.IoError { kind: .NotFound, .. } => return true,
+        std.sys.IoError { kind, path: failed } => fail std.sys.io(kind, failed),
+    }
+    let .Some(file) = haoshoku_files.settingEntry(target)? else { return true }
     if !(file.kind is .File) { return true }
-    let bytes = haoshoku_files.readSettingFile(path, file)?
-    let managed = std.bytes.find(bytes, 0, bytes.len(), b"# Haoshoku managed") < bytes.len() ||
-        std.bytes.find(bytes, 0, bytes.len(), b"-- Haoshoku managed") < bytes.len() ||
-        std.bytes.starts_with(bytes, b"# Managed by Haoshoku: device-routed WirePlumber drop-in\n")
-    if !managed { return true }
+    let bytes = haoshoku_files.readSettingFile(target, file)?
+    let managed = std.bytes.starts_with(bytes, WIREPLUMBER_AUDIO_MARKER)
+    if !managed {
+        for (src, entry) in sources {
+            if bytes == haoshoku_files.readSettingFile(src, entry)? {
+                managed = true
+                break
+            }
+        }
+    }
+    if !managed {
+        warn("Leaving user-authored WirePlumber drop-in $path untouched (no Haoshoku marker or content match).")
+        return true
+    }
     if (haoshoku_files.settingMode(file) & 0o222) == 0 {
         warn("Leaving read-only WirePlumber drop-in $path untouched.")
         return false
     }
-    let saved = saveRetiredFile(home, path, name)?
-    info("Saved stale WirePlumber drop-in $path to $saved")
+    let saved = saveRetiredFile(home, target, name)?
     std.sys.Fs.remove(path)?
+    info("Retired stale WirePlumber drop-in $path to $saved")
     true
 }
 
-priv fn syncAudioGroup(home: str, dest: str, sources: [str], wireplumber: bool, info: str -> (), warn: str -> ())
-    -> bool needs { std.sys.Fs, std.sys.Clock } {
-    let active: Set<str> = Set.new()
+priv fn pruneAudioWireplumber(home: str, repo: str, live: str, deviceType: Option<str>, active: Vec<str>,
+    info: str -> (), warn: str -> ()) -> bool needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let variants: Vec<str> = []
+    for entry in listAudioRetirementDir(repo)? {
+        if entry.kind is .Dir && entry.name != (deviceType ?? "") { variants.push("$repo/${entry.name}") }
+    }
+    if variants.is_empty() { return true }
+
     let complete = true
-    let listed = true
-    for dir in sources {
-        let .Some(names) = audioDropInNames(dir, warn) else {
-            listed = false
-            complete = false
-            continue
+    for entry in listAudioRetirementDir(live)? {
+        let name = entry.name
+        if !(entry.kind is .File || entry.kind is .Symlink) || !name.ends_with(".conf") || active.contains(name) { continue }
+        let path = "$live/$name"
+        let retired = retireAudioDropIn(home, path, name, variants, info, warn) catch {
+            std.sys.IoError { kind, path: failed } => {
+                warn("Could not retire WirePlumber drop-in $path ($failed): ${kind.message()}")
+                false
+            },
         }
-        for name in names {
-            if active.contains(name) { continue }
-            let src = "$dir/$name"
-            let copied = try {
-                let .Some(entry) = haoshoku_files.settingEntry(src)? else { continue }
-                if entry.kind is .Dir { continue }
-                // A broken overlay link still shadows lower-priority sources and protects the live file.
-                let _ = active.insert(name.clone())
-                copyAudioDropIn(src, "$dest/$name", false, info, warn)?
-            } catch {
+        if !retired { complete = false }
+    }
+    complete
+}
+
+priv fn transferAudioConfig(home: str, projectRoot: str, deviceType: Option<str>, backup: bool,
+    info: str -> (), warn: str -> ()) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    if !audioDeviceAllowed(deviceType, warn) { return false }
+    let deviceLabel = deviceType ?? "unset"
+    let action = if backup { "Backing up" } else { "Syncing" }
+    info("$action audio config (deviceType=$deviceLabel)...")
+
+    let repo = std.path.join(projectRoot, "configs/audio")
+    let live = std.path.join(home, ".config")
+    let wireRepo = "$repo/wireplumber"
+    let complete = true
+    for group in AUDIO_DROP_IN_DIRS {
+        let wireplumber = group.starts_with("wireplumber/")
+        let liveDir = "$live/$group"
+        let repoDir = if wireplumber { "$wireRepo/$deviceLabel" } else { "$repo/$group" }
+        let names: Vec<str> = []
+        if wireplumber && deviceType.is_none() {
+            if backup {
+                warn("No explicit deviceType — skipping device-specific WirePlumber backup")
+                continue
+            }
+            warn("No explicit deviceType — skipping device-specific WirePlumber drop-ins")
+        } else {
+            let (srcDir, destDir) = if backup { (liveDir.clone(), repoDir) } else { (repoDir, liveDir.clone()) }
+            let .Some(dropIns) = audioDropInNames(srcDir, warn) else { complete = false; continue }
+            names = dropIns
+            for name in names {
+                let src = "$srcDir/$name"
+                let dest = "$destDir/$name"
+                let copied = copyAudioDropIn(src, dest, backup, wireplumber, info, warn) catch {
+                    std.sys.IoError { kind, path } => {
+                        let operation = if backup { "back up" } else { "sync" }
+                        warn("Could not $operation audio drop-in $src to $dest ($path): ${kind.message()}")
+                        false
+                    },
+                }
+                if !copied { complete = false }
+            }
+        }
+
+        // All listed source names stay active even if copying them failed.
+        if wireplumber && !backup {
+            let pruned = pruneAudioWireplumber(home, wireRepo, liveDir, deviceType, names, info, warn) catch {
                 std.sys.IoError { kind, path } => {
-                    let _ = active.insert(name.clone())
-                    warn("Could not sync audio drop-in $src ($path): ${kind.message()}")
+                    warn("Could not check stale WirePlumber drop-ins at $path: ${kind.message()}")
                     false
                 },
             }
-            if !copied { complete = false }
+            if !pruned { complete = false }
         }
     }
-    if wireplumber && listed {
-        let .Some(names) = audioDropInNames(dest, warn) else { return false }
-        for name in names {
-            if active.contains(name) { continue }
-            let path = "$dest/$name"
-            let retired = retireAudioDropIn(home, path, name, info, warn) catch {
-                std.sys.IoError { kind, path: failed } => {
-                    warn("Could not retire WirePlumber drop-in $path ($failed): ${kind.message()}")
-                    false
-                },
-            }
-            if !retired { complete = false }
-        }
+
+    if complete {
+        info(if backup { "Audio config backed up to configs/audio/" } else { "Audio config synced to ~/.config/" })
     }
     complete
 }
@@ -184,54 +272,11 @@ priv fn syncAudioGroup(home: str, dest: str, sources: [str], wireplumber: bool, 
 /// Deploy audio drop-ins and save stale managed WirePlumber files before removing them.
 pub fn syncAudioConfig(home: str, projectRoot: str, deviceType: Option<str>, info: str -> (),
     warn: str -> ()) -> bool needs { std.sys.Fs, std.sys.Clock } {
-    if !audioDeviceAllowed(deviceType) { return true }
-    let configs = std.path.join(projectRoot, "configs")
-    let live = std.path.join(home, ".config")
-    let complete = true
-    for group in AUDIO_DROP_IN_DIRS {
-        let wireplumber = group.starts_with("wireplumber/")
-        let sources: Vec<str> = []
-        if deviceType is .Some(device) { sources.push("$configs/audio/$device/$group") }
-        sources.push("$configs/$group")
-        // The shipped JS layout is the lowest-priority source.
-        if !wireplumber { sources.push("$configs/audio/$group") }
-        else if deviceType is .Some(device) { sources.push("$configs/audio/wireplumber/$device") }
-        if !syncAudioGroup(home, "$live/$group", sources, wireplumber, info, warn) { complete = false }
-    }
-    complete
+    transferAudioConfig(home, projectRoot, deviceType, false, info, warn)
 }
 
 /// Back up live audio drop-ins to the checkout.
 pub fn backupAudioConfig(home: str, projectRoot: str, deviceType: Option<str>, info: str -> (),
     warn: str -> ()) -> bool needs { std.sys.Fs, std.sys.Clock } {
-    if !audioDeviceAllowed(deviceType) { return true }
-    let configs = std.path.join(projectRoot, "configs")
-    let live = std.path.join(home, ".config")
-    let complete = true
-    for group in AUDIO_DROP_IN_DIRS {
-        let dir = "$live/$group"
-        let .Some(names) = audioDropInNames(dir, warn) else { complete = false; continue }
-        for name in names {
-            let src = "$dir/$name"
-            let copied = try {
-                let .Some(entry) = haoshoku_files.settingEntry(src)? else { continue }
-                if entry.kind is .Dir { continue }
-                let dest = "$configs/$group/$name"
-                if deviceType is .Some(device) {
-                    let overlay = "$configs/audio/$device/$group/$name"
-                    if group.starts_with("wireplumber/") || haoshoku_files.settingEntry(overlay)?.is_some() {
-                        dest = overlay.clone()
-                    }
-                }
-                copyAudioDropIn(src, dest, true, info, warn)?
-            } catch {
-                std.sys.IoError { kind, path } => {
-                    warn("Could not back up audio drop-in $src ($path): ${kind.message()}")
-                    false
-                },
-            }
-            if !copied { complete = false }
-        }
-    }
-    complete
+    transferAudioConfig(home, projectRoot, deviceType, true, info, warn)
 }
