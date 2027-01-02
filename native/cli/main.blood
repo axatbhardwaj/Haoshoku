@@ -8,8 +8,7 @@ fn console(level: str, message: str) needs { std.sys.Stdio } {
 
 priv fn dispatch(ctx: Context, decision: haoshoku_arguments.Decision,
     execute: (Vec<str>, haoshoku_runtime.Options) -> haoshoku_runtime.Outcome) -> u8
-    needs { std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Net,
-        std.sys.Poll, std.sys.Signals, std.os.Libc, Journal } {
+    needs { std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.os.Libc, Journal } {
     if decision.mode is .Refused {
         log("error", decision.message)
         return decision.code
@@ -31,8 +30,7 @@ priv fn dispatch(ctx: Context, decision: haoshoku_arguments.Decision,
 priv fn loggedDispatch(state: view std.sync.Mutex<haoshoku_runtime.RunLog>, ctx: Context,
     decision: haoshoku_arguments.Decision,
     execute: (Vec<str>, haoshoku_runtime.Options) -> haoshoku_runtime.Outcome) -> u8
-    needs { std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Net,
-        std.sys.Poll, std.sys.Signals, std.os.Libc } {
+    needs { std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.os.Libc } {
     provide { Recording(state) } {
         if !(decision.mode is .Refused && decision.message.starts_with("error:")) {
             std.sys.Stdio.write_out_no_sigpipe(haoshoku_runtime.cliBanner()) ?? ()
@@ -43,8 +41,7 @@ priv fn loggedDispatch(state: view std.sync.Mutex<haoshoku_runtime.RunLog>, ctx:
 
 fn runCli(args: Vec<str>, ctx: Context,
     execute: (Vec<str>, haoshoku_runtime.Options) -> haoshoku_runtime.Outcome) -> u8
-    needs { std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Net,
-        std.sys.Poll, std.sys.Signals, std.os.Libc } {
+    needs { std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.os.Libc } {
     let host = haoshoku_arguments.Host { os: ctx.os, linux: ctx.linux, tty: ctx.tty }
     let decision = haoshoku_arguments.decide(args, host)
     if unavailable(decision.mode, args) {
