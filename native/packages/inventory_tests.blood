@@ -6,7 +6,7 @@ test "keep hidden resources, bundled programs and the single QML helper" {
         "configs/omarchy/hooks/theme-set.d/theme", "configs/worktree-cleanup/tests/cache.sh",
         "deskback/wallpaper.jpg", "icons/logo.png", "src/helpers/kde_connect_commands_writer.qml"
     ]
-    assert packageResources(files.clone()) == files
+    assert packageResources(files) == files
 }
 
 test "exclude similar prefixes, build sources and test inputs outside resources" {
