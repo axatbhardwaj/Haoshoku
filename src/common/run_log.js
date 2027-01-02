@@ -51,7 +51,7 @@ const LINK = /[^\s"'\\]*/y;
 // Each match ends where its value starts, so a value is scanned for labels too.
 // The last form has no delimiter and counts only where a control sequence was.
 const LABEL =
-	/bearer[\s\ufdd0]+|(?:password|token)["'\\\]]*[\s\ufdd0]*[:=]+(?:>(?![-+\d]*[^\S\n]*(?:\n|$)))?[\s\ufdd0]*|--(?:password|token)(?:["'\\]+[\s\ufdd0]*,[\s\ufdd0]*|["'\\]*[\s\ufdd0]+)|(?:--(?:password|token)|bearer)(?!["'\\]+[\s\ufdd0]*[,\]]|["'\\\]]*(?:[\s:=\ufdd0]|$))/gi;
+	/bearer[\s\ufdd0]+|(?:password|token)["'\\\]]*[\s\ufdd0]*[:=]+(?:>(?![-+\d]*[^\S\n]*(?:\n|$)))?[\s\ufdd0]*|--(?:password|token)(?!["'\\]*[\s\ufdd0]*[:=])(?:["'\\]+[\s\ufdd0]*,[\s\ufdd0]*|["'\\]*[\s\ufdd0]+)|(?:--(?:password|token)|bearer)(?!["'\\]+[\s\ufdd0]*[,\]]|["'\\\]]*(?:[\s:=\ufdd0]|$))/gi;
 const AUTHORITY = /[^\s/]*/y;
 const PORT = /^\d*[.,)\];!:>}|&]*$/;
 const WORD = /[^\s&;]*/y;
@@ -270,7 +270,7 @@ function scan({ text, gaps, hidden }) {
 		pending = start === text.length;
 		addValue(
 			start,
-			WORD,
+			/^bearer/i.test(label) ? WHOLE_WORD : WORD,
 			delimiter < 0 ? start : match.index + delimiter,
 			label.includes(","),
 		);
