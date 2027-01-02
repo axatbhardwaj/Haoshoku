@@ -10,7 +10,7 @@ pub enum DoctorRole { Desktop, Worker }
 pub enum DoctorSkip { OmarchyAbsent }
 
 @derive(Copy)
-pub enum DoctorScope { Common(DoctorRole), Skipped(DoctorSkip) }
+pub enum DoctorScope { Common(DoctorRole), Complete(DoctorRole), Skipped(DoctorSkip) }
 
 pub struct DoctorFinding {
     class: DoctorClass,
@@ -45,9 +45,14 @@ pub fn formatDoctorReport(report: DoctorReport) -> str {
         return "Omarchy doctor: Omarchy is not installed; nothing to check."
     }
     if report.findings.is_empty() {
-        return "Omarchy doctor: no drift found in common checks (partial report)."
+        return if report.scope is .Common(_) {
+            "Omarchy doctor: no drift found in common checks (partial report)."
+        } else { "Omarchy doctor: no drift found." }
     }
-    let lines: Vec<str> = ["Omarchy doctor: common checks (partial report)."]
+    let lines: Vec<str> = []
+    if report.scope is .Common(_) {
+        lines.push("Omarchy doctor: common checks (partial report).")
+    }
     let classes: Vec<DoctorClass> = [.Broken, .SchemaDrift, .Personal, .Unverified]
     for class in classes {
         let group: Vec<str> = []
