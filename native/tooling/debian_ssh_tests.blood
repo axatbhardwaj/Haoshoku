@@ -1,0 +1,173 @@
+namespace haoshoku_tooling
+
+priv const ENABLE_SSH: str = "sudo -n systemctl enable ssh"
+priv const START_SSH: str = "sudo -n systemctl start ssh"
+priv const SSH_COMPLETE: str = "SSH setup complete. Remember to add your public key to ~/.ssh/authorized_keys"
+priv const SSH_TEST_KEYS: str = "ssh-ed25519 AAAAexample someone@example\n"
+
+priv struct DebianSshRun {
+    complete: bool,
+    calls: Vec<str>,
+    infos: Vec<str>,
+    warnings: Vec<str>,
+}
+
+/// Every command goes to this fake runner. The files must be ready before the first one.
+priv fn runDebianSsh(home: str, failing: Vec<str> = []) -> DebianSshRun needs { std.sys.Fs } {
+    let calls: Vec<str> = []
+    let infos: Vec<str> = []
+    let warnings: Vec<str> = []
+    let complete = setupDebianSsh(home, { argv, options =>
+        assert std.sys.Fs.exists("$home/.ssh/authorized_keys") ?? false
+        assert options.ignoreInput && options.stdout is .Forward && options.stderr is .Forward
+        let command = std.text.join(argv, " ")
+        calls.push(command.clone())
+        haoshoku_runtime.Outcome { code: if failing.contains(command) { 1 } else { 0 } }
+    }, { message => infos.push(message.clone()) }, { message => warnings.push(message.clone()) })
+    assert infos[0] == "Setting up SSH..."
+    assert infos.contains(SSH_COMPLETE) == complete
+    DebianSshRun { complete, calls, infos, warnings }
+}
+
+priv fn debianSshMode(path: str) -> u32 needs { std.sys.Fs } fails { std.sys.IoError } {
+    haoshoku_files.followSettingPath(path)?.mode.to_u32() & 0o7777
+}
+
+priv fn debianSshSetMode(path: str, mode: u32) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close(move fd)?
+    std.sys.set_file_mode(fd, mode)?
+}
+
+test "Debian SSH prepares private files before enabling and starting the service" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let home = tmp.path()
+        let run = runDebianSsh(home)
+        assert run.complete && run.warnings.is_empty()
+        assert run.calls == [ENABLE_SSH, START_SSH]
+        assert std.sys.Fs.lstat("$home/.ssh")?.kind is .Dir && debianSshMode("$home/.ssh")? == 0o700
+        let keys = "$home/.ssh/authorized_keys"
+        assert std.sys.Fs.lstat(keys)?.kind is .File && debianSshMode(keys)? == 0o600
+        assert std.sys.Fs.read(keys)?.is_empty()
+    }
+}
+
+test "Debian SSH leaves an existing folder and its keys untouched" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let cases: Vec<(str, u32)> = [("shared", 0o640), ("read-only", 0o400), ("linked", 0o600)]
+        for (scenario, mode) in cases {
+            let tmp = std.r#test.TempDir.new()?
+            defer tmp.close()?
+            let home = tmp.path()
+            let dir = if scenario == "linked" { "$home/dots" } else { "$home/.ssh" }
+            let keys = if scenario == "linked" { "$dir/keys" } else { "$dir/authorized_keys" }
+            std.sys.Fs.create_dir_mode(dir, 0o700)?
+            debianSshSetMode(dir, 0o750)?
+            std.sys.write_text(keys, SSH_TEST_KEYS)?
+            debianSshSetMode(keys, mode)?
+            if scenario == "linked" {
+                std.sys.Fs.symlink("dots", "$home/.ssh")?
+                std.sys.Fs.symlink("keys", "$dir/authorized_keys")?
+            }
+            let before = std.sys.Fs.lstat(keys)?.file_id()
+            let run = runDebianSsh(home)
+            assert run.complete && run.warnings.is_empty() && run.calls == [ENABLE_SSH, START_SSH]
+            assert debianSshMode(dir)? == 0o750 && debianSshMode(keys)? == mode
+            assert std.sys.Fs.lstat(keys)?.file_id() == before
+            assert std.sys.Fs.read(keys)? == std.bytes.of_str(SSH_TEST_KEYS)
+        }
+    }
+}
+
+test "Debian SSH adds a missing key file without changing the existing folder" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let home = tmp.path()
+        std.sys.Fs.create_dir_mode("$home/.ssh", 0o700)?
+        debianSshSetMode("$home/.ssh", 0o750)?
+        assert runDebianSsh(home).complete
+        assert debianSshMode("$home/.ssh")? == 0o750
+        assert debianSshMode("$home/.ssh/authorized_keys")? == 0o600
+    }
+}
+
+test "Debian SSH stops before the service when the folder or key file is unusable" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        for (scenario, reason) in [
+            ("folder is a file", "is not a folder"),
+            ("folder is locked", "could not be checked"),
+            ("folder link is broken", "is a broken link"),
+            ("folder link loops", "is a link loop"),
+            ("keys are a folder", "is not a regular file"),
+            ("keys link is broken", "is a broken link"),
+            ("keys link loops", "is a link loop"),
+        ] {
+            let tmp = std.r#test.TempDir.new()?
+            defer tmp.close()?
+            let home = tmp.path()
+            let dir = "$home/.ssh"
+            let keys = "$dir/authorized_keys"
+            if scenario.starts_with("keys") || scenario == "folder is locked" {
+                std.sys.Fs.create_dir_mode(dir, 0o700)?
+            }
+            match scenario {
+                "folder is a file" => std.sys.write_text(dir, "mine\n")?,
+                "folder link is broken" => std.sys.Fs.symlink("missing", dir)?,
+                "folder link loops" => std.sys.Fs.symlink(".ssh", dir)?,
+                "keys are a folder" => std.sys.Fs.create_dir_mode(keys, 0o700)?,
+                "keys link is broken" => std.sys.Fs.symlink("missing", keys)?,
+                "keys link loops" => std.sys.Fs.symlink("authorized_keys", keys)?,
+                _ => (),
+            }
+            let run = if scenario == "folder is locked" {
+                let fd = std.sys.Fs.open(dir, .Read)?
+                defer std.sys.Fs.close(move fd)?
+                std.sys.set_file_mode(fd, 0o000)?
+                defer std.sys.set_file_mode(fd, 0o700)?
+                let locked = runDebianSsh(home)
+                assert debianSshMode(dir)? == 0
+                locked
+            } else { runDebianSsh(home) }
+            assert !run.complete && run.calls.is_empty() && run.warnings.len() == 1
+            let path = if scenario.starts_with("keys") || scenario == "folder is locked" { keys } else { dir }
+            assert run.warnings[0].contains("$path $reason")
+            assert run.warnings[0].contains("The SSH service was not changed.")
+            if scenario == "folder is a file" { assert std.sys.Fs.read(dir)? == b"mine\n" }
+            assert !std.sys.Fs.exists("$home/missing")?
+            if scenario == "keys link is broken" { assert !std.sys.Fs.exists("$dir/missing")? }
+        }
+    }
+}
+
+test "Debian SSH still starts the service when enabling it fails" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let run = runDebianSsh(tmp.path(), [ENABLE_SSH])
+        assert !run.complete && run.calls == [ENABLE_SSH, START_SSH] && run.warnings.len() == 1
+        assert run.warnings[0].contains("may not start after a reboot")
+        assert run.warnings[0].contains("sudo systemctl enable --now ssh")
+    }
+}
+
+test "Debian SSH start failure says to keep the session open and how to get back in" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let cases: Vec<Vec<str>> = [[START_SSH], [ENABLE_SSH, START_SSH]]
+        for failing in cases {
+            let tmp = std.r#test.TempDir.new()?
+            defer tmp.close()?
+            let run = runDebianSsh(tmp.path(), failing)
+            assert !run.complete && run.calls == [ENABLE_SSH, START_SSH]
+            assert run.warnings.len() == failing.len()
+            let warning = run.warnings[run.warnings.len() - 1]
+            assert warning.contains("Do NOT close your open SSH session")
+            // Status reports failure for a stopped service, so the commands are separate steps.
+            assert warning.contains("sudo systemctl status ssh") && warning.contains("sudo systemctl start ssh")
+            assert !warning.contains("&&")
+            assert warning.contains("provider's console") && warning.contains("Tailscale SSH")
+        }
+    }
+}
