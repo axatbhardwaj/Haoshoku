@@ -1,11 +1,7 @@
 namespace haoshoku_verified
 
-test "Brave policies skip absent Brave Origin even with a theme" {
-    assert planBraveManagedPolicies(false, .Some("12,34,56")).is_empty()
-}
-
 test "Brave policies keep the two named files and exact JSON bytes" {
-    let files = planBraveManagedPolicies(true, .Some("12,34,56\n"))
+    let files = planBraveManagedPolicies(.Some("12,34,56\n"))
     assert files.len() == 2
     assert files[0].filename == "no-default-hijack.json"
     assert files[0].content == "{\n\t\"DefaultBrowserSettingEnabled\": false\n}\n"
@@ -14,7 +10,7 @@ test "Brave policies keep the two named files and exact JSON bytes" {
 }
 
 priv fn plannedColor(theme: Option<str>) -> str {
-    let files = planBraveManagedPolicies(true, theme)
+    let files = planBraveManagedPolicies(theme)
     files[1].content.clone()
 }
 
