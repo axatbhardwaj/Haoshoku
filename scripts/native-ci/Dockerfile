@@ -9,15 +9,15 @@ RUN rm /etc/apt/sources.list.d/debian.sources \
         'deb [signed-by=/usr/share/keyrings/debian-archive-keyring.gpg check-valid-until=no] https://snapshot.debian.org/archive/debian-security/20261231T000000Z/ trixie-security main' \
         > /etc/apt/sources.list.d/native-ci.list \
     && apt-get -o APT::Update::Error-Mode=any update \
-    && apt-get install -y --no-install-recommends clang-19 curl \
+    && apt-get install -y --no-install-recommends clang-19 curl lua5.4=5.4.7-1+b2 \
     && bash /tmp/install-toolchain.sh "$TARGETARCH" \
     && rm -rf /var/lib/apt/lists/* /tmp/install-toolchain.sh \
     && useradd --uid 10001 --user-group --no-create-home --home-dir /tmp/home verifier
 
 COPY scripts/native-ci/run-suite.sh /opt/haoshoku/.github/ci/run-suite.sh
 COPY native/ /opt/haoshoku/native/
-COPY common/omarchy-plugins.json /opt/haoshoku/common/omarchy-plugins.json
-COPY configs/worktree-cleanup/ /opt/haoshoku/configs/worktree-cleanup/
+COPY common/ /opt/haoshoku/common/
+COPY configs/ /opt/haoshoku/configs/
 COPY package.json /opt/haoshoku/package.json
 COPY scripts/native-ci/caller.blood scripts/native-ci/regressions.sh \
     scripts/native-ci/suite.py scripts/native-ci/test.sh /opt/haoshoku/scripts/native-ci/

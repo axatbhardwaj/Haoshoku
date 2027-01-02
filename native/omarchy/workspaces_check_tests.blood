@@ -158,22 +158,16 @@ test "workspace checks use shipped replacements and keep a symlink alias until d
         let bin = "$home/.local/bin"
         std.sys.Fs.make_dir_all(overlay)?
         std.sys.Fs.make_dir_all(bin)?
-        let fixtures: Vec<(str, str, str)> = [
-            ("$overlay/bindings.lua", "omarchy/haoshoku/bindings.lua", "local binds = {}\n"),
-            ("$overlay/workspaces.lua", "omarchy/haoshoku/workspaces.lua", "local workspaces = {}\n"),
-            ("$bin/haoshoku-gaming-workspace", "scripts/haoshoku-gaming-workspace", "#!/bin/sh\nexit 0\n"),
+        let fixtures: Vec<(str, str)> = [
+            ("$overlay/bindings.lua", "omarchy/haoshoku/bindings.lua"),
+            ("$overlay/workspaces.lua", "omarchy/haoshoku/workspaces.lua"),
+            ("$bin/haoshoku-gaming-workspace", "scripts/haoshoku-gaming-workspace"),
         ]
-        let present: u64 = 0
-        for (_, asset, _) in fixtures {
-            if haoshoku_files.settingEntry("../configs/$asset")? is .Some(_) { present += 1 }
-        }
-        assert present == 0 || present == fixtures.len()
         let stale = "-- haoshoku-special-workspace\nrequire('hypr.haoshoku.voa_desk')\n"
         let planned: Vec<WorkspacePlannedFile> = []
-        for (path, asset, fallback) in fixtures {
+        for (path, asset) in fixtures {
             std.sys.write_text(path, stale)?
-            let bytes = if present == 0 { fallback.clone().into_bytes().into_vec() }
-                else { std.sys.Fs.read("../configs/$asset")? }
+            let bytes = std.sys.Fs.read("../configs/$asset")?
             planned.push(WorkspacePlannedFile { path: path.clone(), bytes })
         }
         let before = findRetiredWorkspaceCallers(home)

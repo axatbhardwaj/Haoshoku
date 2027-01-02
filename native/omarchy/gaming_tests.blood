@@ -210,14 +210,7 @@ test "gaming Lua falls back to the end and preserves an unterminated last line" 
 
 test "gaming Lua leaves the shipped overlay unchanged by default" {
     provide { std.sys.Host } {
-        let shipped = std.sys.Fs.read("../configs/omarchy/haoshoku/workspaces.lua") catch {
-            // The native CI archive omits configs. Use the shipped autostart section there.
-            std.sys.IoError { kind, path } => {
-                if kind != .NotFound { fail std.sys.io(kind, path) }
-                let steam = haoshoku_shared.STEAM_AUTOSTART_LINE
-                std.bytes.of_str("-- Haoshoku workspaces for Omarchy 4.6\n$KDECONNECT_AUTOSTART\n-- Steam lives in special:steam\n$steam\no.launch_on_start(T3_LAUNCH)\n")
-            },
-        }
+        let shipped = std.sys.Fs.read("../configs/omarchy/haoshoku/workspaces.lua")?
         assert isOwnWorkspacesLua(shipped)
         assert applyGamingAutostartToText(shipped, GamingPolicy {}) == shipped
     }
