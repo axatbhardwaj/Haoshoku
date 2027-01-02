@@ -34,6 +34,15 @@ priv fn desktopSettingRefusal(path: str) -> Option<haoshoku_files.SettingRefusal
     if inspection is .Refused(reason) { .Some(reason) } else { .None }
 }
 
+priv fn terminalPreferenceRefusal(path: str) -> Option<haoshoku_files.SettingRefusal>
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let .Some(reason) = desktopSettingRefusal(path)? else { return .None }
+    // A single dangling preference link still gets replaced.
+    if reason.reason is .InaccessibleFolder ||
+        (reason.reason is .BrokenChain && presentDesktopCompanion(path, true)?.is_none()) { return .Some(reason) }
+    .None
+}
+
 priv fn wouldActivateChain(refusal: haoshoku_files.SettingRefusal, companion: str) -> bool
     needs { std.sys.Fs } fails { std.sys.IoError } {
     if !(refusal.reason is .BrokenChain) { return false }
