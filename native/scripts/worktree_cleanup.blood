@@ -1,10 +1,10 @@
 namespace haoshoku_scripts
 
-priv const RUNTIME_FILES: [str; 9] = [
+priv const CLEANUP_FILES: [str; 11] = [
     "cleanup-worktrees.sh", "cleanup-disk.sh", "cleanup-temp.sh", "report.sh",
-    "caches.sh", "branches.sh", "discovery.sh", "prune.sh", "disk-cleanup-tmpfiles.conf"
+    "caches.sh", "branches.sh", "discovery.sh", "prune.sh", "disk-cleanup-tmpfiles.conf",
+    "disk-cleanup.service", "disk-cleanup.timer"
 ]
-priv const UNITS: [str; 2] = ["disk-cleanup.service", "disk-cleanup.timer"]
 priv const ENABLE_HINT: str = "systemctl --user daemon-reload && systemctl --user enable --now disk-cleanup.timer"
 
 // The sole shipped Git blob 31de9b4c87ba471aa23bd5154bcbb3e76ffddbfd.
@@ -56,6 +56,8 @@ priv fn cleanupPaths(home: str, projectRoot: str) -> (str, str, str) {
      std.path.join(home, ".config/systemd/user"))
 }
 
+priv fn isCleanupUnit(name: str) -> bool { name.ends_with(".service") || name.ends_with(".timer") }
+
 priv fn ownsLegacyUnit(path: str, expected: str, warn: str -> ()) -> bool
     needs { std.sys.Fs } fails { std.sys.IoError } {
     let owned = try {
@@ -102,7 +104,7 @@ priv fn enableCleanupTimer(runner: Vec<str> -> CleanupOutcome, warn: str -> (), 
 }
 
 priv fn deployCleanupFile(src: str, dest: str, mode: u32, info: str -> (), warn: str -> ())
-    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    -> bool needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
     let target: Option<str> = .None
     if haoshoku_files.settingEntry(dest)? is .Some(std.sys.Stat { kind: .Symlink, .. }) {
         let linked = haoshoku_files.inspectSettingPath(dest)?
@@ -111,10 +113,10 @@ priv fn deployCleanupFile(src: str, dest: str, mode: u32, info: str -> (), warn:
             let matching = before.is_some() && before == .Some(std.sys.Fs.read(src)?)
             let currentMode = haoshoku_files.settingMode(stat)
             // An exact copy with its write bits removed already serves as a read-only setting.
-            if matching && (currentMode == mode || currentMode == (mode & 0o555)) { return }
+            if matching && (currentMode == mode || currentMode == (mode & 0o555)) { return true }
             if before.is_none() || !haoshoku_files.settingWritable(linked)? {
                 warn("Skipped linked worktree-cleanup file $dest (linked to ${linked.target}) because it is read-only.")
-                return
+                return false
             }
             target = .Some(linked.target.clone())
         }
@@ -128,56 +130,78 @@ priv fn deployCleanupFile(src: str, dest: str, mode: u32, info: str -> (), warn:
     let stat = std.sys.Fs.stat_fd(fd)?
     if !(stat.kind is .File) { fail std.sys.io(.Invalid, dest) }
     if haoshoku_files.settingMode(stat) != mode { std.sys.set_file_mode(fd, mode)? }
+    true
+}
+
+priv fn warnIncompleteCleanupSync(files: str, warn: str -> ()) {
+    warn("Worktree-cleanup sync is incomplete ($files). disk-cleanup.timer was left as it was. An already active disk-cleanup.timer may now run with a mix of old and new files until the missing or skipped files are fixed.")
 }
 
 /// Install the shipped cleanup files and register the user timer through the supplied runner.
 pub fn syncWorktreeCleanup(home: str, projectRoot: str, runner: Vec<str> -> CleanupOutcome,
-    info: str -> (), warn: str -> (), success: str -> ())
+    info: str -> (), warn: str -> (), success: str -> ()) -> bool
     needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
     let (repo, scripts, units) = cleanupPaths(home, projectRoot)
     if !existsFollow(repo) {
-        warn("No worktree-cleanup source dir found at $repo — skipping")
-        return
+        let files = std.text.join([name.clone() for name in CLEANUP_FILES], ", ")
+        warnIncompleteCleanupSync("missing source directory $repo for $files", warn)
+        return false
     }
-    retireLegacyUnits(units, runner, warn)?
     std.sys.Fs.make_dir_all(scripts)?
     std.sys.Fs.make_dir_all(units)?
-    for name in RUNTIME_FILES {
+    let incomplete: Vec<str> = []
+    for name in CLEANUP_FILES {
         let src = "$repo/$name"
-        if !existsFollow(src) { continue }
-        deployCleanupFile(src, "$scripts/$name", if name.ends_with(".sh") { 0o755 } else { 0o644 }, info, warn)?
+        if !existsFollow(src) {
+            warn("Missing worktree-cleanup checkout file $src.")
+            incomplete.push(name.clone())
+            continue
+        }
+        let unit = isCleanupUnit(name)
+        let dest = if unit { "$units/$name" } else { "$scripts/$name" }
+        let mode = if unit { haoshoku_files.settingMode(haoshoku_files.followSettingPath(src)?) }
+            else if name.ends_with(".sh") { 0o755 } else { 0o644 }
+        if !deployCleanupFile(src, dest, mode, info, warn)? { incomplete.push(name.clone()) }
     }
-    for name in UNITS {
-        let src = "$repo/$name"
-        if !existsFollow(src) { continue }
-        let mode = haoshoku_files.settingMode(haoshoku_files.followSettingPath(src)?)
-        deployCleanupFile(src, "$units/$name", mode, info, warn)?
+    if !incomplete.is_empty() {
+        warnIncompleteCleanupSync(std.text.join(incomplete, ", "), warn)
+        return false
     }
+    retireLegacyUnits(units, runner, warn)?
     success("worktree-cleanup synced (script → ~/.local/share/disk-cleanup/, units → ~/.config/systemd/user/)")
     enableCleanupTimer(runner, warn, success)
+    true
 }
 
 priv struct CleanupSnapshot {
     dest: str,
+    label: str,
     bytes: Vec<u8>,
     mode: u32,
 }
 
-priv fn captureCleanupFile(src: str, dest: str) -> Option<CleanupSnapshot>
+priv fn captureCleanupFile(src: str, dest: str, warn: str -> (), mut complete: bool) -> Option<CleanupSnapshot>
     needs { std.sys.Fs } fails { std.sys.IoError } {
     if !existsFollow(src) { return .None }
     let source = haoshoku_files.inspectSettingPath(src)?
     let .Live(stat) = source.state else { fail std.sys.io(.Invalid, src) }
     let bytes = haoshoku_files.readSettingFile(source.target, stat)?
+    let target = dest.clone()
+    let label = dest.clone()
     if haoshoku_files.inspectPresentSettingPath(dest)? is .Some(previous) {
-        if haoshoku_files.sameSettingDestination(source, previous) {
-            fail std.sys.io(.Invalid, "$src and $dest resolve to the same file")
+        if haoshoku_files.sameSettingDestination(source, previous) { fail std.sys.io(.Invalid, "$src and $dest resolve to the same file") }
+        if previous.state is .Live(other) && haoshoku_files.readSettingFile(previous.target, other)? == bytes { return .None }
+        if !previous.links.is_empty() {
+            label = "$dest (linked to ${previous.target})"
+            target = previous.target.clone()
         }
-        if previous.state is .Live(other) && haoshoku_files.readSettingFile(previous.target, other)? == bytes {
+        if !haoshoku_files.settingWritable(previous)? {
+            warn("Skipped worktree-cleanup checkout file $label because it is read-only.")
+            complete = false
             return .None
         }
     }
-    .Some(CleanupSnapshot { dest: dest.clone(), bytes, mode: haoshoku_files.settingMode(stat) })
+    .Some(CleanupSnapshot { dest: target, label, bytes, mode: haoshoku_files.settingMode(stat) })
 }
 
 priv fn writeCleanupSnapshot(move fd: std.os.Fd, bytes: [u8], mode: u32)
@@ -189,18 +213,17 @@ priv fn writeCleanupSnapshot(move fd: std.os.Fd, bytes: [u8], mode: u32)
 
 /// Snapshot live files into the checkout after validating all source and destination pairs.
 pub fn backupWorktreeCleanup(home: str, projectRoot: str, info: str -> (), warn: str -> (),
-    success: str -> ()) needs { std.sys.Fs } fails { std.sys.IoError } {
+    success: str -> ()) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
     let (repo, scripts, units) = cleanupPaths(home, projectRoot)
     if !existsFollow(scripts) {
         warn("No live worktree-cleanup dir found at $scripts — skipping")
-        return
+        return true
     }
+    let complete = true
     let copies: Vec<CleanupSnapshot> = []
-    for name in RUNTIME_FILES {
-        if captureCleanupFile("$scripts/$name", "$repo/$name")? is .Some(copy) { copies.push(copy) }
-    }
-    for name in UNITS {
-        if captureCleanupFile("$units/$name", "$repo/$name")? is .Some(copy) { copies.push(copy) }
+    for name in CLEANUP_FILES {
+        let src = if isCleanupUnit(name) { "$units/$name" } else { "$scripts/$name" }
+        if captureCleanupFile(src, "$repo/$name", warn, mut complete)? is .Some(copy) { copies.push(copy) }
     }
     std.sys.Fs.make_dir_all(repo)?
     for copy in copies {
@@ -209,7 +232,9 @@ pub fn backupWorktreeCleanup(home: str, projectRoot: str, info: str -> (), warn:
         errdefer std.sys.Fs.remove_os(temp) ?? ()
         writeCleanupSnapshot(move fd, copy.bytes, copy.mode)?
         std.sys.Fs.rename_os(temp, std.path.OsPath.from_str(copy.dest))?
-        info("Backed up ${copy.dest}")
+        info("Backed up ${copy.label}")
     }
-    success("worktree-cleanup backed up to configs/worktree-cleanup/")
+    if complete { success("worktree-cleanup backed up to configs/worktree-cleanup/") }
+    else { warn("Worktree-cleanup backup is incomplete. Read-only checkout files were skipped.") }
+    complete
 }
