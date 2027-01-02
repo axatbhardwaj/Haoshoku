@@ -165,8 +165,11 @@ priv fn findT3Desktop(input: T3DesktopInputs, hasDesktopCommand: str -> bool)
     .None
 }
 
-priv fn checkDesktopPreferences(bases: Vec<str>, desktopBase: str, app: Option<str>)
+priv fn checkDesktopPreferences(bases: Vec<str>, desktopBase: str, baseDir: str, app: Option<str>)
     needs { std.sys.Fs } fails { T3DesktopHold } {
+    let appConflict: Option<str> = if desktopBase != baseDir && app is .Some(label) {
+        .Some("Align the desktop and service base directories for $label")
+    } else { .None }
     let seen: Vec<str> = []
     let missing = false
     for base in bases {
@@ -174,7 +177,10 @@ priv fn checkDesktopPreferences(bases: Vec<str>, desktopBase: str, app: Option<s
         seen.push(base.clone())
         let path = "$base/userdata/desktop-settings.json"
         let .Some(contents) = desktopRead(path)? else { missing = missing || base == desktopBase; continue }
-        if base != desktopBase { fail desktopHold(path, "Resolve the conflicting desktop settings base directory") }
+        if base != baseDir {
+            fail desktopHold(path, appConflict ?? "Resolve the conflicting desktop settings base directory")
+        }
+        if appConflict.is_some() { continue }
         let settings = std.json.Value.parse(contents) ?? .Null
         let local = (settings.get_view("localEnvironmentEnabled") ?? .Null).as_bool()
         let channel = settings.get_view("updateChannel")
@@ -183,6 +189,7 @@ priv fn checkDesktopPreferences(bases: Vec<str>, desktopBase: str, app: Option<s
             fail desktopHold(path, "Disable Local environment and select the Stable update channel$where")
         }
     }
+    if appConflict is .Some(action) { fail T3DesktopHold { message: "$action, then retry." } }
     if missing && app is .Some(label) {
         fail desktopHold("$desktopBase/userdata/desktop-settings.json",
             "To configure the desktop, open $label, disable Local environment and select the Stable update channel")
@@ -243,7 +250,10 @@ pub fn preflightT3Desktop(input: T3DesktopInputs,
             }
         }
         let app = findT3Desktop(input, hasDesktopCommand)?
-        checkDesktopPreferences([defaultBase, desktopBase.clone(), desktop.baseDir.clone()], desktopBase, app)?
+        // Report unreadable settings in the loaded base before a conflicting default.
+        let bases: Vec<str> = if desktop.baseDir != desktopBase { [desktop.baseDir.clone(), defaultBase, desktopBase.clone()] }
+            else { [defaultBase, desktopBase.clone()] }
+        checkDesktopPreferences(bases, desktopBase, desktop.baseDir, app)?
         if input.cli is .Some(cli) && inspectDebianT3Record(desktop, cli) is .Held(message) { return .Held(message.clone()) }
         .Ok(desktop)
     } catch { T3DesktopHold { message } => .Held(message) }
