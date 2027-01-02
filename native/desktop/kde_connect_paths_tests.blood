@@ -1,0 +1,127 @@
+namespace haoshoku_desktop
+
+test "KDE Connect trusted discovery preserves the standalone and setup outcomes" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close()?
+        let root = temp.path()
+        for scenario in ["loop", "blocked", "absent", "linked", "unreadable"] {
+            let home = "$root/$scenario"
+            let dir = "$home/.config/kdeconnect"
+            let trusted = "$dir/trusted_devices"
+            std.sys.Fs.make_dir_all(dir)?
+            let fd = std.sys.Fs.open(dir, .Read)?
+            defer std.sys.Fs.close(move fd)?
+            defer std.sys.set_file_mode(fd, 0o700)?
+            if scenario == "loop" { std.sys.Fs.symlink("trusted_devices", trusted)? }
+            if scenario == "linked" {
+                kdeTestFixture("$dir/source", "[phone]\n")?
+                std.sys.Fs.symlink("source", trusted)?
+            }
+            if scenario == "blocked" {
+                kdeTestFixture(trusted, "[phone]\n")?
+                std.sys.set_file_mode(fd, 0o000)?
+            }
+            if scenario == "unreadable" { kdeTestFixture(trusted, "[phone]\n", 0o000)? }
+            let warnings: Vec<str> = []
+            let outcome = try configureKdeConnectCommands(home, "/fixture", [], { _, _ =>
+                assert false
+                haoshoku_runtime.Outcome { code: 1 }
+            }, { _ => assert false }, { msg => warnings.push(msg.clone()) })
+            if scenario == "linked" || scenario == "unreadable" {
+                assert outcome is .Err(KdeConnectError { message }) && message == (if scenario == "linked" { "KDE Connect trusted devices is a symbolic link" }
+                    else { "Could not read KDE Connect trusted devices" })
+                assert warnings.is_empty()
+            } else {
+                let .Ok(result) = outcome else { assert false; return }
+                assert result.configured.is_empty() && result.unchanged.is_empty() && result.failed.is_empty()
+                assert warnings == ["No paired KDE Connect devices found. Pair a phone, then rerun haoshoku --kde-connect-commands."]
+            }
+        }
+    }
+}
+
+test "KDE Connect checks the opened command file against the original before QML" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close()?
+        let home = temp.path()
+        let config = kdeTestCommands(home, "phone")
+        kdeTestFixture(config, "[General]\n")?
+        let original = std.sys.Fs.lstat(config)?
+        std.sys.Fs.rename(config, "$home/original")?
+        kdeTestFixture(config, "[Personal]\n")?
+        assert (try kdeReadFile(config, "KDE Connect commands config", original)).is_err()
+        assert (try kdeRequireWritable(config, original)).is_err()
+        assert std.sys.Fs.read_text(config)? == "[Personal]\n"
+        std.sys.Fs.remove(config)?
+        assert (try kdeRequireWritable(config, original)).is_err()
+    }
+}
+
+test "KDE Connect refuses unsafe model readback and retries without blocking the next device" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close()?
+        let root = temp.path()
+        let ready = kdeTestIni(kdeTestJson("{id}"), true)
+        for (scenario, reason) in [("link", "commands config is a symbolic link"),
+            ("parent", "run-command directory is a symbolic link"),
+            ("pipe", "commands config is not a regular file")] {
+            let home = "$root/$scenario"
+            let config = kdeTestCommands(home, "phone")
+            let plugin = "$home/.config/kdeconnect/phone/kdeconnect_runcommand"
+            let other = kdeTestCommands(home, "other")
+            kdeTestFixture("$home/.config/kdeconnect/trusted_devices", "[phone]\n[other]\n")?
+            kdeTestFixture("$home/outside/config", ready)?
+            kdeTestFixture(other, "[General]\n")?
+            let oldOther = std.sys.Fs.lstat(other)?
+            for retry in [false, true] {
+                let warnings: Vec<str> = []
+                let calls: Vec<Vec<str>> = []
+                let result = configureKdeConnectCommands(home, "/fixture", [], { argv, _ =>
+                    calls.push(argv.clone())
+                    if argv == kdeTestQml("/fixture", "phone") {
+                        if retry { kdeTestFixture(config, ready) catch { _ => assert false } }
+                        else if scenario == "parent" {
+                            std.sys.Fs.make_dir_all("$home/.config/kdeconnect/phone") catch { _ => assert false }
+                            std.sys.Fs.symlink("$home/outside", plugin) catch { _ => assert false }
+                        } else {
+                            std.sys.Fs.make_dir_all(plugin) catch { _ => assert false }
+                            if scenario == "link" {
+                                std.sys.Fs.symlink("$home/outside/config", config) catch { _ => assert false }
+                            } else {
+                                // No read permission keeps the old blocking open safe during regression tests.
+                                let command = std.sys.argv_command(["mkfifo", "-m", "000", config.clone()])
+                                let fifo = std.sys.Process.run(command) catch {
+                                    _ => { assert false; return haoshoku_runtime.Outcome { code: 1 } },
+                                }
+                                assert fifo.status is .Code(0)
+                            }
+                        }
+                    } else if argv == kdeTestQml("/fixture", "other") {
+                        kdeTestFixture("$home/new", ready) catch { _ => assert false }
+                        std.sys.Fs.rename("$home/new", other) catch { _ => assert false }
+                    }
+                    haoshoku_runtime.Outcome { code: 0, stdout: "(true,)\n" }
+                }, { _ => () }, { msg => warnings.push(msg.clone()) })?
+                if retry {
+                    assert warnings.is_empty() && result.failed.is_empty()
+                    assert result.configured == ["phone"] && result.unchanged == ["other"]
+                    assert calls == [kdeTestQml("/fixture", "phone"), kdeTestDbus("phone", true),
+                        kdeTestDbus("phone", false), kdeTestDbus("other", true), kdeTestDbus("other", false)]
+                } else {
+                    assert result.failed == ["phone"] && result.configured == ["other"]
+                    assert calls == [kdeTestQml("/fixture", "phone"), kdeTestQml("/fixture", "other"),
+                        kdeTestDbus("other", true), kdeTestDbus("other", false)]
+                    assert warnings.len() == 1 && warnings[0].contains("for phone (KDE Connect $reason)")
+                    assert !warnings[0].contains(home)
+                    if scenario == "parent" { std.sys.Fs.remove(plugin)? }
+                    else { std.sys.Fs.remove(config)? }
+                }
+                assert std.sys.Fs.read_text("$home/outside/config")? == ready
+                assert std.sys.Fs.lstat(other)?.inode != oldOther.inode
+            }
+        }
+    }
+}

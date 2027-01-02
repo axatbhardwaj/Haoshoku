@@ -1,0 +1,229 @@
+namespace haoshoku_desktop
+
+pub struct KdeConnectResult {
+    configured: Vec<str>,
+    unchanged: Vec<str>,
+    failed: Vec<str>,
+}
+
+priv fn kdePathEntry(path: str, label: str, directory: bool) -> Option<std.sys.Stat>
+    needs { std.sys.Fs } fails { KdeConnectError } {
+    let stat = std.sys.Fs.lstat(path) catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is .NotFound { return .None }
+            fail KdeConnectError { message: "Could not inspect $label" }
+        },
+    }
+    if stat.kind is .Symlink { fail KdeConnectError { message: "$label is a symbolic link" } }
+    if directory {
+        if !(stat.kind is .Dir) { fail KdeConnectError { message: "$label is not a directory" } }
+    } else if !(stat.kind is .File) {
+        fail KdeConnectError { message: "$label is not a regular file" }
+    }
+    .Some(stat)
+}
+
+priv fn kdeReadFile(path: str, label: str, stat: std.sys.Stat) -> str
+    needs { std.sys.Fs } fails { KdeConnectError } {
+    let bytes = haoshoku_files.readSettingFile(path, stat) catch {
+        std.sys.IoError { .. } => fail KdeConnectError { message: "Could not read $label" },
+    }
+    // Like the JS UTF-8 read, retain compatible settings text. Non-ASCII
+    // characters, including replacements for invalid bytes, are invalid in IDs.
+    std.text.from_utf8_lossy(bytes)
+}
+
+priv const KDE_COMMANDS_CONFIG: str = "KDE Connect commands config"
+
+priv fn kdeRequireWritable(path: str, expected: std.sys.Stat) needs { std.sys.Fs } fails { KdeConnectError } {
+    try {
+        // Probe effective access without following links, creating or truncating the config.
+        let fd = std.sys.Fs.open(path, .ReadWriteNoFollow)?
+        defer std.sys.Fs.close(move fd)?
+        if !haoshoku_files.sameSettingFile(expected, std.sys.Fs.stat_fd(fd)?) {
+            fail std.sys.io(.WouldBlock, path)
+        }
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is .NotFound || kind is .WouldBlock {
+                fail KdeConnectError { message: "KDE Connect commands config changed before the QML writer" }
+            }
+            if kind is .Denied || kind is .NotPermitted || (kind is .Other(code) && code == std.os.EROFS) {
+                fail KdeConnectError { message: "KDE Connect commands config is read-only" }
+            }
+            fail KdeConnectError { message: "Could not check write access to KDE Connect commands config" }
+        },
+    }
+}
+
+priv fn kdeDeviceConfig(dir: str, id: str) -> (str, Option<std.sys.Stat>)
+    needs { std.sys.Fs } fails { KdeConnectError } {
+    let device = std.path.join(dir, id)
+    let plugin = std.path.join(device, "kdeconnect_runcommand")
+    let file = std.path.join(plugin, "config")
+    let _ = kdePathEntry(dir, "KDE Connect config directory", true)?
+    let _ = kdePathEntry(device, "KDE Connect device directory", true)?
+    let _ = kdePathEntry(plugin, "KDE Connect run-command directory", true)?
+    let entry = kdePathEntry(file, KDE_COMMANDS_CONFIG, false)?
+    (file, entry)
+}
+
+priv fn kdeCommandState(file: str, entry: Option<std.sys.Stat>) -> KdeTarget
+    needs { std.sys.Fs } fails { KdeConnectError } {
+    let .Some(stat) = entry else { return .Missing }
+    let text = kdeReadFile(file, KDE_COMMANDS_CONFIG, stat)?
+    let commands = parseCommandsConfig(text) catch {
+        KdeConnectError { message } => fail KdeConnectError { message: "$KDE_COMMANDS_CONFIG: $message" },
+    }
+    kdeScreensOffState(commands)
+}
+
+priv fn kdeOptions(env: Vec<str>) -> haoshoku_runtime.Options {
+    haoshoku_runtime.Options { env: .Some(env.clone()), ignoreInput: true, stdout: .Quiet, stderr: .Quiet }
+}
+
+priv fn kdeWriterEnv(env: Vec<str>, home: str) -> Vec<str> {
+    let entries: Vec<str> = []
+    for entry in env {
+        if !entry.starts_with("HOME=") && !entry.starts_with("QT_QPA_PLATFORM=") &&
+            !entry.starts_with("XDG_CONFIG_HOME=") { entries.push(entry.clone()) }
+    }
+    entries.push("HOME=$home")
+    entries.push("QT_QPA_PLATFORM=offscreen")
+    entries.push("XDG_CONFIG_HOME=${std.path.join(home, ".config")}")
+    entries
+}
+
+priv fn kdeCompleted(outcome: haoshoku_runtime.Outcome) -> bool {
+    outcome.signal == 0 && !outcome.timedOut
+}
+
+priv fn kdeWriterFailure(result: haoshoku_runtime.Outcome) -> str {
+    let status = "KDE CommandsModel writer exited ${result.code}"
+    if result.stdoutCapped || result.stderrCapped { return "$status: output was too long to read fully" }
+    // A fragment can omit the context the shared masker needs.
+    let safe = haoshoku_runtime.redactLog("${result.stdout}\n${result.stderr}").trim().clone()
+    if safe.is_empty() { return status }
+    if safe.len() <= 512 { return "$status: $safe" }
+    let start = safe.len() - 512
+    while safe.floor_char_boundary(start) != start { start += 1 }
+    "$status: …${safe[start..safe.len()]}"
+}
+
+priv fn kdeUpdateCommands(projectRoot: str, home: str, id: str, env: Vec<str>,
+    runner: (Vec<str>, haoshoku_runtime.Options) -> haoshoku_runtime.Outcome) -> bool
+    fails { KdeConnectError } {
+    let asset = std.path.join(projectRoot, "src/helpers/kde_connect_commands_writer.qml")
+    let result = runner(["qml6", asset, "--", id.clone(), SCREENS_OFF_COMMAND.name,
+        SCREENS_OFF_COMMAND.command], kdeOptions(kdeWriterEnv(env, home)))
+    if kdeCompleted(result) {
+        if result.code == 0 { return true }
+        if result.code == 10 { return false }
+    }
+    fail KdeConnectError { message: kdeWriterFailure(result) }
+}
+
+priv fn kdeDeviceCall(id: str, method: str, args: Vec<str>, env: Vec<str>,
+    runner: (Vec<str>, haoshoku_runtime.Options) -> haoshoku_runtime.Outcome) -> haoshoku_runtime.Outcome {
+    let argv: Vec<str> = ["gdbus", "call", "--session", "--dest", "org.kde.kdeconnect", "--object-path",
+        "/modules/kdeconnect/devices/$id", "--method", "org.kde.kdeconnect.device.$method"]
+    for arg in args { argv.push(arg.clone()) }
+    runner(argv, kdeOptions(env))
+}
+
+priv fn kdeHasTrueWord(text: str) -> bool {
+    let offset: u64 = 0
+    while offset < text.len() {
+        let end = std.text.skip_bytes(text, offset, { b => std.text.is_ascii_alnum(b) || b == 95 })
+        if end == offset + 4 && text[offset..end] == "true" { return true }
+        offset = end + 1
+    }
+    false
+}
+
+priv fn kdeEnablePlugin(id: str, env: Vec<str>,
+    runner: (Vec<str>, haoshoku_runtime.Options) -> haoshoku_runtime.Outcome) fails { KdeConnectError } {
+    let message = "run-command plugin enablement could not be verified"
+    let plugin = "kdeconnect_runcommand"
+    let set = kdeDeviceCall(id, "setPluginEnabled", [plugin.clone(), "true"], env, runner)
+    if !kdeCompleted(set) || set.code != 0 { fail KdeConnectError { message: message.clone() } }
+    let check = kdeDeviceCall(id, "isPluginEnabled", [plugin], env, runner)
+    if check.stdoutCapped {
+        fail KdeConnectError { message: "$message: gdbus reply was too long to read fully" }
+    }
+    if !kdeCompleted(check) || check.code != 0 || !kdeHasTrueWord(check.stdout) {
+        fail KdeConnectError { message: message }
+    }
+}
+
+@derive(Copy)
+priv enum KdeProgress { Untouched, WriterCalled, CommandStored }
+
+priv fn kdeRecovery(progress: KdeProgress) -> str {
+    match progress {
+        .Untouched => "Existing command config was left untouched.",
+        .WriterCalled => "The command update may be partial; inspect the KDE Connect command list.",
+        .CommandStored => "Screens Off is stored, but plugin enablement is not confirmed.",
+    }
+}
+
+/// Pass the caller's home, packaged project root and captured environment.
+/// Only the injected runner can invoke the CommandsModel writer or the daemon.
+pub fn configureKdeConnectCommands(home: str, projectRoot: str, env: Vec<str>,
+    runner: (Vec<str>, haoshoku_runtime.Options) -> haoshoku_runtime.Outcome,
+    success: (str) -> (), warn: (str) -> ()) -> KdeConnectResult
+    needs { std.sys.Fs } fails { KdeConnectError } {
+    let dir = std.path.join(home, ".config/kdeconnect")
+    let trusted = std.path.join(dir, "trusted_devices")
+    let result = KdeConnectResult { configured: [], unchanged: [], failed: [] }
+    // Match existsSync: follow links on this check and report lookup failures as absent.
+    let lookup = try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(trusted))
+    let exists = lookup.is_ok()
+    let ids: Vec<str> = if exists {
+        let _ = kdePathEntry(dir, "KDE Connect config directory", true)?
+        let label = "KDE Connect trusted devices"
+        let .Some(stat) = kdePathEntry(trusted, label, false)? else {
+            fail KdeConnectError { message: "Could not read KDE Connect trusted devices" }
+        }
+        kdeTrustedIds(kdeReadFile(trusted, label, stat)?)
+    } else { [] }
+    if ids.is_empty() {
+        warn("No paired KDE Connect devices found. Pair a phone, then rerun haoshoku --kde-connect-commands.")
+        return result
+    }
+    for id in ids {
+        let progress = KdeProgress.Untouched
+        try {
+            let (file, existing) = kdeDeviceConfig(dir, id)?
+            let before = kdeCommandState(file, existing)?
+            if before is .Duplicate {
+                fail KdeConnectError { message: "multiple commands are named Screens Off" }
+            }
+            let changed = false
+            if !(before is .Current) {
+                if existing is .Some(stat) { kdeRequireWritable(file, stat)? }
+                progress = .WriterCalled
+                changed = kdeUpdateCommands(projectRoot, home, id, env, runner)?
+                let (written, entry) = kdeDeviceConfig(dir, id)?
+                if !(kdeCommandState(written, entry)? is .Current) {
+                    fail KdeConnectError { message: "KDE CommandsModel did not persist Screens Off" }
+                }
+            }
+            progress = .CommandStored
+            kdeEnablePlugin(id, env, runner)?
+            if changed {
+                result.configured.push(id.clone())
+                success("Configured KDE Connect Screens Off for $id.")
+            } else {
+                result.unchanged.push(id.clone())
+                success("KDE Connect Screens Off is already configured for $id.")
+            }
+        } catch {
+            KdeConnectError { message } => {
+                result.failed.push(id.clone())
+                warn("KDE Connect command setup failed for $id ($message). ${kdeRecovery(progress)}")
+            },
+        }
+    }
+    result
+}
