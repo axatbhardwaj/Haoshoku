@@ -72,6 +72,15 @@ priv fn unavailableWidgets(manifest: BarManifest, live: LiveBar,
     missing
 }
 
+// The JSON reader replaces unpaired surrogate escapes with U+FFFD.
+priv fn appendBarCommand(mut commands: Vec<Vec<str>>, argv: Vec<str>) -> bool {
+    for argument in argv {
+        if argument.contains("�") { return false }
+    }
+    commands.push(argv.clone())
+    true
+}
+
 /// Converge only absent widgets and declared settings. Existing widget
 /// positions and personal keys are left to Omarchy and the user.
 pub fn planBar(manifest: BarManifest, live: LiveBar, inventory: PluginInventory) -> BarPlan {
@@ -85,21 +94,25 @@ pub fn planBar(manifest: BarManifest, live: LiveBar, inventory: PluginInventory)
     }
     let retireTray = inventory.activeClones.lookup(RETIRED_TRAY).is_some() ||
         placedBarIds(live, false).contains(RETIRED_TRAY)
-    if retireTray { commands.push(["omarchy", "plugin", "disable", RETIRED_TRAY]) }
+    if retireTray { let _ = appendBarCommand(mut commands, ["omarchy", "plugin", "disable", RETIRED_TRAY]) }
 
     let missingPlugins = unavailableWidgets(manifest, live, inventory, keptClones)
     let plan = BarPlan { commands, missingPlugins, blocked: [], keptClones }
     for item in barDrift(manifest, live, plan, retireTray) {
         match item {
-            .Position(value) => { plan.commands.push(["omarchy", "bar", "position", value.clone()]) },
-            .Background(value) => { plan.commands.push(["omarchy", "bar", "background", value.clone()]) },
+            .Position(value) => {
+                let _ = appendBarCommand(mut plan.commands, ["omarchy", "bar", "position", value.clone()])
+            },
+            .Background(value) => {
+                let _ = appendBarCommand(mut plan.commands, ["omarchy", "bar", "background", value.clone()])
+            },
             .Widget(id, section, after) => {
                 let argv: Vec<str> = ["omarchy", "bar", "put", id.clone(), "--section", section.clone()]
                 if after is .Some(anchor) {
                     argv.push("--after")
                     argv.push(anchor.clone())
                 }
-                plan.commands.push(argv)
+                if !appendBarCommand(mut plan.commands, argv) { plan.skippedWidgets.push(id.clone()) }
             },
             .Setting(key, value, blocked) => {
                 if blocked {
@@ -111,16 +124,13 @@ pub fn planBar(manifest: BarManifest, live: LiveBar, inventory: PluginInventory)
                     writeBarJson(mut json, value)
                     json
                 }
-                // The JSON reader replaces unpaired surrogate escapes with U+FFFD.
-                if argument.contains("�") {
+                let argv: Vec<str> = ["omarchy", "bar", "set", key.target.clone(), key.key.clone(), argument]
+                if !value.is_str() { argv.push("--json") }
+                if !appendBarCommand(mut plan.commands, argv) {
                     let skipped = key.clone()
                     skipped.reason = .BrokenCharacter
                     plan.blocked.push(skipped)
-                    continue
                 }
-                let argv: Vec<str> = ["omarchy", "bar", "set", key.target.clone(), key.key.clone(), argument]
-                if !value.is_str() { argv.push("--json") }
-                plan.commands.push(argv)
             },
             .RetiredTray => {},
         }

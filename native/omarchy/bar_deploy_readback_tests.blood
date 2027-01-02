@@ -1,0 +1,38 @@
+namespace haoshoku_omarchy
+
+test "bar deployment readback defaults to 21 reads over 20 sleeps and reports invalid shell" {
+    let manifest = parseBarManifest(DEPLOY_CLOCK_MANIFEST)?
+    let .Ready(inventory) = parsePluginSnapshot(DEPLOY_PLUGINS) else { assert false; return }
+    let .Present(live) = parseLiveBar(DEPLOY_STALE_SHELL) else { assert false; return }
+    let plan = planBar(manifest, live, inventory)
+    let options = BarDeployOptions { repoRoot: "", liveShellPath: "", env: [] }
+    let reads: u64 = 0
+    let sleeps: Vec<u64> = []
+    let drift = waitBarDeploy(manifest, plan, options.readbackTimeoutMs, options.readbackIntervalMs,
+        { => reads += 1; .Unusable(.MalformedShell) }, { ms => sleeps.push(ms) })
+    let expected: Vec<u64> = [250 for _ in 0..20]
+    assert reads == 21 && sleeps == expected
+    assert drift == ["shell.json"]
+}
+
+test "bar deployment reports a file breaking after commands rather than stale setting drift" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let options = barDeployFixture(tmp.path())?
+        options.readbackTimeoutMs = 3
+        options.readbackIntervalMs = 2
+        let trace = BarDeployTrace {}
+        let result = traceBarDeploy(options, mut trace, { argv =>
+            if argv == DEPLOY_SET {
+                std.sys.write_text(options.liveShellPath, "{ private-marker") catch { _ => assert false }
+            }
+            barDeployFixtureRunner(argv)
+        })
+        assert trace.calls == [DEPLOY_LIST, DEPLOY_PUT, DEPLOY_SET] && trace.sleeps == [2, 2]
+        assert result.status is .Refused && result.changed && result.partial
+        assert result.unconverged == ["shell.json"] && result.failed.is_empty()
+        assert result.message.contains("shell.json") && !result.message.contains("private-marker")
+        assert std.sys.Fs.read_text(options.liveShellPath)? == "{ private-marker"
+    }
+}

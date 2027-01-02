@@ -1,0 +1,119 @@
+namespace haoshoku_omarchy
+
+test "bar deployment omits affected ID anchor key and nested value argv and repairs a broken live value" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let manifest = r#"{"schemaVersion":2,"position":"top","background":"none","widgets":{
+            "left":["omarchy.�"],"center":["omarchy.anchor","omarchy.pin"],"right":["omarchy.clock","omarchy.😃"]},
+            "settings":{"omarchy.anchor":{"shape":"square"},"omarchy.clock":{
+                "bad\udc00key":"new","nested":{"key\ud800":"\udc00"},"format":"usual","face":"😃"}}}"#
+        let options = barDeployFixture(tmp.path(), manifest)?
+        let initial = r#"{"bar":{"layout":{"center":[{"id":"local.\ud800"}],
+            "right":[{"id":"omarchy.clock","format":"\udc00"}]}}}"#
+        let landed = r#"{"bar":{"layout":{"center":[{"id":"local.\ud800"}],"right":[
+            {"id":"omarchy.clock","format":"usual","face":"😃"},"omarchy.😃"]}}}"#
+        std.sys.write_text(options.liveShellPath, initial)?
+        let trace = BarDeployTrace {}
+        let outcome = traceBarDeploy(options, mut trace, { argv =>
+            if argv == DEPLOY_LIST {
+                return haoshoku_runtime.Outcome { code: 0, stdout: r#"[
+                    {"id":"omarchy.clock"},{"id":"omarchy.😃"},{"id":"omarchy.�"},{"id":"omarchy.pin"},
+                    {"id":"local.\ud800","enabled":true,"clonedFrom":"omarchy.anchor"}]"# }
+            }
+            if argv[4] == "face" {
+                std.sys.write_text(options.liveShellPath, landed) catch { _ => assert false }
+            }
+            haoshoku_runtime.Outcome { code: 0 }
+        })
+        assert trace.calls == [DEPLOY_LIST, ["omarchy","bar","put","omarchy.😃","--section","right","--after","omarchy.clock"],
+            DEPLOY_SET, ["omarchy","bar","set","omarchy.clock","face","😃"]]
+        assert outcome.status is .Refused && outcome.changed && outcome.partial
+        assert outcome.blockedSettings == ["omarchy.anchor.shape", "omarchy.clock.bad�key", "omarchy.clock.nested"]
+        assert outcome.skippedWidgets == ["omarchy.�", "omarchy.pin"]
+        assert outcome.failed.is_empty() && outcome.unconverged.is_empty()
+        assert trace.sleeps.is_empty() && trace.successes.is_empty() && trace.warnings == [outcome.message.clone()]
+        for name in ["omarchy.anchor.shape", "omarchy.clock.bad�key", "omarchy.clock.nested", "omarchy.�", "omarchy.pin"] {
+            assert outcome.message.contains(name)
+        }
+        assert outcome.message.contains("broken or replacement character")
+        assert std.sys.Fs.read_text(options.liveShellPath)? == landed
+    }
+}
+
+test "bar deployment reports partial refusal when a replacement character prevents its only setting command" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let manifest = r#"{"schemaVersion":2,"position":"top","background":"none","widgets":{"center":["omarchy.clock"]},
+            "settings":{"omarchy.clock":{"format":"�"}}}"#
+        let options = barDeployFixture(tmp.path(), manifest)?
+        std.sys.write_text(options.liveShellPath, DEPLOY_CLOCK_SHELL)?
+        let trace = BarDeployTrace {}
+        let result = traceBarDeploy(options, mut trace, barDeployFixtureRunner)
+        assert result.status is .Refused && !result.changed && result.partial
+        assert result.blockedSettings == ["omarchy.clock.format"] && result.commands.is_empty()
+        assert trace.calls == [DEPLOY_LIST] && trace.sleeps.is_empty() && trace.successes.is_empty()
+        assert trace.warnings == [result.message.clone()] && result.message.contains("replacement character")
+    }
+}
+
+test "bar deployment addresses constructor as a placed clone ID and odd setting names verbatim" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let manifest = r#"{"schemaVersion":2,"position":"top","background":"none","widgets":{"center":["omarchy.clock"]},
+            "settings":{"omarchy.clock":{"odd key":"usual"}}}"#
+        let options = barDeployFixture(tmp.path(), manifest)?
+        let initial = r#"{"bar":{"layout":{"center":[{"id":"constructor","odd key":"old"}]}}}"#
+        let landed = r#"{"bar":{"layout":{"center":[{"id":"constructor","odd key":"usual"}]}}}"#
+        std.sys.write_text(options.liveShellPath, initial)?
+        let trace = BarDeployTrace {}
+        let outcome = traceBarDeploy(options, mut trace, { argv =>
+            if argv == DEPLOY_LIST {
+                return haoshoku_runtime.Outcome { code: 0, stdout:
+                    r#"[{"id":"omarchy.clock"},{"id":"constructor","enabled":true,"clonedFrom":"omarchy.clock"}]"# }
+            }
+            std.sys.write_text(options.liveShellPath, landed) catch { _ => assert false }
+            haoshoku_runtime.Outcome { code: 0 }
+        })
+        assert trace.calls == [DEPLOY_LIST, ["omarchy","bar","set","constructor","odd key","usual"]]
+        assert outcome.status is .Configured && outcome.changed && !outcome.partial
+        assert trace.sleeps.is_empty() && trace.warnings.is_empty()
+    }
+}
+
+test "bar deployment verifies an explicit __proto__ target even when another widget is blocked" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let manifest = r#"{"schemaVersion":2,"position":"top","background":"none",
+            "widgets":{"center":["omarchy.clock","__proto__"]},
+            "settings":{"omarchy.clock":{"format":"usual"},"__proto__":{"__proto__":"new"}}}"#
+        let options = barDeployFixture(tmp.path(), manifest, r#"[{"id":"__proto__"}]"#)?
+        options.readbackTimeoutMs = 0
+        let live = r#"{"bar":{"layout":{"center":["omarchy.clock",{"id":"__proto__","__proto__":"old"}]}}}"#
+        std.sys.write_text(options.liveShellPath, live)?
+        let trace = BarDeployTrace {}
+        let result = traceBarDeploy(options, mut trace, { argv =>
+            haoshoku_runtime.Outcome { code: 0, stdout:
+                if argv == DEPLOY_LIST { r#"[{"id":"omarchy.clock"},{"id":"__proto__"}]"# } else { "" } }
+        })
+        assert trace.calls == [DEPLOY_LIST, ["omarchy","bar","set","__proto__","__proto__","new"]]
+        assert result.status is .Refused && result.changed && result.partial
+        assert result.blockedSettings == ["omarchy.clock.format"] && result.unconverged == ["setting __proto__.__proto__"]
+        assert trace.sleeps == [250] && std.sys.Fs.read_text(options.liveShellPath)? == live
+    }
+}
+
+test "bar planner guards every argv token and preserves an unrelated command" {
+    let manifest = parseBarManifest(r#"{"schemaVersion":2,"position":"bottom","background":"none",
+        "widgets":{"left":["omarchy.\ud800","omarchy.pin"],"right":["omarchy.clock"]},
+        "settings":{"omarchy.clock":{"wrong\udc00key":"new"}}}"#)?
+    let .Present(live) = parseLiveBar(r#"{"bar":{"layout":{"right":["omarchy.clock"]}}}"#)
+        else { assert false; return }
+    let .Ready(inventory) = parsePluginSnapshot(r#"[{"id":"omarchy.\ud800"},{"id":"omarchy.pin"},{"id":"omarchy.clock"}]"#)
+        else { assert false; return }
+    let result = planBar(manifest, live, inventory)
+    assert result.commands == [["omarchy","bar","position","bottom"]]
+}

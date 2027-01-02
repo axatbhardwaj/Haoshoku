@@ -12,6 +12,7 @@ pub struct BarPlan {
     missingPlugins: Vec<str>,
     blocked: Vec<BlockedBarSetting>,
     keptClones: Vec<(str, str)>,
+    skippedWidgets: Vec<str> = [],
 }
 
 priv enum BarDrift {
@@ -110,7 +111,7 @@ priv fn barDrift(manifest: BarManifest, live: LiveBar, plan: BarPlan, restoreTra
         for id in ids {
             if plan.missingPlugins.contains(id) { continue }
             let effective = effectiveBarId(id, placed, plan.keptClones)
-            if (effective ?? "").is_empty() {
+            if (effective ?? "").is_empty() && !plan.skippedWidgets.contains(id) {
                 drift.push(.Widget(id.clone(), section.clone(), after))
             }
             let anchor = effective ?? id.clone()
@@ -127,7 +128,7 @@ priv fn barDrift(manifest: BarManifest, live: LiveBar, plan: BarPlan, restoreTra
     drift
 }
 
-/// Readback uses the original availability, blocked keys and clone order.
+/// Readback uses the original availability, skipped puts, blocked keys and clone order.
 /// The retired tray is only restored in the planning simulation.
 pub fn readbackBarDrift(manifest: BarManifest, live: LiveBar, plan: BarPlan) -> Vec<str> {
     [match item {

@@ -1,0 +1,95 @@
+namespace haoshoku_omarchy
+
+test "bar deployment rejects absent and old supplied versions before lookup or file access" {
+    provide { std.sys.Host } {
+        let versions: Vec<Option<haoshoku_runtime.Outcome>> = [
+            .None, .Some(haoshoku_runtime.Outcome { code: 0, stdout: "4.5.99" }),
+        ]
+        for version in versions {
+            let options = BarDeployOptions {
+                repoRoot: "/unreachable-fixture", liveShellPath: "/unreachable-fixture/shell.json",
+                env: [], version: .Supplied(version.clone()),
+            }
+            let warnings: Vec<str> = []
+            let result = configureOmarchyBar(options, { _, _ => assert false; false },
+                { _, _ => assert false; haoshoku_runtime.Outcome { code: 127 } },
+                { _ => assert false }, { line => warnings.push(line.clone()) }, { _ => assert false })
+            assert result.status is .Refused && !result.changed && !result.partial
+            assert warnings == [result.message.clone()] && result.message.contains("4.6")
+        }
+    }
+}
+
+test "bar deployment checks each required capability before reading manifests" {
+    provide { std.sys.Host } {
+        for missing in ["omarchy-bar", "omarchy-plugin-list", "omarchy-plugin-disable"] {
+            let options = BarDeployOptions {
+                repoRoot: "/unreachable-fixture", liveShellPath: "/unreachable-fixture/shell.json",
+                env: ["PATH=/fixture/bin", "OMARCHY_PATH=/ignored"],
+            }
+            let calls: Vec<Vec<str>> = []
+            let warnings: Vec<str> = []
+            let result = configureOmarchyBar(options, { tool, path =>
+                assert path == "/fixture/bin"
+                tool != missing
+            }, { argv, runnerOptions =>
+                calls.push(argv.clone())
+                assert runnerOptions.env == .Some(["PATH=/fixture/bin", "OMARCHY_PATH=/usr/share/omarchy"])
+                haoshoku_runtime.Outcome { code: 0, stdout: "v4.6.1" }
+            }, { _ => assert false }, { line => warnings.push(line.clone()) }, { _ => assert false })
+            assert calls == [["omarchy", "version"]]
+            assert result.status is .Refused && !result.changed
+            assert warnings == [result.message.clone()] && result.message.contains(missing)
+        }
+    }
+}
+
+test "bar deployment validates both manifests and named nonstock widgets before inventory" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let unknown = r#"{"schemaVersion":2,"position":"top","background":"none","widgets":{"left":["fixture.missing"]}}"#
+        let options = barDeployFixture(tmp.path(), "{")?
+        let trace = BarDeployTrace {}
+        let barPath = "${options.repoRoot}/configs/omarchy/bar.json"
+        let catalogPath = "${options.repoRoot}/common/omarchy-plugins.json"
+        let malformed = traceBarDeploy(options, mut trace, barDeployFixtureRunner)
+        assert malformed.status is .Refused && malformed.message.contains("bar.json")
+        std.sys.write_text(barPath, DEPLOY_CLOCK_MANIFEST)?
+        std.sys.write_text(catalogPath, "{}")?
+        let badCatalog = traceBarDeploy(options, mut trace, barDeployFixtureRunner)
+        assert badCatalog.status is .Refused && badCatalog.message.contains("omarchy-plugins.json")
+        std.sys.write_text(barPath, unknown)?
+        std.sys.write_text(catalogPath, "[]")?
+        let undeclared = traceBarDeploy(options, mut trace, barDeployFixtureRunner)
+        assert undeclared.status is .Refused && undeclared.message.contains("fixture.missing")
+        assert trace.calls.is_empty() && trace.sleeps.is_empty() && trace.successes.is_empty()
+        assert trace.warnings == [malformed.message, badCatalog.message, undeclared.message]
+    }
+}
+
+test "bar deployment refuses failed, malformed, or incomplete inventory without mutations" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let options = barDeployFixture(tmp.path())?
+        for (snapshot, reason) in [
+            (haoshoku_runtime.Outcome { code: 8, stderr: "private-marker" }, "code 8"),
+            (haoshoku_runtime.Outcome { code: 0, timedOut: true }, "interrupted"),
+            (haoshoku_runtime.Outcome { code: 0, signal: 9 }, "interrupted"),
+            (haoshoku_runtime.Outcome { code: 0, stdoutCapped: true, stdout: DEPLOY_PLUGINS }, "too long"),
+            (haoshoku_runtime.Outcome { code: 0, stdout: "[" }, "invalid JSON"),
+            (haoshoku_runtime.Outcome { code: 0, stdout: "{}" }, "JSON array"),
+            (haoshoku_runtime.Outcome { code: 0, stdout: "[]" }, "first-party"),
+            (haoshoku_runtime.Outcome { code: 0, stdout: r#"[{"id":"local.widget"}]"# }, "first-party"),
+        ] {
+            let trace = BarDeployTrace {}
+            let result = traceBarDeploy(options, mut trace, { _ => snapshot.clone() })
+            assert result.status is .Refused && !result.changed && !result.partial
+            assert trace.calls == [DEPLOY_LIST] && trace.sleeps.is_empty() && trace.successes.is_empty()
+            assert trace.warnings == [result.message.clone()] && result.message.contains(reason)
+            assert !result.message.contains("private-marker")
+        }
+        assert readLiveBar(options.liveShellPath) is .MissingShell
+    }
+}

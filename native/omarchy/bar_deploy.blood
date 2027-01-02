@@ -1,0 +1,172 @@
+namespace haoshoku_omarchy
+
+pub struct BarDeployOptions {
+    repoRoot: str,
+    liveShellPath: str,
+    env: Vec<str>,
+    cwd: str = "",
+    version: haoshoku_shared.OmarchyProbe = .Unattempted,
+    readbackTimeoutMs: u64 = 5000,
+    readbackIntervalMs: u64 = 250,
+}
+
+@derive(Copy, Eq)
+pub enum BarDeployStatus { Configured, Refused }
+
+pub struct BarDeployResult {
+    status: BarDeployStatus,
+    changed: bool = false,
+    partial: bool = false,
+    message: str = "",
+    commands: Vec<Vec<str>> = [],
+    failed: Vec<str> = [],
+    unconverged: Vec<str> = [],
+    missingPlugins: Vec<str> = [],
+    blockedSettings: Vec<str> = [],
+    skippedWidgets: Vec<str> = [],
+}
+
+priv fn refuseBarDeploy(message: str, warn: str -> ()) -> BarDeployResult {
+    warn(message)
+    BarDeployResult { status: .Refused, message: message.clone() }
+}
+
+priv fn deployLiveBar(read: LiveBarRead) -> LiveBar {
+    if read is .Present(bar) { return bar.clone() }
+    LiveBar { position: .Str { value: "top" }, background: .Str { value: "none" },
+        legacyTransparent: false, entries: [] }
+}
+
+priv fn waitBarDeploy(manifest: BarManifest, plan: BarPlan, timeoutMs: u64, intervalMs: u64,
+    readLive: () -> LiveBarRead, sleepMs: u64 -> ()) -> Vec<str> {
+    let interval = if intervalMs == 0 { 250 } else { intervalMs }
+    let remainder: u64 = if timeoutMs % interval == 0 { 0 } else { 1 }
+    let remaining = std.num.max(1, timeoutMs / interval + remainder)
+    loop {
+        let read = readLive()
+        let drift: Vec<str> = if read is .Unusable(_) { ["shell.json"] } else {
+            readbackBarDrift(manifest, deployLiveBar(read), plan)
+        }
+        if drift.is_empty() || remaining == 0 { return drift }
+        sleepMs(interval)
+        remaining -= 1
+    }
+}
+
+priv fn barDeployNotes(plan: BarPlan, unconverged: Vec<str>) -> Vec<str> {
+    let notes: Vec<str> = []
+    if !unconverged.is_empty() {
+        let drift = std.text.join(unconverged, ", ")
+        notes.push("Omarchy bar did not converge after ${plan.commands.len()} command(s): $drift. Is omarchy-shell running? Re-run haoshoku --omarchy-bar in a graphical session.")
+    }
+    if !plan.missingPlugins.is_empty() {
+        let ids = std.text.join(plan.missingPlugins, ", ")
+        notes.push("Omarchy bar widget(s) not installed: $ids. Run haoshoku --omarchy-plugins first, then re-run haoshoku --omarchy-bar.")
+    }
+    let plain: Vec<str> = []
+    let plainIds: Vec<str> = []
+    let broken: Vec<str> = []
+    for setting in plan.blocked {
+        let name = "${setting.source}.${setting.key}"
+        if setting.reason is .BrokenCharacter {
+            broken.push(name)
+        } else {
+            plain.push(name)
+            if !plainIds.contains(setting.target) { plainIds.push(setting.target.clone()) }
+        }
+    }
+    if !plain.is_empty() {
+        let settings = std.text.join(plain, ", ")
+        let ids = std.text.join(plainIds, ", ")
+        notes.push("Omarchy bar setting(s) not applied: $settings. The live bar stores $ids as a plain id. Omarchy bar set only edits object entries. Change the entries to objects with an id in shell.json, then re-run haoshoku --omarchy-bar.")
+    }
+    if !broken.is_empty() {
+        let settings = std.text.join(broken, ", ")
+        notes.push("Omarchy bar setting(s) not applied: $settings. The command contains a broken or replacement character.")
+    }
+    if !plan.skippedWidgets.is_empty() {
+        let ids = std.text.join(plan.skippedWidgets, ", ")
+        notes.push("Omarchy bar widget(s) not placed: $ids. The command contains a broken or replacement character.")
+    }
+    notes
+}
+
+/// Converge the live bar through Omarchy commands, using shell.json only for readback.
+/// The runner receives argv directly, with the shared Omarchy environment and caller cwd.
+/// A partial refusal still records every attempted mutation and any remaining drift.
+pub fn configureOmarchyBar(options: BarDeployOptions, which: (str, str) -> bool,
+    runner: (Vec<str>, haoshoku_runtime.Options) -> haoshoku_runtime.Outcome,
+    sleepMs: u64 -> (), warn: str -> (), success: str -> ()) -> BarDeployResult needs { std.sys.Fs } {
+    if haoshoku_shared.checkOmarchyAtLeast(4, 6, options.version, options.env, runner, warn) is .Refused(message) {
+        return BarDeployResult { status: .Refused, message: message.clone() }
+    }
+    let capabilities = haoshoku_shared.probeOmarchyCapabilities(options.env, which)
+    if !capabilities.bar {
+        let tools = std.text.join(capabilities.missing.bar, ", ")
+        return refuseBarDeploy("Refusing Omarchy bar deployment: missing $tools.", warn)
+    }
+
+    let bytes = std.sys.Fs.read(std.path.join(options.repoRoot, "configs/omarchy/bar.json")) catch {
+        std.sys.IoError { .. } => return refuseBarDeploy("Cannot read configs/omarchy/bar.json.", warn),
+    }
+    let manifest = parseBarManifest(std.text.from_utf8_lossy(bytes.view_of())) catch {
+        BarManifestError { message } => return refuseBarDeploy(message, warn),
+    }
+    let catalogText = std.sys.Fs.read_text(std.path.join(options.repoRoot, "common/omarchy-plugins.json")) catch {
+        std.sys.IoError { .. } => return refuseBarDeploy("Cannot read common/omarchy-plugins.json.", warn),
+        std.Malformed { .. } => return refuseBarDeploy("Invalid UTF-8 in common/omarchy-plugins.json.", warn),
+    }
+    let catalog = parsePluginCatalogIds(catalogText) catch {
+        PluginCatalogError { message } => return refuseBarDeploy(message, warn),
+    }
+    let unknown: Vec<str> = []
+    for section in BAR_SECTIONS {
+        for id in manifest.widgets.get(section) ?? [] {
+            if !id.starts_with("omarchy.") && !catalog.contains(id) { unknown.push(id.clone()) }
+        }
+    }
+    if !unknown.is_empty() {
+        let ids = std.text.join(unknown, ", ")
+        return refuseBarDeploy("Refusing Omarchy bar deployment: widget ids missing from common/omarchy-plugins.json: $ids.", warn)
+    }
+
+    let inventory = match readPluginSnapshot(options.env, options.cwd, runner) {
+        .Ready(inventory) => inventory.clone(),
+        .Unavailable(issue) => return refuseBarDeploy("Refusing Omarchy bar deployment: ${pluginSnapshotFailure(issue)}. No bar commands were run.", warn),
+    }
+    let initial = readLiveBar(options.liveShellPath)
+    if initial is .Unusable(issue) {
+        let reason = match issue {
+            .ReadFailed => "could not read it",
+            .MalformedShell => "invalid JSON or nesting beyond the supported depth",
+            .UnsupportedVersion => "unsupported version",
+        }
+        return refuseBarDeploy("Refusing Omarchy bar deployment: shell.json is unusable ($reason); left untouched.", warn)
+    }
+
+    let plan = planBar(manifest, deployLiveBar(initial), inventory)
+    let result = BarDeployResult {
+        status: .Configured, changed: !plan.commands.is_empty(), commands: plan.commands.clone(),
+        missingPlugins: plan.missingPlugins.clone(), skippedWidgets: plan.skippedWidgets.clone(),
+        blockedSettings: ["${setting.source}.${setting.key}" for setting in plan.blocked],
+    }
+    if result.changed {
+        for argv in plan.commands {
+            if !appearanceCommandOk(haoshoku_shared.runOmarchy(argv, options.env, options.cwd, runner)) {
+                result.failed.push(std.text.join(argv, " "))
+            }
+        }
+        result.unconverged = waitBarDeploy(manifest, plan, options.readbackTimeoutMs, options.readbackIntervalMs,
+            { => readLiveBar(options.liveShellPath) }, sleepMs)
+    }
+    let notes = barDeployNotes(plan, result.unconverged)
+    if !notes.is_empty() {
+        result.status = .Refused
+        result.partial = true
+        result.message = std.text.join(notes, " ")
+        warn(result.message)
+    } else if result.changed {
+        success("Omarchy bar converged via the omarchy bar CLI.")
+    }
+    result
+}

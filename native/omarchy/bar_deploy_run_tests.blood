@@ -1,0 +1,135 @@
+namespace haoshoku_omarchy
+
+test "bar deployment retries readback only and confirms delayed convergence on a second run" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let options = barDeployFixture(tmp.path())?
+        std.sys.write_text(options.liveShellPath, DEPLOY_STALE_SHELL)?
+        let trace = BarDeployTrace {}
+        let delays: Vec<u64> = []
+        let result = traceBarDeployWithSleep(options, mut trace, barDeployFixtureRunner, { ms =>
+            delays.push(ms)
+            if delays.len() == 2 {
+                std.sys.write_text(options.liveShellPath, DEPLOY_CLOCK_SHELL) catch { _ => assert false }
+            }
+        })
+        assert result.status is .Configured && result.changed && !result.partial
+        assert result.commands == [DEPLOY_SET] && result.failed.is_empty() && result.unconverged.is_empty()
+        assert trace.calls == [DEPLOY_LIST, DEPLOY_SET] && trace.sleeps == [250, 250]
+        assert trace.warnings.is_empty() && trace.successes.len() == 1
+        let again = BarDeployTrace {}
+        let noop = traceBarDeploy(options, mut again, barDeployFixtureRunner)
+        assert noop.status is .Configured && !noop.changed && !noop.partial && noop.commands.is_empty()
+        assert again.calls == [DEPLOY_LIST] && again.sleeps.is_empty()
+        assert again.warnings.is_empty() && again.successes.is_empty()
+        assert std.sys.Fs.read_text(options.liveShellPath)? == DEPLOY_CLOCK_SHELL
+    }
+}
+
+test "bar deployment keeps failed attempts, executes later commands, and trusts converged readback" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let options = barDeployFixture(tmp.path())?
+        let trace = BarDeployTrace {}
+        let result = traceBarDeploy(options, mut trace, { argv =>
+            if argv == DEPLOY_LIST { return barDeployFixtureRunner(argv) }
+            if argv == DEPLOY_SET {
+                std.sys.write_text(options.liveShellPath, DEPLOY_CLOCK_SHELL) catch { _ => assert false }
+            }
+            haoshoku_runtime.Outcome { code: 9, stderr: "private process output" }
+        })
+        assert result.status is .Configured && result.changed && !result.partial
+        assert result.commands == [DEPLOY_PUT, DEPLOY_SET]
+        assert result.failed == [std.text.join(DEPLOY_PUT, " "), std.text.join(DEPLOY_SET, " ")]
+        assert trace.calls == [DEPLOY_LIST, DEPLOY_PUT, DEPLOY_SET] && trace.sleeps.is_empty()
+        assert trace.warnings.is_empty() && trace.successes.len() == 1
+    }
+}
+
+test "bar deployment warns about missing plugins, plain entries and unlanded settings without argv" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let manifest = r#"{"schemaVersion":2,"position":"bottom","background":"none",
+            "widgets":{"center":["omarchy.clock","omarchy.missing","omarchy.time"]},
+            "settings":{"omarchy.clock":{"format":"hidden-value"},"omarchy.time":{"format":"bare"}}}"#
+        let options = barDeployFixture(tmp.path(), manifest)?
+        options.readbackTimeoutMs = 3
+        options.readbackIntervalMs = 2
+        let shell = r#"{"bar":{"layout":{"center":[{"id":"omarchy.clock"},"omarchy.time"]}}}"#
+        std.sys.write_text(options.liveShellPath, shell)?
+        let trace = BarDeployTrace {}
+        let result = traceBarDeploy(options, mut trace, { argv =>
+            if argv == DEPLOY_LIST {
+                return haoshoku_runtime.Outcome { code: 0, stdout: r#"[{"id":"omarchy.clock"},{"id":"omarchy.time"}]"# }
+            }
+            haoshoku_runtime.Outcome { code: 8, stderr: "hidden-error" }
+        })
+        assert result.status is .Refused && result.changed && result.partial
+        assert trace.calls == [DEPLOY_LIST, ["omarchy","bar","position","bottom"],
+            ["omarchy","bar","set","omarchy.clock","format","hidden-value"]]
+        assert result.commands == [trace.calls[1].clone(), trace.calls[2].clone()]
+        assert result.failed == ["omarchy bar position bottom", "omarchy bar set omarchy.clock format hidden-value"]
+        assert result.unconverged == ["position", "setting omarchy.clock.format"]
+        assert result.missingPlugins == ["omarchy.missing"] && result.blockedSettings == ["omarchy.time.format"]
+        assert trace.sleeps == [2, 2] && trace.warnings == [result.message.clone()] && trace.successes.is_empty()
+        for detail in ["omarchy.missing", "omarchy.time.format", "plain id", "did not converge"] {
+            assert result.message.contains(detail)
+        }
+        assert !result.message.contains("hidden-value") && !result.message.contains("hidden-error")
+        assert std.sys.Fs.read_text(options.liveShellPath)? == shell
+    }
+}
+
+test "bar deployment leaves a matched clone in place and disables a retired clone before bar changes" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let options = barDeployFixture(tmp.path())?
+        let shell = r#"{"bar":{"layout":{"center":[{"id":"personal.clock","format":"usual"}, "omarchy.tray"]}}}"#
+        std.sys.write_text(options.liveShellPath, shell)?
+        let trace = BarDeployTrace {}
+        let result = traceBarDeploy(options, mut trace, { argv =>
+            if argv == DEPLOY_LIST {
+                return haoshoku_runtime.Outcome { code: 0, stdout: r#"[
+                    {"id":"personal.clock","enabled":true,"clonedFrom":"omarchy.clock"},
+                    {"id":"xzat.tray","enabled":true,"clonedFrom":"omarchy.tray"},{"id":"omarchy.tray"}]"# }
+            }
+            haoshoku_runtime.Outcome { code: 0 }
+        })
+        assert result.status is .Configured && result.changed && !result.partial
+        assert trace.calls == [DEPLOY_LIST, ["omarchy","plugin","disable","xzat.tray"]]
+        assert trace.sleeps.is_empty() && result.missingPlugins.is_empty() && result.blockedSettings.is_empty()
+        assert std.sys.Fs.read_text(options.liveShellPath)? == shell
+    }
+}
+
+test "bar deployment counts an unspawnable NUL argument as failed and continues" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let manifest = r#"{"schemaVersion":2,"position":"top","background":"none","widgets":{"center":["omarchy.clock"]},
+            "settings":{"omarchy.clock":{"odd\u0000key":"private-value","format":"usual"}}}"#
+        let options = barDeployFixture(tmp.path(), manifest)?
+        options.readbackTimeoutMs = 0
+        std.sys.write_text(options.liveShellPath, DEPLOY_STALE_SHELL)?
+        let trace = BarDeployTrace {}
+        let result = traceBarDeploy(options, mut trace, { argv =>
+            if argv == DEPLOY_LIST { return barDeployFixtureRunner(argv) }
+            if argv == DEPLOY_SET {
+                std.sys.write_text(options.liveShellPath, DEPLOY_CLOCK_SHELL) catch { _ => assert false }
+                return haoshoku_runtime.Outcome { code: 0 }
+            }
+            assert argv[4] == "odd\x00key"
+            haoshoku_runtime.Outcome { code: 127 }
+        })
+        assert trace.calls.len() == 3 && trace.calls[2] == DEPLOY_SET
+        assert result.status is .Refused && result.changed && result.partial
+        assert result.failed == ["omarchy bar set omarchy.clock odd\x00key private-value"]
+        assert result.unconverged == ["setting omarchy.clock.odd\x00key"]
+        assert result.blockedSettings.is_empty() && result.skippedWidgets.is_empty()
+        assert !result.message.contains("private-value")
+    }
+}
