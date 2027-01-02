@@ -1,0 +1,276 @@
+namespace haoshoku_scripts
+
+priv const PIPEWIRE_DROP_INS: [str; 2] = ["pipewire.conf.d", "pipewire-pulse.conf.d"]
+priv const MANAGED_WIREPLUMBER_MARKER: [u8] = b"# Managed by Haoshoku: device-routed WirePlumber drop-in\n"
+
+priv fn audioDeviceAllowed(deviceType: Option<str>, warn: str -> ()) -> bool {
+    let .Some(device) = deviceType else { return true }
+    if device == "pc" || device == "laptop" { return true }
+    if device == "iobox" || device == "iosatellite" {
+        warn("Audio configuration is not supported on $device.")
+    } else {
+        warn("Unknown audio deviceType '$device'. Choose pc or laptop.")
+    }
+    false
+}
+
+priv fn audioFolderNames(dir: str, reportEmpty: bool, warn: str -> ()) -> Option<Vec<str>> needs { std.sys.Fs } {
+    let entries = std.sys.Fs.list(dir) catch {
+        std.sys.IoError { kind, path } => {
+            if kind is .NotFound { [] }
+            else {
+                warn("Could not list audio directory $dir ($path): ${kind.message()}")
+                return .None
+            }
+        },
+    }
+    let names = [entry.name.clone() for entry in entries]
+    names.sort()
+    if names.is_empty() && reportEmpty { warn("No audio source files at $dir — skipping") }
+    .Some(names)
+}
+
+priv fn audioFileCompleted(result: Result<bool, std.sys.IoError>, entry: str, warn: str -> ()) -> bool {
+    match result {
+        .Ok(done) => done,
+        .Err(std.sys.IoError { kind, path }) => {
+            warn("Could not process audio entry $entry ($path): ${kind.message()}")
+            false
+        },
+    }
+}
+
+priv fn audioSettingLabel(dest: str, target: str) -> str {
+    if dest == target { dest.clone() } else { "$dest (linked to $target)" }
+}
+
+priv fn audioBackupNote(backup: Option<str>) -> str {
+    if backup is .Some(path) { " (backup saved at $path)" } else { "" }
+}
+
+priv fn audioRefusal(reason: haoshoku_files.SettingRefusalReason) -> str {
+    match reason {
+        .BrokenChain => "broken link chain",
+        .Loop => "link loop or excessive link depth",
+        .InaccessibleFolder => "inaccessible folder",
+        .NotRegularFile => "expected a regular file",
+        .BackupAlias => "setting aliases its backup",
+    }
+}
+
+priv fn syncAudioFile(srcDir: str, destDir: str, name: str, wireplumber: bool, label: str,
+    info: str -> (), warn: str -> ()) -> bool needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let src = "$srcDir/$name"
+    let .Some(entry) = haoshoku_files.settingEntry(src)? else { return true }
+    if !(entry.kind is .File) { return true }
+    let original = haoshoku_files.readSettingFile(src, entry)?
+    let desired = if wireplumber && !std.bytes.starts_with(original, MANAGED_WIREPLUMBER_MARKER) {
+        let bytes = MANAGED_WIREPLUMBER_MARKER.to_vec()
+        for byte in original { bytes.push(byte) }
+        bytes
+    } else { original.clone() }
+    let dest = "$destDir/$name"
+    std.sys.Fs.make_dir_all(destDir)?
+    let options = haoshoku_files.SettingOptions { publication: .SwapOrInPlaceForLink, backup: .Versioned }
+    let result = haoshoku_files.updateSetting(dest, options) { input =>
+        if input.before == desired { .None } else { .Some(desired.clone()) }
+    } catch {
+        std.sys.IoError { kind, path } => {
+            warn("Could not sync $dest ($path): ${kind.message()}")
+            return false
+        }
+    }
+    match result {
+        .Unchanged => return true,
+        .Written { target, backup, splitHardLinks } => {
+            if backup is .Some(path) { info("Backed up ${audioSettingLabel(dest, target)} to $path") }
+            if splitHardLinks { warn("Updated $dest and split its hard links.") }
+            info("Synced $label/$name")
+            return true
+        },
+        .Denied { target } => warn("Skipped ${audioSettingLabel(dest, target ?? dest)} because it is read-only or inaccessible."),
+        .Refused(refusal) => warn("Refused to sync $dest (${refusal.path}): ${audioRefusal(refusal.reason)}."),
+        .ChangedSinceRead { target, backup } =>
+            warn("Could not sync ${audioSettingLabel(dest, target)} because it changed${audioBackupNote(backup)}."),
+        .WriteFailed { target, backup, kind } =>
+            warn("Could not write ${audioSettingLabel(dest, target)}: ${kind.message()}${audioBackupNote(backup)}."),
+    }
+    false
+}
+
+priv fn wireplumberPayloadOffset(bytes: [u8]) -> u64 {
+    if std.bytes.starts_with(bytes, MANAGED_WIREPLUMBER_MARKER) { MANAGED_WIREPLUMBER_MARKER.len() }
+    else { 0 }
+}
+
+priv fn matchesShippedWireplumber(before: [u8], path: str, shipped: std.sys.Stat) -> bool
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    if wireplumberPayloadOffset(before) != 0 { return true }
+    let bytes = haoshoku_files.readSettingFile(path, shipped)?
+    before == bytes[wireplumberPayloadOffset(bytes)..bytes.len()]
+}
+
+priv fn pruneAudioFile(home: str, variantsRoot: str, variants: [str], current: Option<str>,
+    liveDir: str, name: str, info: str -> (), warn: str -> ())
+    -> bool needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let dest = "$liveDir/$name"
+    let .Some(live) = haoshoku_files.settingEntry(dest)? else { return true }
+    if current is .Some(device) && haoshoku_files.settingEntry("$variantsRoot/$device/$name")? is .Some(entry)
+        && entry.kind is .File { return true }
+    let contents: Option<Vec<u8>> = .None
+    for variant in variants {
+        let source = "$variant/$name"
+        let .Some(shipped) = haoshoku_files.settingEntry(source)? else { continue }
+        if !(shipped.kind is .File) { continue }
+        if !(live.kind is .File) {
+            warn("Leaving stale WirePlumber entry $dest untouched because it is not a regular file.")
+            return true
+        }
+        if contents.is_none() { contents = .Some(haoshoku_files.readSettingFile(dest, live)?) }
+        if contents is .Some(before) && matchesShippedWireplumber(before, source, shipped)? {
+            let saved = saveRetiredFile(home, dest, name)?
+            info("Saved stale WirePlumber drop-in $dest to $saved")
+            std.sys.Fs.remove(dest)?
+            info("Removed stale wireplumber/$name")
+            return true
+        }
+    }
+    if contents.is_some() {
+        warn("Leaving user-authored wireplumber/$name untouched (filename matches a managed variant).")
+    }
+    true
+}
+
+priv fn pruneAudioVariants(home: str, live: str, root: str, current: Option<str>, info: str -> (),
+    warn: str -> ()) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let .Some(names) = audioFolderNames(root, false, warn) else { return false }
+    let variants: Vec<str> = []
+    let complete = true
+    for variant in names {
+        if current is .Some(device) && device == variant { continue }
+        let path = "$root/$variant"
+        let entry = haoshoku_files.settingEntry(path) catch {
+            std.sys.IoError { kind, path } => {
+                warn("Could not inspect WirePlumber variant $path: ${kind.message()}")
+                complete = false
+                continue
+            }
+        }
+        if entry is .Some(stat) && stat.kind is .Dir { variants.push(path.clone()) }
+    }
+    if variants.is_empty() { return complete }
+    let .Some(names) = audioFolderNames(live, false, warn) else { return false }
+    for name in names {
+        let dest = "$live/$name"
+        let pruned = try { pruneAudioFile(home, root, variants, current, live, name, info, warn)? }
+        if !audioFileCompleted(pruned, dest, warn) { complete = false }
+    }
+    complete
+}
+
+priv fn syncAudioDirectory(src: str, dest: str, label: str, wireplumber: bool, info: str -> (),
+    warn: str -> ()) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let .Some(names) = audioFolderNames(src, true, warn) else { return false }
+    let complete = true
+    for name in names {
+        let result = try { syncAudioFile(src, dest, name, wireplumber, label, info, warn)? }
+        if !audioFileCompleted(result, "$dest/$name", warn) { complete = false }
+    }
+    complete
+}
+
+/// Sync live user drop-ins and archive retired WirePlumber files before removing them.
+pub fn syncAudioConfig(home: str, projectRoot: str, deviceType: Option<str>, info: str -> (),
+    warn: str -> (), success: str -> ()) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    if !audioDeviceAllowed(deviceType, warn) { return false }
+    let repo = "$projectRoot/configs/audio"
+    let live = "$home/.config"
+    let complete = true
+    for folder in PIPEWIRE_DROP_INS {
+        let src = "$repo/pipewire/$folder"
+        let dest = "$live/pipewire/$folder"
+        if !syncAudioDirectory(src, dest, folder, false, info, warn) { complete = false }
+    }
+    let wireplumber = "$live/wireplumber/wireplumber.conf.d"
+    let variants = "$repo/wireplumber"
+    if !pruneAudioVariants(home, wireplumber, variants, deviceType, info, warn) { complete = false }
+    if deviceType is .Some(device) {
+        let src = "$variants/$device"
+        if !syncAudioDirectory(src, wireplumber, "wireplumber/$device", true, info, warn) { complete = false }
+    } else {
+        warn("No explicit deviceType in ~/.haoshoku.json — skipping device-specific WirePlumber drop-ins")
+    }
+    if complete { success("Audio config synced to ~/.config/") }
+    else { warn("Audio sync incomplete; one or more drop-ins could not be processed.") }
+    complete
+}
+
+priv fn writeAudioStage(move fd: std.os.Fd, bytes: [u8], mode: u32)
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    defer std.sys.Fs.close(move fd)?
+    std.sys.Fs.write_all(fd, bytes)?
+    std.sys.set_file_mode(fd, mode)?
+}
+
+priv fn backupAudioFile(destDir: str, name: str, src: str, wireplumber: bool, info: str -> (),
+    warn: str -> ()) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !name.ends_with(".conf") { return true }
+    let .Some(source) = haoshoku_files.settingEntry(src)? else { return true }
+    if !(source.kind is .File) { return true }
+    let dest = "$destDir/$name"
+    let raw = haoshoku_files.readSettingFile(src, source)?
+    let offset = if wireplumber { wireplumberPayloadOffset(raw) } else { 0 }
+    let bytes = raw[offset..raw.len()]
+    if haoshoku_files.settingEntry(dest)? is .Some(existing) {
+        let target = if existing.kind is .Symlink { haoshoku_files.followSettingPath(dest)? } else { existing }
+        if haoshoku_files.sameSettingEntry(source, target) {
+            warn("Refusing to back up $src to $dest because both resolve to the same file.")
+            return false
+        }
+        if !(existing.kind is .File) { fail std.sys.io(.Invalid, dest) }
+        if haoshoku_files.readSettingFile(dest, existing)? == bytes { return true }
+    }
+    std.sys.Fs.make_dir_all(destDir)?
+    let stage = std.sys.AtomicFile.create(dest, 0o600)?
+    let (path, fd) = stage.into_parts()
+    errdefer std.sys.Fs.remove_os(path) ?? ()
+    writeAudioStage(move fd, bytes, source.mode.to_u32() & 0o666)?
+    std.sys.Fs.rename_os(path, std.path.OsPath.from_str(dest))?
+    info("Backed up $src to $dest")
+    true
+}
+
+priv fn backupAudioDirectory(src: str, dest: str, wireplumber: bool, info: str -> (),
+    warn: str -> ()) -> bool needs { std.sys.Fs } {
+    let .Some(names) = audioFolderNames(src, true, warn) else { return false }
+    let complete = true
+    for name in names {
+        let result = try { backupAudioFile(dest, name, "$src/$name", wireplumber, info, warn)? }
+        if !audioFileCompleted(result, "$src/$name", warn) { complete = false }
+    }
+    complete
+}
+
+/// Snapshot live regular .conf files into the repository.
+pub fn backupAudioConfig(home: str, projectRoot: str, deviceType: Option<str>, info: str -> (),
+    warn: str -> (), success: str -> ()) -> bool needs { std.sys.Fs } {
+    if !audioDeviceAllowed(deviceType, warn) { return false }
+    let repo = "$projectRoot/configs/audio"
+    let live = "$home/.config"
+    let complete = true
+    for folder in PIPEWIRE_DROP_INS {
+        let src = "$live/pipewire/$folder"
+        let dest = "$repo/pipewire/$folder"
+        if !backupAudioDirectory(src, dest, false, info, warn) { complete = false }
+    }
+    if deviceType is .Some(device) {
+        let src = "$live/wireplumber/wireplumber.conf.d"
+        let dest = "$repo/wireplumber/$device"
+        if !backupAudioDirectory(src, dest, true, info, warn) { complete = false }
+    } else {
+        warn("No explicit deviceType in ~/.haoshoku.json — skipping device-specific WirePlumber backup; choose pc/laptop before backing up device-routed audio rules")
+    }
+    if complete { success("Audio config backed up to configs/audio/") }
+    else { warn("Audio backup incomplete; one or more drop-ins could not be processed.") }
+    complete
+}
