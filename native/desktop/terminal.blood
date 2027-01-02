@@ -54,19 +54,18 @@ priv fn desktopHardLinkWarning(dest: str) -> str {
 }
 
 priv fn desktopReadOnlyMessage(path: str) -> str { "Skipped read-only $path; left it unchanged." }
-priv fn desktopChangedMessage(path: str) -> str { "Skipped $path because it changed during setup." }
 
 @derive(Copy)
 priv enum DesktopAssetCopy { Changed, Unchanged, ReadOnly }
 
 priv fn copyDesktopAssetWithInfo(source: str, dest: str, info: str -> ()) -> DesktopAssetCopy
     needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
-    let (result, notice) = copyDesktopAsset(source, dest, info)?
-    if !notice.is_empty() { info(notice) }
+    let (result, notices) = copyDesktopAsset(source, dest)?
+    for notice in notices { info(notice) }
     result
 }
 
-priv fn copyDesktopAsset(source: str, dest: str, info: str -> ()) -> (DesktopAssetCopy, str)
+priv fn copyDesktopAsset(source: str, dest: str) -> (DesktopAssetCopy, Vec<str>)
     needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
     let shipped = haoshoku_files.followSettingPath(source)?
     if !(shipped.kind is .File) { fail std.sys.io(.Invalid, source) }
@@ -88,27 +87,25 @@ priv fn copyDesktopAsset(source: str, dest: str, info: str -> ()) -> (DesktopAss
             .Live(_) => .Live,
         }
         if kind != location.kind || path.target != location.target {
-            return (.ReadOnly, desktopChangedMessage(dest))
+            return (.ReadOnly, [desktopSettingNotice(dest, .ChangedSinceRead { target: path.target.clone(), backup: .None })])
         }
         let publication: haoshoku_files.SettingDestination = if path.state is .BrokenLink(_) { .CreateLinkedTarget } else { .Target }
         haoshoku_files.publishSettingBytes(path, b"", bytes, .Some(haoshoku_files.settingMode(shipped)), publication)?
-        return (.Changed, "")
+        return (.Changed, [])
     }
     match outcome {
         .Written { target, backup, splitHardLinks } => {
+            let notices: Vec<str> = []
             if backup is .Some(saved) {
                 let message = desktopBackupMessage(dest, saved)
-                if target == physical { info(message) }
-                else { info("$message. Updated linked setting $dest at $target.") }
+                if target == physical { notices.push(message) }
+                else { notices.push("$message. Updated linked setting $dest at $target.") }
             }
-            if splitHardLinks { info(desktopHardLinkWarning(dest)) }
-            (DesktopAssetCopy.Changed, "")
+            if splitHardLinks { notices.push(desktopHardLinkWarning(dest)) }
+            (DesktopAssetCopy.Changed, notices)
         },
-        .Unchanged => {
-            info("${std.path.file_name(dest) ?? dest.clone()} unchanged — skipping")
-            (DesktopAssetCopy.Unchanged, "")
-        },
-        _ => (DesktopAssetCopy.ReadOnly, desktopSettingNotice(dest, outcome)),
+        .Unchanged => (DesktopAssetCopy.Unchanged, ["${std.path.file_name(dest) ?? dest.clone()} unchanged — skipping"]),
+        _ => (DesktopAssetCopy.ReadOnly, [desktopSettingNotice(dest, outcome)]),
     }
 }
 
@@ -126,7 +123,7 @@ priv fn desktopSettingNotice(path: str, result: haoshoku_files.SettingResult) ->
             "Skipped $path because $reason (${refusal.path})."
         },
         .ChangedSinceRead { backup, .. } => {
-            let message = desktopChangedMessage(path)
+            let message = "Skipped $path because it changed during setup."
             if backup is .Some(saved) { "$message Backup saved to $saved." } else { message }
         },
         .WriteFailed { target, backup, .. } => {
