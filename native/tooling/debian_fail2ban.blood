@@ -49,7 +49,7 @@ pub fn configureFail2ban(
         }
     }
 
-    info("Fail2ban is active for SSH logins.")
+    info("Fail2ban was enabled and restarted with the SSH jail. Check it with: sudo fail2ban-client status sshd")
     warn("5 failed logins in 10 minutes trigger a 1 hour (3600s) ban. A ban can lock you out, including over Tailscale.")
     warn("To lift a ban, run sudo fail2ban-client set sshd unbanip <ip>")
     .Configured
