@@ -3,6 +3,7 @@ namespace haoshoku_omarchy
 priv const RETIRED_TRAY: str = "xzat.tray"
 priv const STOCK_TRAY: str = "omarchy.tray"
 
+@derive(Copy)
 pub enum BarSettingBlock { PlainEntry, BrokenCharacter }
 pub struct BlockedBarSetting { source: str, target: str, key: str, reason: BarSettingBlock }
 
