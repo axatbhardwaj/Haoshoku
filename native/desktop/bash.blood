@@ -19,9 +19,19 @@ pub fn configureBashWithInfo(home: str, projectRoot: str, info: str -> ()) -> Ba
     let rc = std.path.join(home, ".bashrc")
     let source = std.path.join(projectRoot, "configs/bash/haoshoku.bash")
     checkDesktopCompanion(fragment, rc, true)?
+    let refusal = desktopSettingRefusal(rc)?
+    if refusal is .Some(initial) && wouldActivateChain(initial, fragment)? {
+        info(desktopSettingNotice(rc, .Refused(initial.clone())))
+        return BashResult { changed: false, bashrcChanged: false }
+    }
     let fragmentNotice = ""
     let copied = copyDesktopAsset(source, fragment, info, { message => fragmentNotice = message.clone() })?
     let changed = copied is .Changed
+    if refusal is .Some(initial) {
+        if !fragmentNotice.is_empty() { info(fragmentNotice) }
+        info(desktopSettingNotice(rc, .Refused(initial.clone())))
+        return BashResult { changed: changed, bashrcChanged: false }
+    }
     let protectedFragment = copied is .ReadOnly
     let needsManualSource = false
     let options = haoshoku_files.SettingOptions { publication: .SwapOrInPlaceForLink, backup: .None }
