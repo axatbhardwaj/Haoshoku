@@ -166,7 +166,7 @@ test "KDE Connect shows full device IDs and takes a UTF-8 tail after masking QML
                 if argv == kdeTestQml("/fixture", id) {
                     if !succeeds {
                         return haoshoku_runtime.Outcome { code: 127,
-                            stdout: "discard this prefix", stderr: "$filler token=\"$secret\" finale!" }
+                            stdout: "discard this prefix", stderr: "$filler token=\"$secret\"\nfinale!" }
                     }
                     kdeTestFixture(kdeTestCommands(home, id), ready) catch { _ => assert false }
                 } else {
@@ -179,7 +179,7 @@ test "KDE Connect shows full device IDs and takes a UTF-8 tail after masking QML
         }
         assert messages == ["Configured KDE Connect Screens Off for $id."]
         assert warnings.len() == 1 && warnings[0].contains("for $id (")
-        assert warnings[0].contains("writer exited 127: …$expected token=[REDACTED] finale!)")
+        assert warnings[0].contains("writer exited 127: …$expected token=[REDACTED]\nfinale!)")
         assert !warnings[0].contains("discard this prefix") && !warnings[0].contains("synthetic-secret")
     }
 }

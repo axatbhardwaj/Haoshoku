@@ -1,34 +1,33 @@
 namespace haoshoku_runtime
 
 test "consumed and visible quotes claim the full credential" {
-    for s in ["token=\x1bO\"'private' secret\"", "token=\x1b[31\"'a' secret\"",
-        "token=\x1bO\"\"a\" secret\"", "token=abc\x1bO\"'a' secret\"",
-        "Bearer \x1bO\"'a' secret\"", "--password \x1bO\"'a' secret\"", "token=\x1bO'\"private\" secret'"] {
-        let safe = redactLog("$s keep")
-        assert !safe.contains("secret") && !safe.contains("private")
-        assert safe.ends_with("[REDACTED] keep")
+    for value in ["\x1bO\"'SYNTHALPHA' SYNTHBETA\"", "\x1b[31\"'a' SYNTHBETA\"", "\x1bO\"\"a\" SYNTHBETA\"",
+        "abc\x1bO\"'a' SYNTHBETA\"", "\x1bO'\"SYNTHALPHA\" SYNTHBETA'"] {
+        for key in ["token=", "Bearer ", "--password "] {
+            check_mask("Report ready\n$key$value keep\nnext", "Report ready\n$key[REDACTED]$MASK_NOTICE")
+        }
     }
-    assert !redactLog("cmd \"token=a\x1bO'bs \" private'").contains("private")
-    assert !redactLog("cmd 'token=a\x1bO\"bs ' private\"").contains("private")
+    assert !redactLog("cmd \"token=a\x1bO'bs \" SYNTHALPHA'").contains("SYN")
+    assert !redactLog("cmd 'token=a\x1bO\"bs ' SYNTHALPHA\"").contains("SYN")
 }
 
 test "escaped openers survive controls and either form of closer" {
     for q in ["\"", "'"] {
         for esc in ["\x1bO", "\x1bN", "\x1b[31", "\x1b[0m", "\u{008f}", "", "\x07"] {
             for close in [q.clone(), "\\$q"] {
+                // Only an unedited escaped pair is known to close on this line.
+                let stop = if esc.is_empty() && close != q { "\nReady" } else { MASK_NOTICE }
                 for key in ["token=", "password=", "--password ", "--token="] {
-                    let safe = redactLog("$key\\$esc${q}SYNTHETIC$close keep")
-                    assert !safe.contains("THETIC") && safe.ends_with("[REDACTED] keep")
+                    check_mask("$key\\$esc${q}SYNTHETIC$close keep\nReady", "$key[REDACTED]$stop", ["YNT", "THE", "TIC"])
                 }
             }
         }
     }
 }
 
-test "optional escapes preserve quoted JSON content and the following argument" {
+test "optional escapes inside quoted JSON withhold the rest of the stream" {
     for control in ["\x1bO", "\x1b[31"] {
-        let s = "[\"--token\",\"a${control}\\\"secret\nprivate\",\"keep\"]"
-        assert redactLog(s) == r#"["--token","[REDACTED]","keep"]"#
+        check_mask("[\"--token\",\"a${control}\\\"SYNTHALPHA\nSYNTHBETA\",\"keep\"]", "[\"--token\",[REDACTED]$MASK_NOTICE")
     }
 }
 
@@ -39,10 +38,11 @@ test "URL authority events include the final invisible separator" {
     assert redactLog("Your token\x1b[38:2:255:0:0m expired") == "Your token expired"
 }
 
-test "only sensitive wrappers can terminate an empty credential" {
+test "text after a wrapped empty credential stays private" {
     for s in ["msg=\"warning token=\"", "err=\"bad --token \"", "err=\"bad Bearer \"",
         "cmd='run password='", "--label=\"my --token \"", "msg=\\\"warning token=\\\""] {
-        assert redactLog("$s private secret\nretry").ends_with("[REDACTED]\nretry")
+        let safe = redactLog("$s SYNTHALPHA SYNTHBETA\nretry")
+        assert !safe.contains("SYN") && safe.ends_with("[REDACTED]$MASK_NOTICE")
     }
 }
 
@@ -50,6 +50,16 @@ test "first scalar after interrupted quotes never underflows" {
     for word in ["é", "漢字", "😀", "Échec"] {
         for esc in ["\x1bO", "\x1b", "\x1b[1;"] {
             assert redactLog("$esc\"$word\" not found").contains(word)
+        }
+    }
+}
+
+test "a swallowed gap still starts a value that opens with punctuation" {
+    for label in ["Bearer", "--token", "--password"] {
+        for code in ["\x1bO", "\x1bN", "\u{8f}", "\x1b[31"] {
+            for mark in [",", ")", "]", "}"] {
+                check_mask("$label$code ${mark}SYNTHALPHA keep\nReady", "$label[REDACTED] keep\nReady", ["YNT", "ALP"])
+            }
         }
     }
 }

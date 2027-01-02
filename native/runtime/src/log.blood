@@ -133,7 +133,7 @@ priv fn RunLog.writeSafe(mut run: RunLog, move value: str)
 
 priv fn RunLog.write(mut run: RunLog, value: str)
     needs { std.sys.Fs, std.sys.Stdio } {
-    run.writeSafe(redactLog(value))
+    run.writeSafe(redactWithin(value, 16384))
 }
 
 // Serialize only sanitized arguments. A single argument can contain
@@ -181,20 +181,25 @@ pub fn startRunLog(dir: str, now: std.time.Timestamp, header: Header) -> RunLog
             std.sys.IoError { .. } => run.write("[warning] Could not prune old log: ${logs[i]}"),
         }
     }
-    run.writeSafe("Haoshoku ${redactLog(header.version)}\nArgv: ${std.json.encode(args)}\nDate: ${iso(now)}")
+    let (version, _) = classify(header.version, false)
+    run.writeSafe("Haoshoku $version\nArgv: ${std.json.encode(args)}\nDate: ${iso(now)}")
     run.write("OS NAME: ${header.osName}\nOS VERSION: ${header.osVersion}\nOmarchy: ${header.omarchy}")
     run.write("Kernel: ${header.kernel}\nArch: ${header.arch}\nRuntime: compiled binary")
     run
 }
 
 pub fn RunLog.recordNextStep(mut run: RunLog, step: str, guidance: str) {
-    run.steps.insert(step.clone(), bounded(guidance))
+    let (text, _) = classify(guidance, false)
+    run.steps.insert(step.clone(), capDiagnostic(move text))
 }
 
 pub fn RunLog.recordOutput(mut run: RunLog, level: str, message: str, failure: bool = true)
     needs { std.sys.Fs, std.sys.Stdio } {
-    let safe = redactLog(message)
-    run.writeSafe("[${redactLog(level)}] $safe")
+    let (safe, stopped) = logRecords(message)
+    let (label, _) = classify(level, false)
+    let entry = "[$label] $safe"
+    if stopped { appendWithheld(mut entry, 16384) }
+    run.writeSafe(move entry)
     if level == "error" && failure { run.failures.push(capDiagnostic(move safe)) }
 }
 
@@ -212,7 +217,10 @@ priv fn RunLog.writeResult(mut run: RunLog, argv: Vec<str>, result: Outcome, pro
     run.writeSafe("$label: $name\nExit: ${result.code}\nDuration: ${result.elapsedMs} ms")
     if result.code == 0 { return }
     if !probe { run.failures.push(name.clone()) }
-    let output = if internal && result.stdoutCapped { result.stdout.clone() } else { redactLog(result.stdout) }
+    let (output, stopped) = if internal && result.stdoutCapped {
+        let end = result.stdoutStop ?? result.stdout.len()
+        (result.stdout[0..end].clone(), result.stdoutStop.is_some())
+    } else { logRecords(result.stdout) }
     let marker = "[output capped]\n"
     let offset: u64 = 0
     if internal && result.stdoutCapped && output.starts_with(marker) {
@@ -221,9 +229,15 @@ priv fn RunLog.writeResult(mut run: RunLog, argv: Vec<str>, result: Outcome, pro
     }
     let lines = std.text.trim_end(output[offset..output.len()]).split("\n")
     let tail = lines.slice(lines.len().saturating_sub(50), lines.len())
-    run.writeSafe("Stdout (last 50 lines):\n${std.text.join(tail, "\n")}")
-    if internal && result.stderrCapped { run.writeSafe("Stderr:\n${result.stderr}") }
-    else { run.write("Stderr:\n${result.stderr}") }
+    let stdout = "Stdout (last 50 lines):\n${std.text.join(tail, "\n")}"
+    if stopped { appendWithheld(mut stdout, 16384) }
+    run.writeSafe(move stdout)
+    if internal && result.stderrCapped {
+        let end = result.stderrStop ?? result.stderr.len()
+        let stderr = "Stderr:\n${result.stderr[0..end]}"
+        if result.stderrStop.is_some() { appendWithheld(mut stderr, 16384) }
+        run.writeSafe(move stderr)
+    } else { run.write("Stderr:\n${result.stderr}") }
 }
 
 // Compare full recorded identities by index. Only displayed names need
@@ -260,7 +274,7 @@ pub fn RunLog.finish(mut run: RunLog, code: u8 = 0)
         let label = if count == 1 { "command/step" } else { "commands/steps" }
         summary.push("$count failed $label: ${failureNames(run.failures)}. ")
     }
-    let path = if run.path.is_empty() { "unavailable" } else { redactLog(run.path) }
+    let (path, _) = classify(if run.path.is_empty() { "unavailable" } else { run.path }, false)
     summary.push("Log: $path")
     if run.steps.len() > 0 {
         summary.push("\nNext steps:")

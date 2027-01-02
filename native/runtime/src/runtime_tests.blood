@@ -50,11 +50,10 @@ test "terminal resets and control strings cannot conceal a credential prefix" {
 test "line endings and incomplete quotes preserve following diagnostics" {
     assert redactLog("first\r\nsecond\rthird") == "first\nsecond\nthird"
     assert redactLog("password=private\u{00a0}keep") == "password=[REDACTED]\u{00a0}keep"
-    // An ordinary quote still open at LF withholds from the value opener, including an introducing slash.
-    assert redactLog("password=\"private\nkeep") == "password="
-    assert redactLog("password=\"private\\\"\nkeep") == "password=[REDACTED]\nkeep"
-    assert redactLog("password='private\\\nkeep") == "password="
-    assert redactLog("password=\\\"private\nkeep") == "password="
+    // A quote still open at LF withholds the rest, including after an introducing slash.
+    for value in ["\"SYNTHALPHA", "\"SYNTHALPHA\\\"", "'SYNTHALPHA\\", "\\\"SYNTHALPHA"] {
+        check_mask("password=$value\nSYNTHBETA", "password=[REDACTED]$MASK_NOTICE")
+    }
 }
 
 test "control separated fields cannot merge into a credential prefix" {
@@ -83,21 +82,26 @@ test "interrupted terminal sequences preserve the next scalar or line" {
 }
 
 test "nested URL assignments and joined shell quotes redact the entire value" {
-    for field in [r#"https://token="foo@private""#, r#"https://user:password="foo@private""#,
-        "https://token=foo@private", "https://token='abc@private'", r#"\"--password=']'abcprivate"#,
-        r#"password='first'"private""#, "token=abc'private part'", "token='a'private",
-        r#"https://token=\"foo@private\""#] {
-        let text = redactLog("$field keep")
-        assert text.contains("[REDACTED]") && !text.contains("private")
-        assert text.ends_with(" keep")
+    for field in [r#"https://token="foo@SYNTHALPHA""#, r#"https://user:password="foo@SYNTHALPHA""#,
+        "https://token=foo@SYNTHALPHA", "https://token='abc@SYNTHALPHA'", r#"\"--password=']'abcSYNTHALPHA"#,
+        r#"password='first'"SYNTHALPHA""#, "token=abc'SYNTHALPHA part'", "token='a'SYNTHALPHA",
+        r#"https://token=\"foo@SYNTHALPHA\""#] {
+        let text = redactLog("$field keep\nReady")
+        assert text.contains("[REDACTED]") && !text.contains("SYN")
+        // Any quote on the line hides the suffix too.
+        assert text.contains(" keep") == (field == "https://token=foo@SYNTHALPHA")
     }
 }
 
-test "closing quotes do not start a second value that consumes the diagnostic" {
+test "labels inside a quoted value cannot end it early" {
+    // With several private fields on one quoted line, no quote is certain.
     for word in ["Bearer", "--token", "--password", "token="] {
-        assert redactLog("password=\"my $word \" keep") == "password=[REDACTED] keep"
+        check_stop("password=\"SYNTHALPHA $word \" keep", "password=")
+        check_stop("password=\"my $word \" SYNTHALPHA keep", "password=")
     }
-    assert redactLog(r#"["--token","private","keep"]"#) == r#"["--token","[REDACTED]","keep"]"#
+    check_stop("token=a\"b token=\"c\" SYNTHALPHA\" keep", "token=")
+    check_stop("[\"--token\",\"SYNTHALPHA Bearer \",\"other\"] keep", "[\"--token\",")
+    check_mask(r#"["--token","SYNTHALPHA","keep"]"#, r#"["--token",[REDACTED]"#)
 }
 
 test "terminal sequences preserve both concealed boundaries and split names" {
@@ -117,27 +121,32 @@ test "incomplete userinfo conceals a password and leaves valid endpoints intact"
     }
 }
 
-test "quoted suffixes inside partial URLs stop before the next diagnostic" {
-    for s in [r#"https://user:password="first private""#, r#"https://user:token="foo @private""#,
-        "token=first' private'", "password=first' part'private"] {
-        let text = redactLog("$s keep")
-        assert !text.contains("private") && text.ends_with(" keep")
+test "quoted suffixes hide the rest of the line and open URL logins withhold" {
+    for value in [r#"password="first SYNTHALPHA""#, r#"token="foo @SYNTHALPHA""#] {
+        check_stop("https://user:$value keep", "https://user:")
     }
-    assert redactLog(r#"["--token","my Bearer ","keep"]"#) == r#"["--token","[REDACTED]","keep"]"#
+    for (start, value) in [("token=", "first' SYNTHALPHA'"), ("password=", "first' part'SYNTHALPHA")] {
+        check_mask("$start$value keep\nReady", "$start[REDACTED]\nReady")
+    }
     assert redactLog(r#"["https://host:8080","keep"]"#) == r#"["https://host:8080","keep"]"#
 }
 
 test "URL credentials win over ports, quotes and delimiters" {
-    for mark in ["'", "\"", "\\", "?", "#", "@", ";", ",", ")", "]", "漢"] {
-        assert redactLog("https://user:12${mark}private@host/x") == "https://[REDACTED]@host/x"
+    for mark in ["?", "#", "@", ";", ",", ")", "]", "漢"] {
+        check_mask("https://user:12${mark}SYNTHALPHA@host/x", "https://[REDACTED]@host/x")
     }
-    for tail in [".", ", retry", ")", ";", "]", "?ok=1", "#fragment", ":", ">", "}", "|", "`"] {
+    for mark in ["'", "\"", "\\"] {
+        let safe = redactLog("https://user:12${mark}SYNTHALPHA@host/x")
+        assert safe.starts_with("https://[REDACTED]") && !safe.contains("SYN")
+    }
+    for tail in [".", ", retry", ")", ";", "]", "?ok=1", "#fragment", ":", ">", "}", "|"] {
         let endpoint = "http://localhost:3000$tail"
         assert redactLog(endpoint) == endpoint
     }
-    assert redactLog(r#"cmd "token=private" "--flag" "keep""#) == r#"cmd "token=[REDACTED]" "--flag" "keep""#
-    assert redactLog("cmd 'password=private' 'keep'") == "cmd 'password=[REDACTED]' 'keep'"
-    assert redactLog("token=private\x00MODE=one\x00OK=two\x00").contains("MODE=one OK=two")
+    assert redactLog("see `http://localhost:3000`, ok") == "see `http://localhost:3000`, ok"
+    check_mask("cmd \"token=SYNTHALPHA\" \"--flag\" \"keep\"\nReady", "cmd \"token=[REDACTED]\nReady")
+    check_mask("cmd 'password=SYNTHALPHA' 'keep'\nReady", "cmd 'password=[REDACTED]\nReady")
+    check_mask("token=SYNTHALPHA\x00MODE=one\x00OK=two\x00", "token=[REDACTED] MODE=one OK=two ")
 }
 
 test "nested and repeated credentials redact as one region" {
@@ -157,90 +166,95 @@ test "SS2 and SS3 consume a single payload in ESC and C1 forms" {
     }
 }
 
-test "retain unquoted words between separate quoted arguments" {
-    let line = r#"cmd "token=private" retry "keep""#
-    assert redactLog(line) == r#"cmd "token=[REDACTED]" retry "keep""#
-    assert !redactLog("token=' private' keep").contains("private")
-    assert !redactLog("Bearer \"abc token=\"private keep").contains("private")
+test "words between separate quoted arguments stay hidden after a private value" {
+    check_mask("cmd \"token=SYNTHALPHA\" retry \"keep\"\nReady", "cmd \"token=[REDACTED]\nReady")
+    for s in ["token=' SYNTHALPHA' keep", "Bearer \"abc token=\"SYNTHALPHA keep"] {
+        let safe = redactLog(s)
+        assert safe.contains("[REDACTED]") && !safe.contains("SYN")
+    }
 }
 
 test "interrupted names and crossing quote spans stay private" {
-    for s in ["\x1bto\x1b[2Kken=private", "pass\x1bword=private", "\x1b--\x1b[0mtoken private",
-        "to\x1b[31ken=private", "\x1b[31ghp_private", "\u{008f}Bearer private",
-        "toke\x1b[31n=private", "ghp\x1b[31_private", "Bearer a&private", "token=a\"b token=\"c\" private\"",
-        "token=a\"b token='c\" private'",
-        "token=first' private '", "token=first\" private"] {
-        assert redactLog("$s\nkeep").ends_with("[REDACTED]\nkeep")
+    for s in ["\x1bto\x1b[2Kken=SYNTHALPHA", "pass\x1bword=SYNTHALPHA", "\x1b--\x1b[0mtoken SYNTHALPHA",
+        "to\x1b[31ken=SYNTHALPHA", "\x1b[31ghp_SYNTHALPHA", "\u{008f}Bearer SYNTHALPHA",
+        "toke\x1b[31n=SYNTHALPHA", "ghp\x1b[31_SYNTHALPHA", "Bearer a&SYNTHALPHA",
+        "token=first' SYNTHALPHA '"] {
+        let safe = redactLog("$s\nkeep")
+        assert !safe.contains("SYN") && safe.ends_with("[REDACTED]\nkeep")
     }
-    // A quote cannot start the required value, so withholding starts at the label.
-    assert redactLog("Bearer \"a Bearer \"hidden private\"\nkeep") == ""
-    assert redactLog("\"--token\",\"a\r\nprivate\",\"ok\"") == r#""--token","[REDACTED]","ok""#
-    assert redactLog("cmd \"token='private'\" retry") == "cmd \"token=[REDACTED]\" retry"
-    for s in [r#"cmd "token=private" --flag="keep""#, "can't use 'password=private'. retry",
-        r#"{"msg":"bad token=private"} exit 22"#, r#"cmd \"token=private\" \"keep\""#] {
-        assert redactLog(s) == s.replace("private", "[REDACTED]")
+    for (label, value) in [("token=", "a\"b token='c\" SYNTHALPHA'"), ("token=", "first\" SYNTHALPHA"),
+        ("Bearer ", "\"a Bearer \"hidden SYNTHALPHA\""), ("\"--token\",", "\"a\r\nSYNTHALPHA\",\"ok\"")] {
+        check_stop("$label$value", label)
     }
+    // The quote around a whole text also ends the value inside it.
+    for (before, after) in [("cmd \"token=", "\" --flag=\"keep\""), ("can't use 'password=", "'. retry"),
+        ("{\"msg\":\"bad token=", "\"} exit 22")] {
+        check_mask("${before}SYNTHALPHA$after\nReady", "$before[REDACTED]\nReady")
+    }
+    check_stop("cmd \"token=SYNTHALPHA'\" retry", "cmd \"token=")
+    check_mask(r#"cmd \"token=SYNTHALPHA\" \"keep\""#, r#"cmd \"token=[REDACTED]"#)
     for tail in [":", ">", "}", "|", "`"] {
-        assert !redactLog("http://u:pa${tail}private").contains("private")
+        assert !redactLog("http://u:pa${tail}SYNTHALPHA").contains("SYN")
     }
 }
 
 test "independent interruptions protect separators and value openers" {
-    for s in ["Bearer\x1b[31 private", "password\x1bO=private", "X-Auth-Token\x1b[31: private",
-        "tok\x1b[31Xen\x1b[0m\x1b[31=private", "--pass\x1bOwo\x1bOXrd\x1bO private",
-        "to\x1bOk\x1bOXen\x1bO=private", "token=\x1bO\"a private\"",
-        "https\x1bO:\x1bO/\x1bO/user:private@host/x", "https:\x1b[0m/\x1bO/user:private@host/x",
-        "https\x1b[0://user:private@host/x", "https://user\x1bO:private"] {
+    for s in ["Bearer\x1b[31 SYNTHALPHA", "password\x1bO=SYNTHALPHA", "X-Auth-Token\x1b[31: SYNTHALPHA",
+        "tok\x1b[31Xen\x1b[0m\x1b[31=SYNTHALPHA", "--pass\x1bOwo\x1bOXrd\x1bO SYNTHALPHA",
+        "to\x1bOk\x1bOXen\x1bO=SYNTHALPHA", "https\x1bO:\x1bO/\x1bO/user:SYNTHALPHA@host/x",
+        "https:\x1b[0m/\x1bO/user:SYNTHALPHA@host/x",
+        "https\x1b[0://user:SYNTHALPHA@host/x", "https://user\x1bO:SYNTHALPHA"] {
         let safe = redactLog("diag $s keep")
         assert safe.starts_with("diag ") && safe.ends_with(" keep")
-        assert safe.contains("[REDACTED]") && !safe.contains("rivate")
+        assert safe.contains("[REDACTED]") && !safe.contains("YNT") && !safe.contains("ALP")
     }
+    check_stop("diag token=\x1bO\"a SYNTHALPHA\" keep", "diag token=")
 }
 
 test "a possible wrapper closer can independently open a credential" {
     for q in ["\"", "'", "\\\"", "\\'"] {
         for prefix in ["", " ", "漢", "-", "💡", "/", "$", "]"] {
-            assert redactLog("cmd ${q}token=${q}${prefix}private${q}$q ok") == "cmd ${q}token=[REDACTED]$q ok"
-            let message = "msg: ${q}warning --token ${q}${prefix}private$q ok"
-            assert redactLog(message) == "msg: ${q}warning --token [REDACTED] ok"
+            for label in ["cmd ${q}token=", "msg: ${q}warning --token "] {
+                let safe = redactLog("$label$q${prefix}SYNTHALPHA${q}$q ok")
+                assert !safe.contains("SYN") && !safe.contains(" ok")
+                assert safe.starts_with("$label[REDACTED]")
+            }
         }
         for k in ["token=", "Bearer ", "--password "] {
-            assert !redactLog("$k${q}a $k$q private$q").contains("private")
+            assert !redactLog("$k${q}a $k$q SYNTHALPHA$q").contains("SYN")
         }
     }
 }
 
-test "diagnostic wrappers preserve context and only real arrays split arguments" {
-    for s in [r#"{"msg":"bad 'token=private' ok"} exit 22"#, r#"{"msg":"bad \"token=private\" ok"} exit 22"#,
-        r#"cmd "token=private's error" exit 22"#, r#"cmd 'token=private"s error' exit 22"#,
-        r#"[ "token=private", "keep" ]"#] {
-        assert redactLog(s) == s.replace("private", "[REDACTED]")
+test "diagnostic wrappers keep the text before a private value" {
+    for (before, after) in [("{\"msg\":\"bad 'token=", "' ok\"} exit 22"), ("{\"msg\":\"bad \\\"token=", "\\\" ok\"} exit 22"),
+        ("cmd \"token=", "'s error\" exit 22"), ("cmd 'token=", "\"s error' exit 22")] {
+        check_stop("${before}SYNTHALPHA$after", before)
     }
-    for value in ["\"a\",private", "'a']private", "\"\"", "''"] {
-        assert redactLog("password=$value keep") == "password=[REDACTED] keep"
+    check_mask("[ \"token=SYNTHALPHA\", \"keep\" ]\nReady", "[ \"token=[REDACTED]\nReady")
+    for value in ["\"a\",SYNTHALPHA", "'a']SYNTHALPHA", "\"\" SYNTHALPHA", "'' SYNTHALPHA"] {
+        check_mask("password=$value keep\nReady", "password=[REDACTED]\nReady")
     }
 }
 
 test "optional quote openers protect leading space and structured values" {
-    for s in ["token=\x1bO\" private secret\" keep", "token=\x1bO\"private\" keep",
-        "msg: \"warning --token \"private secret", "to\x7fken=private keep"] {
+    for s in ["token=\x1bO\" SYNTHALPHA SYNTHBETA\" keep", "token=\x1bO\"SYNTHALPHA\" keep",
+        "msg: \"warning --token \"SYNTHALPHA SYNTHBETA"] {
         let safe = redactLog(s)
-        assert !safe.contains("private") && !safe.contains("secret")
-        if s.ends_with(" keep") { assert safe.ends_with(" keep") }
+        assert !safe.contains("SYN") && safe.ends_with("[REDACTED]$MASK_NOTICE")
     }
+    check_mask("to\x7fken=SYNTHALPHA keep", "to ken=[REDACTED] keep")
     for gap in ["\x1bO\",\"", "\"\x1bO,\"", "\",\x1bO\""] {
-        let safe = redactLog("[\"--token${gap}first\nprivate\",\"keep\"]")
-        assert !safe.contains("private") && safe.ends_with(",\"keep\"]")
+        let safe = redactLog("[\"--token${gap}SYNTHALPHA\nSYNTHBETA\",\"keep\"]")
+        assert !safe.contains("SYN") && safe.ends_with("[REDACTED]$MASK_NOTICE")
     }
-    assert redactLog(r#"["--token","my Bearer " , "keep"]"#) == r#"["--token","[REDACTED]" , "keep"]"#
-    assert redactLog(r#"cmd "token="x"suffix" ok"#) == r#"cmd "token=[REDACTED]" ok"#
+    check_stop(r#"cmd "token="SYNTHALPHA"suffix" ok"#, "cmd \"token=")
 }
 
-test "joined fragments inside an enclosing diagnostic keep the final wrapper" {
-    for suffix in ["\"private\"", "\" private \"", "private.part", "]private", ",private", "'private'"] {
-        assert redactLog("cmd \"token=\"a\"$suffix\" ok") == "cmd \"token=[REDACTED]\" ok"
+test "joined fragments inside an enclosing diagnostic stay private" {
+    for suffix in ["\"SYNTHALPHA\"", "\" SYNTHALPHA \"", "SYNTHALPHA.part", "]SYNTHALPHA", ",SYNTHALPHA", "'SYNTHALPHA'"] {
+        check_stop("cmd \"token=\"a\"$suffix\" ok", "cmd \"token=")
     }
-    assert redactLog("password=\"my token=\" keep") == "password=[REDACTED] keep"
 }
 
 test "argv flag recognition uses the same optional control transitions" {
@@ -255,19 +269,20 @@ test "argv flag recognition uses the same optional control transitions" {
     }
 }
 
-test "unclosed quoted credentials inside ordinary prose stop at the line break" {
-    for s in ["msg: \"warning token=\" private secret", "cmd \"--token \" private secret",
-        "cmd 'password=' private secret", "msg: \"warning Bearer \" private secret"] {
-        assert redactLog("$s\nretry").ends_with("[REDACTED]\nretry")
+test "unclosed quoted credentials inside ordinary prose withhold the next line" {
+    for label in ["msg: \"warning token=", "cmd \"--token ", "cmd 'password=", "msg: \"warning Bearer "] {
+        let quote = if label.contains("'") { "'" } else { "\"" }
+        check_stop("$label$quote SYNTHALPHA", label)
     }
 }
 
-test "consumed quote openers inside joined words preserve the following diagnostic" {
+test "consumed quote openers inside joined words withhold the following text" {
     for lead in ["", "abc", "\"a\""] {
         for q in ["\"", "'"] {
-            for body in [" private", " word private", "private"] {
+            for body in [" SYNTHALPHA", " word SYNTHALPHA", "SYNTHALPHA"] {
                 let text = redactLog("token=$lead\x1bO$q$body$q keep")
-                assert text == "token=[REDACTED] keep"
+                assert text.starts_with("token=") && !text.contains("SYN")
+                assert text.ends_with("[REDACTED]$MASK_NOTICE") && !text.contains("keep")
             }
         }
     }

@@ -1,0 +1,152 @@
+namespace haoshoku_runtime
+
+test "an open quote split across two reads stays private on disk" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Capture } {
+        let input = "Bearer fake\"unclosed"
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close_quiet()
+        for stderr in [false, true] {
+            for capture in [false, true] {
+                let result = terminalResult(input, 11, stderr, capture)
+                assert (if stderr { result.stderr.clone() } else { result.stdout.clone() }) == input
+                let run = startRunLog(temp.join("logs")?, std.time.Timestamp { ns: 0 }, Header {})
+                run.recordCommand(["fixture"], result)
+                let saved = std.sys.Fs.read_text(run.path)?
+                assert saved.contains("Bearer [REDACTED]$MASK_NOTICE")
+                assert saved.contains("Other ready") && saved.contains("Exit: 7")
+                assert !saved.contains("fak") && !saved.contains("ncl")
+            }
+        }
+    }
+}
+
+priv fn check_stream(input: str, cut: u64, expected: str) {
+    for stderr in [false, true] {
+        let result = terminalResult(input, cut, stderr, false)
+        checkProgressOutput(result, stderr, expected)
+        assert result.code == 7 && !result.stdout.contains("SYN") && !result.stderr.contains("SYN")
+    }
+}
+
+test "open or consumed delimiters withhold only the affected stream" {
+    let large = std.text.repeat("A", 65536)
+    for br in ["\r", "\n", "\r\n"] {
+        for value in ["'fake", "\"fake", "fake\\", "fake\x1bO'", "fake\x1bO\\", "'fake\\'"] {
+            let text = "$large\ntoken=$value$br"
+            check_stream("${text}SYNTHALPHA", text.len() - 1, "token=[REDACTED]$MASK_NOTICE")
+        }
+    }
+}
+
+// Slide each byte of a complete record across the working window and
+// split the input read on either side. The prior oversized line is evicted.
+priv fn check_slide(line: str, expected: str) {
+    for offset in 0..line.len() + 1 {
+        let input = "${std.text.repeat("A", 131071 - offset)}\n${line}Next"
+        for cut in [131071u64, 131072u64, 131073u64] { check_stream(input, cut, expected) }
+    }
+}
+
+test "a closed private value keeps the next line at every window offset" {
+    check_slide("['--token','SYN']\r", "['--token',[REDACTED]\nNext")
+    check_slide("\"--password\",\"SYN\"\r\n", "\"--password\",[REDACTED]\nNext")
+    check_slide("{\"token\":\"SYN\"}\n", "{\"token\":[REDACTED]\nNext")
+    check_slide("token=SYNTHALPHA&SYNTHBETA\n", "token=[REDACTED]\nNext")
+    check_slide("Bearer\r\n  SYNTHALPHA\r", "Bearer\n  [REDACTED]\nNext")
+}
+
+test "an open private value withholds at every window offset" {
+    let masked = "token=[REDACTED]$MASK_NOTICE"
+    check_slide("token=\x1bO\"SYNTHALPHA\n", masked)
+    check_slide("token='SYNTHALPHA\r\n", masked)
+    check_slide("--token=\r\nSYNTHALPHA SYNTHBETA\n", "--token=$MASK_NOTICE")
+    check_slide("password=;a SYNTHALPHA\nSYNTHBETA\n", "password=[REDACTED]$MASK_NOTICE")
+    check_slide("token=ab\\\x07\"SYNTHALPHA\n", masked)
+    check_slide("\"--token\",\n \"SYNTHALPHA\n", "\"--token\",\n [REDACTED]$MASK_NOTICE")
+    check_slide("display 5\" token=\"SYNTHALPHA\r\n", "display 5\" $masked")
+}
+
+test "an exact window accepts its break and releases the next line" {
+    let fill = std.text.repeat("SYNA", 32766)
+    for br in ["\r", "\n", "\r\n"] { check_stream("token='$fill'${br}Next", 131072, "token=[REDACTED]\nNext") }
+}
+
+test "labels keep waiting across gaps larger than the window" {
+    let pad = std.text.repeat(" ", 131065)
+    check_stream("Report\nBearer$pad\r\nSYNTHALPHA ok", 131079, "Report\n[REDACTED] ok")
+    // A gap line past the window withholds everything after its label.
+    check_stream("Report\ntoken=\n$pad        \nSYNTHALPHA", 131072, "Report\ntoken=\n")
+}
+
+test "the stream notice spends only spare bytes at the retained limit" {
+    let mask = "token=[REDACTED]"
+    for extra in [0u64, 1u64] {
+        let kept = "${std.text.repeat("A", 65536 - mask.len() - MASK_NOTICE.len() + extra - 1)}\n"
+        let input = "${kept}token=\"${std.text.repeat("SYNTHALPHA", 7000)}\nSYNTHBETA"
+        check_stream(input, 65536, "$kept$mask${if extra == 0 { MASK_NOTICE } else { "" }}")
+    }
+}
+
+test "the notice sits beside fifty diagnostic lines and the other stream on disk" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Capture,
+        std.sys.SystemProcess, std.sys.Net.Live, std.sys.Clock.Live,
+        std.sys.Poll.Live, std.sys.Signals.Live } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close_quiet()
+        let run = startRunLog(temp.join("logs")?, std.time.Timestamp { ns: 0 }, Header {})
+        let kept = "First ready\n${std.text.repeat("Next ready\n", 48)}"
+        let safe = "${kept}token=[REDACTED]$MASK_NOTICE"
+        let input = "${kept}token=\"SYNTHALPHA\nSYNTHBETA"
+        for stderr in [false, true] {
+            let reference = terminalResult(input, kept.len(), stderr, true)
+            let expected = if stderr { "Stdout (last 50 lines):\nOther ready\nStderr:\n$safe" }
+                else { "Stdout (last 50 lines):\n$safe\nStderr:\nOther ready\n" }
+            checkTerminalCommand(mut run, input, stderr, false, reference, expected)?
+            assert !std.sys.Fs.read_text(run.path)?.contains("SYN")
+        }
+    }
+}
+
+test "the disk cap never writes a partial notice" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Capture } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close_quiet()
+        let run = startRunLog(temp.join("logs")?, std.time.Timestamp { ns: 0 }, Header {})
+        let heading = "Stderr:\n"
+        let mask = "token=[REDACTED]"
+        for extra in [0u64, 1u64] {
+            let line = std.text.repeat("A", 16384 - heading.len() - mask.len() - MASK_NOTICE.len() + extra - 1)
+            let prior = std.sys.Fs.read_text(run.path)?
+            run.recordCommand(["example", "--token=SYNTHARG", "--independent"],
+                Outcome { code: 7, stderr: "$line\ntoken=\"SYNTHALPHA\nSYNTHBETA" })
+            let after = std.sys.Fs.read_text(run.path)?
+            assert after.starts_with(prior)
+            let added = after[prior.len()..after.len()]
+            assert added.ends_with("$heading$line\n$mask${if extra == 0 { MASK_NOTICE } else { "" }}\n")
+            assert added.contains("\"--independent\"") && added.contains("Exit: 7") && !added.contains("SYN")
+        }
+    }
+}
+
+test "an interrupted label stays private in saved and printed next steps" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Capture } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close_quiet()
+        let run = startRunLog(temp.join("logs")?, std.time.Timestamp { ns: 0 }, Header {})
+        run.recordNextStep("repair", "Bearer\x1b[31 SYNTH_STEP see docs")
+        run.finish(7)
+        for text in [std.sys.Fs.read_text(run.path)?, std.sys.Stdio.Capture.stdout_text()?] {
+            let shown = text.replace(run.path, "")
+            assert !shown.contains("YNT") && !shown.contains("STE")
+            assert text.contains("[REDACTED] see docs") && text.contains("exit 7")
+        }
+    }
+}
+
+test "an interrupted label stays private in progress output" {
+    provide { std.sys.Stdio.Capture } {
+        assert withProgress("Bearer\x1b[31 SYNTH_PROGRESS done", { => 3u8 }) == 3
+        let text = std.sys.Stdio.Capture.stderr_text()?
+        assert !text.contains("YNT") && !text.contains("PRO") && text.contains("[REDACTED] done")
+    }
+}

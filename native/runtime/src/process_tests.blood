@@ -203,32 +203,6 @@ test "a reduced formatter window leaves fresh word state when no skip starts" {
     assert fresh
 }
 
-// Reduced formatter windows isolate the stable body count. Neither the
-// unresolved word nor the deferred LF contributes to the entry threshold.
-priv fn checkOrdinaryThreshold(stable: u64, suffix: str, expectedSkip: bool) {
-    let record = Retention { state: recordState() }
-    commitLines(mut record, "Reading files\n", false)
-    let bytes = std.bytes.Bytes.new()
-    bytes.push_str(std.text.repeat("A", stable - 1))
-    bytes.push_str(" $suffix\n")
-    formatWindow(mut record, mut bytes)
-    assert record.skipping == expectedSkip && !record.withheld
-    if !expectedSkip { assert record.word.is_empty() && record.separated }
-    assert retained(mut record, bytes) == "[output capped]\nReading files\n"
-}
-
-test "ordinary skip entry excludes the terminator at the body limit" {
-    checkOrdinaryThreshold(65536, "", false)
-}
-
-test "ordinary skip entry excludes the uncertain suffix at the body limit" {
-    checkOrdinaryThreshold(65536, "Bea", false)
-}
-
-test "ordinary skip entry can carry a prefix above the stable body limit" {
-    checkOrdinaryThreshold(65537, "Bea", true)
-}
-
 // Fill one production window after releasing the earlier record.
 priv fn ordinaryWindow(suffix: str) -> Drain {
     let stream = newDrain()
@@ -239,6 +213,17 @@ priv fn ordinaryWindow(suffix: str) -> Drain {
     appendChunk(mut stream, bytes.view_of(), false)
     assert stream.capped && stream.record.tail == "Reading files\n"
     stream
+}
+
+test "a label split across a discarded ordinary line keeps its value private" {
+    for (suffix, rest) in [(" Bea", "rer SYNTHALPHA"), (" Bearer", " SYNTHALPHA"), (" Bearer ", "SYNTHALPHA"), (" tok", "en=SYNTHALPHA")] {
+        let stream = ordinaryWindow(suffix)
+        let bytes = std.bytes.Bytes.new()
+        bytes.push_str("$rest\nFinished reading\n")
+        appendChunk(mut stream, bytes.view_of(), false)
+        let output = collected(mut stream)
+        assert output == "[output capped]\nReading files\n" && !output.contains("SYN")
+    }
 }
 
 test "a mandatory space already consumed at pressure prevents ordinary skip entry" {
@@ -270,11 +255,11 @@ test "a full window evicts whole lines after redaction" {
     assert collected(mut stream) == expected
 }
 
-test "a stopped field in a full window retains only prior whole lines" {
-    let stream = fullWindow("password=\"private\nsecond private\"\n")
-    assert stream.record.withheld && stream.record.state.stopped
-    let before = std.text.repeat("Reading files\n", 4681)
-    assert collected(mut stream) == "[output capped]\n$before"
+test "a stopped field in a full window keeps prior whole lines and its label" {
+    let stream = fullWindow("password=\"SYNTHALPHA\nSYNTHBETA\"\n")
+    let before = std.text.repeat("Reading files\n", 4679)
+    let output = collected(mut stream)
+    assert output == "[output capped]\n${before}password=[REDACTED]" && !output.contains("SYN")
 }
 
 test "an incoming unfinished record prevents ordinary skip entry" {
@@ -328,13 +313,12 @@ priv fn checkOrdinaryDrain(stderr: bool, suffix: str, continuation: str, next: s
     let capacity = earlier.len() + 131072
     let boundary = capacity + continuation.len()
     let expected = if loss { "[output capped]\nReading files\n" }
-        else { "[output capped]\nReading files\nFinished reading\n" }
+        else { "[output capped]\nReading files\ntoken=[REDACTED] ready\n" }
     for split in [false, true] {
         let subject = newDrain()
         let other = newDrain()
         if split {
             appendChunk(mut subject, data[0..capacity], false)
-            assert subject.record.skipping && !subject.record.withheld
             if boundary > capacity { appendChunk(mut subject, data[capacity..boundary], false) }
             appendChunk(mut subject, data[boundary..data.len()], false)
         } else {
@@ -345,30 +329,30 @@ priv fn checkOrdinaryDrain(stderr: bool, suffix: str, continuation: str, next: s
         assert result.stdoutCapped == !stderr && result.stderrCapped == stderr
         if stderr { assert result.stderr == expected && result.stdout == "Other ready\n" }
         else { assert result.stdout == expected && result.stderr == "Other ready\n" }
-        assert subject.record.withheld == loss
+        assert next.contains("SYN") && !result.stdout.contains("SYN") && !result.stderr.contains("SYN")
     }
 }
 
 test "ordinary exclusion resumes both streams after a split CRLF" {
     for stderr in [false, true] {
-        checkOrdinaryDrain(stderr, " Bea", "ch\r", "\nFinished reading\n", false)
+        checkOrdinaryDrain(stderr, " Bea", "ch\r", "\ntoken=SYNTHALPHA ready\n", false)
     }
 }
 
 test "ordinary prefix exclusion at a deferred lone CR preserves the next line" {
     for stderr in [false, true] {
-        checkOrdinaryDrain(stderr, " Bea\r", "", "Finished reading\n", false)
+        checkOrdinaryDrain(stderr, " Bea\r", "", "token=SYNTHALPHA ready\n", false)
     }
 }
 
 test "ordinary outgoing assignment dependency withholds later lines on either stream" {
     for stderr in [false, true] {
-        checkOrdinaryDrain(stderr, " tok", "en\n", "Finished reading\n", true)
+        checkOrdinaryDrain(stderr, " tok", "en\n", "SYNTHALPHA reading\n", true)
     }
 }
 
 test "ordinary mandatory break withholds later lines on either stream" {
     for stderr in [false, true] {
-        checkOrdinaryDrain(stderr, " Bea", "rer\r", "\nFinished reading\n", true)
+        checkOrdinaryDrain(stderr, " Bea", "rer\r", "\nSYNTHALPHA reading\n", true)
     }
 }

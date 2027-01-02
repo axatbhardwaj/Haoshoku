@@ -21,6 +21,10 @@ pub struct Outcome {
     elapsedMs: u64 = 0,
     stdoutCapped: bool = false,
     stderrCapped: bool = false,
+    // The internal handoff can apply its own cap to the notice. Raw output
+    // may contain the same text, so retain the byte offset separately.
+    stdoutStop: Option<u64> = .None,
+    stderrStop: Option<u64> = .None,
 }
 
 pub fn commandExists(program: str) -> bool needs { std.sys.Env, std.sys.Fs } {
@@ -49,8 +53,17 @@ priv fn appendChunk(mut stream: Drain, chunk: [u8], capture: bool) {
     let offset: u64 = 0
     while offset < chunk.len() {
         if stream.record.atLimit {
-            stream.record.withheld = true
-            return
+            // The staged rendering is final only at EOF or a real break.
+            if chunk[offset] != 10 && chunk[offset] != 13 {
+                stream.record.withheld = true
+                return
+            }
+            stream.record.atLimit = false
+            if stream.record.state.stopped {
+                commitLines(mut stream.record, "", true)
+                stream.record.withheld = true
+                return
+            }
         }
         let end = std.num.min(chunk.len(), offset + 131072 - stream.bytes.len())
         stream.bytes.push_bytes(chunk[offset..end])
@@ -106,8 +119,15 @@ priv fn newDrain() -> Drain {
 }
 
 priv fn outcome(mut out: Drain, mut err: Drain, code: u8, signal: u8 = 0, timedOut: bool = false) -> Outcome {
+    let stdout = collected(mut out)
+    let stderr = collected(mut err)
+    let stdoutStop: Option<u64> = if out.record.state.stopped { .Some(stdout.len()) } else { .None }
+    let stderrStop: Option<u64> = if err.record.state.stopped { .Some(stderr.len()) } else { .None }
+    let limit = 65536 + "[output capped]\n".len()
+    if stdoutStop.is_some() { appendWithheld(mut stdout, limit) }
+    if stderrStop.is_some() { appendWithheld(mut stderr, limit) }
     Outcome { code, signal, timedOut, stdoutCapped: out.capped, stderrCapped: err.capped,
-        stdout: collected(mut out), stderr: collected(mut err) }
+        stdout, stderr, stdoutStop, stderrStop }
 }
 
 // Keep only the final value of each key for both PATH lookup and exec.

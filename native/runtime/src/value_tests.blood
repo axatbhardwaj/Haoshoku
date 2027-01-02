@@ -1,19 +1,11 @@
 namespace haoshoku_runtime
 
-test "assignment retains a leading backslash in its private value" {
-    assert redactLog(r#"token=\VALUE keep"#) == "token=[REDACTED] keep"
-}
-
-test "earlier quotes leave an assignment backslash in the private value" {
-    assert redactLog(r#"msg="hi" token=ab\VALUE keep"#) == r#"msg="hi" token=[REDACTED] keep"#
-}
-
-test "option retains a backslash in its private value" {
-    assert redactLog(r#"--password ab\VALUE keep"#) == "--password [REDACTED] keep"
-}
-
-test "authorization retains a backslash in its private value" {
-    assert redactLog(r#"Bearer ab\VALUE keep"#) == "Bearer [REDACTED] keep"
+test "a backslash stays inside the private value and hides the line suffix" {
+    for (label, before) in [("token=", ""), ("--password ", ""), ("Bearer ", ""), ("token=", "msg=\"hi\" ")] {
+        for value in ["\\SYNTHALPHA", "ab\\SYNTHALPHA"] {
+            check_mask("$before$label$value keep\nReady", "$before$label[REDACTED]\nReady")
+        }
+    }
 }
 
 test "ordinary paths retain their backslashes" {

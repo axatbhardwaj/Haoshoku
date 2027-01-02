@@ -2,24 +2,23 @@ namespace haoshoku_runtime
 
 // Force bounded collection and evict one old record. Feed each subject
 // independently with its own unaffected opposite stream.
-priv fn checkFieldDrains(text: str, cut: u64, retainedText: str, compareStreams: bool = false) {
-    let output = terminalResult(text, cut, false, false)
-    let error = terminalResult(text, cut, true, false)
-    let expected = "[output capped]\nRésumé\n$retainedText"
-    assert output.stdoutCapped && !output.stderrCapped && output.stderr == "Other ready\n"
-    assert !error.stdoutCapped && error.stderrCapped && error.stdout == "Other ready\n"
-    assert output.stdout == expected
-    if compareStreams {
-        assert error.stderr == output.stdout
-    } else {
-        assert error.stderr == expected
+priv fn checkFieldDrains(text: str, cut: u64, retainedText: str) {
+    for stderr in [false, true] {
+        let result = terminalResult(text, cut, stderr, false)
+        checkProgressOutput(result, stderr, "Résumé\n$retainedText")
+        for piece in ["SYN", "AAA"] { assert !result.stdout.contains(piece) && !result.stderr.contains(piece) }
     }
 }
 
 priv fn check_field_end(body: str, expected: str, intro: str = "") {
     let old = std.text.repeat("A", 65535)
     let prefix = "$old\nRésumé\n$intro"
-    checkFieldDrains("$prefix$body", prefix.len(), expected, !intro.is_empty())
+    checkFieldDrains("$prefix$body", prefix.len(), expected)
+}
+
+priv fn check_private_end(body: str, expected: str) {
+    assert body.contains("SYN")
+    check_field_end(body, expected)
 }
 
 test "unconfirmed names survive bounded end" {
@@ -30,98 +29,38 @@ test "quoted option without comma survives bounded end" {
     check_field_end("\"--token\" ", "\"--token\" ")
 }
 
-test "missing assignment omits only its affected bounded record" {
-    check_field_end("Status token : ", "")
-}
-
-test "missing immediate option omits the affected bounded record" {
-    check_field_end("Status --token=", "")
-}
-
-test "missing whitespace option omits the affected bounded record" {
-    check_field_end("Status --token \t", "")
-}
-
-test "missing pair opener omits the affected bounded record" {
-    check_field_end("Status \"--token\", ", "")
+test "a missing value at a break keeps the next line private" {
+    check_private_end("Status --token=\r\nSYNTHALPHA ok", "Status --token=$MASK_NOTICE")
+    for body in ["Status token : ", "Status --token \t", "Status \"--token\", ", "Status token=\n  "] {
+        check_field_end(body, body)
+        check_private_end("$body\r\nSYNTHALPHA ok", "$body\n[REDACTED] ok")
+    }
 }
 
 test "empty slot after a settled line preserves that bounded line" {
     check_field_end("Status token=\r\n", "Status token=\n")
 }
 
-test "missing value after a gap preserves earlier complete records" {
-    check_field_end("Status token=\r\n  ", "Status token=\n")
+test "a spaced option value withholds and a closed value keeps later bounded records" {
+    check_private_end("Status --token= SYNTHALPHA\nFinished\n", "Status --token= [REDACTED]$MASK_NOTICE")
+    check_private_end("Status token=\"SYNTHALPHA\" ✓\nFinished\n", "Status token=[REDACTED]\nFinished\n")
 }
 
-test "impossible option equals retains no later bounded records" {
-    check_field_end("Status --token= Reading\nFinished\n", "")
+test "an unclosed value withholds later bounded records on either stream" {
+    for (label, value) in [("Status token=", "\"SYNTHALPHA"), ("Status --token ", "'SYNTHALPHA\r\nSYNTHBETA'"),
+        ("\"--token\",\n ", "\"SYNTHALPHA\\"), ("\"--token\",\n ", "\"SYNTHALPHA\\\r\nSYNTHBETA\""),
+        ("\"--token\",\n ", "\"SYNTHALPHA\nSYNTHBETA\" ✓")] {
+        check_private_end("$label$value\nFinished\n", "$label[REDACTED]$MASK_NOTICE")
+        check_private_end("$label$value", "$label[REDACTED]$MASK_NOTICE")
+    }
 }
 
-test "unclosed ordinary assignment drops the affected bounded line" {
-    check_field_end("Status token=\"Read", "")
-}
-
-test "forbidden ordinary option break omits later bounded records" {
-    check_field_end("Status --token 'Read\r\ning'\nFinished\n", "")
-}
-
-test "unresolved pair interior keeps its earlier introducer line" {
-    check_field_end("\"--token\",\n \"Read\\", "\"--token\",\n")
-}
-
-test "forbidden pair escape omits later bounded records" {
-    check_field_end("\"--token\",\n \"Read\\\r\ning\"\nFinished\n", "\"--token\",\n")
-}
-
-test "completed pair with permitted break survives bounded end" {
-    check_field_end("\"--token\",\n \"Read\ning\" ✓", "\"--token\",\n \"[REDACTED]\" ✓")
-}
-
-test "completed quoted assignment survives bounded end" {
-    check_field_end("Status token=\"Reading\" ✓", "Status token=[REDACTED] ✓")
-}
-
-priv fn deferredAssignment(suffix: str, expected: str) {
+test "an assignment after a deferred CRLF keeps its value private" {
     let earlier = "Résumé\n"
     let intro = " token="
     let body = std.text.repeat("A", 131071 - intro.len())
-    checkFieldDrains("$earlier$body$intro\r\n$suffix", earlier.len() + 131072, expected)
-}
-
-test "assignment after a deferred CRLF settles on both streams" {
-    deferredAssignment(" Reading ✓", " [REDACTED] ✓")
-}
-
-test "confirmed assignment carries an impossible start beyond a deferred CRLF" {
-    deferredAssignment(" ;\nFinished\n", "")
-}
-
-priv fn check_settled_capacity(start: str, end: str, extra: str, expected: str, suffix: str = "") {
-    let earlier = "Résumé\n"
-    let body = std.text.repeat("A", 131072 - start.len() - end.len() - suffix.len())
-    let record = "$start$body$end$suffix"
-    assert record.len() == 131072
-    let full = earlier.len() + record.len()
-    let text = "$earlier$record$extra"
-    if !suffix.is_empty() {
-        checkFieldDrains(text, full - suffix.len(), expected)
+    for (suffix, expected) in [(" SYNTHALPHA ✓", " [REDACTED] ✓"),
+        (" ;\nSYNTHALPHA\nFinished\n", " [REDACTED]$MASK_NOTICE")] {
+        checkFieldDrains("$earlier$body$intro\r\n$suffix", earlier.len() + 131072, expected)
     }
-    checkFieldDrains(text, full, expected)
-}
-
-test "complete bare assignment settles at exact working capacity" {
-    check_settled_capacity("Status token=", "", "", "Status token=[REDACTED]")
-}
-
-test "assignment requiring another byte at capacity keeps only independent records" {
-    check_settled_capacity("Status token=", "", "A", "")
-}
-
-test "bounded stderr independently withholds an unfinished assignment after a split" {
-    let old = std.text.repeat("A", 65535)
-    let first = "$old\nRésumé\nStatus token="
-    let result = terminalResult("$first\"Read", first.len(), true, false)
-    assert !result.stdoutCapped && result.stderrCapped && result.stdout == "Other ready\n"
-    assert result.stderr == "[output capped]\nRésumé\n"
 }

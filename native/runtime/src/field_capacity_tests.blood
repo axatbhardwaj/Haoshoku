@@ -1,35 +1,34 @@
 namespace haoshoku_runtime
 
-// The first line can advance. The last byte of the remaining window
-// closes the quote or terminates the bare run, with no deferred break.
-test "quoted assignment closing at capacity retains its marker" {
-    check_settled_capacity("Status token=\"", "\"", "", "Status token=[REDACTED]")
+// The record after the first line fills the working window exactly.
+// Its private value is the run of A, which no output may show.
+priv fn check_capacity(start: str, end: str, extra: str, expected: str) {
+    let earlier = "Résumé\n"
+    let record = "$start${std.text.repeat("A", 131072 - start.len() - end.len())}$end"
+    for cut in [earlier.len() + record.len() - end.len(), earlier.len() + record.len()] {
+        checkFieldDrains("$earlier$record$extra", cut, expected)
+    }
 }
 
-test "quoted assignment closing at capacity with another byte omits the record" {
-    check_settled_capacity("Status token=\"", "\"", "A", "")
+test "a private value filling the window keeps its label and plain suffix" {
+    for (start, end, suffix) in [("Status token=", "", ""), ("Status token: ", ";", " Reading ✓"), ("Status --token=", ";", " Reading ✓")] {
+        check_capacity(start, end, "", "$start[REDACTED]")
+        check_capacity(start, "$end$suffix", "", "$start[REDACTED]$suffix")
+    }
 }
 
-test "quoted option closing at capacity retains its marker" {
-    check_settled_capacity("Status --token '", "'", "", "Status --token [REDACTED]")
+test "a quoted value filling the window hides its suffix" {
+    for (start, quote) in [("Status token=", "\""), ("Status --token ", "'")] {
+        for suffix in ["", " Reading ✓"] {
+            check_capacity("$start$quote", "$quote$suffix", "", "$start[REDACTED]")
+            check_capacity("$start$quote", "$quote$suffix", "\nReady", "$start[REDACTED]\nReady")
+        }
+    }
 }
 
-test "quoted option closing at capacity with another byte omits the record" {
-    check_settled_capacity("Status --token '", "'", "A", "")
-}
-
-test "bare assignment terminated at capacity retains its semicolon" {
-    check_settled_capacity("Status token: ", ";", "", "Status token: [REDACTED];")
-}
-
-test "bare assignment terminated at capacity with another byte omits the record" {
-    check_settled_capacity("Status token: ", ";", "A", "")
-}
-
-test "bare option terminated at capacity retains its semicolon" {
-    check_settled_capacity("Status --token=", ";", "", "Status --token=[REDACTED];")
-}
-
-test "bare option terminated at capacity with another byte omits the record" {
-    check_settled_capacity("Status --token=", ";", "A", "")
+test "one byte past the window drops the whole private record" {
+    for (start, end) in [("Status token=", ""), ("Status token=\"", "\""), ("Status --token '", "'"), ("Status token: ", ";"),
+        ("Status --token=", "; Reading ✓")] {
+        check_capacity(start, end, "A", "")
+    }
 }
