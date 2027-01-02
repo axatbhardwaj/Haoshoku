@@ -1,0 +1,55 @@
+namespace haoshoku_fleet
+
+priv fn consoleEvidence() -> RouteEvidence {
+    RouteEvidence { isTty: true, terminal: .Some("/dev/tty1"), parents: [RouteProcess { pid: 90, name: "bash" }, RouteProcess { pid: 40, name: "login" }, RouteProcess { pid: 1, name: "systemd" }] }
+}
+
+priv fn sshEvidence(connection: str) -> RouteEvidence {
+    RouteEvidence { sshConnection: .Some(connection.clone()), sshClient: .Some("client"), sshTty: .Some("/dev/pts/0"), isTty: true, terminal: .Some("/dev/pts/0") }
+}
+
+priv fn routeOf(evidence: RouteEvidence) -> SshRoute { detectConnectionRoute(["100.64.0.1", "fd7a:115c:a1e0::1"], evidence) }
+
+test "route accepts SSH to port 22 of a tailnet address" {
+    for server in ["100.64.0.1", "::ffff:100.64.0.1", "::FFFF:100.64.0.1", "fd7a:115c:a1e0::1", "FD7A:115C:A1E0:0:0:0:0:1"] {
+        let evidence = sshEvidence("100.64.0.9 50000 $server 22")
+        assert routeOf(evidence) == .TailscalePort22
+        evidence.isTty = false
+        evidence.terminal = .None
+        assert routeOf(evidence) == .TailscalePort22
+    }
+}
+
+test "route names SSH through another address or port as a risk" {
+    for server in ["203.0.113.5", "::ffff:203.0.113.5", "2001:db8::5", "100.64.0.2", "127.0.0.1"] {
+        assert routeOf(sshEvidence("198.51.100.7 50000 $server 22")) == .RiskyAddress
+        assert routeOf(sshEvidence("198.51.100.7 50000 $server 2222")) == .RiskyPort
+    }
+    assert routeOf(sshEvidence("100.64.0.9 50000 100.64.0.1 2222")) == .RiskyPort
+}
+
+test "route recognises only real local consoles" {
+    for path in ["/dev/console", "/dev/tty1", "/dev/tty63", "/dev/ttyS0", "/dev/ttyS63", "/dev/hvc0", "/dev/hvc7", "/dev/ttyAMA0", "/dev/ttyAMA7"] {
+        assert routeOf(RouteEvidence { terminal: .Some(path.clone()), ..consoleEvidence() }) == .LocalConsole
+    }
+    for path in ["/dev/pts/0", "/dev/tty", "/dev/tty0", "/dev/tty64", "/dev/tty01", "/dev/ttyS64", "/dev/hvc8", "/dev/ttyAMA8", "/dev/ttyUSB0", "/dev/console2", "/tmp/dev/tty1", ""] {
+        assert routeOf(RouteEvidence { terminal: .Some(path.clone()), ..consoleEvidence() }) == .Unknown
+    }
+}
+
+test "route stays unknown when any sign is missing or contradicts a console" {
+    assert routeOf(RouteEvidence { isTty: false, ..consoleEvidence() }) == .Unknown
+    assert routeOf(RouteEvidence { terminal: .None, ..consoleEvidence() }) == .Unknown
+    assert routeOf(RouteEvidence { sshClient: .Some(""), ..consoleEvidence() }) == .Unknown
+    assert routeOf(RouteEvidence { sshTty: .Some("/dev/pts/0"), ..consoleEvidence() }) == .Unknown
+    for connection in ["", "100.64.0.9 50000 100.64.0.1", "100.64.0.9 50000 100.64.0.1 22 22", "100.64.0.9 50000 host 22", "x 50000 100.64.0.1 22", "100.64.0.9 50000 100.64.0.1 022",
+        "100.64.0.9 0 100.64.0.1 22", "100.64.0.9 50000 100.64.0.1 65536", "100.64.0.9  50000 100.64.0.1 22"] {
+        assert routeOf(RouteEvidence { sshConnection: .Some(connection.clone()), ..consoleEvidence() }) == .Unknown
+    }
+    // A list of parents that does not reach the first process is cut off.
+    assert routeOf(RouteEvidence { parents: [], ..consoleEvidence() }) == .Unknown
+    assert routeOf(RouteEvidence { parents: [RouteProcess { pid: 90, name: "bash" }], ..consoleEvidence() }) == .Unknown
+    for name in ["sshd", "sshd-session", "dropbear", "mosh-server"] {
+        assert routeOf(RouteEvidence { parents: [RouteProcess { pid: 90, name: name.clone() }, RouteProcess { pid: 1, name: "systemd" }], ..consoleEvidence() }) == .Unknown
+    }
+}
