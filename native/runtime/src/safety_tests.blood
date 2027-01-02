@@ -24,7 +24,7 @@ test "joined flag values stay confidential across every argv delimiter" {
         assert std.sys.Stdio.Capture.stdout_text()?.contains("32 failed commands/steps")
         for text in [std.sys.Fs.read_text(run.path)?, std.sys.Stdio.Capture.stdout_text()?] {
             assert !text.contains("SYNTH_")
-            assert text.contains("ordinary") && text.contains("keep")
+            assert text.contains("ordinary") && text.contains("[\"--token\",[REDACTED]")
         }
     }
 }
