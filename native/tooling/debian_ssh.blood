@@ -1,0 +1,64 @@
+namespace haoshoku_tooling
+
+/// Describe why an entry cannot be used. A missing entry returns `.Ok(false)`.
+priv fn debianSshEntry(path: str, folder: bool) -> Result<bool, str> needs { std.sys.Fs } {
+    let _ = std.sys.Fs.lstat(path) catch {
+        std.sys.IoError { kind: .NotFound, .. } => return .Ok(false),
+        std.sys.IoError { kind, .. } => return .Err("$path could not be checked (${kind.message()})."),
+    }
+    let stat = haoshoku_files.followSettingPath(path) catch {
+        std.sys.IoError { kind: .NotFound, .. } => return .Err("$path is a broken link."),
+        std.sys.IoError { kind, .. } => {
+            if kind is .Other(code) && code == std.os.ELOOP { return .Err("$path is a link loop.") }
+            return .Err("$path could not be checked (${kind.message()}).")
+        },
+    }
+    if folder && !(stat.kind is .Dir) { return .Err("$path is not a folder.") }
+    if !folder && !(stat.kind is .File) { return .Err("$path is not a regular file.") }
+    .Ok(true)
+}
+
+/// Create only what is missing. Existing entries keep their content and mode.
+priv fn prepareDebianSshFiles(home: str) -> Result<(), str> needs { std.sys.Fs } {
+    let dir = std.path.join(home, ".ssh")
+    if !debianSshEntry(dir, true)? {
+        std.sys.Fs.create_dir_mode(dir, 0o700) catch {
+            std.sys.IoError { kind, .. } => return .Err("$dir could not be created (${kind.message()})."),
+        }
+    }
+    let keys = std.path.join(dir, "authorized_keys")
+    if debianSshEntry(keys, false)? { return .Ok(()) }
+    try {
+        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(keys), .CreateNew, 0o600)?
+        defer std.sys.Fs.close(move fd)?
+        std.sys.set_file_mode(fd, 0o600)?
+    } catch {
+        std.sys.IoError { kind, .. } => return .Err("$keys could not be created (${kind.message()})."),
+    }
+    .Ok(())
+}
+
+/// Returns true only when the files are ready and the service was enabled and started.
+pub fn setupDebianSsh(home: str,
+    runner: (Vec<str>, haoshoku_runtime.Options) -> haoshoku_runtime.Outcome,
+    info: str -> (), warn: str -> ()) -> bool needs { std.sys.Fs } {
+    info("Setting up SSH...")
+    if prepareDebianSshFiles(home) is .Err(problem) {
+        warn("SSH setup stopped. $problem The SSH service was not changed.")
+        return false
+    }
+
+    let options = haoshoku_runtime.Options { ignoreInput: true, stdout: .Forward, stderr: .Forward }
+    let enabled = setupStepSucceeded(runner(["sudo", "-n", "systemctl", "enable", "ssh"], options))
+    if !enabled {
+        warn("Could not enable the SSH service. SSH may not start after a reboot. Run: sudo systemctl enable --now ssh")
+    }
+    // Start even when enabling failed, so SSH access is available now.
+    if !setupStepSucceeded(runner(["sudo", "-n", "systemctl", "start", "ssh"], options)) {
+        let recovery = "In that session, check sudo systemctl status ssh and then run sudo systemctl start ssh."
+        warn("Could not start the SSH service. Do NOT close your open SSH session. $recovery If you are locked out, get back in through your provider's console or Tailscale SSH.")
+        return false
+    }
+    if enabled { info("SSH setup complete. Remember to add your public key to ~/.ssh/authorized_keys") }
+    enabled
+}
