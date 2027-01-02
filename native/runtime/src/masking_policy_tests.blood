@@ -4,8 +4,8 @@ priv const MASK_NOTICE: str = "\n[output withheld after private value]"
 
 // Format one line per call, keeping CRLF together, so private state has
 // to survive every break. An incomplete final line is its own call.
-priv fn maskByLine(input: str) -> str {
-    let state = maskRecordState()
+priv fn byLine(input: str) -> str {
+    let state = recordState()
     let safe = ""
     let start: u64 = 0
     while start < input.len() {
@@ -14,18 +14,18 @@ priv fn maskByLine(input: str) -> str {
         if end < input.len() {
             end += if input.byte(end) == 13 && end + 1 < input.len() && input.byte(end + 1) == 10 { 2 } else { 1 }
         }
-        let (part, _) = maskFormatRecords(input[start..end], false, mut state, false)
+        let (part, _) = formatRecords(input[start..end], false, mut state, false)
         safe.push(part)
         start = end
     }
-    if state.stopped { maskAppendWithheld(mut safe, std.u64.MAX) }
+    if state.stopped { appendWithheld(mut safe, std.u64.MAX) }
     safe
 }
 
 // Every private piece has to be in the input and absent from the output,
 // whether the text arrives whole or line by line.
 priv fn check_mask(input: str, expected: str, pieces: Vec<str> = ["SYN"]) {
-    for safe in [maskRedactLog(input), maskByLine(input)] {
+    for safe in [redactLog(input), byLine(input)] {
         assert safe == expected
         for piece in pieces { assert input.contains(piece) && !safe.contains(piece) }
     }
@@ -109,11 +109,11 @@ test "masking carries a missing value across breaks" {
 test "masking keeps waiting for a value after empty delimiters" {
     for gap in ["[", "]", "{}", "()", "\"\"", "''", "'", "\""] {
         for input in ["token=\n$gap\nSYNTHPRIVATE", "token=$gap\nSYNTHPRIVATE"] {
-            for safe in [maskRedactLog(input), maskByLine(input)] { assert !safe.contains("SYN") }
+            for safe in [redactLog(input), byLine(input)] { assert !safe.contains("SYN") }
         }
     }
     for input in ["Bearer\n \n[\n\t]\nSYNTHPRIVATE", "token='fake' password=[]\nSYNTHPRIVATE", "token=\n;\nSYNTHPRIVATE",
         "token=\n& SYNTHPRIVATE", "password\n: SYNTHPRIVATE", "\"--token\"\n, \"SYNTHPRIVATE\""] {
-        for safe in [maskRedactLog(input), maskByLine(input)] { assert !safe.contains("SYN") }
+        for safe in [redactLog(input), byLine(input)] { assert !safe.contains("SYN") }
     }
 }
