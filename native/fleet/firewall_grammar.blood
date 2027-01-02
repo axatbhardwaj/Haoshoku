@@ -1,10 +1,11 @@
 namespace haoshoku_fleet
 
 /// Why one UFW rule cannot be verified. Never carries text from a report.
-priv struct UfwRefusal { reason: str }
+/// Unread means that the line itself is complete, but its profile or meaning is not known.
+priv struct UfwRefusal { reason: str, unread: bool = false }
 
-/// Profile answers that hold for one setup run. Start every run with a new value.
-pub struct FirewallProfiles { priv ssh: Map<str, bool> }
+/// Every profile asked for in one setup run, with its answer if it could be read. Start every run with a new value.
+pub struct FirewallProfiles { priv ssh: Map<str, Option<bool>> }
 
 pub fn FirewallProfiles.new() -> FirewallProfiles { FirewallProfiles { ssh: Map.new() } }
 
@@ -67,10 +68,11 @@ priv fn ufwOpensSsh(value: str, service: bool, mut profiles: FirewallProfiles, l
 /// Ask for a profile once. Only a valid name reaches the lookup, and only an answer is remembered.
 priv fn ufwProfile(name: str, mut profiles: FirewallProfiles, lookup: str -> Option<str>) -> bool fails { UfwRefusal } {
     if !ufwProfileName(name) { fail UfwRefusal { reason: "invalid profile name" } }
-    if profiles.ssh.get_cloned(name) is .Some(known) { return known }
-    let .Some(report) = lookup(name) else { fail UfwRefusal { reason: "profile $name cannot be read" } }
-    let .Some(open) = ufwProfileReport(name, report) else { fail UfwRefusal { reason: "profile $name has an unclear report" } }
-    profiles.ssh.insert(name.clone(), open)
+    if profiles.ssh.get_cloned(name) is .Some(.Some(known)) { return known }
+    profiles.ssh.insert(name.clone(), .None)
+    let .Some(report) = lookup(name) else { fail UfwRefusal { reason: "profile $name cannot be read", unread: true } }
+    let .Some(open) = ufwProfileReport(name, report) else { fail UfwRefusal { reason: "profile $name has an unclear report", unread: true } }
+    profiles.ssh.insert(name.clone(), .Some(open))
     open
 }
 
