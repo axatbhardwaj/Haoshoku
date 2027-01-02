@@ -1,5 +1,8 @@
 namespace haoshoku_server
 
+priv const EXECUTOR_CMD_TIMEOUT_MS: u64 = 120000
+priv const EXECUTOR_SUCCESS: str = "Executor container ready; owner onboarding, authenticated MCP and integration health remain unverified. Complete owner onboarding in the browser yourself."
+
 pub struct ExecutorInputs {
     pub origin: str,
     pub deploymentDir: str = "/srv/executor",
@@ -7,34 +10,185 @@ pub struct ExecutorInputs {
     pub env: Option<Vec<str>> = .None,
 }
 
+priv fn execOpts(env: Option<Vec<str>>, stdout: haoshoku_runtime.OutputMode) -> haoshoku_runtime.Options {
+    haoshoku_runtime.Options {
+        env: env.clone(), ignoreInput: true, timeoutMs: EXECUTOR_CMD_TIMEOUT_MS, stdout, stderr: .Quiet,
+    }
+}
+
+priv fn execCapture(argv: Vec<str>, env: Option<Vec<str>>,
+    runner: (Vec<str>, haoshoku_runtime.Options) -> haoshoku_runtime.Outcome) -> Option<str> {
+    let out = runner(argv, execOpts(env, .Capture))
+    if out.timedOut || out.code != 0 || out.signal != 0 || out.stdoutCapped { .None } else { .Some(out.stdout) }
+}
+
+priv fn execQuiet(argv: Vec<str>, env: Option<Vec<str>>,
+    runner: (Vec<str>, haoshoku_runtime.Options) -> haoshoku_runtime.Outcome) -> haoshoku_runtime.Outcome {
+    runner(argv, execOpts(env, .Quiet))
+}
+
+priv fn execOk(out: haoshoku_runtime.Outcome) -> bool {
+    !out.timedOut && out.code == 0 && out.signal == 0
+}
+
+priv fn incompleteAt(step: str) -> str {
+    "Executor setup incomplete at $step. Preserve existing files; inspect Docker/Compose and external DNS/TLS/nginx, then retry haoshoku --server-executor <https-origin>. Root access, Docker Compose v2, curl and ss are required. No automatic cleanup or migration."
+}
+
+priv fn runPreflight(dir: str, digest: Option<str>, env: Option<Vec<str>>,
+    runner: (Vec<str>, haoshoku_runtime.Options) -> haoshoku_runtime.Outcome) -> ExecutorPreflightResult {
+    preflightExecutorRuntime(dir, digest, { argv, opts =>
+        let merged = haoshoku_runtime.Options {
+            env: if opts.env.is_some() { opts.env } else { env.clone() },
+            ignoreInput: opts.ignoreInput, timeoutMs: opts.timeoutMs, stdout: opts.stdout, stderr: opts.stderr,
+        }
+        runner(argv, merged)
+    })
+}
+
 /// Inspects directory ownership without following symlinks (`stat -c %u:%g`).
-pub fn executorDataOwner(
-    _path: str,
-    _env: Option<Vec<str>>,
-    _runner: (Vec<str>, haoshoku_runtime.Options) -> haoshoku_runtime.Outcome,
-) -> Option<(u32, u32)> needs { std.sys.Fs } {
-    .None
+pub fn executorDataOwner(path: str, env: Option<Vec<str>>,
+    runner: (Vec<str>, haoshoku_runtime.Options) -> haoshoku_runtime.Outcome)
+    -> Option<(u32, u32)> needs { std.sys.Fs } {
+    let st = std.sys.Fs.lstat(path) catch { std.sys.IoError { .. } => return .None }
+    if !(st.kind is .Dir) { return .None }
+    let .Some(raw) = execCapture(["stat", "-c", "%u:%g", "--", path.clone()], env, runner) else { return .None }
+    let pair = std.text.split_once(raw.trim(), ":") catch { std.NotFound { .. } => return .None }
+    if !isAsciiDigits(pair.before) || !isAsciiDigits(pair.after) { return .None }
+    let uid = pair.before.parse_u64() catch { std.Overflow { .. } => return .None, std.Malformed { .. } => return .None }
+    let gid = pair.after.parse_u64() catch { std.Overflow { .. } => return .None, std.Malformed { .. } => return .None }
+    if uid > 4294967295 || gid > 4294967295 { return .None }
+    .Some((uid.to_u32(), gid.to_u32()))
 }
 
 /// Changes directory ownership without following symlinks (`chown -h`).
-pub fn executorChownData(
-    _path: str,
-    _uid: u32,
-    _gid: u32,
-    _env: Option<Vec<str>>,
-    _runner: (Vec<str>, haoshoku_runtime.Options) -> haoshoku_runtime.Outcome,
-) -> bool needs { std.sys.Fs } {
-    false
+pub fn executorChownData(path: str, uid: u32, gid: u32, env: Option<Vec<str>>,
+    runner: (Vec<str>, haoshoku_runtime.Options) -> haoshoku_runtime.Outcome)
+    -> bool needs { std.sys.Fs } {
+    let st = std.sys.Fs.lstat(path) catch { std.sys.IoError { .. } => return false }
+    if !(st.kind is .Dir) { return false }
+    execOk(execQuiet(["chown", "-h", "$uid:$gid", "--", path.clone()], env, runner))
+}
+
+priv fn parseNonEmptyJsonString(stdout: str) -> bool {
+    let val = std.json.Value.parse(stdout.trim()) catch { std.json.Bad { .. } => return false }
+    if val.as_str() is .Some(version) { !version.trim().is_empty() } else { false }
+}
+
+priv fn parsePinnedDigest(stdout: str) -> Option<str> {
+    let val = std.json.Value.parse(stdout.trim()) catch { std.json.Bad { .. } => return .None }
+    let idx: u64 = 0
+    while val.at_view(idx) is .Some(item) {
+        if item.as_str() is .Some(candidate) && isValidExecutorDigest(candidate) {
+            return .Some(candidate.clone())
+        }
+        idx += 1
+    }
+    .None
+}
+
+priv fn pullAndVerifyImage(env: Option<Vec<str>>,
+    runner: (Vec<str>, haoshoku_runtime.Options) -> haoshoku_runtime.Outcome) -> Option<str> {
+    if !execOk(execQuiet(["docker", "pull", EXECUTOR_IMAGE], env, runner)) { return .None }
+    let .Some(digestsOut) = execCapture(["docker", "image", "inspect", EXECUTOR_IMAGE, "--format", "{{json .RepoDigests}}"], env, runner) else { return .None }
+    let .Some(pinned) = parsePinnedDigest(digestsOut) else { return .None }
+    let .Some(userOut) = execCapture(["docker", "image", "inspect", pinned.clone(), "--format", "{{.Config.User}}"], env, runner) else { return .None }
+    if userOut.trim() != "65532:65532" { return .None }
+    let .Some(volumesOut) = execCapture(["docker", "image", "inspect", pinned.clone(), "--format", "{{json .Config.Volumes}}"], env, runner) else { return .None }
+    let .Some(doc) = parseJsonObject(volumesOut.trim()) else { return .None }
+    if doc.get_view("/data").is_none() { return .None }
+    .Some(pinned)
+}
+
+priv fn stopFreshContainer(composeFile: str, post: ExecutorPreflightResult, env: Option<Vec<str>>,
+    runner: (Vec<str>, haoshoku_runtime.Options) -> haoshoku_runtime.Outcome, error: str -> ()) {
+    let stopCmd = "docker compose -p haoshoku-executor -f $composeFile stop"
+    let stopOut = execQuiet(["docker", "compose", "-p", "haoshoku-executor", "-f", composeFile.clone(), "stop"], env, runner)
+    if !execOk(stopOut) {
+        let how = if stopOut.timedOut { "timed out" } else { failureStatus(stopOut) }
+        error("Stopping the freshly started Executor container failed ($how); the service may still be open from outside 127.0.0.1. Run: $stopCmd. Deployment files were kept; Executor setup is incomplete at container startup.")
+        return
+    }
+    let problem = match post {
+        .Exposed(_) => "the freshly started Executor container or port 4788 listener appeared reachable from outside 127.0.0.1",
+        .TimedOut(_) => "post-start reachability verification timed out, so outside exposure was not ruled out",
+        .Conflict(reason) => reason.clone(),
+        .Ok => "",
+    }
+    error("Executor setup incomplete at container startup: $problem. Stopped the freshly started container ($stopCmd) and kept all deployment files.")
 }
 
 /// Provisions or verifies a loopback-only Docker Compose Executor deployment.
-pub fn configureExecutorServer(
-    _inputs: ExecutorInputs,
-    _which: str -> Option<str>,
-    _runner: (Vec<str>, haoshoku_runtime.Options) -> haoshoku_runtime.Outcome,
-    _sleep: u64 -> (),
-    _error: str -> (),
-    _success: str -> (),
-) -> bool needs { std.sys.Env, std.sys.Fs } {
-    false
+pub fn configureExecutorServer(inputs: ExecutorInputs, which: str -> Option<str>,
+    runner: (Vec<str>, haoshoku_runtime.Options) -> haoshoku_runtime.Outcome,
+    sleep: u64 -> (), error: str -> (), success: str -> ())
+    -> bool needs { std.sys.Env, std.sys.Fs } {
+    let .Some(origin) = haoshoku_arguments.parseExecutorOrigin(inputs.origin) else {
+        error(incompleteAt("prerequisites"))
+        return false
+    }
+    if inputs.uid != 0 { error(incompleteAt("prerequisites")); return false }
+    let .Some(curlPath) = findExecutable("curl", ["/usr/bin/curl"], which) else {
+        error("Executor setup incomplete at prerequisites: curl is required. Install it with: sudo apt-get install -y curl, then retry.")
+        return false
+    }
+    let .Some(infoOut) = execCapture(["docker", "info", "--format", "{{json .ServerVersion}}"], inputs.env, runner) else {
+        error(incompleteAt("prerequisites"))
+        return false
+    }
+    if !parseNonEmptyJsonString(infoOut) { error(incompleteAt("prerequisites")); return false }
+    let .Some(composeOut) = execCapture(["docker", "compose", "version", "--short"], inputs.env, runner) else {
+        error(incompleteAt("prerequisites"))
+        return false
+    }
+    let composeVer = composeOut.trim()
+    if !(composeVer.starts_with("2.") || composeVer.starts_with("v2.")) {
+        error(incompleteAt("prerequisites"))
+        return false
+    }
+
+    let dir = inputs.deploymentDir
+    let digest: Option<str> = .None
+    let deployErr: Option<str> = .None
+    match readExecutorDeployment(dir, origin, { p => executorDataOwner(p, inputs.env, runner) }) {
+        .Absent => (),
+        .Managed(d) => { digest = .Some(d) },
+        .InvalidRecord(path) => { deployErr = .Some("invalid Executor deployment record $path was left untouched; setup is incomplete.") },
+        .Conflict(reason) => { deployErr = .Some(reason) },
+    }
+    match runPreflight(dir, digest, inputs.env, runner) {
+        .Exposed(msg) => {
+            if deployErr is .Some(err) { error("Executor setup incomplete at preservation preflight: $err $msg") }
+            else { error("Executor setup incomplete at preservation preflight: $msg") }
+            return false
+        },
+        .Conflict(msg) => { error("Executor setup incomplete at preservation preflight: ${deployErr ?? msg}"); return false },
+        .TimedOut(msg) => { error("Executor setup incomplete at preservation preflight: ${deployErr ?? msg}"); return false },
+        .Ok => { if deployErr is .Some(err) { error("Executor setup incomplete at preservation preflight: $err"); return false } },
+    }
+
+    if digest.is_none() {
+        let .Some(pinned) = pullAndVerifyImage(inputs.env, runner) else {
+            error(incompleteAt("image pull and runtime contract"))
+            return false
+        }
+        if createExecutorDeployment(dir, origin, pinned, { p, u, g => executorChownData(p, u, g, inputs.env, runner) }) is .Failed(reason) {
+            error("Executor setup incomplete at new configuration: $reason")
+            return false
+        }
+        let composeFile = std.path.join(dir, "docker-compose.yml")
+        if !execOk(execQuiet(["docker", "compose", "-p", "haoshoku-executor", "-f", composeFile.clone(), "up", "-d", "--pull", "never"], inputs.env, runner)) {
+            error(incompleteAt("container startup"))
+            return false
+        }
+        let post = runPreflight(dir, .Some(pinned), inputs.env, runner)
+        if !(post is .Ok) { stopFreshContainer(composeFile, post, inputs.env, runner, error); return false }
+    }
+
+    if !verifyExecutorReady(origin, curlPath, inputs.env, runner, sleep) {
+        error(incompleteAt("application and public-origin verification"))
+        return false
+    }
+    success(EXECUTOR_SUCCESS)
+    true
 }
