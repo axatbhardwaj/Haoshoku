@@ -23,25 +23,9 @@ priv fn kdePathEntry(path: str, label: str, directory: bool) -> Option<std.sys.S
     .Some(stat)
 }
 
-priv fn kdeSameFile(a: std.sys.Stat, b: std.sys.Stat) -> bool {
-    b.kind is .File && a.dev == b.dev && a.inode == b.inode &&
-        a.inode_hi == b.inode_hi && a.len == b.len
-}
-
-priv fn kdeReadRegular(path: str, expected: std.sys.Stat) -> Vec<u8>
-    needs { std.sys.Fs } fails { std.sys.IoError } {
-    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
-    defer std.sys.Fs.close(move fd)?
-    let opened = std.sys.Fs.stat_fd(fd)?
-    if !kdeSameFile(expected, opened) { fail std.sys.io(.WouldBlock, path) }
-    let bytes = std.sys.Fs.read_exact_at(fd, 0, opened.len)?
-    if !kdeSameFile(opened, std.sys.Fs.stat_fd(fd)?) { fail std.sys.io(.WouldBlock, path) }
-    bytes
-}
-
 priv fn kdeReadFile(path: str, label: str, stat: std.sys.Stat) -> str
     needs { std.sys.Fs } fails { KdeConnectError } {
-    let bytes = kdeReadRegular(path, stat) catch {
+    let bytes = haoshoku_files.readSettingFile(path, stat) catch {
         std.sys.IoError { .. } => fail KdeConnectError { message: "Could not read $label" },
     }
     // Like the JS UTF-8 read, retain compatible settings text. Non-ASCII
@@ -51,14 +35,19 @@ priv fn kdeReadFile(path: str, label: str, stat: std.sys.Stat) -> str
 
 priv const KDE_COMMANDS_CONFIG: str = "KDE Connect commands config"
 
-priv fn kdeRequireWritable(path: str) needs { std.sys.Fs } fails { KdeConnectError } {
+priv fn kdeRequireWritable(path: str, expected: std.sys.Stat) needs { std.sys.Fs } fails { KdeConnectError } {
     try {
         // Probe effective access without following links, creating or truncating the config.
         let fd = std.sys.Fs.open(path, .ReadWriteNoFollow)?
-        std.sys.Fs.close(move fd)?
+        defer std.sys.Fs.close(move fd)?
+        if !haoshoku_files.sameSettingFile(expected, std.sys.Fs.stat_fd(fd)?) {
+            fail std.sys.io(.WouldBlock, path)
+        }
     } catch {
         std.sys.IoError { kind, .. } => {
-            if kind is .NotFound { return }
+            if kind is .NotFound || kind is .WouldBlock {
+                fail KdeConnectError { message: "KDE Connect commands config changed before the QML writer" }
+            }
             if kind is .Denied || kind is .NotPermitted || (kind is .Other(code) && code == std.os.EROFS) {
                 fail KdeConnectError { message: "KDE Connect commands config is read-only" }
             }
@@ -67,14 +56,26 @@ priv fn kdeRequireWritable(path: str) needs { std.sys.Fs } fails { KdeConnectErr
     }
 }
 
-priv fn kdeCommandPersisted(path: str) -> bool needs { std.sys.Fs } fails { KdeConnectError } {
-    let bytes = std.sys.Fs.read(path) catch {
-        std.sys.IoError { kind, .. } => {
-            if kind is .NotFound { return false }
-            fail KdeConnectError { message: "Could not read KDE Connect commands config" }
-        },
+priv fn kdeDeviceConfig(dir: str, id: str) -> (str, Option<std.sys.Stat>)
+    needs { std.sys.Fs } fails { KdeConnectError } {
+    let device = std.path.join(dir, id)
+    let plugin = std.path.join(device, "kdeconnect_runcommand")
+    let file = std.path.join(plugin, "config")
+    let _ = kdePathEntry(dir, "KDE Connect config directory", true)?
+    let _ = kdePathEntry(device, "KDE Connect device directory", true)?
+    let _ = kdePathEntry(plugin, "KDE Connect run-command directory", true)?
+    let entry = kdePathEntry(file, KDE_COMMANDS_CONFIG, false)?
+    (file, entry)
+}
+
+priv fn kdeCommandState(file: str, entry: Option<std.sys.Stat>) -> KdeTarget
+    needs { std.sys.Fs } fails { KdeConnectError } {
+    let .Some(stat) = entry else { return .Missing }
+    let text = kdeReadFile(file, KDE_COMMANDS_CONFIG, stat)?
+    let commands = parseCommandsConfig(text) catch {
+        KdeConnectError { message } => fail KdeConnectError { message: "$KDE_COMMANDS_CONFIG: $message" },
     }
-    kdeScreensOffState(parseCommandsConfig(std.text.from_utf8_lossy(bytes))?) is .Current
+    kdeScreensOffState(commands)
 }
 
 priv fn kdeOptions(env: Vec<str>) -> haoshoku_runtime.Options {
@@ -175,9 +176,9 @@ pub fn configureKdeConnectCommands(home: str, projectRoot: str, env: Vec<str>,
     let dir = std.path.join(home, ".config/kdeconnect")
     let trusted = std.path.join(dir, "trusted_devices")
     let result = KdeConnectResult { configured: [], unchanged: [], failed: [] }
-    let exists = std.sys.Fs.exists(trusted) catch {
-        std.sys.IoError { .. } => fail KdeConnectError { message: "Could not inspect KDE Connect trusted devices" },
-    }
+    // Match existsSync: follow links on this check and report lookup failures as absent.
+    let lookup = try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(trusted))
+    let exists = lookup.is_ok()
     let ids: Vec<str> = if exists {
         let _ = kdePathEntry(dir, "KDE Connect config directory", true)?
         let label = "KDE Connect trusted devices"
@@ -193,25 +194,18 @@ pub fn configureKdeConnectCommands(home: str, projectRoot: str, env: Vec<str>,
     for id in ids {
         let progress = KdeProgress.Untouched
         try {
-            let device = std.path.join(dir, id)
-            let plugin = std.path.join(device, "kdeconnect_runcommand")
-            let file = std.path.join(plugin, "config")
-            let _ = kdePathEntry(dir, "KDE Connect config directory", true)?
-            let _ = kdePathEntry(device, "KDE Connect device directory", true)?
-            let _ = kdePathEntry(plugin, "KDE Connect run-command directory", true)?
-            let existing = kdePathEntry(file, KDE_COMMANDS_CONFIG, false)?
-            let before = if existing is .Some(stat) {
-                kdeScreensOffState(parseCommandsConfig(kdeReadFile(file, KDE_COMMANDS_CONFIG, stat)?)?)
-            } else { KdeTarget.Missing }
+            let (file, existing) = kdeDeviceConfig(dir, id)?
+            let before = kdeCommandState(file, existing)?
             if before is .Duplicate {
                 fail KdeConnectError { message: "multiple commands are named Screens Off" }
             }
             let changed = false
             if !(before is .Current) {
-                if existing.is_some() { kdeRequireWritable(file)? }
+                if existing is .Some(stat) { kdeRequireWritable(file, stat)? }
                 progress = .WriterCalled
                 changed = kdeUpdateCommands(projectRoot, home, id, env, runner)?
-                if !kdeCommandPersisted(file)? {
+                let (written, entry) = kdeDeviceConfig(dir, id)?
+                if !(kdeCommandState(written, entry)? is .Current) {
                     fail KdeConnectError { message: "KDE CommandsModel did not persist Screens Off" }
                 }
             }
