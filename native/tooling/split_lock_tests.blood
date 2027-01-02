@@ -13,19 +13,21 @@ priv struct SplitFixtureCommand {
     args: Vec<str>,
     output: haoshoku_runtime.OutputMode,
     code: u8,
+    logMode: SplitLockLogMode = .LogFailureOutput,
     stdout: str = "",
 }
 
 priv fn splitProbe(args: Vec<str>, code: u8) -> SplitFixtureCommand {
-    SplitFixtureCommand { args: args.clone(), output: .Quiet, code }
+    SplitFixtureCommand { args: args.clone(), output: .Quiet, code, logMode: .Probe }
 }
 
-priv fn splitWrite(args: Vec<str>) -> SplitFixtureCommand {
-    SplitFixtureCommand { args: args.clone(), output: .Forward, code: 0 }
+priv fn splitWrite(args: Vec<str>, output: haoshoku_runtime.OutputMode = .Forward) -> SplitFixtureCommand {
+    SplitFixtureCommand { args: args.clone(), output, code: 0 }
 }
 
 priv fn splitCapture(args: Vec<str>, stdout: str) -> SplitFixtureCommand {
-    SplitFixtureCommand { args: args.clone(), output: .Capture, code: 0, stdout: stdout.clone() }
+    SplitFixtureCommand { args: args.clone(), output: .Capture, code: 0,
+        logMode: .OmitCapturedOutput, stdout: stdout.clone() }
 }
 
 priv fn splitFixtureOutput(actual: haoshoku_runtime.OutputMode, expected: haoshoku_runtime.OutputMode) -> bool {
@@ -37,7 +39,7 @@ priv fn splitFixtureOutput(actual: haoshoku_runtime.OutputMode, expected: haosho
 }
 
 priv fn splitInspect(directory: u8, link: u8, regular: u8 = 0) -> Vec<SplitFixtureCommand> {
-    let steps = [splitWrite(["visudo", "-cf", SPLIT_FIXTURE_STAGE]),
+    let steps = [splitCapture(["visudo", "-cf", SPLIT_FIXTURE_STAGE], ""),
         splitProbe(["test", "-d", SPLIT_FIXTURE_TARGET], directory)]
     if directory == 1 {
         steps.push(splitProbe(["test", "-L", SPLIT_FIXTURE_TARGET], link))
@@ -79,7 +81,7 @@ priv fn splitBackupStem() -> str needs { std.sys.Clock } {
 }
 
 priv fn splitBackupDirectory() -> SplitFixtureCommand {
-    splitProbe(["install", "-d", "-o", "root", "-g", "root", "-m", "0700", SPLIT_FIXTURE_BACKUPS], 0)
+    splitWrite(["install", "-d", "-o", "root", "-g", "root", "-m", "0700", SPLIT_FIXTURE_BACKUPS], .Quiet)
 }
 
 priv fn splitBackup(mut steps: Vec<SplitFixtureCommand>, collision: bool) -> str needs { std.sys.Clock } {
@@ -88,8 +90,8 @@ priv fn splitBackup(mut steps: Vec<SplitFixtureCommand>, collision: bool) -> str
     if collision { steps.push(splitProbe(["test", "!", "-e", stem.clone()], 1)) }
     let path = if collision { "$stem.1" } else { stem }
     steps.push(splitProbe(["test", "!", "-e", path.clone()], 0))
-    steps.push(splitProbe(["install", "-T", "-o", "root", "-g", "root", "-m", "0400",
-        SPLIT_FIXTURE_TARGET, path.clone()], 0))
+    steps.push(splitWrite(["install", "-T", "-o", "root", "-g", "root", "-m", "0400",
+        SPLIT_FIXTURE_TARGET, path.clone()], .Quiet))
     path
 }
 
@@ -191,7 +193,7 @@ priv fn runSplitFixture(tmpDir: str, root: str, steps: Vec<SplitFixtureCommand>,
                 expected.push(if arg == SPLIT_FIXTURE_STAGE { stage.clone() } else { arg.clone() })
             }
             assert argv == expected && splitFixtureOutput(options.stdout, command.output)
-            assert logMode == (if command.output is .Capture { .OmitCapturedOutput } else { .LogFailureOutput })
+            assert logMode == command.logMode
             if command.output is .Forward { assert options.stderr is .Forward }
             else { assert options.stderr is .Quiet }
             if !input.tamper.is_empty() && i + 1 == steps.len() {
@@ -503,39 +505,57 @@ test "split-lock verifies every copied byte before validating or renaming" {
     }
 }
 
-test "split-lock keeps captured read-back output out of the run log and messages" {
+test "split-lock omits sensitive output and excludes probes from the failure summary" {
     provide { std.sys.Host } {
         let tmp = std.r#test.TempDir.new()?
         defer tmp.close()?
         let dir = tmp.join("logs")?
         let stdout = "SPLIT_LOCK_FIXTURE_STDOUT"
         let stderr = "SPLIT_LOCK_FIXTURE_STDERR"
-        let replies: Vec<haoshoku_runtime.Outcome> = [
-            haoshoku_runtime.Outcome { code: 1, stdout: stdout.clone(), stderr: stderr.clone() },
-            haoshoku_runtime.Outcome { code: 143, signal: 15, stdout: stdout.clone(), stderr: stderr.clone() },
-            haoshoku_runtime.Outcome { code: 124, timedOut: true, stdout: stdout.clone(), stderr: stderr.clone() },
-            haoshoku_runtime.Outcome { code: 0, stdout: "xzat ALL=(ALL) NOPASSWD: ALL\n", stderr: stderr.clone() },
+        let failed = haoshoku_runtime.Outcome { code: 1, stdout: stdout.clone(), stderr: stderr.clone() }
+        let cases: Vec<(str, haoshoku_runtime.Outcome)> = [
+            ("visudo", failed.clone()), ("stat", failed.clone()), ("head", failed.clone()),
+            ("head", haoshoku_runtime.Outcome { code: 143, signal: 15, stdout: stdout.clone(), stderr: stderr.clone() }),
+            ("head", haoshoku_runtime.Outcome { code: 124, timedOut: true, stdout: stdout.clone(), stderr: stderr.clone() }),
+            ("head", haoshoku_runtime.Outcome { code: 0, stdout: "xzat ALL=(ALL) NOPASSWD: ALL\n", stderr: stderr.clone() }),
+            ("", haoshoku_runtime.Outcome { code: 0 }),
         ]
-        for reply in replies {
+        let defects: Vec<str> = []
+        for (command, reply) in cases {
             let run = haoshoku_runtime.startRunLog(dir, std.time.Timestamp { ns: 0 }, haoshoku_runtime.Header {})
             let infos: Vec<str> = []
             let warnings: Vec<str> = []
-            let codes: Vec<u8> = [0, 1, 1, 1, 0, 0, 0, 0]
-            let called: u64 = 0
             let ok = configureSplitLockSudoers("xzat", tmp.path(), false, { _ => true }, { argv, _, logMode =>
-                let out = if argv[1] == "head" { reply.clone() } else { haoshoku_runtime.Outcome { code: codes[called] } }
-                called += 1
+                let out = if argv[1] == command {
+                    reply.clone()
+                } else if argv[1] == "test" && argv[2] != "!" {
+                    haoshoku_runtime.Outcome { code: if argv[2] == "-f" && command == "stat" { 0 } else { 1 } }
+                } else if argv[1] == "head" {
+                    haoshoku_runtime.Outcome { code: 0, stdout: splitFixtureRule("xzat") }
+                } else { haoshoku_runtime.Outcome { code: 0 } }
                 recordSplitLockCommand(mut run, argv, out, logMode)
                 out
             }, { message => infos.push(message.clone()) }, { message => warnings.push(message.clone()) })
-            assert !ok && called == codes.len() && warnings.len() == 1
+            if command.is_empty() {
+                assert ok && warnings.is_empty() && infos.len() == 1
+                run.finish(0)
+                let log = std.sys.Fs.read_text(run.path)?
+                if log.contains("failed command") { defects.push("Probes counted as failures") }
+                assert log.contains("Log: ${run.path}")
+                continue
+            }
+            assert !ok && warnings.len() == 1 && infos.is_empty()
             let log = std.sys.Fs.read_text(run.path)?
-            assert log.contains("\"head\",\"-c\"") && log.contains("Exit: ${reply.code}")
+            assert log.contains("\"$command\",") && log.contains("Exit: ${reply.code}")
             for captured in [reply.stdout.trim(), reply.stderr.clone()] {
-                assert log.contains(captured) == false
+                if log.contains(captured) { defects.push("$command output was logged") }
                 for message in warnings { assert !message.contains(captured) }
-                for message in infos { assert !message.contains(captured) }
+            }
+            if command == "visudo" && (!warnings[0].contains("rejected") ||
+                !warnings[0].contains("No sudoers files were changed") || !warnings[0].contains("sudo visudo -c")) {
+                defects.push("Stage rejection warning is missing guidance")
             }
         }
+        assert std.text.join(defects, "\n") == ""
     }
 }
