@@ -1,0 +1,246 @@
+namespace haoshoku_omarchy
+
+priv fn pluginFixtureMode(path: str) -> u32 needs { std.sys.Fs } fails { std.sys.IoError } {
+    haoshoku_files.settingMode(haoshoku_files.followSettingPath(path)?)
+}
+
+/// The mode a plain create gives under this process's umask, so 0644 under 022.
+priv fn pluginFixtureNewMode() -> u32 needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let status = std.sys.Fs.read_text("/proc/self/status")?
+    let mask: u32 = 0
+    for line in status.lines() {
+        if !line.starts_with("Umask:") { continue }
+        for c in line.chars() { if c >= 48 && c <= 55 { mask = mask * 8 + (c - 48) } }
+    }
+    0o666 & ~mask
+}
+
+priv fn pluginFixtureAppend(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .Append, 0o666)?
+    defer std.sys.Fs.close(move fd)?
+    std.sys.Fs.write_all(fd, b"added\n")?
+}
+
+test "append open follows links, creates a missing target and keeps an existing mode" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close()?
+        let root = temp.path()
+        for (name, before, mode) in [("missing", "", pluginFixtureNewMode()?), ("kept", "mine\n", 0o600u32)] {
+            let target = "$root/$name"
+            let link = "$root/$name-link"
+            if name == "kept" {
+                std.sys.write_text(target, before)?
+                backupFixtureMode(target, mode)?
+            }
+            std.sys.Fs.symlink(target, link)?
+            pluginFixtureAppend(link)?
+            assert std.sys.Fs.read_text(target)? == "${before}added\n"
+            assert pluginFixtureMode(target)? == mode
+            assert std.sys.Fs.lstat(link)?.kind is .Symlink && std.sys.Fs.read_link(link)? == target
+        }
+    }
+}
+
+priv const PLUGIN_ACTION_TEXT: str = "[[action]]\nname = \"Transcribe with Superwhisper\"\ncommand = \"haoshoku-meeting-superwhisper\"\n"
+
+priv fn recorderFixturePath(home: str) -> str { "$home/.config/omarchy-meeting-recorder/config.toml" }
+
+priv fn recorderFixture(home: str, bytes: Vec<u8>, mode: u32) -> str
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = recorderFixturePath(home)
+    std.sys.Fs.make_dir_all(haoshoku_files.settingParent(path)?)?
+    std.sys.Fs.write(path, bytes)?
+    backupFixtureMode(path, mode)?
+    path
+}
+
+/// Stops a write after ten bytes, as a full disk does, or refuses a rename.
+priv layer PluginFault: std.sys.Fs needs { std.sys.Fs } {
+    fn write_all(fd: std.os.Fd, bytes: [u8]) fails { std.sys.IoError } {
+        std.sys.Fs.write_all(fd, bytes[0..10])?
+        fail std.sys.io(.Other { code: 28 }, "")
+    }
+    fn rename(r#from: str, to: str) fails { std.sys.IoError } { fail std.sys.io(.NotPermitted, r#from) }
+    ..
+}
+
+test "recorder action creates a missing config and a rerun changes nothing" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close()?
+        let path = recorderFixturePath(temp.path())
+        assert ensureMeetingRecorderSuperwhisperAction(temp.path())?
+        assert std.sys.Fs.read_text(path)? == PLUGIN_ACTION_TEXT
+        assert pluginFixtureMode(path)? == pluginFixtureNewMode()?
+        assert !ensureMeetingRecorderSuperwhisperAction(temp.path())?
+        assert std.sys.Fs.read_text(path)? == PLUGIN_ACTION_TEXT
+    }
+}
+
+test "recorder action keeps the config bytes and mode and separates with one blank line" {
+    provide { std.sys.Host } {
+        let cases: Vec<(Vec<u8>, str)> = [
+            (std.bytes.of_str(""), ""),
+            (std.bytes.of_str("a = 1"), "\n\n"),
+            (std.bytes.of_str("a = 1\n"), "\n"),
+            (std.bytes.of_str("a = 1\n\n"), ""),
+            ([255u8, 254, 97, 10], "\n"),
+        ]
+        for (before, separator) in cases {
+            let temp = std.r#test.TempDir.new()?
+            defer temp.close()?
+            let path = recorderFixture(temp.path(), before, 0o600)?
+            assert ensureMeetingRecorderSuperwhisperAction(temp.path())?
+            let after = std.sys.Fs.read(path)?
+            assert after.slice(0, before.len()) == before
+            assert after.slice(before.len(), after.len()) == std.bytes.of_str("$separator$PLUGIN_ACTION_TEXT")
+            assert pluginFixtureMode(path)? == 0o600
+            assert !ensureMeetingRecorderSuperwhisperAction(temp.path())?
+        }
+    }
+}
+
+test "recorder action needs write access only when it has something to add" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close()?
+        let configured = std.bytes.of_str("# mine\ncommand = \"haoshoku-meeting-superwhisper --fast\"")
+        let path = recorderFixture(temp.path(), configured, 0o400)?
+        assert !ensureMeetingRecorderSuperwhisperAction(temp.path())?
+        assert std.sys.Fs.read(path)? == configured && pluginFixtureMode(path)? == 0o400
+
+        let other = std.r#test.TempDir.new()?
+        defer other.close()?
+        let locked = recorderFixture(other.path(), std.bytes.of_str("# mine\n"), 0o400)?
+        let refused = (try ensureMeetingRecorderSuperwhisperAction(other.path())).err()
+        assert refused == .Some(std.sys.io(.Denied, locked))
+        assert std.sys.Fs.read_text(locked)? == "# mine\n" && pluginFixtureMode(locked)? == 0o400
+    }
+}
+
+test "recorder action writes through a linked config and a linked folder" {
+    provide { std.sys.Host } {
+        for linked in ["config", "missing config", "folder"] {
+            let temp = std.r#test.TempDir.new()?
+            defer temp.close()?
+            let home = temp.path()
+            let path = recorderFixturePath(home)
+            let folder = haoshoku_files.settingParent(path)?
+            let dotfiles = "$home/dotfiles"
+            std.sys.Fs.make_dir_all(dotfiles)?
+            std.sys.Fs.make_dir_all("$home/.config")?
+            let (link, target) = if linked == "folder" { (folder.clone(), dotfiles.clone()) }
+                else { (path.clone(), "$dotfiles/config.toml") }
+            if linked != "folder" { std.sys.Fs.make_dir_all(folder)? }
+            if linked != "missing config" { std.sys.write_text("$dotfiles/config.toml", "a = 1\n\n")? }
+            std.sys.Fs.symlink(target, link)?
+            assert ensureMeetingRecorderSuperwhisperAction(home)?
+            let before = if linked == "missing config" { "" } else { "a = 1\n\n" }
+            assert std.sys.Fs.read_text("$dotfiles/config.toml")? == "$before$PLUGIN_ACTION_TEXT"
+            assert std.sys.Fs.lstat(link)?.kind is .Symlink && std.sys.Fs.read_link(link)? == target
+            assert !ensureMeetingRecorderSuperwhisperAction(home)?
+        }
+    }
+}
+
+test "recorder action keeps the config and names it when the write stops early" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close()?
+        let path = recorderFixture(temp.path(), std.bytes.of_str("a = 1\n"), 0o600)?
+        provide { PluginFault } {
+            let failed = (try ensureMeetingRecorderSuperwhisperAction(temp.path())).err()
+            assert failed == .Some(std.sys.io(.Other { code: 28 }, path))
+        }
+        assert std.sys.Fs.read_text(path)? == "a = 1\n\n[[action]"
+    }
+}
+
+/// A home with the packaged plugin folder, returned as home, plugins folder and source.
+priv fn localPluginFixture(root: str) -> (str, str, str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let source = "$root/packaged/mine.bar"
+    std.sys.Fs.make_dir_all(source)?
+    std.sys.Fs.make_dir_all("$root/.config/omarchy")?
+    (root.clone(), "$root/.config/omarchy/plugins", source)
+}
+
+test "local plugin links once and reports a missing source before touching the home" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close()?
+        let (home, plugins, source) = localPluginFixture(temp.path())?
+        assert linkLocalPlugin(home, "mine.bar", "$source-gone")? == .SourceMissing
+        assert !std.sys.Fs.exists(plugins)?
+        assert linkLocalPlugin(home, "mine.bar", source)? == .Ready
+        let link = "$plugins/mine.bar"
+        assert std.sys.Fs.read_link(link)? == source
+        let first = std.sys.Fs.lstat(link)?.inode
+        assert linkLocalPlugin(home, "mine.bar", source)? == .Ready
+        assert std.sys.Fs.lstat(link)?.inode == first
+        assert std.sys.Fs.list(plugins)?.len() == 1
+    }
+}
+
+test "local plugin replaces outdated links and keeps personal entries" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close()?
+        let (home, plugins, source) = localPluginFixture(temp.path())?
+        let old = "$home/old"
+        std.sys.Fs.make_dir_all("$plugins/folder")?
+        std.sys.Fs.make_dir_all(old)?
+        std.sys.write_text("$old/keep", "mine")?
+        std.sys.write_text("$plugins/folder/keep", "mine")?
+        std.sys.write_text("$plugins/file", "mine")?
+        std.sys.Fs.symlink(old, "$plugins/working")?
+        std.sys.Fs.symlink("$home/gone", "$plugins/broken")?
+        // An earlier run stopped between creating this link and the rename.
+        std.sys.Fs.symlink("$home/gone", "$plugins/stopped")?
+        std.sys.Fs.symlink(source, "$plugins/.stopped.haoshoku-link")?
+        for id in ["folder", "file", "working", "broken", "stopped"] {
+            assert linkLocalPlugin(home, id, source)? == .Ready
+        }
+        for id in ["working", "broken", "stopped"] { assert std.sys.Fs.read_link("$plugins/$id")? == source }
+        assert std.sys.Fs.read_text("$plugins/folder/keep")? == "mine"
+        assert std.sys.Fs.read_text("$plugins/file")? == "mine"
+        assert std.sys.Fs.read_text("$old/keep")? == "mine"
+        assert std.sys.Fs.list(plugins)?.len() == 5
+    }
+}
+
+test "local plugin keeps the old link and another owner's entry when a replacement fails" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close()?
+        let (home, plugins, source) = localPluginFixture(temp.path())?
+        let link = "$plugins/mine.bar"
+        std.sys.Fs.make_dir_all(plugins)?
+        std.sys.Fs.symlink("$home/gone", link)?
+        provide { PluginFault } {
+            assert (try linkLocalPlugin(home, "mine.bar", source)).err() == .Some(std.sys.io(.NotPermitted, link))
+        }
+        assert std.sys.Fs.read_link(link)? == "$home/gone" && std.sys.Fs.list(plugins)?.len() == 1
+
+        let stage = "$plugins/.mine.bar.haoshoku-link"
+        std.sys.write_text(stage, "mine")?
+        assert (try linkLocalPlugin(home, "mine.bar", source)).err() == .Some(std.sys.io(.Exists, stage))
+        assert std.sys.Fs.read_text(stage)? == "mine" && std.sys.Fs.read_link(link)? == "$home/gone"
+    }
+}
+
+test "local plugin follows a linked plugins folder and fails on a broken one" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close()?
+        let (home, plugins, source) = localPluginFixture(temp.path())?
+        let dotfiles = "$home/dotfiles"
+        std.sys.Fs.symlink(dotfiles, plugins)?
+        assert (try linkLocalPlugin(home, "mine.bar", source)).is_err()
+        assert !std.sys.Fs.exists(dotfiles)? && std.sys.Fs.read_link(plugins)? == dotfiles
+        std.sys.Fs.make_dir_all(dotfiles)?
+        assert linkLocalPlugin(home, "mine.bar", source)? == .Ready
+        assert std.sys.Fs.read_link("$dotfiles/mine.bar")? == source
+        assert std.sys.Fs.read_link(plugins)? == dotfiles
+    }
+}
