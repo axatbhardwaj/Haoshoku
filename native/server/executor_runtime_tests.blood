@@ -1,0 +1,146 @@
+namespace haoshoku_server
+
+test "fresh preflight verifies clean ok, exposed vs conflict, timeouts, and zero raw output" {
+    let calls: Vec<RecordedCall> = []
+    let ok = preflightExecutorRuntime("/srv/executor", .None, { argv, opts =>
+        calls.push(RecordedCall { argv: argv.clone(), options: opts.clone() })
+        execRunOut("")
+    })
+    assert ok is .Ok && calls.len() == 2
+    let firstArgv = calls[0].argv.clone()
+    let secondArgv = calls[1].argv.clone()
+    assert firstArgv == ["docker", "ps", "-a", "--format", "{{json .}}"]
+    assert secondArgv == ["ss", "-H", "-ltn", "sport = :4788"]
+    for call in calls {
+        assert call.options.timeoutMs == 60000 && call.options.ignoreInput
+        assert call.options.stdout is .Capture && call.options.stderr is .Quiet
+    }
+
+    let cases: Vec<(str, str, str, str)> = [
+        ("ss-v4-exposed", "", "LISTEN 0 4096 0.0.0.0:4788 0.0.0.0:*", "exposed"),
+        ("ss-v6-exposed", "", "LISTEN 0 4096 [::]:4788 [::]:*", "exposed"),
+        ("other-exposed", r#"{"Names":"other","Ports":"0.0.0.0:4788->80/tcp"}"#, "", "exposed"),
+        ("named-exposed", r#"{"Names":"executor-selfhost","Ports":"0.0.0.0:4788->4788/tcp"}"#, "", "exposed"),
+        ("ss-loopback", "", TEST_SS_LOOPBACK, "conflict"),
+        ("other-loopback", r#"{"Names":"other","Ports":"127.0.0.1:4788->80/tcp"}"#, "", "conflict"),
+        ("named-stopped", r#"{"Names":"executor-selfhost","Ports":""}"#, "", "conflict"),
+        ("malformed-ps", r#"{"Names":123,"Ports":""}"#, "", "conflict"),
+        ("bad-json-ps", "{not-json:$TEST_EXEC_SECRET_OUT", "", "conflict"),
+    ]
+    for (_, psOut, ssOut, want) in cases {
+        let res = preflightExecutorRuntime("/srv/executor", .None, { argv, _ =>
+            if argv[0] == "docker" { execRunOut(psOut) } else { execRunOut(ssOut) }
+        })
+        let detail = execPreflightDetail(res)
+        assert !detail.contains(TEST_EXEC_SECRET_OUT) && !detail.contains(TEST_EXEC_SECRET_ERR)
+        if want == "exposed" { assert res is .Exposed(_) } else { assert res is .Conflict(_) }
+    }
+
+    let psTimeout = preflightExecutorRuntime("/srv/executor", .None, { _, _ => execRunOut(TEST_EXEC_SECRET_OUT, 124, true) })
+    assert psTimeout is .TimedOut(m) && !m.contains(TEST_EXEC_SECRET_OUT) && !m.contains(TEST_EXEC_SECRET_ERR)
+    let ssTimeout = preflightExecutorRuntime("/srv/executor", .None, { argv, _ =>
+        if argv[0] == "ss" { execRunOut(TEST_EXEC_SECRET_OUT, 124, true) } else { execRunOut("") }
+    })
+    assert ssTimeout is .TimedOut(m) && !m.contains(TEST_EXEC_SECRET_OUT) && !m.contains(TEST_EXEC_SECRET_ERR)
+    let psFail = preflightExecutorRuntime("/srv/executor", .None, { _, _ => execRunOut(TEST_EXEC_SECRET_OUT, 1) })
+    assert psFail is .Conflict(m) && !m.contains(TEST_EXEC_SECRET_OUT) && !m.contains(TEST_EXEC_SECRET_ERR)
+}
+
+test "managed preflight verifies valid identity, exact inspect format, and timeouts" {
+    let dir = "/srv/executor"
+    let calls: Vec<RecordedCall> = []
+    let ok = preflightExecutorRuntime(dir, .Some(TEST_EXEC_DIGEST), { argv, opts =>
+        calls.push(RecordedCall { argv: argv.clone(), options: opts.clone() })
+        if argv[0] == "ss" { return execRunOut(TEST_SS_LOOPBACK) }
+        if argv[1] == "ps" { return execRunOut(TEST_PS_LOOPBACK) }
+        execRunOut(execValidInspect(dir))
+    })
+    assert ok is .Ok && calls.len() == 3
+    let fmt = calls[2].argv[4]
+    assert calls[2].argv[0] == "docker" && calls[2].argv[1] == "inspect" && calls[2].argv[2] == "executor-selfhost"
+    assert calls[2].argv[3] == "--format" && !fmt.contains(".Config.Env")
+    assert fmt == r#"{"image":{{json .Config.Image}},"user":{{json .Config.User}},"running":{{json .State.Running}},"ports":{{json .HostConfig.PortBindings}},"mounts":{{json .Mounts}},"labels":{{json .Config.Labels}}}"#
+
+    let inspectTimeout = preflightExecutorRuntime(dir, .Some(TEST_EXEC_DIGEST), { argv, _ =>
+        if argv[0] == "ss" { return execRunOut(TEST_SS_LOOPBACK) }
+        if argv[1] == "ps" { return execRunOut(TEST_PS_LOOPBACK) }
+        execRunOut(TEST_EXEC_SECRET_OUT, 124, true)
+    })
+    assert inspectTimeout is .TimedOut(m) && !m.contains(TEST_EXEC_SECRET_OUT) && !m.contains(TEST_EXEC_SECRET_ERR)
+}
+
+test "managed preflight detects all 21 container identity defects with exposed vs conflict" {
+    let dir = "/srv/executor"
+    let base = execValidInspect(dir)
+    let src = std.json.encode(std.path.join(dir, "data"))
+    let srcOther = std.json.encode("${std.path.join(dir, "data")}-other")
+    let defects: Vec<(str, str, str, str, str)> = [
+        ("image", TEST_PS_LOOPBACK, TEST_SS_LOOPBACK, base.replace(TEST_EXEC_DIGEST, EXECUTOR_IMAGE), "conflict"),
+        ("running", TEST_PS_LOOPBACK, TEST_SS_LOOPBACK, base.replace("\"running\":true", "\"running\":false"), "conflict"),
+        ("user", TEST_PS_LOOPBACK, TEST_SS_LOOPBACK, base.replace("\"65532:65532\"", "\"0:0\""), "conflict"),
+        ("ports-parent", TEST_PS_LOOPBACK, TEST_SS_LOOPBACK, base.replace(r#"{"4788/tcp":[{"HostIp":"127.0.0.1","HostPort":"4788"}]}"#, "null"), "conflict"),
+        ("port-key-count", TEST_PS_LOOPBACK, TEST_SS_LOOPBACK, base.replace(r#"{"4788/tcp":[{"HostIp":"127.0.0.1","HostPort":"4788"}]}"#, r#"{"4788/tcp":[{"HostIp":"127.0.0.1","HostPort":"4788"}],"9999/tcp":[]}"#), "exposed"),
+        ("bindings-parent", TEST_PS_LOOPBACK, TEST_SS_LOOPBACK, base.replace(r#"[{"HostIp":"127.0.0.1","HostPort":"4788"}]"#, "null"), "conflict"),
+        ("binding-count", TEST_PS_LOOPBACK, TEST_SS_LOOPBACK, base.replace(r#"[{"HostIp":"127.0.0.1","HostPort":"4788"}]"#, r#"[{"HostIp":"127.0.0.1","HostPort":"4788"},{"HostIp":"127.0.0.1","HostPort":"4788"}]"#), "exposed"),
+        ("binding-host-ip", TEST_PS_LOOPBACK, TEST_SS_LOOPBACK, base.replace("\"HostIp\":\"127.0.0.1\"", "\"HostIp\":\"0.0.0.0\""), "exposed"),
+        ("binding-host-port", TEST_PS_LOOPBACK, TEST_SS_LOOPBACK, base.replace("\"HostPort\":\"4788\"", "\"HostPort\":\"4789\""), "conflict"),
+        ("mounts-parent", TEST_PS_LOOPBACK, TEST_SS_LOOPBACK, base.replace("[{\"Type\":\"bind\",\"Source\":$src,\"Destination\":\"/data\",\"RW\":true}]", "null"), "conflict"),
+        ("mounts-empty", TEST_PS_LOOPBACK, TEST_SS_LOOPBACK, base.replace("[{\"Type\":\"bind\",\"Source\":$src,\"Destination\":\"/data\",\"RW\":true}]", "[]"), "conflict"),
+        ("mount-count", TEST_PS_LOOPBACK, TEST_SS_LOOPBACK, base.replace("[{\"Type\":\"bind\",\"Source\":$src,\"Destination\":\"/data\",\"RW\":true}]", "[{\"Type\":\"bind\",\"Source\":$src,\"Destination\":\"/data\",\"RW\":true},{\"Type\":\"bind\",\"Source\":$src,\"Destination\":\"/data\",\"RW\":true}]"), "conflict"),
+        ("mount-type", TEST_PS_LOOPBACK, TEST_SS_LOOPBACK, base.replace("\"Type\":\"bind\"", "\"Type\":\"volume\""), "conflict"),
+        ("mount-source", TEST_PS_LOOPBACK, TEST_SS_LOOPBACK, base.replace("\"Source\":$src", "\"Source\":$srcOther"), "conflict"),
+        ("mount-destination", TEST_PS_LOOPBACK, TEST_SS_LOOPBACK, base.replace("\"Destination\":\"/data\"", "\"Destination\":\"/other\""), "conflict"),
+        ("mount-rw", TEST_PS_LOOPBACK, TEST_SS_LOOPBACK, base.replace("\"RW\":true", "\"RW\":false"), "conflict"),
+        ("labels-parent", TEST_PS_LOOPBACK, TEST_SS_LOOPBACK, base.replace(r#"{"com.docker.compose.project":"haoshoku-executor","com.docker.compose.service":"executor"}"#, "null"), "conflict"),
+        ("compose-project", TEST_PS_LOOPBACK, TEST_SS_LOOPBACK, base.replace("\"haoshoku-executor\"", "\"other\""), "conflict"),
+        ("compose-service", TEST_PS_LOOPBACK, TEST_SS_LOOPBACK, base.replace("\"executor\"", "\"other\""), "conflict"),
+        ("named-container", r#"{"Names":"other","Ports":""}"#, TEST_SS_LOOPBACK, base.clone(), "conflict"),
+        ("listener-address", TEST_PS_LOOPBACK, "LISTEN 0 4096 0.0.0.0:4788 0.0.0.0:*", base.clone(), "exposed"),
+    ]
+    assert defects.len() == 21
+    for (_, psOut, ssOut, inspectOut, want) in defects {
+        let res = preflightExecutorRuntime(dir, .Some(TEST_EXEC_DIGEST), { argv, _ =>
+            if argv[0] == "ss" { execRunOut(ssOut) }
+            else if argv[1] == "ps" { execRunOut(psOut) }
+            else { execRunOut(inspectOut) }
+        })
+        if want == "exposed" { assert res is .Exposed(_) } else { assert res is .Conflict(_) }
+    }
+}
+
+test "exposure priority over identity mismatch, stopped container not exposed, and ipv6 or malformed inspect" {
+    let dir = "/srv/executor"
+    let base = execValidInspect(dir)
+    let bothWrongAndExposed = base.replace(TEST_EXEC_DIGEST, EXECUTOR_IMAGE).replace("\"HostIp\":\"127.0.0.1\"", "\"HostIp\":\"0.0.0.0\"")
+    let r1 = preflightExecutorRuntime(dir, .Some(TEST_EXEC_DIGEST), { argv, _ =>
+        if argv[0] == "ss" { execRunOut(TEST_SS_LOOPBACK) }
+        else if argv[1] == "ps" { execRunOut(TEST_PS_LOOPBACK) }
+        else { execRunOut(bothWrongAndExposed) }
+    })
+    assert r1 is .Exposed(_)
+
+    let stoppedWide = base.replace("\"running\":true", "\"running\":false").replace("\"HostIp\":\"127.0.0.1\"", "\"HostIp\":\"0.0.0.0\"")
+    let r2 = preflightExecutorRuntime(dir, .Some(TEST_EXEC_DIGEST), { argv, _ =>
+        if argv[0] == "ss" { execRunOut("") }
+        else if argv[1] == "ps" { execRunOut(r#"{"Names":"executor-selfhost","Ports":""}"#) }
+        else { execRunOut(stoppedWide) }
+    })
+    assert r2 is .Conflict(_)
+
+    let multiSs = "$TEST_SS_LOOPBACK\nLISTEN 0 4096 [::]:4788 [::]:*"
+    let r3 = preflightExecutorRuntime(dir, .Some(TEST_EXEC_DIGEST), { argv, _ =>
+        if argv[0] == "ss" { execRunOut(multiSs) } else { execRunOut(TEST_PS_LOOPBACK) }
+    })
+    assert r3 is .Exposed(_)
+
+    let multiPs = "{\"Names\":\"a\",\"Ports\":\"127.0.0.1:4788->80/tcp\"}\n{\"Names\":\"b\",\"Ports\":\"[::]:4788->4788/tcp\"}"
+    let r4 = preflightExecutorRuntime(dir, .Some(TEST_EXEC_DIGEST), { _, _ => execRunOut(multiPs) })
+    assert r4 is .Exposed(_)
+
+    let badInspect = preflightExecutorRuntime(dir, .Some(TEST_EXEC_DIGEST), { argv, _ =>
+        if argv[0] == "ss" { execRunOut(TEST_SS_LOOPBACK) }
+        else if argv[1] == "ps" { execRunOut(TEST_PS_LOOPBACK) }
+        else { execRunOut(r#"{"image":"\uD800"}"#) }
+    })
+    assert badInspect is .Conflict(m) && !m.contains("D800")
+}
