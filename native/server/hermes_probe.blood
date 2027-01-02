@@ -1,0 +1,123 @@
+namespace haoshoku_server
+
+const HERMES_PROBE: str = r##"
+import json
+import os
+import sys
+from pathlib import Path
+
+mode = sys.argv[1]
+home = Path(sys.argv[2])
+
+def private_env():
+    values = {}
+    try:
+        for raw in (home / ".env").read_text(encoding="utf-8").splitlines():
+            line = raw.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            if line.startswith("export "):
+                line = line[7:].lstrip()
+            key, value = line.split("=", 1)
+            value = value.strip()
+            if len(value) >= 2 and value[0] == value[-1] and value[0] in "'\"":
+                value = value[1:-1]
+            values[key.strip()] = value
+    except (OSError, UnicodeError):
+        pass
+    return values
+
+def telegram_identity():
+    import yaml
+    data = yaml.safe_load((home / "config.yaml").read_text(encoding="utf-8")) or {}
+    telegram = ((data.get("platforms") or {}).get("telegram") or {})
+    channel = telegram.get("home_channel") or {}
+    chat_id = channel.get("chat_id") if isinstance(channel, dict) else None
+    env = private_env()
+    chat_id = env.get("TELEGRAM_HOME_CHANNEL") or chat_id
+    users = [item.strip() for item in env.get("TELEGRAM_ALLOWED_USERS", "").split(",") if item.strip()]
+    if len(users) != 1 or str(chat_id or "").strip() != users[0]:
+        return None
+    return {"chatId": users[0], "userId": users[0]}
+
+def telegram_credentials():
+    return {"ready": bool(private_env().get("TELEGRAM_BOT_TOKEN", "").strip())}
+
+def gateway_activity():
+    from gateway.control_socket import query_gateway_control
+    status = query_gateway_control(home, "status")
+    if not isinstance(status, dict) or status.get("gateway_state") != "running":
+        return {"activity": "unknown"}
+    try:
+        active = max(0, int(status.get("active_agents", 0)))
+    except (TypeError, ValueError):
+        return {"activity": "unknown"}
+    return {"activity": "busy" if active else "idle"}
+
+try:
+    if mode == "telegram-identity":
+        result = telegram_identity()
+    elif mode == "telegram-credentials":
+        result = telegram_credentials()
+    else:
+        result = gateway_activity()
+except Exception:
+    if mode == "telegram-identity":
+        result = None
+    elif mode == "telegram-credentials":
+        result = {"ready": False}
+    else:
+        result = {"activity": "unknown"}
+print(json.dumps(result, separators=(",", ":")))
+"##
+
+priv enum ProbeOutcome { TimedOut, Failed, Json(str) }
+
+priv fn runHermesProbe(mode: str, hermesHome: str, pythonCandidates: Vec<str>, env: Vec<str>,
+    runner: (Vec<str>, haoshoku_runtime.Options) -> haoshoku_runtime.Outcome) -> ProbeOutcome
+    needs { std.sys.Fs } {
+    let python: Option<str> = .None
+    for candidate in pythonCandidates {
+        if executableAt(candidate) is .Some(found) { python = .Some(found); break }
+    }
+    let .Some(pythonPath) = python else { return .Failed }
+    let out = runner([pythonPath, "-c", HERMES_PROBE, mode.clone(), hermesHome.clone()],
+        haoshoku_runtime.Options { env: .Some(withEnv(env, "HERMES_HOME", hermesHome)),
+            ignoreInput: true, timeoutMs: CHECK_TIMEOUT_MS, stdout: .Capture, stderr: .Quiet })
+    if out.timedOut { return .TimedOut }
+    if out.code != 0 || out.signal != 0 || out.stdoutCapped { return .Failed }
+    .Json(out.stdout)
+}
+
+fn checkProbe(mode: str, hermesHome: str, pythonCandidates: Vec<str>, env: Vec<str>,
+    runner: (Vec<str>, haoshoku_runtime.Options) -> haoshoku_runtime.Outcome,
+    validate: str -> bool, guidance: str, error: str -> ()) -> bool needs { std.sys.Fs } {
+    match runHermesProbe(mode, hermesHome, pythonCandidates, env, runner) {
+        .TimedOut => { error("Hermes $mode check timed out after 60 seconds; readiness is not confirmed."); false },
+        .Json(body) => { if validate(body) { true } else { error(guidance); false } },
+        .Failed => { error(guidance); false },
+    }
+}
+
+fn probeReady(body: str) -> bool {
+    let .Some(doc) = parseJsonObject(body) else { return false }
+    let .Some(ready) = doc.get_view("ready") else { return false }
+    ready.as_bool() == .Some(true)
+}
+
+fn probeIdentityValid(body: str) -> bool {
+    let .Some(doc) = parseJsonObject(body) else { return false }
+    let .Some(rawUser) = doc.get_view("userId") else { return false }
+    let .Some(rawChat) = doc.get_view("chatId") else { return false }
+    let .Some(userStr) = rawUser.as_str() else { return false }
+    let .Some(chatStr) = rawChat.as_str() else { return false }
+    let userId = userStr.trim()
+    isAsciiDigits(userId) && chatStr.trim() == userId
+}
+
+fn probeGatewayRunning(body: str) -> bool {
+    let .Some(doc) = parseJsonObject(body) else { return false }
+    let .Some(raw) = doc.get_view("activity") else { return false }
+    let .Some(activity) = raw.as_str() else { return false }
+    activity == "idle" || activity == "busy"
+}
