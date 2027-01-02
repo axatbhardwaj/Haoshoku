@@ -27,7 +27,8 @@ pub fn configureFishShell(inputs: FishSetupInputs, hasCommand: str -> bool,
     }
     let fish = whichFish()
     let pathValid = validFishShellPath(fish)
-    let loginIssue: Option<str> = if changeShell { fishLoginIssue(inputs, fish, pathValid) } else { .None }
+    let loginIssue: Option<str> =
+        if changeShell { fishLoginIssue(inputs, fishInstalled, fish, pathValid) } else { .None }
     let fishStarted = pathValid && setupStepSucceeded(runner([fish.clone(), "-c", "true"],
         haoshoku_runtime.Options { env: inputs.env.clone(), ignoreInput: true, timeoutMs: 10000 }))
     let shellChanged = changeShell && changeFishLogin(inputs, fish, loginIssue, fishStarted, runner, info, warn)
@@ -109,8 +110,9 @@ priv fn validFishShellPath(path: str) -> bool {
     true
 }
 
-priv fn fishLoginIssue(inputs: FishSetupInputs, fish: str, pathValid: bool)
+priv fn fishLoginIssue(inputs: FishSetupInputs, fishInstalled: bool, fish: str, pathValid: bool)
     -> Option<str> needs { std.sys.Fs } {
+    if !fishInstalled { return .Some("Fish installation did not complete.") }
     if !pathValid { return .Some("Fish was not found at a valid absolute path.") }
     let username = inputs.username
     if username.is_empty() || username.starts_with("-") {
@@ -235,17 +237,23 @@ priv fn configureFishAsset(root: str, dir: str, info: str -> (), warn: str -> ()
         .Some(haoshoku_files.settingMode(shipped)), info, warn)
 }
 
+priv fn fishTargetLabel(dest: str, target: str) -> str {
+    if target == dest { dest.clone() } else { "$dest at $target" }
+}
+
 priv fn writeFishSetting(dest: str, bytes: Vec<u8>, packagedMode: Option<u32>,
     info: str -> (), warn: str -> ()) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let label = dest.clone()
     let result = try {
         std.sys.Fs.make_dir_all(std.path.parent(dest) ?? "")?
         if packagedMode.is_some() {
             let path = haoshoku_files.inspectSettingPath(dest)?
+            label = fishTargetLabel(dest, path.target)
             if !(path.state is .Live(_)) {
                 let publication: haoshoku_files.SettingDestination =
                     if path.state is .BrokenLink(_) { .CreateLinkedTarget } else { .Target }
                 haoshoku_files.publishSettingBytes(path, b"", bytes, packagedMode, publication)?
-                info("Updated $dest.")
+                info("Updated $label.")
                 return true
             }
         }
@@ -254,22 +262,27 @@ priv fn writeFishSetting(dest: str, bytes: Vec<u8>, packagedMode: Option<u32>,
             { _ => .Some(bytes.clone()) })?
     } catch {
         std.sys.IoError { kind, .. } => {
-            warn("Could not update $dest (${kind.message()}).")
+            warn("Could not update $label (${kind.message()}).")
             return false
         },
     }
     match result {
         .Written { target, backup, splitHardLinks } => {
-            if backup is .Some(saved) { info("Backed up $dest to $saved") }
+            let label = fishTargetLabel(dest, target)
+            if backup is .Some(saved) { info("Backed up $label to ${std.path.OsPath.from_str(saved).display_safe()}") }
             if splitHardLinks { warn("Updating $dest split a hard link at $target.") }
-            info("Updated $dest.")
+            info("Updated $label.")
             true
         },
         .Unchanged => true,
-        .Denied { .. } => { warn("Skipped read-only setting $dest."); false },
-        .ChangedSinceRead { backup, .. } | .WriteFailed { backup, .. } => {
-            if backup is .Some(saved) { info("Backed up $dest to $saved") }
-            warn("Could not finish updating $dest.")
+        .Denied { target } => {
+            warn("Skipped read-only setting ${fishTargetLabel(dest, target ?? dest.clone())}.")
+            false
+        },
+        .ChangedSinceRead { target, backup } | .WriteFailed { target, backup, .. } => {
+            let label = fishTargetLabel(dest, target)
+            if backup is .Some(saved) { info("Backed up $label to ${std.path.OsPath.from_str(saved).display_safe()}") }
+            warn("Could not finish updating $label.")
             false
         },
         .Refused(_) => { warn("Could not safely update $dest."); false },
