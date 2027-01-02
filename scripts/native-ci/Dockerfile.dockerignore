@@ -3,6 +3,9 @@
 !native/**
 !common/
 !common/omarchy-plugins.json
+!configs/
+!configs/worktree-cleanup/
+!configs/worktree-cleanup/**
 !package.json
 !scripts/native-ci/Dockerfile
 !scripts/native-ci/caller.blood
