@@ -24,7 +24,7 @@ priv fn trimArchPackageText(text: str) -> str {
 priv fn excludedArchPackage(name: str) -> bool {
     match name {
         "bun" | "bun-bin" | "claude-desktop" | "openai-codex-desktop" | "codex-desktop" |
-            "chatgpt" | "antigravity" | "antigravity-ide" | "antigravity-bin" => true,
+            "chatgpt" | "antigravity" | "antigravity-ide" | "antigravity-bin" | "windsurf" => true,
         _ => false,
     }
 }
@@ -66,7 +66,7 @@ pub fn selectArchPackages(content: str, isOmarchy: bool) -> Vec<str> {
         let name = trimArchPackageText(line)
         if name.is_empty() || name.starts_with("#") || excludedArchPackage(name) { continue }
         if isOmarchy && (name == "nautilus" || name == "yaru-icon-theme") { continue }
-        packages.push(name)
+        packages.push(if name == "kiro-ide-bin" { "kiro-ide" } else { name })
     }
     packages
 }
