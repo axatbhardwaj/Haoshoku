@@ -3,7 +3,7 @@ namespace haoshoku_omarchy
 pub struct DictationRequest {
     home: str,
     hostname: str,
-    deviceType: Option<str> = .None,
+    deviceType: str,
     env: Vec<str> = [],
 }
 
@@ -81,7 +81,7 @@ pub fn configureOmarchyDictation(request: DictationRequest,
     which: (str, str) -> bool, retireLua: str -> DictationRetirement, warn: str -> ()) -> DictationResult
     needs { std.sys.Fs } {
     let home = request.home
-    let device = request.deviceType ?? haoshoku_shared.readDeviceType(home, warn)
+    let device = request.deviceType
     let env = request.env
     let path = appearanceEnvValue(env, "PATH")
     if which("systemctl", path) && retireVoxtype(env, runner) is .Some(message) {
