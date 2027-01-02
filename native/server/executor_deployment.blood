@@ -1,0 +1,31 @@
+namespace haoshoku_server
+
+pub const EXECUTOR_IMAGE: str = "ghcr.io/usefulsoftwareco/executor-selfhost:latest"
+pub const EXECUTOR_UID: u32 = 65532
+pub const EXECUTOR_GID: u32 = 65532
+
+pub enum ExecutorCreateResult {
+    Created,
+    Failed(str),
+}
+
+pub enum ExecutorDeploymentState {
+    Absent,
+    Managed(str),
+    InvalidRecord(str),
+    Conflict(str),
+}
+
+pub fn isValidExecutorDigest(_value: str) -> bool { false }
+
+pub fn executorCompose(_origin: str, _digest: str) -> str { "" }
+
+pub fn createExecutorDeployment(_dir: str, _origin: str, _digest: str,
+    _chownData: (str, u32, u32) -> bool) -> ExecutorCreateResult needs { std.sys.Fs } {
+    .Failed("not implemented")
+}
+
+pub fn readExecutorDeployment(_dir: str, _origin: str,
+    _dataOwner: str -> Option<(u32, u32)>) -> ExecutorDeploymentState needs { std.sys.Fs } {
+    .Conflict("not implemented")
+}
