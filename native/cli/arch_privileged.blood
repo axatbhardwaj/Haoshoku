@@ -1,0 +1,41 @@
+namespace haoshoku_cli
+
+fn temporaryRoot(ctx: Context) -> str {
+    let dir = ctx.value("TMPDIR")
+    if std.path.is_abs(dir) { dir } else { "/tmp" }
+}
+
+fn splitLock(ctx: Context, nonInteractive: bool,
+    execute: (Vec<str>, haoshoku_runtime.Options) -> haoshoku_runtime.Outcome) -> bool
+    needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, Journal } {
+    // Resolve the effective login, independent of USER and PATH.
+    let lookup: Vec<str> = ["/usr/bin/id", "-un"]
+    let user = loggedCommand(lookup, haoshoku_runtime.Options {}, execute)
+    if user.code != 0 || user.signal != 0 || user.timedOut || user.stdoutCapped || !user.stdout.ends_with("\n") {
+        warn("Cannot determine the login for the split-lock rule.")
+        return false
+    }
+    let login = user.stdout[0..user.stdout.len() - 1]
+    haoshoku_tooling.configureSplitLockSudoers(login, temporaryRoot(ctx), nonInteractive,
+        haoshoku_runtime.commandExists, { argv, options, mode =>
+            info(haoshoku_runtime.formatExecuting(argv))
+            let result = execute(argv, options)
+            Journal.splitLock(argv, result, mode)
+            result
+        }, info, warn)
+}
+
+fn bravePolicies(ctx: Context, nonInteractive: bool,
+    runner: (Vec<str>, haoshoku_runtime.Options) -> haoshoku_runtime.Outcome) -> bool
+    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.os.Libc, Journal } fails { std.sys.IoError } {
+    let input = haoshoku_verified.BravePolicyInputs {
+        home: ctx.home.clone(), nonInteractiveSudo: nonInteractive,
+        policyDirectory: std.path.join(ctx.policyRoot, "brave/policies/managed"),
+        chromiumPolicyDirectory: std.path.join(ctx.policyRoot, "chromium/policies/managed"),
+        uid: std.os.current_euid() ?? fail std.sys.io(.Invalid, "effective user"),
+        gid: std.os.current_egid() ?? fail std.sys.io(.Invalid, "effective group"),
+    }
+    haoshoku_verified.configureBraveManagedPolicies(input, runner, { notice => match notice {
+        .Info(message) => info(message), .Warning(message) => warn(message), .Success(message) => success(message),
+    } })?
+}

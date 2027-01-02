@@ -1,0 +1,337 @@
+namespace haoshoku_cli
+
+priv fn archCommand(home: str, name: str, script: str = "exit 1")
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open("$home/bin/$name", .Truncate)?
+    defer std.sys.Fs.close(move fd)?
+    std.sys.Fs.write_all(fd, "#!/bin/sh\n$script\n")?
+    std.sys.set_file_mode(fd, 0o700)?
+}
+
+priv fn archFixture(home: str) -> Context needs { std.sys.Fs } fails { std.sys.IoError } {
+    let root = "$home/repo"
+    std.sys.Fs.make_dir_all("$root/configs")?
+    std.sys.Fs.make_dir_all("$root/common")?
+    std.sys.Fs.make_dir_all("$home/bin")?
+    std.sys.Fs.write("$root/configs/fleet.json", std.sys.Fs.read("../configs/fleet.json")?)?
+    std.sys.write_text("$root/common/paru_applist.txt", "bun\ninvalid name\n")?
+    std.sys.write_text("$root/common/paru_applist_iobox.txt", "")?
+    archCommand(home, "sudo", r#"echo "$*" >> "$HOME/auth""#)?
+    archCommand(home, "sleep", "exec /bin/sleep 60")?
+    Context { home: home.clone(), root, policyRoot: "$home/etc", hostname: "io", os: .Arch,
+        env: ["HOME=$home", "PATH=$home/bin", "TMPDIR=$home"] }
+}
+
+priv fn archLog(home: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let dir = haoshoku_runtime.logDirectory(home, "")
+    let files = haoshoku_runtime.listRunLogs(dir)?
+    assert files.len() == 1
+    std.sys.Fs.read_text("$dir/${files[0]}")?
+}
+
+priv fn fakeArch(argv: Vec<str>, _: haoshoku_runtime.Options) -> haoshoku_runtime.Outcome {
+    if argv[0] == "bash" || argv[0] == "git" || argv[0] == "npm" || argv.contains("chown") || argv.contains("bash") {
+        return haoshoku_runtime.Outcome { code: 1 }
+    }
+    haoshoku_runtime.Outcome { code: 0 }
+}
+
+test "Arch setup names every unconnected step before authentication and at the end and cannot succeed" {
+    provide { std.sys.Host, std.os.Libc } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close()?
+        let home = temp.path()
+        let ctx = archFixture(home)?
+        archCommand(home, "curl")?
+        let downloads: Vec<str> = []
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("PATH", "$home/bin")
+            assert runCli(["--os", "arch"], ctx, { argv, opts =>
+                if argv[0] == "$home/bin/curl" {
+                    downloads.push(argv[argv.len() - 1].clone())
+                    return haoshoku_runtime.Outcome { code: 1 }
+                }
+                fakeArch(argv, opts)
+            }) == 1
+        }
+        assert downloads == ["https://sh.rustup.rs", "https://astral.sh/uv/install.sh",
+            "https://foundry.paradigm.xyz", haoshoku_tooling.UOSC_INSTALL_URL, "https://claude.ai/install.sh"]
+        let log = archLog(home)?
+        let begin = log.find("Using fleet deviceType")?
+        let end = log.find("Arch setup is incomplete because these steps are not connected yet:")?
+        assert begin < log.find("Refreshing package databases")? && log.find("Codex CLI")? < end
+        for step in ["Ardia repository and settings", "Chromium profiles setup", "Darkline installation",
+            "MIME file associations sync", "Audio configuration", "Bash configuration",
+            "Fastfetch configuration", "Ghostty configuration", "Tailscale and T3 Code setup",
+            "Fleet SSH configuration", "Omarchy dictation setup", "Brave Origin flags setup",
+            "Omarchy workspaces setup", "Omarchy plugin setup"] {
+            assert log[0..begin].contains(step) && log[end..].contains(step)
+        }
+        assert !log.contains("Arch setup finished")
+        assert log.contains("Invalid package names: invalid name") && !log.contains("Installed packages: bun")
+        assert std.sys.Fs.read_text("$home/auth")? == "-v\n"
+    }
+}
+
+test "without curl Arch skips installer downloads and continues in setup order" {
+    provide { std.sys.Host, std.os.Libc } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close()?
+        let home = temp.path()
+        let ctx = archFixture(home)?
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("PATH", "$home/bin")
+            assert runCli(["--os=arch"], ctx, { argv, opts =>
+                assert argv[0] != "curl" && !argv[0].ends_with("/curl")
+                assert argv[0] != "sh" && argv[0] != "bash"
+                fakeArch(argv, opts)
+            }) == 1
+        }
+        let log = archLog(home)?
+        let previous: u64 = 0
+        for step in ["Using fleet deviceType", "Executing: sudo -v", "Refreshing package databases",
+            "Installing base-devel", "Rust installation failed", "Installing paru", "uv installation failed",
+            "Foundry installation failed", "Invalid package names", "Installing JetBrains", "Installing Flatpak",
+            "skipping user-script install", "Installing uosc", "Could not install Claude Code",
+            "Skipping gh-stack extension", "Worktree-cleanup sync is incomplete", "npm is required to install Codex",
+            "Developer CLI warnings: Claude (installation failed); Codex (npm unavailable)", "Arch setup is incomplete"] {
+            let position = log.find(step)?
+            assert previous < position
+            previous = position
+        }
+    }
+}
+
+test "Arch builds paru directly under /tmp even when TMPDIR points elsewhere" {
+    provide { std.sys.Host, std.os.Libc } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close()?
+        let home = temp.path()
+        let ctx = archFixture(home)?
+        let custom = "$home/custom-tmp"
+        std.sys.Fs.make_dir_all(custom)?
+        ctx.env = ["HOME=$home", "PATH=$home/bin", "TMPDIR=$custom"]
+        let directories: Vec<str> = []
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("PATH", "$home/bin")
+            std.sys.Env.Test.set("TMPDIR", custom)
+            assert runCli(["--os", "arch"], ctx, { argv, opts =>
+                if argv == ["git", "clone", "https://aur.archlinux.org/paru.git", "."] || argv[0] == "makepkg" {
+                    directories.push(opts.cwd.clone())
+                    return haoshoku_runtime.Outcome { code: 0 }
+                }
+                fakeArch(argv, opts)
+            }) == 1
+        }
+        assert directories.len() == 2 && directories[0] == directories[1]
+        assert std.path.parent(directories[0])? == "/tmp"
+        assert !std.sys.Fs.exists(directories[0])?
+    }
+}
+
+test "standalone split-lock records probes separately and omits captured validation output" {
+    provide { std.sys.Host, std.os.Libc } {
+        for refuse in [false, true] {
+            let temp = std.r#test.TempDir.new()?
+            defer temp.close()?
+            let home = temp.path()
+            let ctx = archFixture(home)?
+            for name in ["cmp", "stat", "head"] { archCommand(home, name)? }
+            provide { std.sys.Env.Test } {
+                std.sys.Env.Test.set("PATH", "$home/bin")
+                let code = runCli(["--gaming-split-lock"], ctx, { argv, _ =>
+                    if argv == ["/usr/bin/id", "-un"] { return haoshoku_runtime.Outcome { code: 0, stdout: "fixture\n" } }
+                    assert argv[0] == "sudo" && argv[1] != "-n"
+                    if argv[1] == "visudo" {
+                        assert (std.sys.Fs.read_text(argv[3]) ?? "").contains("fixture ALL=")
+                        return haoshoku_runtime.Outcome { code: if refuse { 1 } else { 0 }, stderr: "private validation" }
+                    }
+                    if argv[1] == "stat" { return haoshoku_runtime.Outcome { code: 0, stdout: "0:0:440\n" } }
+                    let negative = argv[1] == "test" && argv[2] != "-f"
+                    haoshoku_runtime.Outcome { code: if negative { 1 } else { 0 } }
+                })
+                assert code == (if refuse { 1u8 } else { 0u8 })
+            }
+            let log = archLog(home)?
+            assert log.contains("Executing: sudo visudo") && !log.contains("private validation")
+            assert log.contains("failed command") == refuse
+            if !refuse { assert log.contains("Probe: [\"sudo\",\"test\"") && log.contains("already configured") }
+        }
+    }
+}
+
+test "standalone Brave policy repair permits interactive sudo and reports its status" {
+    provide { std.sys.Host, std.os.Libc } {
+        for refuse in [false, true] {
+            let temp = std.r#test.TempDir.new()?
+            defer temp.close()?
+            let home = temp.path()
+            let ctx = archFixture(home)?
+            archCommand(home, "brave-origin")?
+            let target = "$home/etc/brave/policies/managed"
+            provide { std.sys.Env.Test } {
+                std.sys.Env.Test.set("PATH", "$home/bin")
+                let code = runCli(["--brave-managed-policies"], ctx, { argv, _ =>
+                    assert argv[0] == "sudo" && argv[1] != "-n"
+                    if refuse { return haoshoku_runtime.Outcome { code: 1 } }
+                    if argv[1] == "chown" { std.sys.Fs.make_dir_all(target) catch { std.sys.IoError { .. } => assert false } }
+                    haoshoku_runtime.Outcome { code: 0 }
+                })
+                assert code == (if refuse { 1u8 } else { 0u8 })
+            }
+            let log = archLog(home)?
+            assert log.contains("Executing: sudo bash") && log.contains("Command: [\"sudo\"")
+            assert std.sys.Fs.exists("$target/color.json")? == !refuse
+        }
+    }
+}
+
+test "bare setup authorizes only an explicit selection or an accepted default yes confirmation" {
+    let ctx = Context { home: "/home", root: "/repo", env: [], hostname: "io", os: .Unknown, tty: true }
+    let menu = haoshoku_arguments.decide([], haoshoku_arguments.Host { tty: true })
+    for index in [0u64, 1u64] {
+        let target = setupDecision(ctx, menu, { _, choices, initial =>
+            assert choices == ["Arch / Omarchy", "Debian Server"] && initial == 0
+            .Chosen(index)
+        }, { _, _ => assert false; .Declined })
+        assert target.mode is .Setup && (target.target is .Arch) == (index == 0)
+        assert unavailable(target, [], haoshoku_arguments.Host { tty: true }) == (index == 1)
+    }
+    let cancelled = setupDecision(ctx, menu, { _, _, _ => .Cancelled }, { _, _ => .Declined })
+    assert cancelled.code == 130 && !unavailable(cancelled, [], haoshoku_arguments.Host { tty: true })
+    ctx.os = .Arch
+    let detected = haoshoku_arguments.decide([], haoshoku_arguments.Host { os: .Arch, tty: true })
+    for reply in [haoshoku_runtime.Confirmation.Accepted, .Declined, .Cancelled] {
+        let target = setupDecision(ctx, detected, { _, _, _ => assert false; .Unavailable }, { message, initial =>
+            assert initial && message.contains("Detected arch")
+            reply
+        })
+        match reply {
+            .Accepted => assert target.mode is .Setup && target.target is .Arch,
+            .Declined => assert target.mode is .Cancelled && target.code == 0,
+            .Cancelled => assert target.mode is .Refused && target.code == 130,
+        }
+    }
+}
+
+test "bare noninteractive setup declines without running authentication" {
+    provide { std.sys.Host, std.os.Libc } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close()?
+        let ctx = archFixture(temp.path())?
+        assert runCli([], ctx, { _, _ => assert false; haoshoku_runtime.Outcome { code: 1 } }) == 0
+        assert archLog(ctx.home)?.contains("Setup cancelled") && !std.sys.Fs.exists("${ctx.home}/auth")?
+    }
+}
+
+test "batch and partial bar summaries retain separate reasons and do not claim skipped installs" {
+    provide { std.sys.SystemEnv, std.sys.Stdio.Capture, NoLog } {
+        reportBatch(haoshoku_tooling.ArchPackageBatchResult {
+            skipped: ["bun"], failed: ["failed"], missing: ["absent"], invalid: ["bad name"],
+        })
+        reportBar(haoshoku_omarchy.BarDeployResult {
+            status: .Refused, partial: true, message: "Bar refused", skippedWidgets: ["clock"], blockedSettings: ["battery.color"],
+        })
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert std.sys.Stdio.Capture.stderr_text()?.is_empty()
+        assert out.contains("Skipped packages: bun") && !out.contains("installed")
+        for text in ["Failed packages: failed", "Missing packages: absent", "Invalid package names: bad name",
+            "partially applied", "Bar refused", "clock", "battery.color"] { assert out.contains(text) }
+    }
+}
+
+priv fn awaitTimer(ready: () -> bool) needs { std.sys.Clock } {
+    let start = std.sys.Clock.now()
+    while !ready() {
+        assert std.sys.Clock.now().saturating_sub(start) < 3000000000
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+}
+
+test "Arch session stops refresh on completion, package abort, and unreadable list" {
+    provide { std.sys.Host, std.os.Libc } {
+        for phase in ["complete", "upgrade", "list", "flatpak", "authentication"] {
+            let temp = std.r#test.TempDir.new()?
+            defer temp.close()?
+            let home = temp.path()
+            let ctx = archFixture(home)?
+            let marker = "$home/timer"
+            archCommand(home, "sleep", r#"echo $$ > "$HOME/timer"
+exec /bin/sleep 60"#)?
+            if phase == "authentication" { archCommand(home, "sudo", "exit 1")? }
+            if phase == "list" { std.sys.Fs.remove("${ctx.root}/common/paru_applist.txt")? }
+            if phase == "flatpak" { std.sys.Fs.make_dir_all("${ctx.root}/common/flatpacks_arch.txt")? }
+            let calls: u64 = 0
+            provide { std.sys.Env.Test } {
+                std.sys.Env.Test.set("PATH", "$home/bin")
+                assert runCli(["--os", "cachyos"], ctx, { argv, opts =>
+                    if calls == 0 {
+                        awaitTimer({ => !(std.sys.Fs.read_text(marker) ?? "").is_empty() })
+                        assert argv == ["sudo", "-n", "pacman", "-Syu", "--noconfirm"]
+                    }
+                    calls += 1
+                    if phase == "upgrade" { return haoshoku_runtime.Outcome { code: 1 } }
+                    fakeArch(argv, opts)
+                }) == 1
+            }
+            let log = archLog(home)?
+            assert log.contains("--os cachyos is deprecated; use --os arch.")
+            assert log.contains("Arch setup is incomplete") && !log.contains("Arch setup finished")
+            assert log.contains("Developer CLI warnings") == (phase == "complete")
+            if phase == "authentication" {
+                assert calls == 0 && !std.sys.Fs.exists(marker)?
+                assert log.contains("Sudo authentication failed. Aborting Arch setup.")
+                continue
+            }
+            if phase == "upgrade" { assert calls == 1 && !log.contains("Installing Rust") }
+            if phase == "list" { assert log.contains("paru_applist.txt") && !log.contains("Flatpak") }
+            if phase == "flatpak" { assert log.contains("flatpacks_arch.txt") && !log.contains("user-script install") }
+            let pid = std.sys.Fs.read_text(marker)?.trim()
+            awaitTimer({ =>
+                let stat = std.sys.Fs.read_text("/proc/$pid/stat") ?? ""
+                stat.is_empty() || stat.contains(") Z ")
+            })
+        }
+    }
+}
+
+test "Omarchy skips desktop steps for workers and continues after Caelestia cleanup fails" {
+    provide { std.sys.Host, std.os.Libc } {
+        for worker in [false, true] {
+            let temp = std.r#test.TempDir.new()?
+            defer temp.close()?
+            let home = temp.path()
+            let ctx = archFixture(home)?
+            if worker { ctx.hostname = "iobox" }
+            else { archCommand(home, "brave-origin")? }
+            for name in ["omarchy", "omazed", "npm"] { archCommand(home, name)? }
+            std.sys.Fs.make_dir_all("$home/.config/zed/themes/caelestia.json")?
+            provide { std.sys.Env.Test } {
+                std.sys.Env.Test.set("PATH", "$home/bin")
+                assert runCli(["--os=arch"], ctx, { argv, opts =>
+                    if argv.contains("bash") && argv[0] == "sudo" { assert argv[1] == "-n" }
+                    fakeArch(argv, opts)
+                }) == 1
+            }
+            let log = archLog(home)?
+            let zed = log.find("Executing: omazed setup")?
+            assert log.find("Executing: omarchy update -y")? < log.find("Installing base-devel")?
+            assert log.find("Installing Claude Code")? < log.find("Installing Codex CLI")?
+            assert log.find("Installing Codex CLI")? < zed && zed < log.find("Caelestia theme cleanup failed")?
+            assert log.find("Caelestia theme cleanup failed")? < log.find("configs/omarchy/appearance.json")?
+            assert log.contains("Developer CLI warnings: Claude (installation failed); Codex (installation failed)")
+            if worker {
+                assert log.contains("Neither ardia nor brave-origin is runnable")
+                for step in ["Flatpak", "uosc", "Omarchy bar", "managed browser policies", "KDE Connect", "Invalid package names"] {
+                    assert !log.contains(step)
+                }
+            } else {
+                assert log.find("Installing uosc")? < log.find("Installing Claude Code")?
+                let kde = log.find("No paired KDE Connect devices")?
+                assert log.find("Installing Codex CLI")? < log.find("Executing: sudo -n bash")?
+                assert log.find("Executing: sudo -n bash")? < kde && kde < zed
+                assert log.find("Omarchy bar not applied")? > zed
+            }
+        }
+    }
+}

@@ -5,6 +5,8 @@ service Journal {
     fn output(level: str, message: str);
     fn command(argv: Vec<str>, result: haoshoku_runtime.Outcome);
     fn probe(argv: Vec<str>, result: haoshoku_runtime.Outcome);
+    fn rootFile(argv: Vec<str>, result: haoshoku_runtime.Outcome, mode: haoshoku_tooling.RootFileLogMode);
+    fn splitLock(argv: Vec<str>, result: haoshoku_runtime.Outcome, mode: haoshoku_tooling.SplitLockLogMode);
     fn nextStep(step: str, guidance: str);
 }
 
@@ -12,6 +14,12 @@ layer Recording(state: std.sync.Mutex<haoshoku_runtime.RunLog>): Journal needs {
     fn output(level: str, message: str) { state.with { mut run => run.recordOutput(level, message) } }
     fn command(argv: Vec<str>, result: haoshoku_runtime.Outcome) { state.with { mut run => run.recordCommand(argv, result) } }
     fn probe(argv: Vec<str>, result: haoshoku_runtime.Outcome) { state.with { mut run => run.recordCommand(argv, result, true) } }
+    fn rootFile(argv: Vec<str>, result: haoshoku_runtime.Outcome, mode: haoshoku_tooling.RootFileLogMode) {
+        state.with { mut run => haoshoku_tooling.recordRootFileCommand(mut run, argv, result, mode) }
+    }
+    fn splitLock(argv: Vec<str>, result: haoshoku_runtime.Outcome, mode: haoshoku_tooling.SplitLockLogMode) {
+        state.with { mut run => haoshoku_tooling.recordSplitLockCommand(mut run, argv, result, mode) }
+    }
     fn nextStep(step: str, guidance: str) { state.with { mut run => run.recordNextStep(step, guidance) } }
 }
 
@@ -19,6 +27,8 @@ layer NoLog: Journal {
     fn output(level: str, message: str) {}
     fn command(argv: Vec<str>, result: haoshoku_runtime.Outcome) {}
     fn probe(argv: Vec<str>, result: haoshoku_runtime.Outcome) {}
+    fn rootFile(argv: Vec<str>, result: haoshoku_runtime.Outcome, mode: haoshoku_tooling.RootFileLogMode) {}
+    fn splitLock(argv: Vec<str>, result: haoshoku_runtime.Outcome, mode: haoshoku_tooling.SplitLockLogMode) {}
     fn nextStep(step: str, guidance: str) {}
 }
 
@@ -30,3 +40,13 @@ fn log(level: str, message: str) needs { std.sys.Stdio, std.sys.Env, Journal } {
 fn info(message: str) needs { std.sys.Stdio, std.sys.Env, Journal } { log("info", message) }
 fn warn(message: str) needs { std.sys.Stdio, std.sys.Env, Journal } { log("warning", message) }
 fn success(message: str) needs { std.sys.Stdio, std.sys.Env, Journal } { log("success", message) }
+
+fn loggedCommand(argv: Vec<str>, options: haoshoku_runtime.Options,
+    execute: (Vec<str>, haoshoku_runtime.Options) -> haoshoku_runtime.Outcome, probe: bool = false) -> haoshoku_runtime.Outcome
+    needs { std.sys.Stdio, std.sys.Env, Journal } {
+    if !probe { log("dim", haoshoku_runtime.formatExecuting(argv)) }
+    let result = execute(argv, options)
+    if probe { Journal.probe(argv, result) }
+    else { Journal.command(argv, result) }
+    result
+}

@@ -1,0 +1,192 @@
+namespace haoshoku_cli
+
+const MISSING_ARCH_STEPS: Vec<str> = [
+    "Ardia repository and settings", "Chromium profiles setup", "Darkline installation",
+    "MIME file associations sync", "Audio configuration", "Bash configuration",
+    "Fastfetch configuration", "Ghostty configuration", "Tailscale and T3 Code setup",
+    "Fleet SSH configuration", "Omarchy dictation setup", "Brave Origin flags setup",
+    "Omarchy workspaces setup", "Omarchy plugin setup",
+]
+
+fn runArchSetup(ctx: Context, execute: (Vec<str>, haoshoku_runtime.Options) -> haoshoku_runtime.Outcome) -> u8
+    needs { std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Net,
+        std.sys.Tty, std.sys.Poll, std.sys.Signals, std.os.Libc, Journal }
+    fails { std.sys.IoError, std.Malformed, haoshoku_shared.FleetError } {
+    withSetupStatus("Arch", MISSING_ARCH_STEPS, "Arch setup finished. Please restart your terminal or log out.",
+        { => archSetupSteps(ctx, execute)? })?
+}
+
+priv fn archSetupSteps(ctx: Context, execute: (Vec<str>, haoshoku_runtime.Options) -> haoshoku_runtime.Outcome) -> u8
+    needs { std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Net,
+        std.sys.Tty, std.sys.Poll, std.sys.Signals, std.os.Libc, Journal }
+    fails { std.sys.IoError, std.Malformed, haoshoku_shared.FleetError } {
+    let input = haoshoku_shared.DeviceInputs {
+        home: ctx.home.clone(), hostname: ctx.hostname.clone(), source: .Root(ctx.root.clone()), isTTY: ctx.tty,
+    }
+    let cancelled = false
+    let _ = haoshoku_shared.promptDeviceType(input, { => .Detected(haoshoku_shared.detectDeviceType("/sys")) },
+        { question =>
+            let titles = [choice.title.clone() for choice in question.choices]
+            match haoshoku_runtime.promptSelect(question.message, titles, question.initial) {
+                .Chosen(index) => match question.choices[index].value {
+                    .Some(device) => .Choice(device.clone()), .None => .Skip,
+                },
+                .Cancelled => { cancelled = true; .Cancel },
+                .Unavailable => .Unavailable(.TerminalUnavailable),
+            }
+        }, info, warn)?
+    if cancelled { return 130 }
+    let device = haoshoku_shared.readDeviceType(ctx.home, warn)
+    let worker = haoshoku_shared.isEngineeringWorker(device)
+    info(haoshoku_runtime.formatExecuting(["sudo", "-v"]))
+    let result = haoshoku_tooling.withLiveSudoSession({ =>
+        let omarchy = haoshoku_runtime.commandExists("omarchy")
+        let options = haoshoku_runtime.Options { env: .Some(ctx.env.clone()), stdout: .Forward, stderr: .Forward }
+        let .Some(gaming) = archPackages(ctx, device, worker, omarchy, options,
+            { argv, opts => loggedCommand(argv, opts, execute) })? else { return 1u8 }
+        if gaming is .Cancelled { return 130u8 }
+        if gaming is .Accepted { let _ = splitLock(ctx, true, execute) }
+        archApps(ctx, device, worker, omarchy, options,
+            { argv, opts => loggedCommand(argv, opts, execute) })?
+    }, .Some(ctx.env.clone()))?
+    let .Some(code) = result else {
+        log("error", "Sudo authentication failed. Aborting Arch setup.")
+        return 1
+    }
+    code
+}
+
+fn reportBatch(batch: haoshoku_tooling.ArchPackageBatchResult) needs { std.sys.Stdio, std.sys.Env, Journal } {
+    if !batch.installed.is_empty() { info("Installed packages: ${std.text.join(batch.installed, ", ")}") }
+    if !batch.skipped.is_empty() { info("Skipped packages: ${std.text.join(batch.skipped, ", ")}") }
+    if !batch.held.is_empty() { warn("Held packages: ${std.text.join(batch.held, ", ")}") }
+    if !batch.failed.is_empty() { warn("Failed packages: ${std.text.join(batch.failed, ", ")}") }
+    if !batch.missing.is_empty() { warn("Missing packages: ${std.text.join(batch.missing, ", ")}") }
+    if !batch.invalid.is_empty() { warn("Invalid package names: ${std.text.join(batch.invalid, ", ")}") }
+}
+
+priv fn flatpakList(path: str) -> Option<str> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let text = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { kind: .NotFound, .. } => return .None,
+        _ => ?,
+    }
+    .Some(text)
+}
+
+priv fn archPackages(ctx: Context, device: str, worker: bool, omarchy: bool,
+    options: haoshoku_runtime.Options,
+    runner: (Vec<str>, haoshoku_runtime.Options) -> haoshoku_runtime.Outcome) -> Option<haoshoku_runtime.Confirmation>
+    needs { std.sys.Clock, std.sys.Stdio, std.sys.Env, std.sys.Fs,
+        std.sys.Tty, std.sys.Poll, std.os.Libc, Journal }
+    fails { std.sys.IoError, std.Malformed } {
+    let root = ctx.root
+    if !haoshoku_tooling.prepareArchPackageManager(omarchy, ctx.env, options, runner, info, warn) { return .None }
+    let curl = std.sys.which("curl", .AllowScripts)
+    if !haoshoku_tooling.ensureRustToolchain(curl.clone(), options, haoshoku_runtime.commandExists, runner, info) {
+        warn("Rust installation failed. Continuing setup.")
+    }
+    let helper = haoshoku_tooling.ensureAurHelper("/tmp", options, haoshoku_runtime.commandExists,
+        runner, info, warn)
+    let _ = haoshoku_tooling.installDevTools(curl.clone(), options, haoshoku_runtime.commandExists, runner, info, warn)
+    let packages = haoshoku_tooling.readArchPackageList(root, device, omarchy, { path => std.sys.Fs.read_text(path)? })?
+    reportBatch(haoshoku_tooling.installArchPackageBatch(packages, helper, options,
+        haoshoku_runtime.commandExists, runner, warn))
+    let _ = haoshoku_tooling.installJetBrainsNerdFont(options, runner, info, warn)
+    if worker { return .Some(.Declined) }
+    let gaming = haoshoku_runtime.promptUser("Enable gaming configuration?", false)
+    if gaming is .Accepted && !haoshoku_tooling.installGamingPackages(helper, omarchy, ctx.env, options,
+        haoshoku_runtime.commandExists, runner, info) { warn("Some gaming packages could not be installed.") }
+    .Some(gaming)
+}
+
+priv fn archFlatpaks(root: str, worker: bool, options: haoshoku_runtime.Options,
+    runner: (Vec<str>, haoshoku_runtime.Options) -> haoshoku_runtime.Outcome)
+    needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, Journal } fails { std.sys.IoError, std.Malformed } {
+    if worker { return }
+    haoshoku_tooling.installFlatpakApps(root, options, haoshoku_runtime.commandExists, flatpakList, runner, info, warn)?
+}
+
+priv fn archServices(ctx: Context, device: str, worker: bool, curl: Option<str>,
+    options: haoshoku_runtime.Options,
+    runner: (Vec<str>, haoshoku_runtime.Options) -> haoshoku_runtime.Outcome) -> bool
+    needs { std.sys.Clock, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Tty, std.sys.Poll, std.os.Libc, Journal } {
+    if !worker {
+        let _ = haoshoku_tooling.installUosc(device, curl, options.env, runner, info, warn)
+        if haoshoku_tooling.enableBluetooth(device, askSetup, options.env, runner, info, warn) is .Cancelled { return false }
+    }
+    if haoshoku_tooling.enableArchDocker({ => haoshoku_runtime.commandExists("docker") }, askSetup,
+        ctx.value("USER"), options.env, runner, warn) is .Cancelled { return false }
+
+    true
+}
+
+priv fn archApps(ctx: Context, device: str, worker: bool, omarchy: bool,
+    initial: haoshoku_runtime.Options,
+    runner: (Vec<str>, haoshoku_runtime.Options) -> haoshoku_runtime.Outcome) -> u8
+    needs { std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Env, std.sys.Fs,
+        std.sys.Tty, std.sys.Poll, std.os.Libc, Journal }
+    fails { std.sys.IoError, std.Malformed } {
+    archFlatpaks(ctx.root, worker, initial, runner)?
+    let .Some(options) = gitOptions(ctx.home, omarchy, initial, askSetup, runner)? else { return 130 }
+    let home = ctx.home
+    let root = ctx.root
+    let _ = haoshoku_scripts.installUserScripts(home, root, info, warn, success)?
+    if worker && !haoshoku_runtime.commandExists("ardia") && !haoshoku_runtime.commandExists("brave-origin") {
+        warn("Neither ardia nor brave-origin is runnable. Keeping the current default browser.")
+    }
+    let curl = std.sys.which("curl", .AllowScripts)
+    if !archServices(ctx, device, worker, curl, options, runner) { return 130 }
+
+    let claude = haoshoku_tooling.installClaude(home, options, haoshoku_runtime.commandExists, runner, info, warn, curl.clone())
+    let _ = ghStack(options, runner)
+    worktreeCleanup(ctx, options, runner) catch {
+        std.sys.IoError { path, kind } => warn("Disk cleanup setup failed at $path: ${kind.message()}. Retry: haoshoku --worktree-cleanup"),
+    }
+    let codex = haoshoku_tooling.installCodex(.Arch, home, options, haoshoku_runtime.commandExists,
+        { => .None }, runner, info, warn)
+
+    let bar: Option<haoshoku_omarchy.BarDeployResult> = .None
+    if omarchy {
+        if !worker { bar = .Some(omarchyDesktop(ctx, runner)) }
+        let request = haoshoku_omarchy.OmazedRequest {
+            home: home.clone(), env: ctx.env.clone(), assetRoot: .Some(root.clone()),
+        }
+        try { let _ = haoshoku_omarchy.configureOmazed(request, runner, haoshoku_shared.omarchyWhich, info, warn)? } catch {
+            std.sys.IoError { path, kind } => {
+                if path != "$home/.config/zed/themes/caelestia.json" { fail std.sys.io(kind, path) }
+                warn("Caelestia theme cleanup failed at $path: ${kind.message()}")
+            },
+        }
+        let _ = appearance(ctx, runner)
+    }
+    reportDeveloperClis(claude, codex)
+    if bar is .Some(outcome) { reportBar(outcome) }
+    0
+}
+
+priv fn omarchyDesktop(ctx: Context,
+    runner: (Vec<str>, haoshoku_runtime.Options) -> haoshoku_runtime.Outcome) -> haoshoku_omarchy.BarDeployResult
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Env, std.os.Libc, Journal } {
+    try { let _ = bravePolicies(ctx, true, runner)? } catch {
+        std.sys.IoError { path, kind } => warn("Brave managed-policy configuration failed at $path: ${kind.message()}"),
+    }
+    try { let _ = haoshoku_desktop.configureKdeConnectCommands(ctx.home, ctx.root, ctx.env, runner, success, warn)? } catch {
+        haoshoku_desktop.KdeConnectError { message } => warn(message),
+    }
+    deployBar(ctx, runner)
+}
+
+fn reportBar(result: haoshoku_omarchy.BarDeployResult) needs { std.sys.Stdio, std.sys.Env, Journal } {
+    if result.status is .Configured && !result.partial && result.skippedWidgets.is_empty() &&
+        result.blockedSettings.is_empty() { return }
+    let state = if result.partial || result.status is .Configured { "partially applied" } else { "not applied" }
+    let details: Vec<str> = []
+    if !result.message.is_empty() { details.push(result.message.clone()) }
+    for widget in result.skippedWidgets { details.push("skipped widget $widget") }
+    for setting in result.blockedSettings { details.push("blocked setting $setting") }
+    for name in result.unconverged { details.push("$name did not converge") }
+    for name in result.missingPlugins { details.push("$name not installed") }
+    let detail = std.text.join(details, ", ")
+    let suffix = if detail.ends_with(".") { "" } else { "." }
+    warn("Omarchy bar $state: $detail$suffix Re-run haoshoku --omarchy-bar in a graphical session.")
+}

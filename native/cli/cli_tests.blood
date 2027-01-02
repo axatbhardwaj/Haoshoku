@@ -64,7 +64,7 @@ test "standalone actions record the invocation and final status in a disposable 
     }
 }
 
-test "unavailable commands and full setup stop before logging or running anything" {
+test "unavailable commands and Debian setup stop before logging or running anything" {
     let cases: Vec<(haoshoku_arguments.Os, bool, Vec<str>)> = [
         (.Arch, false, ["--audio"]),
         (.Arch, false, ["--audio-backup"]),
@@ -80,8 +80,6 @@ test "unavailable commands and full setup stop before logging or running anythin
         (.Arch, false, ["--mimeapps"]),
         (.Arch, false, ["--darkline"]),
         (.Arch, false, ["--omarchy-plugins"]),
-        (.Arch, false, ["--gaming-split-lock"]),
-        (.Arch, false, ["--brave-managed-policies"]),
         (.Arch, false, ["--ardia"]),
         (.Arch, false, ["--ardia", "--allow-db-refresh"]),
         (.Arch, false, ["--fleet-ssh"]),
@@ -94,17 +92,15 @@ test "unavailable commands and full setup stop before logging or running anythin
         (.Debian, false, ["--server-t3-code"]),
         (.Debian, false, ["--server-hermes-relay"]),
         (.Debian, false, ["--server-executor", "https://executor.example.test"]),
-        (.Unknown, true, []),
         (.Debian, true, []),
         (.Debian, false, []),
         (.Unknown, false, []),
-        (.Arch, false, ["--os", "arch"]),
-        (.Arch, false, ["--os", "cachyos"]),
+        (.Arch, false, ["--os=debian-server"]),
         (.Debian, false, ["--os", "debian-server"]),
     ]
     for (os, tty, args) in cases {
         provide { std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Stdio.Capture, std.sys.SystemEnv,
-            std.sys.SystemFs, std.os.Libc } {
+            std.sys.SystemFs, std.os.Libc, std.sys.Net.Live, std.sys.Tty.Live, std.sys.Poll.Live, std.sys.Signals.Live } {
             let temp = std.r#test.TempDir.new()?
             defer temp.close()?
             let ctx = fixture(temp.path())
@@ -129,7 +125,7 @@ test "only errors use stderr and redirected output is plain" {
 
 test "redirected help uses positive COLUMNS or the default width" {
     provide { std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Stdio.Capture, std.sys.SystemEnv,
-        std.sys.SystemFs, std.os.Libc } {
+        std.sys.SystemFs, std.os.Libc, std.sys.Net.Live, std.sys.Tty.Live, std.sys.Poll.Live, std.sys.Signals.Live } {
         for (columns, width) in [("120", 120u64), ("0", 80), ("bad", 80)] {
             let ctx = fixture("")
             ctx.env.push("COLUMNS=$columns")
@@ -165,7 +161,7 @@ test "cleanup deploys the units before running and recording the timer commands"
 test "cleanup excludes a missing systemctl and counts a failed reload once" {
     for available in [false, true] {
         provide { std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Stdio.Capture, std.sys.SystemEnv,
-            std.sys.SystemFs, std.os.Libc } {
+            std.sys.SystemFs, std.os.Libc, std.sys.Net.Live, std.sys.Tty.Live, std.sys.Poll.Live, std.sys.Signals.Live } {
             let temp = std.r#test.TempDir.new()?
             defer temp.close()?
             let ctx = fixture(temp.path())
