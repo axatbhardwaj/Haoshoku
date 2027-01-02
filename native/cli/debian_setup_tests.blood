@@ -1,0 +1,300 @@
+namespace haoshoku_cli
+
+priv fn debianCommand(path: str, script: str = "exit 1") needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Truncate)?
+    defer std.sys.Fs.close(move fd)?
+    std.sys.Fs.write_all(fd, "#!/bin/sh\n$script\n")?
+    std.sys.set_file_mode(fd, 0o700)?
+}
+
+priv fn debianFixture(home: str) -> Context needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("$home/bin")?
+    debianCommand("$home/bin/sudo", r#"echo "$*" >> "$HOME/auth""#)?
+    debianCommand("$home/bin/sleep", r#"echo $$ > "$HOME/timer"
+exec /bin/sleep 60"#)?
+    Context { home: home.clone(), root: "$home/repo", hostname: "fixture", os: .Debian,
+        env: ["HOME=$home", "PATH=$home/bin", "TMPDIR=$home", "USER=fixture"] }
+}
+
+priv fn debianLog(home: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let dir = haoshoku_runtime.logDirectory(home, "")
+    let files = haoshoku_runtime.listRunLogs(dir)?
+    assert files.len() == 1
+    std.sys.Fs.read_text("$dir/${files[0]}")?
+}
+
+test "Debian setup lists every missing step before sudo and after the last connected step and refuses success" {
+    provide { std.sys.Host, std.os.Libc } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close()?
+        let home = temp.path()
+        let ctx = debianFixture(home)?
+        debianCommand("$home/bin/claude")?
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("PATH", "$home/bin")
+            assert runCli(["--os", "debian-server"], ctx, { argv, _ =>
+                assert argv[0] == "sudo" && argv[1] == "apt"
+                haoshoku_runtime.Outcome { code: 0 }
+            }) == 1
+        }
+        let log = debianLog(home)?
+        let begin = log.find("[warning] Debian Server setup cannot complete.")?
+        let auth = log.find("Executing: sudo -v")?
+        let end = log.find("[error] Debian Server setup is incomplete because these steps are not connected yet:")?
+        let last = log.find("Skipping gh-stack extension")?
+        assert begin < auth && auth < last && last < end
+        assert log.contains("Claude Code already installed.") && !log.contains("Developer CLI warnings")
+        for step in ["Debian SSH setup", "Fish shell setup", "Debian firewall setup", "Darkline CLI installation",
+            "Codex installation", "Hermes relay setup", "Debian T3 Code service setup"] {
+            assert log[begin..auth].contains(step) && log[end..].contains(step)
+        }
+        assert !log.contains("Debian Server setup finished.")
+        assert std.sys.Fs.read_text("$home/auth")? == "-v\n"
+    }
+}
+
+test "Debian authentication failure aborts before packages and starts no refresh" {
+    provide { std.sys.Host, std.os.Libc } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close()?
+        let home = temp.path()
+        let ctx = debianFixture(home)?
+        ctx.os = .Arch
+        debianCommand("$home/bin/sudo")?
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("PATH", "$home/bin")
+            assert runCli(["--os=debian-server"], ctx, { _, _ =>
+                assert false
+                haoshoku_runtime.Outcome { code: 1 }
+            }) == 1
+        }
+        let log = debianLog(home)?
+        assert log.contains("Sudo authentication failed. Aborting Debian Server setup.")
+        assert log.contains("Debian Server setup is incomplete") && !log.contains("Debian Server setup finished.")
+        assert !log.contains("apt update") && !std.sys.Fs.exists("$home/timer")?
+    }
+}
+
+test "selecting Debian or confirming a detected Debian host starts Debian setup" {
+    provide { std.sys.Host, std.os.Libc } {
+        for os in [haoshoku_arguments.Os.Unknown, .Debian] {
+            let temp = std.r#test.TempDir.new()?
+            defer temp.close()?
+            let home = temp.path()
+            let ctx = debianFixture(home)?
+            ctx.os = os
+            ctx.tty = true
+            debianCommand("$home/bin/sudo")?
+            provide { std.sys.Env.Test } {
+                std.sys.Env.Test.set("PATH", "$home/bin")
+                assert runCliWithPrompts([], ctx, { _, _ => assert false; haoshoku_runtime.Outcome { code: 1 } },
+                    { _, choices, _ =>
+                        assert os is .Unknown && choices[1] == "Debian Server"
+                        .Chosen(1)
+                    }, { message, initial =>
+                        assert os is .Debian && initial && message.contains("Detected debian-server")
+                        .Accepted
+                    }) == 1
+            }
+            let log = debianLog(home)?
+            assert log.contains("Starting setup for: debian-server")
+            assert log.contains("Sudo authentication failed. Aborting Debian Server setup.")
+        }
+    }
+}
+
+test "Debian without an interactive confirmation declines setup before authentication" {
+    provide { std.sys.Host, std.os.Libc } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close()?
+        let home = temp.path()
+        let ctx = debianFixture(home)?
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("PATH", "$home/bin")
+            assert runCli([], ctx, { _, _ => assert false; haoshoku_runtime.Outcome { code: 1 } }) == 0
+        }
+        assert !std.sys.Fs.exists("$home/auth")?
+        assert debianLog(home)?.contains("Setup cancelled. Exiting.")
+    }
+}
+
+test "Debian continues past package and Fail2ban failures and summarizes Claude failure without curl" {
+    provide { std.sys.Host, std.os.Libc } {
+        for failure in ["timeout", "enable"] {
+            let temp = std.r#test.TempDir.new()?
+            defer temp.close()?
+            let home = temp.path()
+            let ctx = debianFixture(home)?
+            for name in ["cmp", "stat", "head", "chmod", "timeout", "fail2ban-client", "gh"] {
+                debianCommand("$home/bin/$name")?
+            }
+            provide { std.sys.Env.Test } {
+                std.sys.Env.Test.set("PATH", "$home/bin")
+                assert runCli(["--os=debian-server"], ctx, { argv, _ =>
+                    assert !argv.contains("restart")
+                    assert argv[0] == "sudo" || argv[0] == "gh"
+                    if argv.contains("stat") {
+                        return haoshoku_runtime.Outcome { code: 0, stdout: if argv.contains("-L") { "0:0:755\n" } else { "0:0:644\n" } }
+                    }
+                    if argv.contains("timeout") {
+                        return haoshoku_runtime.Outcome { code: if failure == "timeout" { 1 } else { 0 },
+                            stdout: "private check output", stderr: "private check error" }
+                    }
+                    let failed = argv.contains("apt") || argv.contains("enable") || argv[0] != "sudo" ||
+                        argv == ["sudo", "-n", "test", "-d", "/etc/fail2ban/jail.local"]
+                    haoshoku_runtime.Outcome { code: if failed { 1 } else { 0 } }
+                }) == 1
+            }
+            let log = debianLog(home)?
+            assert log.contains("apt update failed") && !log.contains("Executing: sudo apt upgrade")
+            assert log.contains("Debian essentials installation failed")
+            assert log.contains("Probe:") && !log.contains("private check")
+            assert log.contains("Executing: sudo -n timeout") && !log.contains("Executing: sudo -n systemctl restart")
+            if failure == "timeout" {
+                assert log.contains("Fail2ban jail setup is incomplete") && !log.contains("Executing: sudo -n systemctl")
+            } else { assert log.contains("Could not enable Fail2ban") }
+            let gh = log.find("Executing: gh extension list")?
+            assert log.find("Could not install Claude Code.")? < gh
+            let summary = log.find("Developer CLI warnings: Claude (installation failed).")?
+            assert gh < summary && summary < log.find("Debian Server setup is incomplete")?
+        }
+    }
+}
+
+priv fn waitForRefresh(ready: () -> bool) needs { std.sys.Clock } {
+    let start = std.sys.Clock.now()
+    while !ready() {
+        assert std.sys.Clock.now().saturating_sub(start) < 3000000000
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+}
+
+priv fn assertRefreshStopped(marker: str) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, std.Malformed } {
+    let pid = std.sys.Fs.read_text(marker)?.trim()
+    waitForRefresh({ =>
+        let stat = std.sys.Fs.read_text("/proc/$pid/stat") ?? ""
+        stat.is_empty() || stat.contains(") Z ")
+    })
+}
+
+test "Debian prompts stop the remaining setup and release the refresh process on cancellation" {
+    provide { std.sys.Host, std.os.Libc, NoLog } {
+        let prompts: Vec<str> = ["Install Docker?", "Configure git?", "Enable daily disk cleanup?"]
+        for stop in 0..prompts.len() {
+            let temp = std.r#test.TempDir.new()?
+            defer temp.close()?
+            let home = temp.path()
+            let ctx = debianFixture(home)?
+            debianCommand("$home/bin/gh")?
+            let marker = "$home/timer"
+            let asked: u64 = 0
+            let commands: Vec<str> = []
+            provide { std.sys.Env.Test } {
+                std.sys.Env.Test.set("PATH", "$home/bin")
+                let code = runDebianSetup(ctx, { argv, _ =>
+                    if commands.is_empty() {
+                        assert argv == ["sudo", "apt", "update"]
+                        waitForRefresh({ => !(std.sys.Fs.read_text(marker) ?? "").is_empty() })
+                    }
+                    commands.push(argv[0].clone())
+                    haoshoku_runtime.Outcome { code: 1 }
+                }, { message, initial =>
+                    assert message.starts_with(prompts[asked]) && initial == (asked < 2)
+                    asked += 1
+                    if asked == stop + 1 { .None } else { .Some(false) }
+                })?
+                assert code == 130
+            }
+            assert asked == stop + 1
+            assert commands.contains("gh") == (stop == 2)
+            assert !commands.contains("systemctl")
+            assertRefreshStopped(marker)?
+        }
+    }
+}
+
+priv fn loggedDebianSetup(state: view std.sync.Mutex<haoshoku_runtime.RunLog>, ctx: Context) -> u8
+    needs { std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Net,
+        std.sys.Tty, std.sys.Poll, std.sys.Signals, std.os.Libc }
+    fails { std.sys.IoError } {
+    let home = ctx.home
+    provide { Recording(state) } {
+        runDebianSetup(ctx, { argv, options =>
+            if argv == ["ssh-agent", "-s"] {
+                return haoshoku_runtime.Outcome { code: 0, stdout: "SSH_AUTH_SOCK=$home/agent;\nSSH_AGENT_PID=321;\n" }
+            }
+            if argv.contains("https://get.docker.com") || argv.contains("https://claude.ai/install.sh") {
+                assert argv[0] == "$home/bin/curl"
+            }
+            if argv.contains("https://claude.ai/install.sh") || argv[0] == "gh" || argv[0] == "systemctl" {
+                let env: Vec<str> = options.env ?? []
+                assert env.contains("SSH_AUTH_SOCK=$home/agent") && env.contains("SSH_AGENT_PID=321")
+                assert env.contains("PATH=$home/bin")
+            }
+            haoshoku_runtime.Outcome { code: 1 }
+        }, { message, initial =>
+            info(message)
+            .Some(initial || message.starts_with("Enable daily disk cleanup?"))
+        })?
+    }
+}
+
+test "Debian runs the chosen steps in order and carries the Git agent through Claude, gh-stack and cleanup" {
+    provide { std.sys.Host, std.os.Libc } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close()?
+        let home = temp.path()
+        let ctx = debianFixture(home)?
+        ctx.root = std.sys.Fs.resolve("..")?
+        for name in ["gh", "curl"] { debianCommand("$home/bin/$name")? }
+        let dir = haoshoku_runtime.logDirectory(home, "")
+        let run = haoshoku_runtime.startRunLog(dir, std.sys.Clock.wall(), haoshoku_runtime.Header {})
+        let state = std.sync.Mutex.new(move run)
+        let result = provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("PATH", "$home/bin")
+            try loggedDebianSetup(state, ctx)
+        }
+        let completed = std.sync.Mutex.into_inner(move state)
+        if result.is_err() { completed.finish(1) }
+        let code = result?
+        completed.finish(code)
+        assert code == 1
+        let log = debianLog(home)?
+        let previous = log.find("Executing: sudo -v")?
+        for step in ["Executing: sudo apt update", "Install Docker?", "https://get.docker.com",
+            "Docker installation failed", "Configuring Fail2ban", "Configure git?", "Executing: ssh-agent -s",
+            "Installing Claude Code", "https://claude.ai/install.sh", "Executing: gh extension list",
+            "Enable daily disk cleanup?", "Probe: [\"systemctl\",\"--user\",\"--version\"]",
+            "Developer CLI warnings", "Debian Server setup is incomplete"] {
+            let position = log.find(step)?
+            assert position > previous
+            previous = position
+        }
+        assert std.sys.Fs.exists("$home/.gitconfig")? && std.sys.Fs.exists("$home/.config/systemd/user/disk-cleanup.timer")?
+    }
+}
+
+test "Debian stops on a fatal Git file error and releases the refresh process" {
+    provide { std.sys.Host, std.os.Libc, NoLog } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close()?
+        let home = temp.path()
+        let ctx = debianFixture(home)?
+        std.sys.Fs.make_dir_all("$home/.gitconfig")?
+        let marker = "$home/timer"
+        let git = false
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("PATH", "$home/bin")
+            let result = try runDebianSetup(ctx, { argv, _ =>
+                assert !git
+                if argv[0] == "ssh-agent" {
+                    git = true
+                    waitForRefresh({ => !(std.sys.Fs.read_text(marker) ?? "").is_empty() })
+                }
+                haoshoku_runtime.Outcome { code: 1 }
+            }, { message, _ => .Some(message == "Configure git?") })
+            assert result.is_err() && git
+        }
+        assertRefreshStopped(marker)?
+    }
+}
