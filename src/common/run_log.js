@@ -46,14 +46,16 @@ const SEPARATORS = /[\0\x1c-\x1f]/g;
 const TOKEN = /(?:gh[posur]_|github_pat_|tskey-|(?<![A-Za-z0-9])sk-)[\w-]+/g;
 // A prefix that also ends ordinary words counts mid-word only at a gap.
 const SPLIT_TOKEN = /sk-[\w-]+/y;
-const LOGIN_URL = /https:\/\/login\.tailscale\.com\/a\/[^\s"'\\]+/gi;
+const LOGIN_URL = /https:\/\/login\.tailscale\.com\/a\//gi;
+const LINK = /[^\s"'\\]*/y;
 // Each match ends where its value starts, so a value is scanned for labels too.
 // The last form has no delimiter and counts only where a control sequence was.
 const LABEL =
 	/bearer[\s\ufdd0]+|(?:password|token)["'\\\]]*[\s\ufdd0]*[:=]+>?[\s\ufdd0]*|--(?:password|token)(?:["'\\]+[\s\ufdd0]*,[\s\ufdd0]*|["'\\]*[\s\ufdd0]+)|(?:--(?:password|token)|bearer)(?!["'\\]+[\s\ufdd0]*[,\]]|["'\\\]]*(?:[\s:=\ufdd0]|$))/gi;
-const AUTHORITY = /[^\s/?#"'`\\]*/y;
-const PORT = /^\d*[.,)\];!:>}|`&]*$/;
+const AUTHORITY = /[^\s/]*/y;
+const PORT = /^\d*[.,)\];!:>}|&]*$/;
 const WORD = /[^\s&;]*/y;
+const WHOLE_WORD = /\S*/y;
 const STRUCTURED = /["'`\\$]/g;
 const SPACE = /\s/g;
 const BLOCK_SCALAR = /^[|>][-+\d]*$/;
@@ -224,7 +226,7 @@ function scan({ text, gaps, hidden }) {
 	const hides = (from, to) => hidden[firstFrom(hidden, from)]?.at <= to;
 	let valueFrom = 0;
 	let valueEnd = 0;
-	const addValue = (start, from = start, inList = false) => {
+	const addValue = (start, wordPattern, from = start, inList = false) => {
 		if (matchAt(ALREADY_MASKED, text, start)) return;
 		const item = inList && matchAt(LIST_STRING, text, start);
 		if (!item) starts.push(start);
@@ -234,7 +236,7 @@ function scan({ text, gaps, hidden }) {
 			ranges.push({ start: start + 1, end: start + item.length - 1 });
 			return;
 		}
-		const word = matchAt(WORD, text, start);
+		const word = matchAt(wordPattern, text, start);
 		const wordEnd = start + word.length;
 		const structured = /["'`\\$]/.test(word) || hides(from, wordEnd);
 		if (!word && !structured) return;
@@ -263,28 +265,54 @@ function scan({ text, gaps, hidden }) {
 		pending = start === text.length;
 		addValue(
 			start,
+			WORD,
 			delimiter < 0 ? start : match.index + delimiter,
 			label.includes(","),
 		);
 	}
 
+	const masked = cover(text, ranges);
+	let outerEnd = 0;
 	for (const { index } of text.matchAll(/:\/\//g)) {
 		const start = index + 3;
-		const authority = matchAt(AUTHORITY, text, start);
+		// A mask does not end an authority, but it can hold further ones.
+		const source = start < outerEnd ? text : masked;
+		const authorityEnd = start + matchAt(AUTHORITY, source, start).length;
+		outerEnd = Math.max(outerEnd, authorityEnd);
+		const authority = text.slice(start, authorityEnd);
 		const at = authority.lastIndexOf("@");
-		const colon = authority.indexOf(":");
 		if (at > 0) {
-			if (authority.slice(0, at) !== MASK)
-				ranges.push({ start, end: start + at });
-		} else if (
-			colon >= 0 &&
-			!authority.startsWith("[") &&
-			!PORT.test(authority.slice(colon + 1))
-		)
-			addValue(start + colon + 1);
+			if (authority.slice(0, at) === MASK) continue;
+			const later = quotes[firstFrom(quotes, start + at)];
+			const open =
+				authority.endsWith("\\") ||
+				(later?.at < authorityEnd && !encloses(later, start)) ||
+				staysOpen(quotes, start, authorityEnd, () => true, new Set());
+			ranges.push({ start, end: open ? endOfLine(start) : start + at });
+			starts.push(start);
+			continue;
+		}
+		const quote = quotes[firstFrom(quotes, start)];
+		const end =
+			quote?.at < authorityEnd && encloses(quote, start)
+				? quote.index
+				: authorityEnd;
+		const host = text.slice(start, end).split(/[?#\ufdd0]/, 1)[0];
+		const colon = host.indexOf(":");
+		if (colon < 0 || host.startsWith("[")) continue;
+		if (!PORT.test(host.slice(colon + 1)) || hides(start, end))
+			addValue(start + colon + 1, WHOLE_WORD);
 	}
-	for (const { index, 0: link } of text.matchAll(LOGIN_URL))
-		ranges.push({ start: index, end: index + link.length });
+
+	// A mask inside a login link does not end it.
+	const linked = cover(text, ranges);
+	let linkEnd = 0;
+	for (const { index, 0: prefix } of text.matchAll(LOGIN_URL)) {
+		if (index < linkEnd) continue;
+		linkEnd = index + matchAt(LINK, linked, index).length;
+		if (linkEnd > index + prefix.length)
+			ranges.push({ start: index, end: linkEnd });
+	}
 
 	const view = cover(text, ranges);
 	const isPrivate = (index) => view[index] === COVERED;
