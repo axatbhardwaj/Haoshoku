@@ -17,23 +17,9 @@ test "only framed environment names turn NUL into a field separator" {
     assert clean == "Ready token=private\x01"
 }
 
-test "continuation paths distinguish a reachable closer from a sibling" {
-    let order = paths([1u64, 3, 3, 3])
-    assert reaches(order, 0, 1) && reaches(order, 0, 3)
-    assert !reaches(order, 0, 2)
-    let later = Continuations { single: 3, any: 4 }
-    let next = prependQuote(later, Parity {}, 1)
-    assert next.single == 1 && next.paired == 3
-    assert next.pairedEscape == 4
-}
-
-test "assignment words stop at an unescaped separator" {
-    assert sensitiveAssignment("token=private", 6)
-    assert !sensitiveAssignment("msg=\"hi\"", 4)
-    let text = "private&keep"
-    let events = orderedEvents(text, [])
-    let ends = wordEnds(text, true, events, false, "")
-    let plain = valueEnds(text, false, events)
-    assert ends[0] == 7
-    assert plain[0] == 12
+test "framed NUL fields keep their names apart after ordinary edits" {
+    for (edit, seen) in [("\x07", "  "), ("\x00", "  "), ("", " ")] {
+        check_mask("Ready$edit\x00token=SYNTHALPHA\x00", "Ready${seen}token=[REDACTED]")
+    }
+    check_mask("TOKEN=SYNTHALPHA\x07\x00PASSWORD=SYNTHBETA\x00B=keep\x00", "TOKEN=[REDACTED] PASSWORD=[REDACTED] B=keep ")
 }
