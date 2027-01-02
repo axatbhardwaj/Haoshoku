@@ -24,15 +24,17 @@ priv struct PsSummary {
 @derive(Copy)
 priv struct SsSummary { loopback: bool = false, conflict: bool = false, exposed: bool = false }
 
-priv fn runPreflightCmd(argv: Vec<str>, step: str,
+priv fn runPreflightCmd(argv: Vec<str>, step: str, manualCmd: str,
     runner: (Vec<str>, haoshoku_runtime.Options) -> haoshoku_runtime.Outcome) -> CmdResult {
     let opts = haoshoku_runtime.Options {
         ignoreInput: true, timeoutMs: CHECK_TIMEOUT_MS, stdout: .Capture, stderr: .Quiet,
     }
     let out = runner(argv, opts)
-    if out.timedOut { return .TimedOut("Timed out while $step; Executor status is not confirmed.") }
+    if out.timedOut {
+        return .TimedOut("Timed out while $step; Executor status is not confirmed. Run by hand to inspect: $manualCmd")
+    }
     if out.code != 0 || out.signal != 0 || out.stdoutCapped {
-        return .Failed("Failed while $step (${failureStatus(out)}).")
+        return .Failed("Failed while $step (${failureStatus(out)}). Run by hand to inspect: $manualCmd")
     }
     .Output(out.stdout)
 }
@@ -143,7 +145,7 @@ pub fn preflightExecutorRuntime(dir: str, digest: Option<str>,
     runner: (Vec<str>, haoshoku_runtime.Options) -> haoshoku_runtime.Outcome)
     -> ExecutorPreflightResult {
     let psOut = match runPreflightCmd(["docker", "ps", "-a", "--format", "{{json .}}"],
-        "listing Docker containers", runner) {
+        "listing Docker containers", "docker ps -a --format '{{json .}}'", runner) {
         .Output(s) => s, .TimedOut(m) => return .TimedOut(m), .Failed(m) => return .Conflict(m),
     }
     let ps = parsePsListing(psOut)
@@ -151,7 +153,7 @@ pub fn preflightExecutorRuntime(dir: str, digest: Option<str>,
     if ps.malformed { return .Conflict("Docker container listing was malformed.") }
 
     let ssOut = match runPreflightCmd(["ss", "-H", "-ltn", "sport = :4788"],
-        "checking port 4788 listeners", runner) {
+        "checking port 4788 listeners", "ss -H -ltn 'sport = :4788'", runner) {
         .Output(s) => s, .TimedOut(m) => return .TimedOut(m), .Failed(m) => return .Conflict(m),
     }
     let ss = parseSsListeners(ssOut)
@@ -168,7 +170,7 @@ pub fn preflightExecutorRuntime(dir: str, digest: Option<str>,
     }
 
     let inspectOut = match runPreflightCmd(["docker", "inspect", EXECUTOR_CONTAINER, "--format", INSPECT_FORMAT],
-        "inspecting the Executor container", runner) {
+        "inspecting the Executor container", "docker inspect executor-selfhost", runner) {
         .Output(s) => s, .TimedOut(m) => return .TimedOut(m), .Failed(m) => return .Conflict(m),
     }
     let .Some(doc) = parseJsonObject(inspectOut.trim()) else {
