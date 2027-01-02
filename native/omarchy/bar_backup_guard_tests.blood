@@ -1,0 +1,79 @@
+namespace haoshoku_omarchy
+
+test "bar backup skips missing or unusable input before asking for inventory" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close()?
+        let tooDeep = "${"[".repeat(128)}null${"]".repeat(128)}"
+        for (shell, notice) in [
+            ("", "No live Omarchy shell.json"),
+            ("{invalid", "No usable bar object"),
+            (r#"{"bar":[]}"#, "No usable bar object"),
+            (r#"{"version":2,"bar":{}}"#, "No usable bar object"),
+            ("{\"bar\":{},\"nested\":$tooDeep}", "No usable bar object"),
+        ] {
+            let fixture = backupFixture(temp.path(), shell)?
+            if shell.is_empty() { std.sys.Fs.remove(fixture.shell)? }
+            let notices: Vec<str> = []
+            let result = backupOmarchyBar(fixture.request, { _, _ =>
+                assert false
+                haoshoku_runtime.Outcome { code: 127 }
+            }, { _ => assert false }, { message => notices.push(message.clone()) })
+            assert result is .Skipped && notices.len() == 1 && notices[0].contains(notice)
+            assert std.sys.Fs.read_text(fixture.dest)? == EXPORT_BAR
+        }
+        let fixture = backupFixture(temp.path(), EXPORT_CHANGED_SHELL, "{}")?
+        let warnings: Vec<str> = []
+        assert backupOmarchyBar(fixture.request, { _, _ =>
+            assert false
+            haoshoku_runtime.Outcome { code: 127 }
+        }, { _ => assert false }, { message => warnings.push(message.clone()) }) is .Skipped
+        assert warnings.len() == 1 && warnings[0].contains("declared bar")
+        assert std.sys.Fs.read_text(fixture.dest)? == "{}"
+    }
+}
+
+test "bar backup keeps its file when the fixed inventory command cannot supply a valid list" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close()?
+        let fixture = backupFixture(temp.path(), EXPORT_CHANGED_SHELL)?
+        for outcome in [
+            haoshoku_runtime.Outcome { code: 1 },
+            haoshoku_runtime.Outcome { code: 0, stdout: "{" },
+            haoshoku_runtime.Outcome { code: 0, stdout: "{}" },
+            haoshoku_runtime.Outcome { code: 0, stdout: r#"[{"id":"local.only"}]"# },
+            haoshoku_runtime.Outcome { code: 0, stdout: EXPORT_PLUGINS, stdoutCapped: true },
+        ] {
+            let calls: u64 = 0
+            let warnings: Vec<str> = []
+            let result = backupOmarchyBar(fixture.request, { argv, _ =>
+                assert argv == ["omarchy", "plugin", "list", "--json"]
+                calls += 1
+                outcome.clone()
+            }, { _ => assert false }, { message => warnings.push(message.clone()) })
+            assert result is .Skipped && calls == 1 && warnings.len() == 1
+            assert warnings[0].contains("plugin list") && std.sys.Fs.read_text(fixture.dest)? == EXPORT_BAR
+            assert std.sys.Fs.read_text(fixture.shell)? == EXPORT_CHANGED_SHELL
+        }
+    }
+}
+
+test "bar backup leaves the manifest alone for invalid live position and background" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close()?
+        for (field, invalid) in [("position", "13"), ("position", r#""middle""#),
+            ("background", "[]"), ("background", r#""transparent""#)] {
+            let shell = "{\"bar\":{\"$field\":$invalid}}"
+            let fixture = backupFixture(temp.path(), shell)?
+            let before = std.sys.Fs.lstat(fixture.dest)?
+            let warnings: Vec<str> = []
+            let result = backupOmarchyBar(fixture.request, backupFixtureInventory, { _ => assert false },
+                { message => warnings.push(message.clone()) })
+            assert result is .Skipped && warnings.len() == 1 && warnings[0].contains(field)
+            assert std.sys.Fs.read_text(fixture.dest)? == EXPORT_BAR && std.sys.Fs.lstat(fixture.dest)?.inode == before.inode
+            assert std.sys.Fs.read_text(fixture.shell)? == shell
+        }
+    }
+}
