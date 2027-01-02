@@ -1,0 +1,194 @@
+namespace haoshoku_server
+
+struct ExecMock {
+    dir: str, origin: str = TEST_EXEC_ORIGIN, started: bool = false,
+    calls: Vec<RecordedCall> = [], probeFiles: Vec<str> = [],
+    errors: Vec<str> = [], successes: Vec<str> = [], sleeps: Vec<u64> = [],
+    infoOut: str = "\"28.0.0\"", composeVer: str = "2.35.0", repoDigests: str = "",
+    imageUser: str = "65532:65532", imageVolumes: str = r#"{"/data":{}}"#,
+    psPre: str = "", ssPre: str = "", psStarted: str = TEST_PS_LOOPBACK,
+    ssStarted: str = TEST_SS_LOOPBACK, inspectStarted: str = "", failOp: str = "",
+}
+
+fn execMockWhich(cmd: str) -> Option<str> { if cmd == "curl" { .Some(TEST_CURL) } else { .None } }
+
+fn execMockRun(mut m: ExecMock, argv: Vec<str>, opts: haoshoku_runtime.Options)
+    -> haoshoku_runtime.Outcome needs { std.sys.Fs } {
+    m.calls.push(RecordedCall { argv: argv.clone(), options: opts.clone() })
+    if argv[0] == TEST_CURL {
+        if m.failOp == "probe" {
+            m.probeFiles.push(flagValue(argv, "--output"))
+            return haoshoku_runtime.Outcome { code: 22, stdout: writeOut("503", "text/plain", flagValue(argv, "--url")), stderr: TEST_EXEC_SECRET_ERR.clone() }
+        }
+        return okProbeResponse(argv, m.origin, mut m.probeFiles)
+    }
+    if argv[0] == "stat" { return execRunOut("65532:65532\n") }
+    if argv[0] == "chown" { return if m.failOp == "chown" { execRunOut(TEST_EXEC_SECRET_OUT, 1) } else { execRunOut("") } }
+    if argv[0] == "ss" { return execRunOut(if m.started { m.ssStarted.clone() } else { m.ssPre.clone() }) }
+    if argv.len() >= 2 && argv[0] == "docker" {
+        if argv[1] == "info" { return if m.failOp == "info" { execRunOut(TEST_EXEC_SECRET_OUT, 1) } else { execRunOut(m.infoOut) } }
+        if argv[1] == "pull" { return if m.failOp == "pull" { execRunOut(TEST_EXEC_SECRET_OUT, 1) } else { execRunOut(TEST_EXEC_SECRET_OUT) } }
+        if argv[1] == "ps" {
+            if m.started && m.failOp == "ps-post-timeout" { return execRunOut(TEST_EXEC_SECRET_OUT, 1, true) }
+            return execRunOut(if m.started { m.psStarted.clone() } else { m.psPre.clone() })
+        }
+        if argv[1] == "inspect" { return execRunOut(if m.inspectStarted.is_empty() { execValidInspect(m.dir) } else { m.inspectStarted.clone() }) }
+        if argv[1] == "compose" && argv.len() >= 3 && argv[2] == "version" {
+            return if m.failOp == "compose-ver" { execRunOut(TEST_EXEC_SECRET_OUT, 1) } else { execRunOut(m.composeVer) }
+        }
+        if argv[1] == "compose" && argv.contains("up") {
+            if m.failOp == "up" { return execRunOut(TEST_EXEC_SECRET_OUT, 1) }
+            let compose = std.sys.Fs.read_text(std.path.join(m.dir, "docker-compose.yml")) catch { _ => { assert false; "" } }
+            assert compose.contains("\"127.0.0.1:4788:4788\"")
+            m.started = true
+            execPopulateData(m.dir) catch { _ => assert false }
+            return execRunOut(TEST_EXEC_SECRET_OUT)
+        }
+        if argv[1] == "compose" && argv.contains("stop") {
+            if m.failOp == "stop-timeout" { return execRunOut(TEST_EXEC_SECRET_OUT, 1, true) }
+            if m.failOp == "stop" { return execRunOut(TEST_EXEC_SECRET_OUT, 1) }
+            m.started = false
+            return execRunOut(TEST_EXEC_SECRET_OUT)
+        }
+        if argv[1] == "image" && argv.len() >= 6 && argv[2] == "inspect" {
+            let fmt = argv[argv.len() - 1]
+            if fmt.contains("RepoDigests") {
+                return execRunOut(if m.repoDigests.is_empty() { "[\"$TEST_EXEC_DIGEST\"]" } else { m.repoDigests.clone() })
+            }
+            if fmt.contains("User") { return execRunOut(m.imageUser) }
+            return execRunOut(m.imageVolumes)
+        }
+    }
+    execRunOut(TEST_EXEC_SECRET_OUT, 1)
+}
+
+fn assertNoExecLeaks(errors: Vec<str>, successes: Vec<str>, origin: str) {
+    for list in [errors.clone(), successes.clone()] {
+        for msg in list {
+            assert !msg.contains(origin) && !msg.contains(TEST_EXEC_SECRET_OUT) && !msg.contains(TEST_EXEC_SECRET_ERR)
+            assert !msg.contains(RAW_OUT) && !msg.contains(RAW_ERR) && !msg.contains("SYNTHETIC_TOKEN")
+        }
+    }
+}
+
+fn runExecMock(inputs: ExecutorInputs, mut m: ExecMock, which: str -> Option<str>) -> bool
+    needs { std.sys.Env, std.sys.Fs } {
+    let sleeps: Vec<u64> = []
+    let errors: Vec<str> = []
+    let successes: Vec<str> = []
+    let ok = configureExecutorServer(inputs, which, { argv, opts => execMockRun(mut m, argv, opts) },
+        { ms => sleeps.push(ms) }, { msg => errors.push(msg.clone()) }, { msg => successes.push(msg.clone()) })
+    m.sleeps = sleeps; m.errors = errors; m.successes = successes
+    ok
+}
+
+test "fresh provisioning normalizes origin, binds loopback before start, and verifies end-to-end" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let dir = tmp.join("executor")?
+        let m = ExecMock { dir: dir.clone() }
+        let inputs = ExecutorInputs { origin: "https://Gateway.Example:8444/", deploymentDir: dir.clone(), uid: 0, env: .Some(["SYNTHETIC_TOKEN=secret"]) }
+        assert runExecMock(inputs, mut m, execMockWhich) && m.errors.is_empty() && m.sleeps.is_empty()
+        assert m.successes == ["Executor container ready; owner onboarding, authenticated MCP and integration health remain unverified. Complete owner onboarding in the browser yourself."]
+        assertNoExecLeaks(m.errors, m.successes, TEST_EXEC_ORIGIN)
+        assertFilesRemoved(m.probeFiles)?
+        assert m.calls[0].argv == ["docker", "info", "--format", "{{json .ServerVersion}}"] && m.calls[0].options.timeoutMs == 120000
+        assert m.calls[1].argv == ["docker", "compose", "version", "--short"] && m.calls[1].options.timeoutMs == 120000
+        assert m.calls[4].argv == ["docker", "pull", EXECUTOR_IMAGE] && m.calls[4].options.timeoutMs == 120000
+        assert m.calls[8].argv == ["chown", "-h", "65532:65532", "--", std.path.join(dir, "data")]
+        assert m.calls[9].argv == ["docker", "compose", "-p", "haoshoku-executor", "-f", std.path.join(dir, "docker-compose.yml"), "up", "-d", "--pull", "never"]
+        assert std.sys.Fs.read_text(std.path.join(dir, "docker-compose.yml"))?.contains("EXECUTOR_WEB_BASE_URL: \"$TEST_EXEC_ORIGIN\"")
+        assert std.sys.Fs.read_text(std.path.join(dir, "haoshoku-executor.json"))?.contains(TEST_EXEC_DIGEST)
+    }
+}
+
+test "identical managed rerun verifies via stat and readiness without pull, up, chown, or data reads" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let dir = tmp.join("managed")?
+        execMakeManaged(dir)?
+        let before = execSnapshotTree(dir)?
+        let m = ExecMock { dir: dir.clone(), started: true, composeVer: "v2.35.0" }
+        let inputs = ExecutorInputs { origin: TEST_EXEC_ORIGIN, deploymentDir: dir.clone(), uid: 0 }
+        let ok = provide { NoDataReadFs(std.path.join(dir, "data")) } { runExecMock(inputs, mut m, execMockWhich) }
+        assert ok && execSnapshotTree(dir)? == before && m.errors.is_empty() && m.successes.len() == 1
+        assert m.calls.any({ c => c.argv == ["stat", "-c", "%u:%g", "--", std.path.join(dir, "data")] })
+        assert !m.calls.any({ c => c.argv[0] == "chown" || (c.argv[0] == "docker" && (c.argv[1] == "pull" || c.argv.contains("up") || c.argv.contains("stop"))) })
+        assertNoExecLeaks(m.errors, m.successes, TEST_EXEC_ORIGIN)
+    }
+}
+
+test "prerequisites reject bad origin, non-root, missing curl, and bad Docker or Compose before any change" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        for kind in ["origin", "nonroot", "curl", "info", "empty-info", "compose-v1", "compose-fail"] {
+            let dir = tmp.join(kind)?
+            let m = ExecMock { dir: dir.clone() }
+            if kind == "info" { m.failOp = "info" }
+            if kind == "empty-info" { m.infoOut = "\"\"" }
+            if kind == "compose-v1" { m.composeVer = "1.29.2" }
+            if kind == "compose-fail" { m.failOp = "compose-ver" }
+            let inputs = ExecutorInputs {
+                origin: if kind == "origin" { "http://bad.example" } else { TEST_EXEC_ORIGIN },
+                deploymentDir: dir.clone(), uid: if kind == "nonroot" { 1000 } else { 0 },
+            }
+            let ok = if kind == "curl" { provide { DenyFs("", "", "/usr/bin/curl") } { runExecMock(inputs, mut m, whichNone) } }
+                else { runExecMock(inputs, mut m, execMockWhich) }
+            assert !ok && !std.sys.Fs.exists(dir)? && m.errors.len() == 1 && m.successes.is_empty()
+            assert m.errors[0].contains("prerequisites") && m.errors[0].contains("incomplete")
+            if kind == "curl" { assert m.errors[0].contains("sudo apt-get install -y curl") && m.calls.is_empty() }
+            if kind == "origin" || kind == "nonroot" { assert m.calls.is_empty() }
+            assertNoExecLeaks(m.errors, m.successes, TEST_EXEC_ORIGIN)
+        }
+    }
+}
+
+test "image contract, chown, startup, and readiness failures handle boundaries without extra latest inspect" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        for kind in ["no-digest", "bad-user", "bad-vol", "chown", "up", "probe"] {
+            let dir = tmp.join(kind)?
+            let m = ExecMock { dir: dir.clone() }
+            if kind == "no-digest" { m.repoDigests = "[]" }
+            if kind == "bad-user" { m.imageUser = "0:0" }
+            if kind == "bad-vol" { m.imageVolumes = "{}" }
+            if kind == "chown" || kind == "up" || kind == "probe" { m.failOp = kind.clone() }
+            let inputs = ExecutorInputs { origin: TEST_EXEC_ORIGIN, deploymentDir: dir.clone(), uid: 0 }
+            assert !runExecMock(inputs, mut m, execMockWhich) && m.errors.len() == 1 && m.successes.is_empty()
+            if kind == "no-digest" {
+                let inspects: u64 = 0
+                for c in m.calls { if c.argv.len() >= 3 && c.argv[0] == "docker" && c.argv[1] == "image" && c.argv[2] == "inspect" { inspects += 1 } }
+                assert inspects == 1 && !std.sys.Fs.exists(dir)?
+            }
+            if kind == "bad-user" || kind == "bad-vol" { assert !std.sys.Fs.exists(dir)? }
+            if kind == "probe" {
+                assert m.sleeps == [1000, 1000, 1000, 1000] && m.errors[0].contains("application and public-origin verification")
+                assert !m.calls.any({ c => c.argv.contains("stop") }) && std.sys.Fs.exists(std.path.join(dir, "docker-compose.yml"))?
+                assertFilesRemoved(m.probeFiles)?
+            }
+            assertNoExecLeaks(m.errors, m.successes, TEST_EXEC_ORIGIN)
+        }
+    }
+}
+
+test "ownership callbacks refuse symlinks and use no-dereference commands" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let real = tmp.join("real")?
+        let link = tmp.join("link")?
+        std.sys.Fs.create_dir_mode(real, 0o700)?
+        std.sys.Fs.symlink(real, link)?
+        let calls: Vec<Vec<str>> = []
+        assert executorDataOwner(link, .None, { argv, _ => calls.push(argv.clone()); execRunOut("65532:65532\n") }).is_none()
+        assert !executorChownData(link, 65532, 65532, .None, { argv, _ => calls.push(argv.clone()); execRunOut("") })
+        assert calls.is_empty()
+        assert executorDataOwner(real, .None, { argv, _ => calls.push(argv.clone()); execRunOut("65532:65532\n") }) == .Some((65532u32, 65532u32))
+        assert executorChownData(real, 65532, 65532, .None, { argv, _ => calls.push(argv.clone()); execRunOut("") })
+        assert calls == [["stat", "-c", "%u:%g", "--", real.clone()], ["chown", "-h", "65532:65532", "--", real.clone()]]
+    }
+}
