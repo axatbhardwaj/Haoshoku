@@ -122,10 +122,9 @@ pub struct WorkspacePlannedFile {
 
 priv struct WorkspaceCallerScan {
     limit: u64,
+    retired: Vec<str>,
     result: WorkspaceCallers = WorkspaceCallers {},
     planned: Set<str> = Set.new(),
-    plannedIds: Map<std.sys.FileId, bool> = Map.new(),
-    retiredIds: Set<std.sys.FileId> = Set.new(),
 }
 
 priv fn noteWorkspaceUnreadable(mut scan: WorkspaceCallerScan, path: str) {
@@ -149,9 +148,6 @@ priv fn scanWorkspacePlannedFile(replacement: WorkspacePlannedFile, mut scan: Wo
     if workspaceLookup(path)? is .Some(stat) {
         workspaceReadableFile(path, stat)?
         std.sys.Fs.close(std.sys.Fs.open(path, .ReadNonBlock)?)?
-        let id = stat.file_id() ?? fail std.sys.io(.Invalid, path)
-        // If planned paths share an inode, an alias keeps any reference seen in the new bytes.
-        scan.plannedIds.insert(id, caller || (scan.plannedIds.get(id) ?? false))
     }
     scan.planned.insert(path.clone())
     if caller && !scan.result.callers.contains(path) { scan.result.callers.push(path.clone()) }
@@ -160,15 +156,12 @@ priv fn scanWorkspacePlannedFile(replacement: WorkspacePlannedFile, mut scan: Wo
 priv fn scanWorkspaceFile(path: str, stat: std.sys.Stat, candidate: bool, mut scan: WorkspaceCallerScan)
     needs { std.sys.Fs } fails { std.sys.IoError } {
     workspaceReadableFile(path, stat)?
-    let id = stat.file_id() ?? fail std.sys.io(.Invalid, path)
-    if !candidate {
-        let fd = std.sys.Fs.open(path, .ReadNonBlock)?
-        std.sys.Fs.close(move fd)?
+    if !candidate || scan.retired.contains(path) {
+        std.sys.Fs.close(std.sys.Fs.open(path, .ReadNonBlock)?)?
         return
     }
     if scan.planned.contains(path) { return }
-    let caller = scan.plannedIds.get(id) ?? workspaceReferences(workspaceRead(path, scan.limit)?.view_of())
-    if caller { scan.result.callers.push(path.clone()) }
+    if workspaceReferences(workspaceRead(path, scan.limit)?.view_of()) { scan.result.callers.push(path.clone()) }
 }
 
 priv fn scanWorkspaceSource(root: str, suffix: str, mut scan: WorkspaceCallerScan)
@@ -183,8 +176,7 @@ priv fn scanWorkspaceSource(root: str, suffix: str, mut scan: WorkspaceCallerSca
         try {
             let .Some(stat) = workspaceEntry(path)? else { fail std.sys.io(.NotFound, path) }
             if !(stat.kind is .Dir) {
-                let retired = suffix == ".lua" && stat.file_id() is .Some(id) && scan.retiredIds.contains(id)
-                scanWorkspaceFile(path, stat, path.ends_with(suffix) && !retired, mut scan)?
+                scanWorkspaceFile(path, stat, path.ends_with(suffix), mut scan)?
                 continue
             }
             if path.ends_with(suffix) { noteWorkspaceUnreadable(mut scan, path) }
@@ -205,15 +197,9 @@ priv fn scanWorkspaceSource(root: str, suffix: str, mut scan: WorkspaceCallerSca
 
 priv fn workspaceScanCallers(home: str, replacements: Vec<WorkspacePlannedFile>, limit: u64) -> WorkspaceCallers
     needs { std.sys.Fs } {
-    let scan = WorkspaceCallerScan { limit }
     let hypr = std.path.join(home, ".config/hypr")
-    for module in WORKSPACE_RETIRED_MODULES {
-        let path = std.path.join(hypr, "haoshoku/$module.lua")
-        let entry = workspaceLookup(path) catch {
-            std.sys.IoError { path: failed, .. } => { noteWorkspaceUnreadable(mut scan, failed); continue },
-        }
-        if entry is .Some(stat) && stat.kind is .File && stat.file_id() is .Some(id) { scan.retiredIds.insert(id) }
-    }
+    let retired = [std.path.join(hypr, "haoshoku/$module.lua") for module in WORKSPACE_RETIRED_MODULES]
+    let scan = WorkspaceCallerScan { limit, retired }
     for replacement in replacements {
         scanWorkspacePlannedFile(replacement, mut scan) catch {
             std.sys.IoError { path, .. } => noteWorkspaceUnreadable(mut scan, path),
@@ -228,7 +214,8 @@ priv fn workspaceScanCallers(home: str, replacements: Vec<WorkspacePlannedFile>,
     scan.result
 }
 
-/// Include pending replacements in the search before they are deployed.
+/// Apply replacement bytes at their destination paths. Other paths still use
+/// disk contents and may keep retirement deferred until deployment.
 pub fn findRetiredWorkspaceCallers(home: str, replacements: Vec<WorkspacePlannedFile> = []) -> WorkspaceCallers
     needs { std.sys.Fs } {
     workspaceScanCallers(home, replacements, WORKSPACE_CALLER_LIMIT)
@@ -251,6 +238,8 @@ priv fn workspaceNumericMonitorRule(line: str) -> bool {
                 for j in (end + 1)..line.len() {
                     if workspaceAssignment(line, j, "monitor").is_some() { return true }
                 }
+                // Later workspace assignments have no monitor in the remaining suffix either.
+                return false
             }
         }
     }
