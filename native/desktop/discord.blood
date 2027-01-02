@@ -1,0 +1,140 @@
+namespace haoshoku_desktop
+
+pub struct DiscordThemeRequest {
+    home: str,
+    projectRoot: Option<str> = .None,
+    discordManifest: Option<str> = .None,
+    appearanceManifest: Option<str> = .None,
+}
+
+@derive(Eq)
+pub enum DiscordThemeResult {
+    Configured(Vec<str>),
+    InvalidManifest,
+    SourceMissing,
+    NoClients,
+    SettingsInvalid(str),
+    // Both vectors use the normal client order: configured, then skipped.
+    ReadOnly(Vec<str>, Vec<str>),
+}
+
+priv struct DiscordClient { name: str, directory: str }
+
+/// Link the installed Omarchy stylesheet, then update each client's settings.
+/// Filesystem failures during deployment and writing propagate to the caller.
+pub fn configureDiscordTheme(request: DiscordThemeRequest, info: str -> (), warn: str -> (),
+    success: str -> ()) -> DiscordThemeResult
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } fails { std.sys.IoError } {
+    let manifest = readDiscordManifests(request) catch {
+        DiscordManifestError { message } => {
+            warn(message)
+            return .InvalidManifest
+        },
+    }
+    let config = std.path.join(request.home, ".config")
+    let checkout = "$config/omarchy/themes/${manifest.theme}"
+    let source = std.path.normalize(std.path.join(checkout, manifest.source))
+    if manifest.source.contains("\0") || !discordTargetExists(source) {
+        warn("Discord theme source is missing from the installed Omarchy theme.")
+        return .SourceMissing
+    }
+
+    let backupDirectories: Vec<str> = ["$config/vesktop/theme-backups", "$config/Vencord/theme-backups"]
+    let clients: Vec<str> = []
+    let skipped: Vec<str> = []
+    let invalid: Option<str> = .None
+    let cssError: Option<std.sys.IoError> = .None
+    for client in [
+        DiscordClient { name: "Vesktop", directory: "$config/vesktop" },
+        DiscordClient { name: "Vencord", directory: "$config/Vencord" },
+    ] {
+        if !discordTargetExists(client.directory) {
+            info("Skipping ${client.name} because its config directory does not exist.")
+            continue
+        }
+        deployDiscordCss(client, source, manifest.basename, info, warn) catch {
+            std.sys.IoError { kind, path } => {
+                if cssError.is_none() { cssError = .Some(std.sys.io(kind, path)) }
+                continue
+            },
+        }
+        let settings = configureDiscordSettings("${client.directory}/settings/settings.json",
+            manifest.enabledThemes, client.name, backupDirectories, warn)?
+        match settings {
+            .Invalid => { if invalid.is_none() { invalid = .Some(client.name.clone()) } },
+            .Updated => clients.push(client.name.clone()),
+            .ReadOnly => skipped.push(client.name.clone()),
+        }
+    }
+
+    if cssError is .Some(error) { fail error }
+    if invalid is .Some(name) { return .SettingsInvalid(name) }
+    if !skipped.is_empty() { return .ReadOnly(clients, skipped) }
+    if clients.is_empty() {
+        warn("No Vesktop or Vencord config directory found; nothing deployed.")
+        return .NoClients
+    }
+    let names = std.text.join(clients, " and ")
+    success("Deployed the ${manifest.theme} Discord theme to $names.")
+    .Configured(clients)
+}
+
+priv fn discordTargetExists(path: str) -> bool needs { std.sys.Fs } {
+    (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))).is_ok()
+}
+
+priv fn deployDiscordCss(client: DiscordClient, source: str, basename: str, info: str -> (),
+    warn: str -> ()) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let themes = "${client.directory}/themes"
+    let destination = "$themes/$basename"
+    let moved: Option<str> = .None
+    try {
+        std.sys.Fs.make_dir_all(themes)?
+        let existing = haoshoku_files.settingEntry(destination)?
+        if existing is .Some(entry) && entry.kind is .Symlink {
+            let target = std.sys.Fs.read_link(destination)?
+            let resolved = if target.starts_with("/") { target } else { std.path.join(themes, target) }
+            if std.path.normalize(resolved) == source { return }
+        }
+        if existing.is_some() {
+            let backups = "${client.directory}/theme-backups"
+            std.sys.Fs.make_dir_all(backups)?
+            let folder = reserveDiscordBackup(backups)?
+            let backup = "$folder/$basename"
+            std.sys.Fs.rename(destination, backup)?
+            moved = .Some(backup.clone())
+            info("Backed up existing Discord stylesheet to $backup.")
+        }
+        std.sys.Fs.symlink(source, destination)?
+        if existing is .Some(entry) && entry.kind is .File && entry.nlink > 1 {
+            warn("Replaced ${client.name} stylesheet $basename; its other hard links still hold the old content and are no longer linked to this file.")
+        }
+    } catch {
+        std.sys.IoError { kind, path } => {
+            let reason = kind.message()
+            if moved is .Some(backup) {
+                // The public rename can overwrite a concurrent destination.
+                // Keep the saved entry in the reserved backup instead.
+                warn("Could not install the ${client.name} stylesheet ($reason). The original is saved at $backup.")
+            } else {
+                warn("Could not install the ${client.name} stylesheet at $destination: $reason.")
+            }
+            fail std.sys.io(kind, path)
+        },
+    }
+}
+
+priv fn reserveDiscordBackup(path: str) -> str needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let stamp = std.sys.Clock.wall().ns
+    for attempt in 0..10000 {
+        let candidate = "$path/aurora-$stamp-$attempt"
+        std.sys.Fs.create_dir_mode(candidate, 0o700) catch {
+            std.sys.IoError { kind, .. } => {
+                if kind is .Exists { continue }
+                fail std.sys.io(kind, candidate)
+            },
+        }
+        return candidate
+    }
+    fail std.sys.io(.Exists, path)
+}
