@@ -282,6 +282,35 @@ test "T3 desktop preflight checks settings without quoting private values" {
     }
 }
 
+test "T3 desktop preflight holds settings outside the loaded service base without an app" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let home = tmp.path()
+        let prefs = "$home/.t3/userdata/desktop-settings.json"
+        writeDesktopFixture(prefs, DESKTOP_STABLE_PREFS)?
+        let show = "LoadState=loaded\nEnvironment=T3CODE_HOME=%h/other-$DESKTOP_PRIVATE\n"
+        assertDesktopHeld(preflightFixture(desktopFixture(home), show), prefs,
+            "Resolve the conflicting desktop settings base directory")
+    }
+}
+
+test "T3 desktop preflight names the app when its base conflicts with the loaded service" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let home = tmp.path()
+        let prefs = "$home/.t3/userdata/desktop-settings.json"
+        writeDesktopFixture(prefs, DESKTOP_STABLE_PREFS)?
+        let show = "LoadState=loaded\nEnvironment=T3CODE_HOME=%h/other-$DESKTOP_PRIVATE\n"
+        let action = "Align the desktop and service base directories for t3code-nightly"
+        assertDesktopHeld(preflightFixture(desktopFixture(home), show, "t3code-nightly"), prefs, action)
+        std.sys.Fs.remove(prefs)?
+        assertDesktopHeld(preflightFixture(desktopFixture(home), show, "t3code-nightly"),
+            "t3code-nightly", action)
+    }
+}
+
 test "T3 desktop preflight delegates known and unknown service records before effects" {
     provide { std.sys.Host, std.os.Libc } {
         let tmp = std.r#test.TempDir.new()?
