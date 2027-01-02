@@ -28,7 +28,7 @@ priv fn cliFakeNpm(home: str) -> str needs { std.sys.Fs } fails { std.sys.IoErro
     path
 }
 
-test "cliNpmRefusal restores old executable bytes, mode, relative alias and sibling data" {
+test "cliNpmRefusal keeps the verified upgrade for the next run when the service declines" {
     provide { std.sys.Host } {
         let tmp = std.r#test.TempDir.new()?
         defer tmp.close()?
@@ -40,7 +40,7 @@ test "cliNpmRefusal restores old executable bytes, mode, relative alias and sibl
         let pkg = "$prefix/lib/node_modules/t3"
         cliNpmFixture(prefix, "0.0.99", "bin/t3.js", "old executable bytes")?
         std.sys.write_text("$prefix/lib/node_modules/keep", "unrelated")?
-        let accepted: u64 = 0
+        let serviceCalls: u64 = 0
         let result = prepareT3Cli(home, env, "0.1.4", { argv, opts =>
             assert opts.env == .Some(env.clone()) && opts.ignoreInput
             assert opts.stdout is .Quiet && opts.stderr is .Quiet
@@ -58,21 +58,69 @@ test "cliNpmRefusal restores old executable bytes, mode, relative alias and sibl
                 haoshoku_runtime.Outcome { code: 0, stdout: v }
             }
         }, { cli =>
-            accepted += 1
+            serviceCalls += 1
             assert cli.executable == alias && cli.version == "0.1.4" && cli.env == env
             assert (std.sys.Fs.read_text(alias) ?? "") == "new executable bytes"
-            let saved = "$prefix/.haoshoku-t3-install"
-            assert (std.sys.Fs.read_text("$saved/old-package/bin/t3.js") ?? "") == "old executable bytes"
-            assert (std.sys.Fs.read_link("$saved/old-alias") ?? "") == "../lib/node_modules/t3/bin/t3.js"
+            let state = "$prefix/.haoshoku-t3-install"
+            assert !(std.sys.Fs.exists(state) ?? true)
+            assert (cliEntry("$state-owner") ?? .None).is_none()
             false
         })
         let .Held(reason) = result else { assert false; return }
-        assert reason.contains("service") && accepted == 1
-        assert std.sys.Fs.read_link(alias)? == "../lib/node_modules/t3/bin/t3.js"
-        assert std.sys.Fs.read_text(alias)? == "old executable bytes"
-        assert std.sys.Fs.lstat("$pkg/bin/t3.js")?.mode.to_u32() & 0o777 == 0o751
+        assert reason == CLI_SERVICE_REFUSED && serviceCalls == 1
+        assert std.sys.Fs.read_link(alias)? == "../lib/node_modules/t3/bin/t3.mjs"
+        assert std.sys.Fs.read_text(alias)? == "new executable bytes"
+        assert std.sys.Fs.lstat("$pkg/bin/t3.mjs")?.mode.to_u32() & 0o777 == 0o751
         assert std.sys.Fs.read_text("$prefix/lib/node_modules/keep")? == "unrelated"
+        let retry = prepareT3Cli(home, env, "0.1.4", { argv, _ =>
+            assert argv == [alias.clone(), "--version"]
+            haoshoku_runtime.Outcome { code: 0, stdout: "0.1.4" }
+        }, { cli => cli.version == "0.1.4" })
+        assert retry is .Accepted
+        assert std.sys.Fs.read_text(alias)? == "new executable bytes"
         assert !std.sys.Fs.exists("$prefix/.haoshoku-t3-install")?
+    }
+}
+
+test "cliInterruptedCleanup resumes the confirmed upgrade before starting service work" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let home = tmp.join("user")?
+        let npm = cliFakeNpm(home)?
+        let prefix = "$home/.local"
+        let alias = "$prefix/bin/t3"
+        let state = "$prefix/.haoshoku-t3-install"
+        let env: Vec<str> = ["PATH=$prefix/bin:$home/tools"]
+        cliNpmFixture(prefix, "0.0.99", "bin/t3.js", "old bytes")?
+        let serviceCalls: u64 = 0
+        let first = prepareT3Cli(home, env, "0.1.4", { argv, _ =>
+            if argv[0] == npm && argv.len() > 2 {
+                cliNpmFixture(argv[3], "0.1.4", "bin/t3.mjs", "new bytes") ?? assert false
+                haoshoku_runtime.Outcome { code: 0 }
+            } else if argv[0] == npm {
+                haoshoku_runtime.Outcome { code: 0, stdout: "10.0.0" }
+            } else if (std.sys.Fs.read_text(argv[0]) ?? "") == "old bytes" {
+                haoshoku_runtime.Outcome { code: 0, stdout: "0.0.99" }
+            } else {
+                // An unexpected entry stops cleanup with the confirmation and backups intact.
+                if argv[0] == alias { std.sys.write_text("$state/pause", "") ?? assert false }
+                haoshoku_runtime.Outcome { code: 0, stdout: "0.1.4" }
+            }
+        }, { _ => serviceCalls += 1; true })
+        let .Held(reason) = first else { assert false; return }
+        assert reason == CLI_RECOVERY_GUIDANCE && serviceCalls == 0
+        assert cliEntry("$state/accepted")?.is_some()
+        assert std.sys.Fs.read_text("$state/old-package/bin/t3.js")? == "old bytes"
+        std.sys.Fs.remove("$state/pause")?
+        let retry = prepareT3Cli(home, env, "0.1.4", { argv, _ =>
+            assert argv == [alias.clone(), "--version"]
+            assert (std.sys.Fs.read_text(alias) ?? "") == "new bytes"
+            haoshoku_runtime.Outcome { code: 0, stdout: "0.1.4" }
+        }, { cli => serviceCalls += 1; cli.version == "0.1.4" })
+        assert retry is .Accepted && serviceCalls == 1
+        assert std.sys.Fs.read_text(alias)? == "new bytes"
+        assert cliEntry(state)?.is_none() && cliEntry("$state-owner")?.is_none()
     }
 }
 
@@ -113,6 +161,7 @@ test "cliNpmFailures leave a usable prior alias after npm, metadata, readback or
             if failure == "alias-rename" { setCliMode("$prefix/bin", 0o755)? }
             let .Held(reason) = run else { assert false; return }
             assert !reason.contains("SYNTHETIC_PRIVATE")
+            if failure == "publication" { assert reason.contains("published T3 alias failed version readback") }
             assert std.sys.Fs.read_link(alias)? == "../lib/node_modules/t3/bin/t3.js"
             assert std.sys.Fs.read_text(alias)? == "old bytes"
             assert std.sys.Fs.lstat(bin)?.mode.to_u32() & 0o777 == 0o751
