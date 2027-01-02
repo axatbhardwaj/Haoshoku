@@ -1,0 +1,73 @@
+namespace haoshoku_fleet
+
+test "firewall stops at a cut off or malformed active row, for blocks as well as permits" {
+    for action in ["ALLOW", "LIMIT", "DENY", "REJECT"] {
+        for (to, from) in [("22/tcp on tailscale0", ""), ("22/tcp on tailscale0", "IN"), ("22/tcp on tailscale0", "OUT"), ("22/tcp on tailscale0", "FWD"), (" ", "Anywhere"),
+            ("22/tcp on tailscale0", "2001:db8::/129"), ("80/tcp", "203.0.113.5/33"), ("22/tcp", "2001:db8::/64/tcp/tcp"), ("Anywhere", "2001:db8::/64/igmp"),
+            ("Anywhere/igmp", "2001:db8::/64"), ("Anywhere", "2001:db8::/64/ipv6"), ("22/tcp", "Anywhere (v6) extra"), ("Anywhere 80/tcp on tailscale0", "Anywhere"),
+            ("22/tcp on wg/0", "Anywhere"), ("22/tcp on \u{1b}[31m", "Anywhere"), ("22/tcp on eth0 extra", "Anywhere"), ("22/tcp (v6) on wg/0", "Anywhere (v6)"),
+            ("22/tcp (v6) extra", "Anywhere (v6)"), ("203.0.113.5/tcp 22/tcp", "Anywhere"), ("22/udp/tcp", "Anywhere"), ("Nginx Full", "53/tcp"), ("Web;id", "Anywhere"), ("22", "Web;id"), (" ", "OUT   Anywhere")] {
+            for note in ["", " # note"] { assert ufwRefused(ufwActiveAnswer("$to   $action   $from$note")) }
+        }
+    }
+}
+
+test "firewall stops at a cut off or malformed saved rule, for blocks as well as permits" {
+    for action in ["allow", "limit", "deny", "reject", "route deny"] {
+        for rest in ["", " in on", " in on eth0 22/tcp", " out on", " out on eth0 to", " 22/tcp 80/tcp", " to any port", " from any app", " to any port 22 to any port 80"] {
+            for note in ["", " comment 'note'"] { assert ufwRefused(ufwSavedAnswer("ufw $action$rest$note")) }
+        }
+    }
+    for rest in ["'Web;id'", "in on tailscale0 to any app 'Web;id'"] { assert ufwRefused(ufwSavedAnswer("ufw allow $rest")) && ufwRefused(ufwSavedAnswer("ufw deny $rest")) }
+}
+
+test "firewall tells a missing list of saved rules from an empty one" {
+    for body in ["", "\n", "\n \n\t\n"] { assert ufwRefused(ufwPlainAnswer("Status: inactive\n", "$UFW_ADDED_HEADER$body")) }
+    for rules in ["(None)", "ufw allow 80/tcp", "ufw deny 25/tcp\nufw allow out 22/tcp"] {
+        assert readFirewall("Status: inactive\n", ufwAddedText(rules), mut FirewallProfiles.new(), noUfwProfile)?.savedRules.is_empty()
+    }
+}
+
+/// The active list for one row, then every profile name that was asked for. Without ports, a profile report is unclear.
+priv fn ufwNamed(row: str, rules: str, mail: str, lan: str) -> str fails { FirewallProblem } {
+    let asked: Vec<str> = []
+    let view = readFirewall(ufwStatusText(row), ufwAddedText(rules), mut FirewallProfiles.new(), { name =>
+        asked.push(name.clone())
+        .Some(ufwProfileText(name, if name == "Mail" { mail } else { lan }))
+    })?
+    "${std.text.join(ufwOrder(view.activeRules), ", ")} | ${std.text.join(asked, ", ")}"
+}
+
+test "firewall reads a profile name that contains on exactly" {
+    for (word, name) in [("ALLOW", "allow"), ("DENY", "deny")] {
+        // The mark of an IPv6 row stands between the name and the interface.
+        for (to, rule, asked, mail, lan) in [("Mail on LAN (v6)", "$name ipv6 all", "Mail on LAN", "25/tcp", "22/tcp"),
+            ("Mail (v6) on LAN", "$name ipv6 LAN", "Mail", "22/tcp", "25/tcp"), ("Mail on LAN (v6) on tailscale0", "$name ipv6 tailscale0", "Mail on LAN", "25/tcp", "22/tcp")] {
+            assert ufwNamed("$to   $word   Anywhere (v6)", "(None)", mail, lan)? == "$rule | $asked" && ufwNamed("$to   $word   Anywhere (v6)", "(None)", lan, mail)? == " | $asked"
+        }
+        // An IPv4 row has no mark, so the saved names decide without another lookup. With both names in use, the row keeps two meanings.
+        let whole = "ufw $name 'Mail on LAN'"
+        let short = "ufw $name in on LAN to any app Mail"
+        for (to, rules, mail, lan, expected) in [("Mail on LAN", whole.clone(), "", "22/tcp", "$name ipv4 all | Mail on LAN"), ("Mail on LAN", whole.clone(), "", "25/tcp", " | Mail on LAN"),
+            ("Mail on LAN", short.clone(), "22/tcp", "", "$name ipv4 LAN | Mail"), ("Mail on LAN on eth0", whole.clone(), "", "22/tcp", "$name ipv4 eth0 | Mail on LAN"),
+            ("203.0.113.5 Mail on LAN", whole.clone(), "", "22/tcp", "$name ipv4 all limited | Mail on LAN"),
+            ("Mail on LAN", "$whole\n$short", "22/tcp", "25/tcp", "$name ipv4 all unclear | Mail on LAN, Mail"), ("Mail on LAN", "$whole\n$short", "25/tcp", "22/tcp", "$name ipv4 all unclear | Mail on LAN, Mail"),
+            ("Mail on LAN", "$whole\n$short", "22/tcp", "22/tcp", "$name ipv4 all unclear | Mail on LAN, Mail"), ("Mail on LAN", "$whole\n$short", "25/tcp", "80/tcp", " | Mail on LAN, Mail")] {
+            assert ufwNamed("$to   $word   Anywhere", rules, mail, lan)? == expected
+        }
+    }
+    // A name that could not be read is still a possible meaning.
+    assert ufwNamed("Mail on LAN   DENY   Anywhere", "ufw deny 'Mail on LAN'\nufw deny in on LAN to any app Mail", "", "25/tcp")? == "deny ipv4 all unclear | Mail on LAN, Mail"
+}
+
+test "firewall never takes an unclear allow as proof of SSH" {
+    let usual = "ufw allow in on tailscale0 to any app OpenSSH"
+    let longer = "ufw allow 'OpenSSH on tailscale0'"
+    for (rules, clear) in [(usual.clone(), true), ("$usual\n$longer", false), (longer.clone(), false)] {
+        let view = readFirewall(ufwStatusText("OpenSSH on tailscale0   ALLOW   Anywhere"), ufwAddedText(rules), mut FirewallProfiles.new(),
+            { name => .Some(ufwProfileText(name, if name == "OpenSSH" { "22/tcp" } else { "80/tcp" })) })?
+        assert view.activeRules.len() == 1 && view.activeRules[0].unclear != clear && view.tailnetSsh(.Ipv4) == clear && !view.publicSsh()
+    }
+    let unread = readFirewall("Status: inactive\n", ufwAddedText(usual), mut FirewallProfiles.new(), noUfwProfile)?.savedRules.clone()
+    assert unread[0].unclear && !FirewallView { active: true, activeRules: unread, savedRules: [] }.tailnetSsh(.Unstated)
+}
