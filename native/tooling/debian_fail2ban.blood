@@ -1,0 +1,56 @@
+namespace haoshoku_tooling
+
+priv const FAIL2BAN_JAIL: str = "[sshd]\nenabled = true\nport = ssh\nfilter = sshd\nbackend = systemd\nlogpath = /var/log/auth.log\nmaxretry = 5\nbantime = 3600\nfindtime = 600\n"
+priv const FAIL2BAN_UNCONFIRMED: str = "SSH logins are not confirmed as protected."
+
+pub enum Fail2banResult {
+    Configured,
+    Incomplete(str),
+    Failed(str),
+}
+
+/// Validate the installed SSH jail before touching the Fail2ban service.
+pub fn configureFail2ban(
+    tmpDir: str,
+    which: str -> bool,
+    runner: (Vec<str>, haoshoku_runtime.Options, RootFileLogMode) -> haoshoku_runtime.Outcome,
+    info: str -> (),
+    warn: str -> (),
+) -> Fail2banResult needs { std.sys.Fs, std.sys.Clock } {
+    info("Configuring Fail2ban for SSH protection...")
+    let options = haoshoku_runtime.Options {
+        stdout: .Forward,
+        stderr: .Forward,
+    }
+    let spec = RootFileSpec {
+        target: .Fail2banJail,
+        label: "Fail2ban SSH jail",
+        content: FAIL2BAN_JAIL,
+        nonInteractiveSudo: false,
+        preCheck: .None,
+        postCheck: .Some(RootFileCheck {
+            proves: "fail2ban-client -t accepted the configuration syntax",
+            failureMessage: "Fail2ban rejected /etc/fail2ban/jail.local.",
+        }),
+    }
+    let outcome = installRootFile(spec, tmpDir, which, runner, { out => out.code == 0 }, info, warn)
+    if outcome is .Failed {
+        let message = "Fail2ban jail setup is incomplete. $FAIL2BAN_UNCONFIRMED"
+        warn(message)
+        return .Incomplete(message.clone())
+    }
+
+    for action in ["enable", "restart"] {
+        let result = runner(["sudo", "systemctl", action.clone(), "fail2ban"], options, .LogFailureOutput)
+        if !setupStepSucceeded(result) {
+            let message = "Could not $action Fail2ban. $FAIL2BAN_UNCONFIRMED Check with sudo systemctl status fail2ban"
+            warn(message)
+            return .Failed(message.clone())
+        }
+    }
+
+    info("Fail2ban is active for SSH logins.")
+    warn("5 failed logins in 10 minutes trigger a 1 hour (3600s) ban. A ban can lock you out, including over Tailscale.")
+    warn("To lift a ban, run sudo fail2ban-client set sshd unbanip <ip>")
+    .Configured
+}
