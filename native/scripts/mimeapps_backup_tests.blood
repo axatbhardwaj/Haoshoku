@@ -1,0 +1,420 @@
+namespace haoshoku_scripts
+
+priv struct MimeBackupFixture {
+    home: str,
+    liveDir: str,
+    live: str,
+    project: str,
+    repoDir: str,
+    repo: str,
+}
+
+priv fn mimeBackupFixture(root: str) -> MimeBackupFixture
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let home = "$root/home"
+    let liveDir = "$home/.config"
+    let project = "$root/project"
+    let repoDir = "$project/configs/mimeapps"
+    std.sys.Fs.make_dir_all(liveDir)?
+    std.sys.Fs.make_dir_all(project)?
+    MimeBackupFixture { home, liveDir: liveDir.clone(), live: "$liveDir/mimeapps.list",
+        project, repoDir: repoDir.clone(), repo: "$repoDir/mimeapps.list" }
+}
+
+priv struct MimeBackupRun {
+    complete: bool,
+    info: Vec<str>,
+    warnings: Vec<str>,
+    success: Vec<str>,
+}
+
+priv fn runMimeBackup(fixture: MimeBackupFixture, omarchy: bool) -> MimeBackupRun
+    needs { std.sys.Fs, std.sys.Clock } {
+    let info: Vec<str> = []
+    let warnings: Vec<str> = []
+    let success: Vec<str> = []
+    let complete = backupMimeappsConfig(fixture.home, fixture.project, omarchy,
+        { text => info.push(text.clone()) }, { text => warnings.push(text.clone()) },
+        { text => success.push(text.clone()) })
+    MimeBackupRun { complete, info, warnings, success }
+}
+
+priv fn checkMimeWritten(run: MimeBackupRun) {
+    assert run.complete && run.warnings.is_empty()
+    assert run.success == ["mimeapps.list backed up to configs/mimeapps/"]
+}
+
+priv fn checkMimeQuiet(run: MimeBackupRun) {
+    assert run.complete && run.info.is_empty() && run.warnings.is_empty() && run.success.is_empty()
+}
+
+priv fn checkMimeWarning(run: MimeBackupRun, path: str) {
+    assert !run.complete && run.warnings.len() == 1 && run.success.is_empty()
+    assert run.warnings[0].contains(path)
+}
+
+priv fn mimeFixtureMode(path: str, mode: u32) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close(move fd)?
+    std.sys.set_file_mode(fd, mode)?
+}
+
+priv fn checkMimeBytes(path: str, expected: [u8]) needs { std.sys.Fs }
+    fails { std.sys.IoError } {
+    assert std.sys.Fs.read(path)? == expected
+}
+
+priv fn checkMimeInode(path: str, prior: std.sys.Stat) needs { std.sys.Fs }
+    fails { std.sys.IoError } {
+    let now = std.sys.Fs.lstat(path)?
+    assert haoshoku_files.sameSettingFile(now, prior) && now.modified == prior.modified
+}
+
+test "missing live file skips without creating checkout folders" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close()?
+        let fixture = mimeBackupFixture(temp.path())?
+        for attempt in 0..2 {
+            let run = runMimeBackup(fixture, true)
+            assert run.complete && run.success.is_empty()
+            let live = fixture.live
+            assert run.warnings == ["No live mimeapps.list found at $live — skipping"]
+            assert !std.sys.Fs.exists(fixture.repoDir)?
+        }
+        std.sys.Fs.remove(fixture.liveDir)?
+        assert runMimeBackup(fixture, true).complete
+        assert !std.sys.Fs.exists(fixture.repoDir)?
+    }
+}
+
+test "backup preserves checkout permissions and keeps directory defaults outside Omarchy" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close()?
+        let live = b"[Default Applications]\r\ninode/directory=local.desktop\r\ninode/directory=duplicate.desktop\napplication/pdf=reader.desktop\n[Added Associations]\ninode/directory=added.desktop;\n"
+        let withRepoDefault = b"[Default Applications]\r\ninode/directory=folio.desktop\r\napplication/pdf=reader.desktop\n[Added Associations]\ninode/directory=added.desktop;\n"
+        let cases: Vec<(str, u32, u32)> = [("wider-live", 0o644, 0o600), ("narrower-live", 0o600, 0o644),
+            ("no-default", 0o600, 0), ("omarchy", 0o600, 0), ("matching", 0o600, 0o444)]
+        for (variant, liveMode, repoMode) in cases {
+            let fixture = mimeBackupFixture("${temp.path()}/$variant")?
+            let matches = variant == "matching"
+            let source = if matches { withRepoDefault.to_vec() } else { live.to_vec() }
+            std.sys.Fs.write(fixture.live, source)?
+            mimeFixtureMode(fixture.live, liveMode)?
+            let metadata = std.sys.Fs.lstat(fixture.live)?
+            if repoMode != 0 {
+                std.sys.Fs.make_dir_all(fixture.repoDir)?
+                let before = if matches { withRepoDefault.to_vec() } else { b"[Default Applications]\ninode/directory=folio.desktop\n".to_vec() }
+                std.sys.Fs.write(fixture.repo, before)?
+                mimeFixtureMode(fixture.repo, repoMode)?
+            }
+            let original = haoshoku_files.settingEntry(fixture.repo)?
+            let omarchy = variant == "omarchy"
+            let run = runMimeBackup(fixture, omarchy)
+            if matches { checkMimeQuiet(run) } else { checkMimeWritten(run) }
+            if omarchy {
+                checkMimeBytes(fixture.repo, live)?
+            } else if repoMode != 0 {
+                checkMimeBytes(fixture.repo, withRepoDefault)?
+            } else {
+                checkMimeBytes(fixture.repo, b"[Default Applications]\r\napplication/pdf=reader.desktop\n[Added Associations]\ninode/directory=added.desktop;\n")?
+            }
+            let repoMetadata = std.sys.Fs.lstat(fixture.repo)?
+            if repoMode != 0 { assert haoshoku_files.settingMode(repoMetadata) == repoMode }
+            if matches && original is .Some(prior) { checkMimeInode(fixture.repo, prior)? }
+            checkMimeQuiet(runMimeBackup(fixture, omarchy))
+            checkMimeInode(fixture.repo, repoMetadata)?
+            checkMimeInode(fixture.live, metadata)?
+            checkMimeBytes(fixture.live, source)?
+            assert std.sys.Fs.list(fixture.repoDir)?.len() == 1
+        }
+    }
+}
+
+test "fresh MIME backup limits checkout permissions to the live mode plus owner write" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close()?
+        let root = temp.path()
+        let probe = std.sys.Fs.open_mode_os(std.path.OsPath.from_str("$root/reference"), .CreateNew, 0o666)?
+        defer std.sys.Fs.close(move probe)?
+        let probeMode = haoshoku_files.settingMode(std.sys.Fs.stat_fd(probe)?)
+        let content = b"[Default Applications]\napplication/pdf=reader.desktop\n"
+        for liveMode in [0o600u32, 0o640u32, 0o644u32, 0o444u32] {
+            let fixture = mimeBackupFixture("$root/$liveMode")?
+            std.sys.Fs.write(fixture.live, content.to_vec())?
+            mimeFixtureMode(fixture.live, liveMode)?
+            assert haoshoku_files.settingEntry(fixture.repo)?.is_none()
+
+            checkMimeWritten(runMimeBackup(fixture, true))
+            let published = std.sys.Fs.lstat(fixture.repo)?
+            let expectedMode = ((liveMode & 0o666) | 0o200) & probeMode
+            assert haoshoku_files.settingMode(published) == expectedMode
+            assert (haoshoku_files.settingMode(published) & 0o200) == 0o200
+            checkMimeBytes(fixture.repo, content)?
+
+            let rerun = runMimeBackup(fixture, true)
+            assert rerun.complete && rerun.warnings.is_empty() && rerun.success.is_empty()
+            checkMimeInode(fixture.repo, published)?
+            assert haoshoku_files.settingMode(std.sys.Fs.lstat(fixture.repo)?) == expectedMode
+            assert haoshoku_files.settingMode(std.sys.Fs.lstat(fixture.live)?) == liveMode
+        }
+    }
+}
+
+test "follows live links in read-only folders and follows a linked checkout folder" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close()?
+        let root = temp.path()
+        let fixture = mimeBackupFixture(root)?
+        let target = "$root/linked-live"
+        let checkout = "$root/linked-checkout"
+        std.sys.Fs.make_dir_all(checkout)?
+        std.sys.Fs.make_dir_all("${fixture.project}/configs")?
+        std.sys.Fs.symlink(checkout, fixture.repoDir)?
+        std.sys.Fs.symlink("../../linked-live", fixture.live)?
+        let live = std.bytes.Bytes.new()
+        live.push_bytes(b"[Default Applications]\r\nx-scheme-handler/claude=com.anthropic.Claude.desktop;\r\n# bytes ")
+        live.push_byte(0xff)
+        live.push_bytes(b"\r\n")
+        std.sys.Fs.write(target, live.view_of().to_vec())?
+        mimeFixtureMode(target, 0o444)?
+        mimeFixtureMode(fixture.liveDir, 0o500)?
+        defer mimeFixtureMode(fixture.liveDir, 0o700)?
+        let source = std.sys.Fs.lstat(target)?
+        let link = std.sys.Fs.lstat(fixture.live)?
+        let folder = std.sys.Fs.lstat(fixture.repoDir)?
+        checkMimeWritten(runMimeBackup(fixture, true))
+        let expected = std.bytes.Bytes.new()
+        expected.push_bytes(b"[Default Applications]\r\n# bytes ")
+        expected.push_byte(0xff)
+        expected.push_bytes(b"\r\n")
+        let copied = "$checkout/mimeapps.list"
+        checkMimeBytes(copied, expected.view_of())?
+        let copiedStat = std.sys.Fs.lstat(copied)?
+        assert (haoshoku_files.settingMode(copiedStat) & 0o222) == 0o200
+        assert runMimeBackup(fixture, true).complete
+        checkMimeInode(copied, copiedStat)?
+        checkMimeInode(fixture.live, link)?
+        checkMimeInode(fixture.repoDir, folder)?
+        checkMimeInode(target, source)?
+        checkMimeBytes(target, live.view_of())?
+        assert std.sys.Fs.list(checkout)?.len() == 1
+    }
+}
+
+test "broken, looping, non-regular and backup-alias live links warn without writing" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close()?
+        for variant in ["broken", "loop", "directory", "backup-alias"] {
+            let root = "${temp.path()}/$variant"
+            let fixture = mimeBackupFixture(root)?
+            let alias = variant == "backup-alias"
+            let target = if alias { "${fixture.live}.bak" } else { "$root/target" }
+            if variant == "loop" { std.sys.Fs.symlink(fixture.live, target)? }
+            if variant == "directory" { std.sys.Fs.make_dir_all(target)? }
+            if alias { std.sys.Fs.write(target, b"# saved")? }
+            std.sys.Fs.symlink(target, fixture.live)?
+            let link = std.sys.Fs.lstat(fixture.live)?
+            let saved: Option<std.sys.Stat> = if alias { haoshoku_files.settingEntry(target)? } else { .None }
+            for attempt in 0..2 {
+                checkMimeWarning(runMimeBackup(fixture, true), fixture.live)
+                assert !std.sys.Fs.exists(fixture.repoDir)?
+                checkMimeInode(fixture.live, link)?
+                assert std.sys.Fs.read_link(fixture.live)? == target
+                if saved is .Some(stat) {
+                    checkMimeBytes(target, b"# saved")?
+                    checkMimeInode(target, stat)?
+                }
+            }
+        }
+    }
+}
+
+test "refuses same-inode aliases in both symlink directions and through hard links" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close()?
+        let original = b"[Default Applications]\nx-scheme-handler/codex=chatgpt.desktop;\n"
+        for variant in ["live-link", "checkout-link", "hard-link"] {
+            let fixture = mimeBackupFixture("${temp.path()}/$variant")?
+            std.sys.Fs.make_dir_all(fixture.repoDir)?
+            if variant == "live-link" {
+                std.sys.Fs.write(fixture.repo, original.to_vec())?
+                std.sys.Fs.symlink(fixture.repo, fixture.live)?
+            } else {
+                std.sys.Fs.write(fixture.live, original.to_vec())?
+                if variant == "checkout-link" {
+                    std.sys.Fs.symlink(fixture.live, fixture.repo)?
+                } else {
+                    std.sys.Fs.link_os(std.path.OsPath.from_str(fixture.live), std.path.OsPath.from_str(fixture.repo))?
+                }
+            }
+            let live = fixture.live
+            let repo = fixture.repo
+            let liveEntry = std.sys.Fs.lstat(live)?
+            let repoEntry = std.sys.Fs.lstat(repo)?
+            for attempt in 0..2 {
+                let run = runMimeBackup(fixture, true)
+                checkMimeWarning(run, repo)
+                assert run.warnings == ["Refusing to back up mimeapps.list because $live and $repo resolve to the same file"]
+                checkMimeInode(live, liveEntry)?
+                checkMimeInode(repo, repoEntry)?
+                checkMimeBytes(live, original)?
+                checkMimeBytes(repo, original)?
+                assert std.sys.Fs.list(fixture.repoDir)?.len() == 1
+            }
+        }
+    }
+}
+
+test "checkout file links are left alone and only matching outputs stay quiet" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close()?
+        let live = b"[Default Applications]\ninode/directory=local.desktop\nx-scheme-handler/codex=chatgpt.desktop;\n"
+        let matching = b"[Default Applications]\ninode/directory=folio.desktop\n"
+        for variant in ["matching", "matching-backup", "different", "broken", "missing-parent", "directory", "loop"] {
+            let root = "${temp.path()}/$variant"
+            let fixture = mimeBackupFixture(root)?
+            std.sys.Fs.make_dir_all(fixture.repoDir)?
+            std.sys.Fs.write(fixture.live, live.to_vec())?
+            let target = match variant {
+                "missing-parent" => "$root/absent/target",
+                "matching-backup" => "${fixture.repo}.bak",
+                _ => "$root/target",
+            }
+            let matches = variant == "matching" || variant == "matching-backup"
+            let before = if matches { matching.to_vec() } else { b"# different\n".to_vec() }
+            if matches || variant == "different" { std.sys.Fs.write(target, before)? }
+            if variant == "directory" { std.sys.Fs.make_dir_all(target)? }
+            if variant == "loop" { std.sys.Fs.symlink(target, target)? }
+            if matches { mimeFixtureMode(target, 0o444)? }
+            std.sys.Fs.symlink(target, fixture.repo)?
+            let entry = std.sys.Fs.lstat(fixture.repo)?
+            let prior = haoshoku_files.settingEntry(target)?
+            for attempt in 0..2 {
+                let run = runMimeBackup(fixture, false)
+                if matches {
+                    checkMimeQuiet(run)
+                } else {
+                    checkMimeWarning(run, fixture.repo)
+                    assert run.warnings[0].contains(target)
+                }
+                checkMimeInode(fixture.repo, entry)?
+                assert std.sys.Fs.read_link(fixture.repo)? == target
+                checkMimeBytes(fixture.live, live)?
+                if prior is .Some(stat) { checkMimeInode(target, stat)? }
+                else { assert haoshoku_files.settingEntry(target)?.is_none() }
+                if matches || variant == "different" { checkMimeBytes(target, before)? }
+                assert std.sys.Fs.list(fixture.repoDir)?.len() == (if variant == "matching-backup" { 2 } else { 1 })
+            }
+        }
+    }
+}
+
+test "read-only checkout entries and unreadable live entries recover after permissions are fixed" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close()?
+        let fixture = mimeBackupFixture(temp.path())?
+        std.sys.Fs.make_dir_all(fixture.repoDir)?
+        std.sys.Fs.write(fixture.live, b"# live")?
+        std.sys.Fs.write(fixture.repo, b"# checkout")?
+        mimeFixtureMode(fixture.repo, 0o444)?
+        let prior = std.sys.Fs.lstat(fixture.repo)?
+        let blocked = runMimeBackup(fixture, true)
+        checkMimeWarning(blocked, fixture.repo)
+        assert blocked.warnings[0].contains("read-only")
+        checkMimeBytes(fixture.repo, b"# checkout")?
+        checkMimeInode(fixture.repo, prior)?
+        mimeFixtureMode(fixture.repo, 0o600)?
+        let liveFd = std.sys.Fs.open(fixture.live, .Read)?
+        defer std.sys.Fs.close(move liveFd)?
+        std.sys.set_file_mode(liveFd, 0o000)?
+        checkMimeWarning(runMimeBackup(fixture, true), fixture.live)
+        checkMimeBytes(fixture.repo, b"# checkout")?
+        std.sys.set_file_mode(liveFd, 0o600)?
+        checkMimeWritten(runMimeBackup(fixture, true))
+        checkMimeBytes(fixture.repo, b"# live")?
+        assert runMimeBackup(fixture, true).complete
+        assert std.sys.Fs.list(fixture.repoDir)?.len() == 1
+    }
+}
+
+test "a closed checkout folder leaves the old file intact and a retry publishes after reopening" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close()?
+        let fixture = mimeBackupFixture(temp.path())?
+        std.sys.Fs.make_dir_all(fixture.repoDir)?
+        std.sys.Fs.write(fixture.live, b"# new")?
+        std.sys.Fs.write(fixture.repo, b"# old")?
+        let prior = std.sys.Fs.lstat(fixture.repo)?
+        mimeFixtureMode(fixture.repoDir, 0o500)?
+        defer mimeFixtureMode(fixture.repoDir, 0o700)?
+        checkMimeWarning(runMimeBackup(fixture, true), fixture.repo)
+        checkMimeInode(fixture.repo, prior)?
+        checkMimeBytes(fixture.repo, b"# old")?
+        mimeFixtureMode(fixture.repoDir, 0o700)?
+        checkMimeWritten(runMimeBackup(fixture, true))
+        checkMimeBytes(fixture.repo, b"# new")?
+        assert std.sys.Fs.list(fixture.repoDir)?.len() == 1
+    }
+}
+
+test "warns once when updating a hard-linked checkout and saves no backup" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close()?
+        let fixture = mimeBackupFixture(temp.path())?
+        let other = "${temp.path()}/other-name"
+        std.sys.Fs.make_dir_all(fixture.repoDir)?
+        std.sys.Fs.write(fixture.live, b"# new")?
+        std.sys.Fs.write(fixture.repo, b"# old")?
+        mimeFixtureMode(fixture.live, 0o644)?
+        mimeFixtureMode(fixture.repo, 0o600)?
+        std.sys.Fs.link_os(std.path.OsPath.from_str(fixture.repo), std.path.OsPath.from_str(other))?
+        let original = std.sys.Fs.lstat(other)?
+        let run = runMimeBackup(fixture, true)
+        assert run.complete && run.warnings.len() == 1 && run.success.len() == 1
+        assert run.warnings[0].contains(fixture.repo) && run.warnings[0].contains("no longer linked")
+        checkMimeBytes(other, b"# old")?
+        checkMimeBytes(fixture.repo, b"# new")?
+        let remaining = std.sys.Fs.lstat(other)?
+        assert haoshoku_files.sameSettingEntry(remaining, original) && remaining.nlink == 1
+        assert haoshoku_files.settingMode(remaining) == 0o600
+        assert haoshoku_files.settingMode(std.sys.Fs.lstat(fixture.repo)?) == 0o600
+        assert haoshoku_files.settingMode(std.sys.Fs.lstat(fixture.live)?) == 0o644
+        assert !haoshoku_files.sameSettingEntry(std.sys.Fs.lstat(fixture.repo)?, original)
+        let rerun = runMimeBackup(fixture, true)
+        assert rerun.complete && rerun.warnings.is_empty()
+        assert std.sys.Fs.list(fixture.repoDir)?.len() == 1
+    }
+}
+
+test "publishes an empty file once and keeps its inode on a rerun" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close()?
+        let fixture = mimeBackupFixture(temp.path())?
+        std.sys.Fs.write(fixture.live, b"")?
+        mimeFixtureMode(fixture.live, 0o600)?
+        let probe = std.sys.Fs.open_mode_os(std.path.OsPath.from_str("${temp.path()}/reference"), .CreateNew, 0o666)?
+        defer std.sys.Fs.close(move probe)?
+        let expectedMode = 0o600 & haoshoku_files.settingMode(std.sys.Fs.stat_fd(probe)?)
+        checkMimeWritten(runMimeBackup(fixture, true))
+        checkMimeBytes(fixture.repo, b"")?
+        let output = std.sys.Fs.lstat(fixture.repo)?
+        for attempt in 0..2 {
+            if attempt == 1 { checkMimeQuiet(runMimeBackup(fixture, true)) }
+            assert haoshoku_files.settingMode(std.sys.Fs.lstat(fixture.live)?) == 0o600
+            assert haoshoku_files.settingMode(std.sys.Fs.lstat(fixture.repo)?) == expectedMode
+        }
+        checkMimeInode(fixture.repo, output)?
+        assert std.sys.Fs.list(fixture.repoDir)?.len() == 1
+    }
+}

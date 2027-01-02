@@ -1,0 +1,188 @@
+namespace haoshoku_scripts
+
+@derive(Copy, Eq)
+priv enum MimeSection { Defaults, Added, Other }
+
+priv enum MimeEdit { Keep, Remove, Replace(Vec<u8>) }
+
+priv fn mimeBytesEqual(left: [u8], right: [u8]) -> bool {
+    std.bytes.cmp(left, right) == .Equal
+}
+
+// Match JavaScript trim on UTF-8 whitespace without decoding the rest of the line.
+priv fn mimeSpaceWidth(bytes: [u8]) -> u64 {
+    let first = bytes[0]
+    if first == 32 || (first >= 9 && first <= 13) { return 1 }
+    if std.bytes.starts_with(bytes, [0xc2, 0xa0]) { return 2 }
+    if bytes.len() < 3 { return 0 }
+    let middle = bytes[1]
+    let last = bytes[2]
+    if first == 0xe2 && middle == 0x80 &&
+        ((last >= 0x80 && last <= 0x8a) || last == 0xa8 || last == 0xa9 || last == 0xaf) { return 3 }
+    if mimeBytesEqual(bytes[..3], [0xe1, 0x9a, 0x80]) || mimeBytesEqual(bytes[..3], [0xe2, 0x81, 0x9f]) ||
+        mimeBytesEqual(bytes[..3], [0xe3, 0x80, 0x80]) || mimeBytesEqual(bytes[..3], [0xef, 0xbb, 0xbf]) { return 3 }
+    0
+}
+
+priv fn trimMimeBytes(bytes: [u8]) -> [u8] {
+    let start: u64 = 0
+    let end = bytes.len()
+    while start < end {
+        let width = mimeSpaceWidth(bytes[start..end])
+        if width == 0 { break }
+        start += width
+    }
+    while end > start {
+        let tail = end - 1
+        while tail > start && end - tail < 3 && (bytes[tail] & 0xc0) == 0x80 { tail -= 1 }
+        if mimeSpaceWidth(bytes[tail..end]) != end - tail { break }
+        end = tail
+    }
+    bytes[start..end]
+}
+
+priv fn hasMimeLineBreak(bytes: [u8]) -> bool {
+    let end = bytes.len()
+    std.bytes.find_byte(bytes, 0, end, 13) < end ||
+        std.bytes.find(bytes, 0, end, [0xe2, 0x80, 0xa8]) < end ||
+        std.bytes.find(bytes, 0, end, [0xe2, 0x80, 0xa9]) < end
+}
+
+priv fn mimeSection(line: [u8]) -> Option<MimeSection> {
+    let trimmed = trimMimeBytes(line)
+    let size = trimmed.len()
+    if size < 2 || trimmed[0] != '[' || trimmed[size - 1] != ']' || hasMimeLineBreak(trimmed) { return .None }
+    let name = trimMimeBytes(trimmed[1..size - 1])
+    if mimeBytesEqual(name, b"Default Applications") { return .Some(.Defaults) }
+    if mimeBytesEqual(name, b"Added Associations") { return .Some(.Added) }
+    .Some(.Other)
+}
+
+priv fn mimeEntry(line: [u8]) -> Option<([u8], [u8])> {
+    let split = std.bytes.find_byte(line, 0, line.len(), '=')
+    if split == line.len() { return .None }
+    let key = trimMimeBytes(line[..split])
+    if key.is_empty() || key[0] == '#' { return .None }
+    let value = trimMimeBytes(line[split + 1..])
+    if hasMimeLineBreak(value) { return .None }
+    .Some((key, value))
+}
+
+priv fn appendMimeEntry(mut output: std.bytes.Bytes, key: [u8], value: [u8], original: [u8]) {
+    output.push_bytes(key)
+    output.push_byte('=')
+    output.push_bytes(value)
+    if !original.is_empty() && original[original.len() - 1] == 13 { output.push_byte(13) }
+}
+
+priv fn editMimeHandlers(content: [u8], edit: (MimeSection, [u8], [u8]) -> MimeEdit) -> Vec<u8> {
+    let output = std.bytes.Bytes.with_capacity(content.len())
+    let section = MimeSection.Other
+    let start: u64 = 0
+    let first = true
+    // Include the empty final segment after an LF so joining keeps the trailing LF.
+    while start <= content.len() {
+        let end = std.bytes.find_byte(content, start, content.len(), 10)
+        let line = content[start..end]
+        start = end + 1
+        let key: [u8] = b""
+        let change = if mimeSection(line) is .Some(header) {
+            section = header
+            MimeEdit.Keep
+        } else if section != .Other && mimeEntry(line) is .Some((entryKey, value)) {
+            key = entryKey
+            edit(section, key, value)
+        } else { MimeEdit.Keep }
+        if change is .Remove { continue }
+        if !first { output.push_byte(10) }
+        first = false
+        if change is .Replace(value) { appendMimeEntry(mut output, key, value, line) }
+        else { output.push_bytes(line) }
+    }
+    output.into_vec()
+}
+
+pub fn defaultHandler(content: [u8], mimeType: [u8]) -> Option<Vec<u8>> {
+    let section = MimeSection.Other
+    let start: u64 = 0
+    while start < content.len() {
+        let end = std.bytes.find_byte(content, start, content.len(), 10)
+        let line = content[start..end]
+        start = end + 1
+        if mimeSection(line) is .Some(header) { section = header }
+        else if section == .Defaults && mimeEntry(line) is .Some((key, value)) && mimeBytesEqual(key, mimeType) {
+            return if value.is_empty() { .None } else { .Some(value.to_vec()) }
+        }
+    }
+    .None
+}
+
+pub fn withDefaultHandler(content: [u8], mimeType: [u8], handler: Option<Vec<u8>>) -> Vec<u8> {
+    let found = false
+    let replaced = editMimeHandlers(content) { section, key, _ =>
+        if section != .Defaults || !mimeBytesEqual(key, mimeType) { return .Keep }
+        if found { return .Remove }
+        found = true
+        if handler is .Some(value) { .Replace(value.clone()) } else { .Remove }
+    }
+    let .Some(value) = handler else { return replaced }
+    if found { return replaced }
+    let output = std.bytes.Bytes.new()
+    let start: u64 = 0
+    while start < content.len() {
+        let end = std.bytes.find_byte(content, start, content.len(), 10)
+        let line = content[start..end]
+        if mimeSection(line) is .Some(.Defaults) {
+            output.push_bytes(content[..end])
+            output.push_byte(10)
+            appendMimeEntry(mut output, mimeType, value, line)
+            output.push_bytes(content[end..])
+            return output.into_vec()
+        }
+        start = end + 1
+    }
+    output.push_bytes(b"[Default Applications]\n")
+    appendMimeEntry(mut output, mimeType, value, b"")
+    output.push_byte(10)
+    if !content.is_empty() { output.push_byte(10); output.push_bytes(content) }
+    output.into_vec()
+}
+
+pub fn withRoutedBrowserHandlers(content: [u8]) -> Vec<u8> {
+    editMimeHandlers(content) { section, key, value =>
+        if section != .Defaults || !(mimeBytesEqual(key, b"text/html") ||
+            mimeBytesEqual(key, b"x-scheme-handler/http") || mimeBytesEqual(key, b"x-scheme-handler/https") ||
+            mimeBytesEqual(key, b"x-scheme-handler/about") || mimeBytesEqual(key, b"x-scheme-handler/unknown")) { return .Keep }
+        let first = trimMimeBytes(value[..std.bytes.find_byte(value, 0, value.len(), ';')])
+        if first.is_empty() || mimeBytesEqual(first, b"haoshoku-browser.desktop") ||
+            mimeBytesEqual(first, b"omarchy-browser.desktop") { .Keep }
+        else { .Replace(b"haoshoku-browser.desktop".to_vec()) }
+    }
+}
+
+priv fn withoutMimeHandler(value: [u8], retired: [u8]) -> MimeEdit {
+    let kept = std.bytes.Bytes.new()
+    let removed = false
+    let start: u64 = 0
+    while start < value.len() {
+        let end = std.bytes.find_byte(value, start, value.len(), ';')
+        let handler = trimMimeBytes(value[start..end])
+        start = end + 1
+        if mimeBytesEqual(handler, retired) { removed = true; continue }
+        if handler.is_empty() { continue }
+        if kept.len() > 0 { kept.push_byte(';') }
+        kept.push_bytes(handler)
+    }
+    if !removed { return .Keep }
+    if kept.len() == 0 { return .Remove }
+    if value[value.len() - 1] == ';' { kept.push_byte(';') }
+    .Replace(kept.into_vec())
+}
+
+pub fn withoutRetiredDesktopAppHandlers(content: [u8]) -> Vec<u8> {
+    editMimeHandlers(content) { _, key, value =>
+        if mimeBytesEqual(key, b"x-scheme-handler/claude") { withoutMimeHandler(value, b"com.anthropic.Claude.desktop") }
+        else if mimeBytesEqual(key, b"x-scheme-handler/codex") { withoutMimeHandler(value, b"chatgpt.desktop") }
+        else { .Keep }
+    }
+}
