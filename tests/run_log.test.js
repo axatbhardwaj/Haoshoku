@@ -351,3 +351,121 @@ test("conflicting Axstack modes still record the CLI error", async () => {
 	expect(result.exitCode).toBe(2);
 	expect(readLog(f).text).toContain("mutually exclusive");
 });
+
+const MASK = "[REDACTED]";
+const WITHHELD = "[remaining output withheld]";
+
+test.each([
+	['{"token": "SYNTH_VAL", "password": "SYNTH_VAL"}', `{"token": ${MASK}`],
+	["{'password': 'SYNTH_VAL'}", `{'password': ${MASK}`],
+	['{\\"token\\":\\"SYNTH_VAL\\"}', `{\\"token\\":${MASK}`],
+	['token="a\\"SYNTH_VAL" SYNTH_VAL', `token=${MASK}`],
+	["password='x' $(SYNTH_VAL)", `password=${MASK}`],
+	["token=$(printf SYNTH_VAL)", `token=${MASK}`],
+	["token=`printf SYNTH_VAL`", `token=${MASK}`],
+	["password=a\\ SYNTH_VAL", `password=${MASK}`],
+	['Authorization: Bearer "a SYNTH_VAL"', `Authorization: Bearer ${MASK}`],
+	[
+		"OP_SERVICE_ACCOUNT_TOKEN=SYNTH_VAL ok",
+		`OP_SERVICE_ACCOUNT_TOKEN=${MASK} ok`,
+	],
+	["S3_TOKEN=SYNTH_VAL ok", `S3_TOKEN=${MASK} ok`],
+	["DB_PASSWORD: SYNTH_VAL; ok", `DB_PASSWORD: ${MASK}; ok`],
+	["token: password: SYNTH_VAL", `token: ${MASK} ${MASK}`],
+	["token:\n  SYNTH_VAL\nok", `token:\n  ${MASK}\nok`],
+	["['--password', 'SYNTH_VAL', 'ok']", `['--password', '${MASK}', 'ok']`],
+	['["--token", "a\\"SYNTH_VAL", "ok"]', `["--token", "${MASK}", "ok"]`],
+])("formats structured fields in %j", (input, expected) => {
+	expect(redactLog(input)).toBe(expected);
+	expect(redactLog(redactLog(input))).toBe(expected);
+});
+
+test.each([
+	['token="first\nSYNTH_VAL"\nSYNTH_VAL', `token=${MASK}\n${WITHHELD}`],
+	["password='first\r\nSYNTH_VAL'", `password=${MASK}\n${WITHHELD}`],
+	["token=first\\\nSYNTH_VAL", `token=${MASK}\n${WITHHELD}`],
+	["run --token \\\n  SYNTH_VAL", `run --token ${MASK}\n${WITHHELD}`],
+	["password=x'first\nSYNTH_VAL'", `password=${MASK}\n${WITHHELD}`],
+	[
+		'{\\"token\\": \\"first\nSYNTH_VAL\\"}',
+		`{\\"token\\": ${MASK}\n${WITHHELD}`,
+	],
+	['note "token=first\nSYNTH_VAL"', `note "token=${MASK}\n${WITHHELD}`],
+	["password: |\n  SYNTH_VAL", `password: ${MASK}\n${WITHHELD}`],
+])("ends output after an unfinished field in %j", (input, expected) => {
+	expect(redactLog(input)).toBe(expected);
+});
+
+test.each([
+	[
+		"can't read token=SYNTH_VAL\nnext line",
+		`can't read token=${MASK}\nnext line`,
+	],
+	['token="a\\"SYNTH_VAL" x\nnext line', `token=${MASK}\nnext line`],
+	['"open quote\nnext line', '"open quote\nnext line'],
+	["path C:\\\nnext line", "path C:\\\nnext line"],
+])("keeps ordinary following lines in %j", (input, expected) => {
+	expect(redactLog(input)).toBe(expected);
+});
+
+test.each([
+	[
+		"A=1\0API_TOKEN=SYNTH_VAL\0PATH=/bin\0",
+		`A=1\nAPI_TOKEN=${MASK}\nPATH=/bin\n`,
+	],
+	["to\u001b[1mken\u001b[0m=SYNTH\u001b[31m_VAL ok", `token=${MASK} ok`],
+	["one\rtoken=SYNTH_VAL\rtwo", `one\ntoken=${MASK}\ntwo`],
+	["\u001b]0;title\u0007token=SYNTH_VAL ok", `token=${MASK} ok`],
+	["--token\u001fSYNTH_VAL ok", `--token ${MASK} ok`],
+	['token=\u001b]0;"\u0007first\nSYNTH_VAL', `token=${MASK}\n${WITHHELD}`],
+	['token=first\u001b[1"q\nSYNTH_VAL', `token=${MASK}\n${WITHHELD}`],
+])("normalizes control sequences in %j", (input, expected) => {
+	expect(redactLog(input)).toBe(expected);
+});
+
+test.each([
+	["https://u:SYNTH_VAL@1@host/x", `https://${MASK}@host/x`],
+	["https://user:a@SYNTH_VAL@host/path ok", `https://${MASK}@host/path ok`],
+	["https://user:SYNTH_VAL ok", `https://user:${MASK} ok`],
+	["see http://localhost:3000, ok", "see http://localhost:3000, ok"],
+	["http://[::1]:1200/x", "http://[::1]:1200/x"],
+	["https://host/a:b?c:d#e:f", "https://host/a:b?c:d#e:f"],
+])("formats URL authorities in %j", (input, expected) => {
+	expect(redactLog(input)).toBe(expected);
+});
+
+test.each([
+	"\\",
+	"'",
+	'"',
+	"-",
+	"_",
+	"token",
+	"token=",
+	'"--token","a",',
+	"://",
+	"\u001b]",
+])("formats long runs of %j promptly", (unit) => {
+	const started = performance.now();
+	redactLog(`token=x ${unit.repeat(100_000 / unit.length)}`);
+	expect(performance.now() - started).toBeLessThan(2000);
+});
+
+test("header and summary format flag values consistently", async () => {
+	const f = fixture();
+	const result = await cli(f, [
+		"--token=SYNTH_VAL SYNTH_VAL",
+		"--password",
+		"SYNTH_VAL",
+		"--token",
+		"SYNTH_VAL",
+		"safe-value",
+	]);
+	expect(result.exitCode).not.toBe(0);
+	const { text } = readLog(f);
+	expect(text).toContain(
+		`"--token=${MASK}","--password","${MASK}","--token","${MASK}","safe-value"]`,
+	);
+	expect(text).toContain("Runtime: source");
+	expect(text).not.toContain("SYNTH_VAL");
+});
