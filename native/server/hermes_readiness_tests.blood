@@ -19,7 +19,7 @@ test "existing Hermes passes for idle and busy gateways, reruns idempotently, an
                 assert configureHermesRelay(baseInputs(fx), whichHermes,
                     { argv, opts => handleReadOnly(argv, opts, fx.python,
                         ProbeReplies { gw: "{\"activity\":\"$activity\"}" }, mut calls) },
-                    { msg => errors.push(msg.clone()) }, { msg => successes.push(msg.clone()) })
+                    { _ => assert false }, { msg => errors.push(msg.clone()) }, { msg => successes.push(msg.clone()) })
             }
             assert errors.is_empty() && successes.len() == 2 && calls.len() == 8
             assert successes[0] == "Hermes is ready for Telegram transport on this host."
@@ -71,7 +71,7 @@ test "symlinked hermes binary, 2-link config chain, broken config link, and defa
         assert configureHermesRelay(inputs, whichNone,
             { argv, opts => handleReadOnly(argv, opts, python,
                 ProbeReplies { ident: r#"{"chatId":" 42 ","userId":" 42 "}"# }, mut calls) },
-            { _ => assert false }, { _ => () })
+            { _ => assert false }, { _ => assert false }, { _ => () })
         assert calls.len() == 4 && calls[0].argv[0] == linkBin && calls[0].argv[1] == "--version" && calls[1].argv[4] == defaultHome
 
         std.sys.Fs.remove(realCfg)?
@@ -79,7 +79,7 @@ test "symlinked hermes binary, 2-link config chain, broken config link, and defa
         let brokenErrors: Vec<str> = []
         assert !configureHermesRelay(inputs, whichNone,
             { argv, opts => handleReadOnly(argv, opts, python, ProbeReplies {}, mut brokenCalls) },
-            { msg => brokenErrors.push(msg.clone()) }, { _ => assert false })
+            { _ => assert false }, { msg => brokenErrors.push(msg.clone()) }, { _ => assert false })
         assert brokenCalls.len() == 1 && brokenErrors.len() == 1 && brokenErrors[0].contains(std.path.join(defaultHome, "config.yaml"))
     }
 }
@@ -104,7 +104,7 @@ test "readiness probe failures, invalid JSON, missing python, and unusable CLI f
             let replies = ProbeReplies { creds: creds.clone(), ident: ident.clone(), gw: gw.clone() }
             assert !configureHermesRelay(baseInputs(fx), whichHermes,
                 { argv, opts => handleReadOnly(argv, opts, fx.python, replies, mut calls) },
-                { msg => errors.push(msg.clone()) }, { _ => assert false })
+                { _ => assert false }, { msg => errors.push(msg.clone()) }, { _ => assert false })
             assert errors.len() == 1 && errors[0].contains(expected)
             assertClean(calls, errors, [])
         }
@@ -114,7 +114,7 @@ test "readiness probe failures, invalid JSON, missing python, and unusable CLI f
         let errors: Vec<str> = []
         assert !configureHermesRelay(baseInputs(fx), whichHermes,
             { argv, opts => calls.push(RecordedCall { argv: argv.clone(), options: opts.clone() }); noisyOut(2) },
-            { msg => errors.push(msg.clone()) }, { _ => assert false })
+            { _ => assert false }, { msg => errors.push(msg.clone()) }, { _ => assert false })
         assert calls.len() == 1 && errors.len() == 1 && errors[0].contains("exit 2") && errors[0].contains("not upgraded")
         assertClean(calls, errors, [])
 
@@ -122,7 +122,7 @@ test "readiness probe failures, invalid JSON, missing python, and unusable CLI f
         let errExit: Vec<str> = []
         assert !configureHermesRelay(baseInputs(fx2), whichHermes,
             { argv, _ => if argv[1] == "--version" { haoshoku_runtime.Outcome { code: 0 } } else { noisyOut(1) } },
-            { msg => errExit.push(msg.clone()) }, { _ => assert false })
+            { _ => assert false }, { msg => errExit.push(msg.clone()) }, { _ => assert false })
         assert errExit.len() == 1 && errExit[0].contains("TELEGRAM_BOT_TOKEN")
         assertClean([], errExit, [])
 
@@ -132,7 +132,7 @@ test "readiness probe failures, invalid JSON, missing python, and unusable CLI f
         let noPyErrors: Vec<str> = []
         assert !configureHermesRelay(noPy, whichHermes,
             { argv, opts => handleReadOnly(argv, opts, fx2.python, ProbeReplies {}, mut noPyCalls) },
-            { msg => noPyErrors.push(msg.clone()) }, { _ => assert false })
+            { _ => assert false }, { msg => noPyErrors.push(msg.clone()) }, { _ => assert false })
         assert noPyCalls.len() == 1 && noPyErrors.len() == 1
     }
 }
@@ -153,7 +153,7 @@ test "60s timeouts on version and each probe report not confirmed and never trig
                     }
                     if argv[1] == "-c" && argv[3] == target { return noisyOut(124, true) }
                     probeOut(argv[3], ProbeReplies {})
-                }, { msg => errors.push(msg.clone()) }, { _ => assert false })
+                }, { _ => assert false }, { msg => errors.push(msg.clone()) }, { _ => assert false })
             assert errors.len() == 1
             let lower = std.text.ascii_lower_str(errors[0])
             assert lower.contains("timed out") && lower.contains("not confirmed")
