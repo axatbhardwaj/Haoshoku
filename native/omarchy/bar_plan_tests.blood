@@ -1,0 +1,157 @@
+namespace haoshoku_omarchy
+
+@derive(Copy)
+priv struct BarPlanFixtureError {}
+
+priv fn barPlanInventory(extra: str) -> PluginInventory fails { BarPlanFixtureError } {
+    let stock = r#"{"id":"omarchy.clock"},{"id":"omarchy.tray"},{"id":"omarchy.menu"},{"id":"omarchy.weather"}"#
+    let .Ready(inventory) = parsePluginSnapshot("[$stock,$extra]") else { fail BarPlanFixtureError {} }
+    inventory
+}
+
+priv fn barPlanLive(text: str) -> LiveBar fails { BarPlanFixtureError } {
+    let .Present(live) = parseLiveBar(text) else { fail BarPlanFixtureError {} }
+    live
+}
+
+test "bar planner orders appearance, puts by section, and typed setting argv" {
+    let manifest = parseBarManifest(r#"{
+        "schemaVersion":2,"position":"bottom","background":"glassy",
+        "widgets":{"tray":["omarchy.tray"],"center":["omarchy.clock"],"left":["omarchy.menu","omarchy.weather"]},
+        "settings":{"omarchy.clock":{"format":"day \"name\" %H:%M","enabled":false,"empty":null,
+            "threshold":22,"nested":{"a":[true,"text"],"b":1}}}
+    }"#)?
+    let live = barPlanLive(r#"{"bar":{"transparent":false}}"#)?
+    let plan = planBar(manifest, live, barPlanInventory(r#"{"id":"personal.widget"}"#)?)
+    assert plan.commands == [
+        ["omarchy","bar","position","bottom"],
+        ["omarchy","bar","background","glassy"],
+        ["omarchy","bar","put","omarchy.menu","--section","left"],
+        ["omarchy","bar","put","omarchy.weather","--section","left","--after","omarchy.menu"],
+        ["omarchy","bar","put","omarchy.clock","--section","center"],
+        ["omarchy","bar","put","omarchy.tray","--section","tray"],
+        ["omarchy","bar","set","omarchy.clock","format","day \"name\" %H:%M"],
+        ["omarchy","bar","set","omarchy.clock","enabled","false","--json"],
+        ["omarchy","bar","set","omarchy.clock","empty","null","--json"],
+        ["omarchy","bar","set","omarchy.clock","threshold","22","--json"],
+        ["omarchy","bar","set","omarchy.clock","nested",r#"{"a":[true,"text"],"b":1}"#,"--json"],
+    ]
+    assert plan.blocked.is_empty() && plan.missingPlugins.is_empty()
+}
+
+test "bar planner uses JavaScript JSON number spelling and object key order" {
+    let manifest = parseBarManifest(r#"{
+        "schemaVersion":2,"position":"top","background":"none","widgets":{"center":["omarchy.clock"]},
+        "settings":{"omarchy.clock":{"data":{"10":[-0,1.0,1e-6,1e-7,1e20,1e21,1e400],
+            "a":"quoted \"text\"","2":{"last":1,"first":2,"last":3},"01":9007199254740993}}}
+    }"#)?
+    let live = barPlanLive(r#"{"bar":{"layout":{"center":[{"id":"omarchy.clock"}]}}}"#)?
+    let plan = planBar(manifest, live, barPlanInventory(r#"{"id":"personal.widget"}"#)?)
+    let value = r#"{"2":{"last":3,"first":2},"10":[0,1,0.000001,1e-7,100000000000000000000,1e+21,null],"a":"quoted \"text\"","01":9007199254740992}"#
+    assert plan.commands == [["omarchy","bar","set","omarchy.clock","data",value,"--json"]]
+}
+
+test "bar planner orders numeric widget IDs and setting keys before other properties" {
+    let manifest = parseBarManifest(r#"{
+        "schemaVersion":2,"position":"top","background":"none","widgets":{"left":["10","02","2"]},
+        "settings":{"10":{"4294967295":"named","01":"named","10":"indexed","2":"indexed"},"02":{"a":1},"2":{"b":1}}
+    }"#)?
+    let live = barPlanLive(r#"{"bar":{"layout":{"left":[{"id":"10"},{"id":"02"},{"id":"2"}]}}}"#)?
+    let plan = planBar(manifest, live, barPlanInventory(r#"{"id":"10"},{"id":"02"},{"id":"2"}"#)?)
+    assert plan.commands == [
+        ["omarchy","bar","set","2","b","1","--json"],
+        ["omarchy","bar","set","10","2","indexed"],
+        ["omarchy","bar","set","10","10","indexed"],
+        ["omarchy","bar","set","10","4294967295","named"],
+        ["omarchy","bar","set","10","01","named"],
+        ["omarchy","bar","set","02","a","1","--json"],
+    ]
+}
+
+test "bar planner restores a placed retired tray and anchors after its source" {
+    let manifest = parseBarManifest(r#"{
+        "schemaVersion":2,"position":"top","background":"none",
+        "widgets":{"right":["omarchy.tray","omarchy.menu"]},"settings":{"omarchy.tray":{"mode":"solo"}}
+    }"#)?
+    let inventory = barPlanInventory(r#"{"id":"xzat.tray","enabled":false,"clonedFrom":"omarchy.tray"}"#)?
+    let live = barPlanLive(r#"{"bar":{"layout":{"right":[{"id":"xzat.tray","mode":"solo","personal":42}]}}}"#)?
+    let plan = planBar(manifest, live, inventory)
+    assert plan.commands == [
+        ["omarchy","plugin","disable","xzat.tray"],
+        ["omarchy","bar","put","omarchy.menu","--section","right","--after","omarchy.tray"],
+    ]
+}
+
+test "bar planner disables an enabled retired tray even off the bar" {
+    let manifest = parseBarManifest(r#"{
+        "schemaVersion":2,"position":"top","background":"none","widgets":{"right":["omarchy.tray"]}
+    }"#)?
+    let live = barPlanLive(r#"{"bar":{}}"#)?
+    for source in [r#""omarchy.tray""#, "true"] {
+        let row = "{\"id\":\"xzat.tray\",\"enabled\":true,\"clonedFrom\":$source}"
+        let plan = planBar(manifest, live, barPlanInventory(row)?)
+        assert plan.commands == [
+            ["omarchy","plugin","disable","xzat.tray"],
+            ["omarchy","bar","put","omarchy.tray","--section","right"],
+        ]
+    }
+}
+
+test "bar planner uses the first placed enabled clone for settings and anchors" {
+    let manifest = parseBarManifest(r#"{
+        "schemaVersion":2,"position":"top","background":"none",
+        "widgets":{"center":["omarchy.clock","omarchy.weather"]},"settings":{"omarchy.clock":{"format":"new"}}
+    }"#)?
+    let live = barPlanLive(r#"{"bar":{"layout":{"left":[
+        "disabled.clock",{"id":"second.clock"},{"id":"first.clock","private":"keep"}
+    ],"right":["personal.widget"]}}}"#)?
+    let inventory = barPlanInventory(r#"
+        {"id":"disabled.clock","enabled":false,"clonedFrom":"omarchy.clock"},
+        {"id":"second.clock","enabled":false,"clonedFrom":"omarchy.clock"},
+        {"id":"unplaced.clock","enabled":true,"clonedFrom":"omarchy.clock"},
+        {"id":"first.clock","enabled":true,"clonedFrom":"omarchy.weather"},
+        {"id":"second.clock","enabled":true,"clonedFrom":"omarchy.clock"},
+        {"id":"first.clock","enabled":true,"clonedFrom":"omarchy.clock"}"#)?
+    let plan = planBar(manifest, live, inventory)
+    assert plan.commands == [
+        ["omarchy","bar","put","omarchy.weather","--section","center","--after","first.clock"],
+        ["omarchy","bar","set","first.clock","format","new"],
+    ]
+}
+
+test "bar planner prefers a placed source and leaves personal order and settings alone" {
+    let manifest = parseBarManifest(r#"{
+        "schemaVersion":2,"position":"top","background":"opaque",
+        "widgets":{"center":["omarchy.menu","omarchy.clock"]},
+        "settings":{"omarchy.clock":{"mode":{"a":1,"b":[true,null]}}}
+    }"#)?
+    let live = barPlanLive(r#"{"bar":{"transparent":false,"layout":{"right":[
+        {"id":"personal.clock","mode":null},{"id":"extra.clock"},{"id":"omarchy.clock","mode":{"b":[true,null],"a":1.0},"private":42},
+        "personal.widget","omarchy.menu"
+    ]}}}"#)?
+    let inventory = barPlanInventory(r#"{"id":"personal.clock","enabled":true,"clonedFrom":"omarchy.clock"},
+        {"id":"extra.clock","enabled":true,"clonedFrom":"omarchy.clock"}"#)?
+    let plan = planBar(manifest, live, inventory)
+    assert plan.commands.is_empty() && plan.blocked.is_empty() && plan.missingPlugins.is_empty()
+}
+
+test "bar planner removes missing widgets, stale entries and settings before picking anchors" {
+    let manifest = parseBarManifest(r#"{
+        "schemaVersion":2,"position":"top","background":"none","widgets":{
+            "left":["omarchy.menu","stale.widget","omarchy.weather"],
+            "tray":["available.source","missing.source"]
+        },"settings":{"stale.widget":{"enabled":false},"available.source":{"mode":"on"},"missing.source":{"mode":"off"}}
+    }"#)?
+    let live = barPlanLive(r#"{"bar":{"layout":{"right":["stale.widget",{"id":"available.clone"}]}}}"#)?
+    let inventory = barPlanInventory(r#"
+        {"id":"available.clone","enabled":true,"clonedFrom":"available.source"},
+        {"id":"unplaced.clone","enabled":true,"clonedFrom":"missing.source"}"#)?
+    let plan = planBar(manifest, live, inventory)
+    assert plan.missingPlugins == ["stale.widget", "missing.source"]
+    assert plan.commands == [
+        ["omarchy","bar","put","omarchy.menu","--section","left"],
+        ["omarchy","bar","put","omarchy.weather","--section","left","--after","omarchy.menu"],
+        ["omarchy","bar","set","available.clone","mode","on"],
+    ]
+    assert plan.blocked.is_empty()
+}
