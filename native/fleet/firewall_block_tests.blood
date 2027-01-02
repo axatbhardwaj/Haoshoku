@@ -47,10 +47,44 @@ test "firewall lets only a full allow clear a block, and ignores unrelated block
     for allow in ["22/tcp on tailscale0   ALLOW   100.64.0.9", "22/tcp on eth0   ALLOW   Anywhere"] {
         assert ufwBlock(ufwStatusText("$allow\n$block"), "(None)")? == block
     }
-    assert ufwBlock(ufwStatusText("22/tcp   LIMIT   Anywhere\n$block"), "(None)")?.is_empty()
+    assert ufwBlock(ufwStatusText("22/tcp   LIMIT   Anywhere\n$block"), "(None)")? == block
     for row in ["22/tcp on eth0   DENY   Anywhere", "80/tcp   DENY   Anywhere", "22/udp   REJECT   Anywhere", "22/tcp   DENY OUT   Anywhere"] {
         assert ufwBlock(ufwStatusText(row), "(None)")?.is_empty()
     }
     // A profile that cannot be read might cover SSH.
     assert ufwBlock(ufwStatusText("Mail   DENY   Anywhere"), "(None)")? == "Mail   DENY   Anywhere"
+}
+
+test "firewall finds a block below an allow that is not only for tailscale0" {
+    for (mark, any) in [("", "0.0.0.0/0"), (" (v6)", "::/0")] {
+        for (shown, saved) in [("", ""), (" on tailscale+", "in on tailscale+ ")] {
+            for (action, word) in [("DENY", "deny"), ("REJECT", "reject")] {
+                let allow = "22/tcp$mark$shown   ALLOW   Anywhere$mark"
+                let block = "22/tcp$mark   $action   Anywhere$mark"
+                assert ufwBlock(ufwStatusText("$allow\n$block"), "(None)")? == block
+                // A tailnet rule at the end is still below the block once the first allow is removed.
+                assert ufwBlock(ufwStatusText("$allow\n$block\n22/tcp$mark on tailscale0   ALLOW   Anywhere$mark"), "(None)")? == block
+                // Each saved rule names its family, so the other one cannot be the reason for the answer.
+                let savedAllow = "ufw allow ${saved}from $any to any port 22 proto tcp"
+                let savedBlock = "ufw $word from $any to any port 22 proto tcp"
+                assert ufwBlock("Status: inactive\n", "$savedAllow\n$savedBlock")? == savedBlock
+            }
+        }
+    }
+}
+
+test "firewall lets an allow or limit on tailscale0 clear the blocks below it" {
+    for (action, word) in [("ALLOW", "allow"), ("LIMIT", "limit")] {
+        for mark in ["", " (v6)"] {
+            let tailnet = "22/tcp$mark on tailscale0   $action   Anywhere$mark"
+            for block in ["22/tcp$mark   DENY   Anywhere$mark", "Anywhere$mark on tailscale+   REJECT   Anywhere$mark"] {
+                assert ufwBlock(ufwStatusText("$tailnet\n$block"), "(None)")?.is_empty()
+                // A public allow above changes nothing.
+                assert ufwBlock(ufwStatusText("22/tcp$mark   ALLOW   Anywhere$mark\n$tailnet\n$block"), "(None)")?.is_empty()
+            }
+        }
+        // The saved order is certain for IPv4 only.
+        let saved = "ufw $word in on tailscale0 to any port 22 proto tcp"
+        assert ufwBlock("Status: inactive\n", "$saved\nufw deny from 0.0.0.0/0 to any port 22 proto tcp")?.is_empty()
+    }
 }
