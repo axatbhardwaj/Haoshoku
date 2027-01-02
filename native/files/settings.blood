@@ -77,7 +77,12 @@ priv fn inspectSettingLink(physical: str, allowMissingParent: bool) -> (str, Set
         let parent = settingParent(hop)?
         let raw = if std.path.is_abs(link) { link.clone() } else { "$parent/$link" }
         let target = physicalSettingEntry(raw) catch {
-            std.sys.IoError { kind, path } => fail settingRefusal(kind, path)?,
+            std.sys.IoError { kind, path } => {
+                if kind is .NotFound && !allowMissingParent {
+                    fail SettingRefusal { reason: .BrokenChain, path: std.path.normalize(raw) }
+                }
+                fail settingRefusal(kind, path)?
+            },
         }
         if target == "$physical.orig" || target == "$physical.bak" ||
             target.starts_with("$physical.bak.") || target == "$physical.haoshoku-first-capture" {
@@ -87,8 +92,14 @@ priv fn inspectSettingLink(physical: str, allowMissingParent: bool) -> (str, Set
         let entry = if slash { settingEntry(target)? } else { settingEntry(raw)? }
         let .Some(stat) = entry else {
             if !slash && depth == 1 {
-                if !allowMissingParent && !(followSettingPath(settingParent(raw)?)?.kind is .Dir) {
-                    fail SettingRefusal { reason: .NotRegularFile, path: target }
+                if !allowMissingParent {
+                    let dir = followSettingPath(settingParent(raw)?) catch {
+                        std.sys.IoError { kind, path } => {
+                            if kind is .NotFound { fail SettingRefusal { reason: .BrokenChain, path: target } }
+                            fail settingRefusal(kind, path)?
+                        },
+                    }
+                    if !(dir.kind is .Dir) { fail SettingRefusal { reason: .NotRegularFile, path: target } }
                 }
                 return (target, .BrokenLink(raw), links)
             }

@@ -8,6 +8,14 @@ priv fn updateFixture(path: str, options: SettingOptions = SettingOptions {}) ->
     updateSetting(path, options) { _ => .Some(b"new") }?
 }
 
+priv layer CreateAtPublication(target: str): std.sys.Fs needs { std.sys.Fs } {
+    fn link_os(from_: std.path.OsPath, to: std.path.OsPath) fails { std.sys.IoError } {
+        if (to.to_str() ?? "") == target { fixture(target, "racing bytes", 0o640)? }
+        std.sys.Fs.link_os(from_, to)?
+    }
+    ..
+}
+
 priv fn checkSettingCase(root: str, which: SettingCase)
     needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, std.Malformed } {
     let path = "$root/setting"
@@ -50,6 +58,22 @@ priv fn checkSettingCase(root: str, which: SettingCase)
             assert target == live && backup.is_none() && !splitHardLinks
             assert std.sys.Fs.read_link(path)? == "live" && std.sys.Fs.read(live)? == b"new"
             assert permissions(live)? == mode && std.sys.Fs.list(root)?.len() == 3
+            for linked in [false, true] {
+                let requested = "$root/race-$linked"
+                let target = if linked { "$requested-target" } else { requested.clone() }
+                if linked { std.sys.Fs.symlink(target, requested)? }
+                let count = std.sys.Fs.list(root)?.len()
+                provide { CreateAtPublication(target) } {
+                    let result = updateFixture(requested)?
+                    assert result is .ChangedSinceRead { target: changed, backup: .None } && changed == target
+                }
+                assert std.sys.Fs.read(target)? == b"racing bytes" && permissions(target)? == 0o640
+                assert std.sys.Fs.list(root)?.len() == count + 1
+                assert updateFixture(requested)? is .Written { .. }
+                assert std.sys.Fs.read("$requested.bak")? == b"racing bytes"
+                assert permissions(target)? == 0o640 && updateFixture(requested)? is .Unchanged
+                if linked { assert std.sys.Fs.read_link(requested)? == target }
+            }
         },
         .BrokenChain => {
             std.sys.Fs.symlink("hop", path)?
@@ -156,6 +180,22 @@ test "updateSetting preserves users' files across seven common cases" {
             defer tmp.close()?
             checkSettingCase(tmp.path(), which)?
         }
+    }
+}
+
+test "settings distinguish a missing parent from a link to a missing folder" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let target = tmp.join("missing/setting")?
+        let link = tmp.join("link")?
+        assert (try inspectSetting(target)) is .Err(std.sys.IoError { kind: .NotFound, .. })
+        assert (try updateFixture(target)) is .Err(std.sys.IoError { kind: .NotFound, .. })
+        std.sys.Fs.symlink("missing/setting", link)?
+        let .Refused(inspected) = inspectSetting(link)? else { assert false; return }
+        let .Refused(updated) = updateFixture(link)? else { assert false; return }
+        assert inspected.reason is .BrokenChain && updated.reason is .BrokenChain
+        assert inspected.path == target && updated.path == target
     }
 }
 
@@ -299,5 +339,25 @@ test "updateSetting reports the saved backup when publication detects a same-siz
         assert entryId(path)? == prior && std.sys.Fs.read(path)? == b"now"
         assert std.sys.Fs.read(saved)? == b"old"
         assert std.sys.Fs.list(tmp.path())?.len() == 4
+    }
+}
+
+test "settings identify a final link separately from a linked folder" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let root = tmp.path()
+        fixture("$root/file", "old", 0o640)?
+        std.sys.Fs.symlink("file", "$root/live")?
+        std.sys.Fs.symlink("missing", "$root/dangling")?
+        std.sys.Fs.symlink(".", "$root/folder")?
+        for (name, linked) in [("file", false), ("live", true), ("dangling", true), ("folder/file", false)] {
+            let .Ready(location) = inspectSetting("$root/$name")? else { assert false; return }
+            assert location.isLink == linked
+            assert updateSetting("$root/$name", SettingOptions {}) { input =>
+                assert input.location.isLink == linked
+                .None
+            }? is .Unchanged
+        }
     }
 }
