@@ -181,6 +181,51 @@ test "keeps working and dangling install links and reports the link and target o
     }
 }
 
+priv fn assertReadOnlySourcesInstall(working: bool) needs { std.sys.Fs, std.sys.Clock, std.sys.Env }
+    fails { std.sys.IoError, std.Malformed } {
+    let temp = std.r#test.TempDir.new()?
+    defer temp.close()?
+    let root = temp.path()
+    let bin = scriptsBin(root)
+    let source = scriptsSource(root)
+    let scripts: Vec<(str, u32)> = [("executable", 0o555), ("readonly", 0o444)]
+    std.sys.Fs.make_dir_all("$root/home/.local")?
+    std.sys.Fs.make_dir_all("$root/physical-bin")?
+    std.sys.Fs.symlink("$root/physical-bin", bin)?
+    for (name, mode) in scripts {
+        seedScript(root, name, name)?
+        chmodFixture("$source/$name", mode)?
+        if working {
+            std.sys.write_text("$root/$name", "old")?
+            chmodFixture("$root/$name", 0o644)?
+        }
+        std.sys.Fs.symlink("../$name", "$bin/$name")?
+    }
+    seedScript(root, "sibling", "regular")?
+
+    let events: Vec<str> = []
+    for run in 0..2 {
+        events.clear()
+        runScripts(root, { text => events.push(text.clone()) }, { _ => assert false })?
+        for (name, _) in scripts {
+            assertScript("$root/$name", name, 0o755)?
+            assert std.sys.Fs.read_link("$bin/$name")? == "../$name"
+            assert events.contains("$name unchanged — skipping") == (run == 1)
+        }
+        assertScript("$bin/sibling", "regular", 0o755)?
+        assert events.contains("sibling unchanged — skipping") == (run == 1)
+        assert std.sys.Fs.list(bin)?.len() == (if working { 9 } else { 3 })
+    }
+}
+
+test "installs 0555 and 0444 sources through working links on both runs" {
+    provide { std.sys.Host } { assertReadOnlySourcesInstall(true)? }
+}
+
+test "installs 0555 and 0444 sources through dangling links on both runs" {
+    provide { std.sys.Host } { assertReadOnlySourcesInstall(false)? }
+}
+
 test "leaves retired directories and dangling links but unlinks working retired links" {
     provide { std.sys.Host } {
         let temp = std.r#test.TempDir.new()?
@@ -284,9 +329,11 @@ priv fn assertReadOnlyLinkSkipped(mode: u32, prior: str) needs { std.sys.Fs, std
     let link = std.sys.Fs.lstat(dest)?
 
     for _run in 0..2 {
+        let info: Vec<str> = []
         let warnings: Vec<str> = []
-        runScripts(root, { _ => () }, { text => warnings.push(text.clone()) })?
+        runScripts(root, { text => info.push(text.clone()) }, { text => warnings.push(text.clone()) })?
         assert warnings == ["Skipped linked script $dest (linked to $target) because it is read-only."]
+        assert !info.contains("  a-linked") && info.contains("  b-tool")
         assertScript(target, prior, mode)?
         assert std.sys.Fs.lstat(target)? == initial
         assert std.sys.Fs.lstat(dest)? == link
@@ -307,6 +354,32 @@ test "skips linked 0464 scripts with matching and differing bytes on both runs" 
     provide { std.sys.Host } {
         assertReadOnlyLinkSkipped(0o464, "new")?
         assertReadOnlyLinkSkipped(0o464, "old")?
+    }
+}
+
+test "rejects a destination swapped in the backup callback before writing" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close()?
+        let root = temp.path()
+        let bin = scriptsBin(root)
+        let dest = "$bin/tool"
+        let replacement = "$root/personal"
+        seedScript(root, "tool", "new")?
+        std.sys.Fs.make_dir_all(bin)?
+        std.sys.write_text(dest, "old")?
+        chmodFixture(dest, 0o640)?
+        std.sys.write_text(replacement, "keep")?
+        chmodFixture(replacement, 0o600)?
+
+        let result = try runScripts(root, { message =>
+            if message.starts_with("Backed up existing tool to ") {
+                std.sys.Fs.rename(replacement, dest) catch { _ => assert false }
+            }
+        }, { _ => () })
+        assert result is .Err(std.sys.IoError { kind: .WouldBlock, .. })
+        assertScript(dest, "keep", 0o600)?
+        assertScript("${dest}.bak", "old", 0o640)?
     }
 }
 
