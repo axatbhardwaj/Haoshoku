@@ -1,0 +1,35 @@
+namespace haoshoku_server
+
+const EXECUTOR_SUCCESS: str = "Executor container ready; owner onboarding, authenticated MCP and integration health remain unverified. Complete owner onboarding in the browser yourself."
+const EXECUTOR_PULL_NOTICE: str = "Pulling the Executor Docker image — this can take several minutes, no progress is shown."
+const EXECUTOR_INFO_CMD: str = "docker info --format '{{json .ServerVersion}}'"
+const EXECUTOR_COMPOSE_VER_CMD: str = "docker compose version --short"
+const EXECUTOR_PULL_CMD: str = "docker pull ghcr.io/usefulsoftwareco/executor-selfhost:latest"
+const EXECUTOR_DIGESTS_CMD: str = "docker image inspect ghcr.io/usefulsoftwareco/executor-selfhost:latest --format '{{json .RepoDigests}}'"
+const EXECUTOR_CONTRACT_CMD: str = "docker image inspect <pinned-digest> --format '{{.Config.User}} {{json .Config.Volumes}}'"
+const EXECUTOR_READY_CMDS: str = "curl -q --proto =http --noproxy 127.0.0.1 -i http://127.0.0.1:4788/api/health and curl -q --proto =https -i <https-origin>/.well-known/oauth-authorization-server"
+
+fn incompleteAt(step: str) -> str {
+    "Executor setup incomplete at $step. Preserve existing files; inspect Docker/Compose and external DNS/TLS/nginx, then retry haoshoku --server-executor <https-origin>. Root access, Docker Compose v2, curl and ss are required. No automatic cleanup or migration."
+}
+
+fn incompleteWithCmd(step: str, cmd: str) -> str {
+    "${incompleteAt(step)} Run by hand to inspect: $cmd"
+}
+
+fn parseNonEmptyJsonString(stdout: str) -> bool {
+    let val = std.json.Value.parse(stdout.trim()) catch { std.json.Bad { .. } => return false }
+    if val.as_str() is .Some(version) { !version.trim().is_empty() } else { false }
+}
+
+fn parsePinnedDigest(stdout: str) -> Option<str> {
+    let val = std.json.Value.parse(stdout.trim()) catch { std.json.Bad { .. } => return .None }
+    let idx: u64 = 0
+    while val.at_view(idx) is .Some(item) {
+        if item.as_str() is .Some(candidate) && isValidExecutorDigest(candidate) {
+            return .Some(candidate.clone())
+        }
+        idx += 1
+    }
+    .None
+}
