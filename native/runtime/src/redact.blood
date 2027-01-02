@@ -11,15 +11,20 @@ priv fn envField(s: str, i: u64, laterNul: bool) -> bool {
 
 // Removing a colour change can join words, but inserting a space can
 // split a key or a credential. Remember each zero-width boundary instead.
-priv fn stripControls(value: str, mut boundaries: Set<u64>, mut hidden: Vec<Consumed>,
+priv fn stripControls(value: str, mut boundaries: Set<u64>, mut hidden: Vec<Consumed>, mut framing: Framing,
     continued: bool = false, laterNul: bool = false) -> str {
     let clean = std.bytes.Bytes.new()
     let state = Escape.Plain
     let sequence: u64 = 0
     let sgr = false
+    let title = ""
     let i: u64 = 0
     while i < value.len() {
         let start = i
+        if !title.is_empty() && !(state is .String || state is .StringEscape) {
+            framing.titles.push(Title { pos: clean.len(), text: std.text.ascii_lower_str(title).clone() })
+            title = ""
+        }
         let scalar = std.text.decode_char(value, i)
         i += scalar.len
         if scalar.len > 1 && !(value.byte(start) == 194 && value.byte(start + 1) < 160) {
@@ -39,7 +44,9 @@ priv fn stripControls(value: str, mut boundaries: Set<u64>, mut hidden: Vec<Cons
             state = .Plain
             if c == 10 || i == value.len() || value.byte(i) != 10 { clean.push_byte(10) }
         } else if c == 27 || (state is .String || state is .StringEscape) {
+            let inside = state is .String
             state = escapeByte(state, c)
+            if inside && state is .String && c >= 32 && c < 127 { title.push(value[start..i]) }
         } else if c == 9 {
             state = .Plain
             clean.push_byte(c)
@@ -50,6 +57,7 @@ priv fn stripControls(value: str, mut boundaries: Set<u64>, mut hidden: Vec<Cons
             if state is .Plain && (continued || clean.len() > 0) {
                 if c == 0 && envField(value, i, laterNul) { clean.push_byte(32) }
                 else if clean.len() == 0 || clean.view_of()[clean.len() - 1] != 1 { clean.push_byte(1) }
+                if c == 0 { framing.nuls.push(clean.len() - 1) }
             }
         } else if state is .Plain { clean.push_byte(c) }
         else {
@@ -62,6 +70,7 @@ priv fn stripControls(value: str, mut boundaries: Set<u64>, mut hidden: Vec<Cons
             }
         }
     }
+    if !title.is_empty() { framing.titles.push(Title { pos: clean.len(), text: std.text.ascii_lower_str(title).clone() }) }
     clean.into_str_lossy()
 }
 
@@ -78,6 +87,14 @@ priv fn spaces(s: str, pos: u64) -> u64 {
 @derive(Copy)
 priv struct Consumed { pos: u64, c: u8 }
 
+// Text in a terminal title or link is never shown, only its offset stays.
+priv struct Title { pos: u64, text: str }
+
+priv struct Framing {
+    titles: Vec<Title> = [],
+    nuls: Vec<u64> = [],
+}
+
 priv struct LineMasks {
     ends: Vec<u64>,
     values: Vec<bool>,
@@ -86,7 +103,6 @@ priv struct LineMasks {
     missingValue: bool = false,
     // Some value has no end that this line can show.
     unsettled: bool = false,
-    joined: u64,
 }
 
 priv fn markRange(mut ends: Vec<u64>, start: u64, end: u64) {
@@ -115,18 +131,12 @@ priv fn maskAuthorities(mut ends: Vec<u64>, authorities: Set<u64>, s: str, event
             if last != absent && last > e.after { markRange(mut ends, e.after, last) }
             else if password < end && !s.matches_at(e.after, "[") { markRange(mut ends, password, end) }
         }
-        if !hidden && (c == 47 || std.text.is_whitespace(std.text.decode_char(s, i).c)) {
-            last = absent
-            end = i
-            password = absent
-            punctuation = true
-            port = false
-            continue
-        }
+        let space = !hidden && std.text.is_whitespace(std.text.decode_char(s, i).c)
         if c == 64 && last == absent { last = i }
         if c == 58 { password = if port { absent } else { e.after } }
         if hidden { continue }
-        if c == 63 || c == 35 || c == 34 || c == 39 || c == 92 {
+        if space || c == 47 || c == 63 || c == 35 || c == 34 || c == 39 || c == 92 {
+            if space || c == 47 { last = absent }
             end = i
             password = absent
             punctuation = true
@@ -148,9 +158,17 @@ priv struct RecordState {
     stopped: bool = false,
     continued: bool = false,
     pending: bool = false,
+    // The pending value is an environment entry that only a NUL can end.
+    framed: bool = false,
 }
 
 priv fn recordState() -> RecordState { RecordState {} }
+
+priv fn opensWord(s: str, at: u64, quote: u8) -> bool {
+    let i = at
+    while i > 0 && nameByte(s.byte(i - 1)) { i -= 1 }
+    i > 0 && s.byte(i - 1) == quote
+}
 
 // Each fixed pattern can consume or skip an ambiguous terminal byte.
 // Track every live prefix, keeping the earliest start for overlapping masks.
@@ -180,21 +198,19 @@ priv fn scanField(mut m: LineMasks, s: str, key: str, events: Vec<Event>, bounda
             let space = c == 1 || (optional && c == 32 && (flag || bearer)) ||
                 (!optional && std.text.is_whitespace(std.text.decode_char(s, i).c))
             let delimiter = !bearer && (c == 61 || c == 58)
-            // A terminal code directly behind an option can stand in for
-            // its space. Closing punctuation still belongs to the option.
-            let behind = (flag || bearer) && matched && !delimiter && boundaries.contains(i) &&
+            // A terminal code directly behind a key can stand in for its
+            // space. Closing punctuation still belongs to the key.
+            let behind = matched && !delimiter && boundaries.contains(i) &&
                 c != 44 && c != 41 && c != 93 && c != 125 &&
-                !((c == 34 || c == 39) && active[key.len()] > 0 && s.byte(active[key.len()] - 1) == c)
-            if flag && active[key.len()] == 0 && delimiter {
-                m.joined = std.num.min(m.joined, event.after)
-            }
+                !((c == 34 || c == 39) && opensWord(s, active[key.len()], c))
             if !optional && !space && (assigned || behind || (gap && (flag || bearer))) {
                 m.values[i] = true
                 // Quotes behind this label, or a list pair whose quotes
-                // differ, do not show which later quote ends the value.
-                if (bearer && (c == 34 || c == 39)) || (pair && c != 34) { m.unsettled = true }
+                // differ, do not show which later quote ends the value. A
+                // field that is empty before & or ; leaves the rest unclear.
+                if (bearer && (c == 34 || c == 39)) || (pair && c != wrapper) || c == 38 || c == 59 { m.unsettled = true }
             }
-            pair = (flag && closed && wrapper == 34 && c == 44) || (pair && (optional || space))
+            pair = (flag && closed && c == 44) || (pair && (optional || space))
             // A closing key quote can precede JSON punctuation or an argv comma.
             assigned = (assigned && (optional || space)) || (flag && closed && c == 44) ||
                 (delimiter && (matched || (!flag && (gap || closed))))
@@ -229,7 +245,7 @@ priv fn scanField(mut m: LineMasks, s: str, key: str, events: Vec<Event>, bounda
             token = end
             while token < s.len() {
                 let b = s.byte(token)
-                if !std.text.is_ascii_alnum(b) && b != 95 && b != 45 && b != 1 { break }
+                if !nameByte(b) && b != 1 { break }
                 token += 1
             }
             markRange(mut m.ends, start, token)
@@ -311,11 +327,12 @@ priv fn formatLine(raw: str, argv: bool, continued: bool, laterNul: bool,
     mut state: RecordState) -> (str, bool, bool) {
     let boundaries: Set<u64> = Set.new()
     let hidden: Vec<Consumed> = []
-    let text = stripControls(raw, mut boundaries, mut hidden, continued, laterNul)
+    let framing = Framing {}
+    let text = stripControls(raw, mut boundaries, mut hidden, mut framing, continued, laterNul)
     let lower = std.text.ascii_lower_str(text)
     let keys = diagnosticKeys()
     let ambiguous = !hidden.is_empty() || text.contains("\x01")
-    if !ambiguous && !state.pending {
+    if !ambiguous && !state.pending && framing.titles.is_empty() {
         let possible = for key in keys {
             if lower.contains(key) { break true }
         } else { false }
@@ -325,17 +342,14 @@ priv fn formatLine(raw: str, argv: bool, continued: bool, laterNul: bool,
     let swallowed = for e in hidden {
         if e.c == 34 || e.c == 39 || e.c == 92 { break true }
     } else { false }
-    let quoted = swallowed || text.contains("\"") || text.contains("'") ||
+    let masks = scanLine(lower, events, boundaries, ambiguous)
+    let open = maskBehindTitles(mut masks, lower, framing.titles)
+    let quoted = swallowed || open || text.contains("\"") || text.contains("'") ||
         text.contains("\\") || text.contains("$$") || text.contains("`")
-    let masks = LineMasks {
-        joined: text.len() + 1, ends: Vec.filled(text.len(), 0),
-        authorities: Set.new(), values: Vec.filled(text.len(), false),
-    }
-    for key in keys {
-        if ambiguous || lower.contains(key) { scanField(mut masks, lower, key, events, boundaries) }
-    }
-    if state.pending {
-        let start = spaces(text, 0)
+    let nuls = framing.nuls
+    let start = spaces(text, 0)
+    let framed = state.framed && (nuls.is_empty() || nuls[0] > start)
+    if state.pending && (framed || !state.framed) {
         if start < text.len() {
             masks.values[start] = true
             let content = valueContent(text, start)
@@ -350,31 +364,31 @@ priv fn formatLine(raw: str, argv: bool, continued: bool, laterNul: bool,
     // when an earlier field has actual content.
     let last = text.len()
     while last > 0 && !masks.values[last - 1] { last -= 1 }
-    let block = last > 0 && blockValue(text, last - 1)
-    state.pending = masks.missingValue || (last > 0 && valueContent(text, last - 1) == text.len())
-    if argv && masks.joined <= text.len() {
-        let prefix = text[0..masks.joined].clone().replace("\x01", " ")
-        return ("${prefix}[REDACTED]", false, true)
-    }
-    maskAuthorities(mut masks.ends, masks.authorities, lower, events)
+    let block = for k in 0..last {
+        if masks.values[k] && blockValue(text, k) { break k }
+    } else { text.len() }
+    state.framed = last > 0 && framedValue(text, nuls, last - 1, framed)
+    state.pending = state.framed || masks.missingValue || (last > 0 && valueContent(text, last - 1) == text.len())
     let safe = ""
     let covered: u64 = 0
     // A URL or token range may cover the start of a longer field.
     // Only another plain field is guaranteed to reach the same separator.
     let plainEnd: u64 = 0
+    let nul: u64 = 0
     for i in 0..text.len() {
         let end = masks.ends[i]
         // Each plain run is walked once, even with overlapping keys.
         // On quoted lines the first value owns the entire suffix.
         if masks.values[i] && i >= plainEnd {
-            if quoted || argv { end = text.len() }
+            if quoted || argv || i >= block { end = text.len() }
             else {
-                let j = i
-                while j < text.len() {
-                    let scalar = std.text.decode_char(text, j)
-                    if std.text.is_whitespace(scalar.c) { break }
-                    j += scalar.len
-                }
+                // A NUL after the value ends it, so earlier spaces belong to it.
+                while nul < nuls.len() && nuls[nul] < i { nul += 1 }
+                let j = if nul < nuls.len() { nuls[nul] }
+                    else if framedValue(text, nuls, i, framed) { text.len() } else { i }
+                // Later lines of an entry end at its NUL. On its first line
+                // the text behind the NUL can still belong to the value.
+                if !framed || i != start || nuls.is_empty() { j = wordEnd(text, j) }
                 plainEnd = j
                 end = std.num.max(end, j)
             }
@@ -387,15 +401,96 @@ priv fn formatLine(raw: str, argv: bool, continued: bool, laterNul: bool,
         // Inside one argument nothing shows where a private value ends, so
         // it owns the rest, including any later lines.
         if quoted || (argv && masks.values[i]) {
-            let stop = (argv && last > 0) || swallowed || block || masks.unsettled || editedEscape(text, boundaries) ||
-                openReading(text, i, masks)
+            let stop = (argv && last > 0) || swallowed || open || block < text.len() || masks.unsettled ||
+                editedEscape(text, boundaries) || openSubstitution(text, i) || openReading(text, i, masks)
             return (safe.replace("\x01", " "), masks.sensitive, stop)
         }
         covered = end
     }
     safe.push(text[covered..text.len()])
-    (safe.replace("\x01", " "), masks.sensitive, block)
+    (safe.replace("\x01", " "), masks.sensitive, block < text.len() || open)
 }
+
+priv fn scanLine(lower: str, events: Vec<Event>, boundaries: Set<u64>, ambiguous: bool) -> LineMasks {
+    let masks = LineMasks {
+        ends: Vec.filled(lower.len(), 0), values: Vec.filled(lower.len(), false), authorities: Set.new(),
+    }
+    for key in diagnosticKeys() {
+        if ambiguous || lower.contains(key) { scanField(mut masks, lower, key, events, boundaries) }
+    }
+    maskAuthorities(mut masks.ends, masks.authorities, lower, events)
+    masks
+}
+
+// A title can hold a key or the start of a value. Read the line with its
+// titles in place and hide what they cover in the shown text. Return
+// whether a quoted value in a title is still open.
+priv fn maskBehindTitles(mut masks: LineMasks, lower: str, titles: Vec<Title>) -> bool {
+    if titles.is_empty() { return false }
+    let text = ""
+    let at: Vec<u64> = []
+    let edges: Set<u64> = Set.new()
+    for index in 0..titles.len() + 1 {
+        let from = if index > 0 { titles[index - 1].pos } else { 0 }
+        let to = if index < titles.len() { titles[index].pos } else { lower.len() }
+        text.push(lower[from..to])
+        for i in from..to { at.push(i) }
+        let _ = edges.insert(text.len())
+        if index < titles.len() { text.push(titles[index].text) }
+        while at.len() < text.len() { at.push(to) }
+        let _ = edges.insert(text.len())
+    }
+    at.push(lower.len())
+    let found = scanLine(text, orderedEvents(text, []), edges, false)
+    masks.missingValue = masks.missingValue || found.missingValue
+    let open = false
+    let reaches = true
+    let quote = false
+    let i = text.len()
+    while i > 0 {
+        i -= 1
+        let c = text.byte(i)
+        let hidden = at[i] == at[i + 1]
+        reaches = !hidden || (reaches && !std.text.is_ascii_space(c))
+        quote = hidden && (quote || c == 34 || c == 39 || c == 92)
+        markRange(mut masks.ends, at[i], at[std.num.max(i, found.ends[i])])
+        if !found.values[i] || !(reaches || quote) { continue }
+        let shown = if quote { spaces(lower, at[i]) } else { at[i] }
+        if shown < lower.len() { masks.values[shown] = true }
+        open = open || quote
+    }
+    open
+}
+
+priv fn wordEnd(s: str, start: u64) -> u64 {
+    let i = start
+    while i < s.len() {
+        let scalar = std.text.decode_char(s, i)
+        if std.text.is_whitespace(scalar.c) { break }
+        i += scalar.len
+    }
+    i
+}
+
+// The last entry of a NUL separated list, or the rest of one from an
+// earlier line, without the NUL that ends it.
+priv fn framedValue(text: str, nuls: Vec<u64>, value: u64, framed: bool) -> bool {
+    if nuls.is_empty() { return framed }
+    let last = nuls[nuls.len() - 1] + 1
+    if last > value { return false }
+    let before = if nuls.len() > 1 { nuls[nuls.len() - 2] + 1 } else { 0 }
+    let listed = text.byte(before) == 45 || entryName(text, before) > before
+    listed && (last == value || entryName(text, last) == value)
+}
+
+// The offset behind NAME= at the start of a list entry, or its start.
+priv fn entryName(text: str, start: u64) -> u64 {
+    let i = start
+    while i < text.len() && nameByte(text.byte(i)) { i += 1 }
+    if i > start && i < text.len() && text.byte(i) == 61 { i + 1 } else { start }
+}
+
+priv fn nameByte(c: u8) -> bool { std.text.is_ascii_alnum(c) || c == 95 || c == 45 }
 
 // argv has known argument boundaries. Joined flags own their full tail.
 priv fn diagnostic(value: str) -> (str, bool) { classify(value, true) }
