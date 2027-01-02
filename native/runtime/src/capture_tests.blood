@@ -59,6 +59,8 @@ test "an open private value withholds at every window offset" {
     let masked = "token=[REDACTED]$MASK_NOTICE"
     check_slide("token=\x1bO\"SYNTHALPHA\n", masked)
     check_slide("token='SYNTHALPHA\r\n", masked)
+    check_slide("--token=\r\nSYNTHALPHA SYNTHBETA\n", "--token=$MASK_NOTICE")
+    check_slide("password=;a SYNTHALPHA\nSYNTHBETA\n", "password=[REDACTED]$MASK_NOTICE")
     check_slide("token=ab\\\x07\"SYNTHALPHA\n", masked)
     check_slide("\"--token\",\n \"SYNTHALPHA\n", "\"--token\",\n [REDACTED]$MASK_NOTICE")
     check_slide("display 5\" token=\"SYNTHALPHA\r\n", "display 5\" $masked")
