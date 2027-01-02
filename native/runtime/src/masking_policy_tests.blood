@@ -1,0 +1,119 @@
+namespace haoshoku_runtime
+
+priv const MASK_NOTICE: str = "\n[output withheld after private value]"
+
+// Format one line per call, keeping CRLF together, so private state has
+// to survive every break. An incomplete final line is its own call.
+priv fn maskByLine(input: str) -> str {
+    let state = maskRecordState()
+    let safe = ""
+    let start: u64 = 0
+    while start < input.len() {
+        let end = start
+        while end < input.len() && input.byte(end) != 10 && input.byte(end) != 13 { end += 1 }
+        if end < input.len() {
+            end += if input.byte(end) == 13 && end + 1 < input.len() && input.byte(end + 1) == 10 { 2 } else { 1 }
+        }
+        let (part, _) = maskFormatRecords(input[start..end], false, mut state, false)
+        safe.push(part)
+        start = end
+    }
+    if state.stopped { maskAppendWithheld(mut safe, std.u64.MAX) }
+    safe
+}
+
+// Every private piece has to be in the input and absent from the output,
+// whether the text arrives whole or line by line.
+priv fn check_mask(input: str, expected: str, pieces: Vec<str> = ["SYN"]) {
+    for safe in [maskRedactLog(input), maskByLine(input)] {
+        assert safe == expected
+        for piece in pieces { assert input.contains(piece) && !safe.contains(piece) }
+    }
+}
+
+test "masking covers list pairs and JSON keys through the line end" {
+    check_mask("['--token', 'fake'] public\nOK", "['--token', [REDACTED]\nOK", ["fake"])
+    check_mask("[\"--password\", \"fake\"] public\nOK", "[\"--password\", [REDACTED]\nOK", ["fake"])
+    check_mask("{\"DB_PASSWORD\" : \"fake\", \"ok\":1}\nOK", "{\"DB_PASSWORD\" : [REDACTED]\nOK", ["fake"])
+}
+
+test "masking ends plain values at whitespace and repeats across fields" {
+    check_mask("token=SYNTHALPHA&password=SYNTHBETA; --token SYNTHGAMMA\tBearer SYNTHDELTA ok",
+        "token=[REDACTED] --token [REDACTED]\tBearer [REDACTED] ok")
+    check_mask("token=SYNTHALPHA&SYNTHBETA;SYNTHGAMMA\t--token SYNTHDELTA;SYNTHECHO\u{2003}Bearer SYNTHFOXTROT&SYNTHGOLF keep\nReady",
+        "token=[REDACTED]\t--token [REDACTED]\u{2003}Bearer [REDACTED] keep\nReady")
+    for special in ["`", "\\", "$$", "today's", "\"ready\""] {
+        check_mask("$special token=SYNTHALPHA keep\nOK", "$special token=[REDACTED]\nOK")
+    }
+}
+
+test "masking leaves ordinary words unchanged" {
+    check_mask("no_tokenizer=a xtoken=b", "no_tokenizer=a xtoken=b", [])
+}
+
+test "masking covers a whole URL authority" {
+    check_mask("https://SYNTHUSER:SYNTHPASS&SYNTHMORE;SYNTHLAST@safe.example/path Ready",
+        "https://[REDACTED]@safe.example/path Ready")
+    check_mask("https://token=foo@private keep", "https://[REDACTED] keep", ["foo", "private"])
+}
+
+test "masking covers provider tokens and login links" {
+    for prefix in ["ghp_", "gho_", "ghs_", "ghu_", "ghr_", "github_pat_", "sk-", "tskey-"] {
+        check_mask("Found ${prefix}SYNTH-ALPHA, done", "Found [REDACTED], done")
+    }
+    check_mask("Open https://login.tailscale.com/a/SYNTHALPHA now", "Open [REDACTED] now")
+}
+
+test "masking covers labels split by colour and NUL separated fields" {
+    check_mask("pass\x1b[31mword=SYNTHALPHA keep", "password=[REDACTED] keep")
+    check_mask("TOKEN=SYNTHALPHA\x00HOME=/example\x00", "TOKEN=[REDACTED] HOME=/example ")
+}
+
+test "masking stops after open or consumed delimiters" {
+    for separator in ["\r", "\n", "\r\n"] {
+        for value in ["'fake", "\"fake", "fake\\", "fake\x1bO'", "fake\x1bO\\", "'fake\\'"] {
+            check_mask("token=$value${separator}SYNTHPRIVATE", "token=[REDACTED]$MASK_NOTICE", ["SYN", "fake"])
+        }
+        check_mask("token='fake' public${separator}Ready", "token=[REDACTED]\nReady", ["fake"])
+    }
+    check_mask("token=ab\\\x07\"SYNTHALPHA\nSYNTHBETA", "token=[REDACTED]$MASK_NOTICE")
+}
+
+test "masking stops when a control sits between an escape and a quote" {
+    for key in ["--token", "--password"] {
+        for edit in ["\x07", "\x00", "\x08", "\x7f", "\u{85}", "\x1b[2K", "\x1bO\\", ""] {
+            check_mask("[\"$key\",\"ab\\$edit\"SYNTHALPHA\nSYNTHBETA\",\"keep\"]", "[\"$key\",[REDACTED]$MASK_NOTICE")
+        }
+    }
+}
+
+test "masking does not let an earlier inch mark close a private value" {
+    check_mask("display 5\" token=\"SYNTHALPHA\r\nSYNTHBETA\"", "display 5\" token=[REDACTED]$MASK_NOTICE")
+}
+
+test "masking covers a quoted suffix after a plain separator" {
+    check_mask("token=; 'fake' suffix\nOK", "token=[REDACTED]\nOK", ["fake"])
+    check_mask("token=;SYNTHALPHA plain", "token=[REDACTED] plain")
+}
+
+test "masking carries a missing value across breaks" {
+    for sep in ["\r", "\n", "\r\n"] {
+        for key in ["token=", "DB_PASSWORD :", "--token", "Bearer", "\"--token\",", "'--password',"] {
+            check_mask("$key$sep$sep  SYNTHALPHA&SYNTHBETA ok", "$key\n\n  [REDACTED] ok")
+            check_mask("$key$sep \"SYNTHALPHA$sep SYNTHBETA", "$key\n [REDACTED]$MASK_NOTICE")
+        }
+    }
+    check_mask("Bearer\r\n  fake", "Bearer\n  [REDACTED]", ["fake"])
+}
+
+test "masking keeps waiting for a value after empty delimiters" {
+    for gap in ["[", "]", "{}", "()", "\"\"", "''", "'", "\""] {
+        for input in ["token=\n$gap\nSYNTHPRIVATE", "token=$gap\nSYNTHPRIVATE"] {
+            for safe in [maskRedactLog(input), maskByLine(input)] { assert !safe.contains("SYN") }
+        }
+    }
+    for input in ["Bearer\n \n[\n\t]\nSYNTHPRIVATE", "token='fake' password=[]\nSYNTHPRIVATE", "token=\n;\nSYNTHPRIVATE",
+        "token=\n& SYNTHPRIVATE", "password\n: SYNTHPRIVATE", "\"--token\"\n, \"SYNTHPRIVATE\""] {
+        for safe in [maskRedactLog(input), maskByLine(input)] { assert !safe.contains("SYN") }
+    }
+}
