@@ -1,22 +1,13 @@
 namespace haoshoku_tooling
 
-priv const SPLIT_LOCK_RULE: str = "/etc/sudoers.d/haoshoku-split-lock"
-priv const SPLIT_LOCK_NEW: str = "/etc/sudoers.d/.haoshoku-split-lock.new"
-priv const SPLIT_LOCK_BACKUPS: str = "/var/backups/haoshoku"
-priv const SPLIT_LOCK_BACKUP_LIMIT: u64 = 100
-
 @derive(Copy, Eq)
 pub enum SplitLockLogMode { LogFailureOutput, Probe, OmitCapturedOutput }
 
 pub fn recordSplitLockCommand(mut run: haoshoku_runtime.RunLog, argv: Vec<str>,
     out: haoshoku_runtime.Outcome, logMode: SplitLockLogMode) needs { std.sys.Fs, std.sys.Stdio } {
-    let recorded = match logMode {
-        .LogFailureOutput | .Probe => out.clone(),
-        .OmitCapturedOutput => haoshoku_runtime.Outcome {
-            code: out.code, signal: out.signal, timedOut: out.timedOut, elapsedMs: out.elapsedMs,
-        },
-    }
-    run.recordCommand(argv, recorded, logMode is .Probe)
+    recordRootFileCommand(mut run, argv, out, match logMode {
+        .LogFailureOutput => .LogFailureOutput, .Probe => .Probe, .OmitCapturedOutput => .OmitCapturedOutput,
+    })
 }
 
 priv fn validSplitLockUser(username: str) -> bool {
@@ -36,224 +27,22 @@ priv fn splitLockRule(username: str) -> str {
     "# Managed by Haoshoku: lets haoshoku-gaming-workspace lift the split-lock\n# penalty while a game runs and restore it afterwards.\n$username ALL=(root) NOPASSWD: ${sysctl}=0, ${sysctl}=1\n"
 }
 
-priv fn splitLockStageDir(tmpDir: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
-    let root = std.sys.Fs.resolve(tmpDir)?
-    let parent = std.sys.Fs.stat(root)?
-    if !(parent.kind is .Dir) || parent.mode.to_u32() & 0o222 == 0 || parent.mode.to_u32() & 0o111 == 0 {
-        fail std.sys.io(.Denied, root)
-    }
-    let leaf = "haoshoku-sudoers"
-    let (pid, seed) = std.sys.Fs.temp_seed(leaf)
-    for attempt in 0..32 {
-        let path = std.path.join(root, "$leaf-$pid-${seed + attempt}")
-        std.sys.Fs.create_dir_mode(path, 0o700) catch {
-            std.sys.IoError { kind, .. } => {
-                if kind is .Exists { continue }
-                fail std.sys.io(kind, path)
-            }
-        }
-        return path
-    }
-    fail std.sys.io(.Exists, root)
-}
-
-priv fn writeSplitLockStage(stage: str, rule: str) -> std.sys.Stat
-    needs { std.sys.Fs } fails { std.sys.IoError } {
-    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(stage), .CreateNew, 0o600)?
-    defer std.sys.Fs.close(move fd)?
-    std.sys.set_file_mode(fd, 0o600)?
-    std.sys.Fs.write_all(fd, rule)?
-    let initial = std.sys.Fs.stat_fd(fd)?
-    if initial.file_id().is_none() || initial.mode.to_u32() & 0o7777 != 0o600 || initial.len != rule.len() {
-        fail std.sys.io(.Invalid, stage)
-    }
-    initial
-}
-
-priv fn verifySplitLockStage(stage: str, initial: std.sys.Stat, rule: str) -> bool
-    needs { std.sys.Fs } fails { std.sys.IoError } {
-    let fd = std.sys.Fs.open(stage, .ReadNonBlockNoFollow)?
-    defer std.sys.Fs.close(move fd)?
-    let current = std.sys.Fs.stat_fd(fd)?
-    if !(current.kind is .File) || current.file_id() != initial.file_id() ||
-        current.mode.to_u32() & 0o7777 != 0o600 || current.len != initial.len {
-        return false
-    }
-    std.bytes.cmp(std.sys.Fs.read_exact_at(fd, 0, current.len)?, std.bytes.of_str(rule)) == .Equal
-}
-
-@derive(Copy)
-priv enum SplitLockTarget { Identical, Replace, BackUp, Refuse }
-
-priv fn splitLockExit(out: haoshoku_runtime.Outcome) -> Option<u8> {
-    if out.signal != 0 || out.timedOut { .None } else { .Some(out.code) }
-}
-
-priv fn splitLockMetadata(out: haoshoku_runtime.Outcome) -> SplitLockTarget {
-    if !archCommandSucceeded(out) || out.stdoutCapped || out.stdout.len() > 64 { return .Refuse }
-    let end = out.stdout.len() - (if out.stdout.ends_with("\n") { 1 } else { 0 })
-    let metadata = out.stdout[0..end].clone()
-    let fields = metadata.split(":")
-    if fields.len() != 3 { return .Refuse }
-    for i in 0..fields.len() {
-        let digits = fields[i]
-        if digits.is_empty() { return .Refuse }
-        for at in 0..digits.len() {
-            let byte = digits.byte(at)
-            if !std.text.is_ascii_digit(byte) || (i == 2 && byte > '7') { return .Refuse }
-        }
-    }
-    if metadata == "0:0:440" { .Identical } else { .Replace }
-}
-
-priv fn inspectSplitLockTarget(stage: str,
-    run: (Vec<str>, haoshoku_runtime.OutputMode) -> haoshoku_runtime.Outcome) -> SplitLockTarget {
-    let link = match splitLockExit(run(["test", "-L", SPLIT_LOCK_RULE], .Quiet)) {
-        .Some(0) => true,
-        .Some(1) => false,
-        _ => return .Refuse,
-    }
-    match splitLockExit(run(["test", "-f", SPLIT_LOCK_RULE], .Quiet)) {
-        .Some(0) => {
-            if link { return .BackUp }
-            return match splitLockExit(run(["cmp", "-s", stage.clone(), SPLIT_LOCK_RULE], .Quiet)) {
-                .Some(0) => splitLockMetadata(run(["stat", "-c", "%u:%g:%a", SPLIT_LOCK_RULE], .Capture)),
-                .Some(1) => .BackUp,
-                _ => .Refuse,
-            }
-        },
-        .Some(1) => (),
-        _ => return .Refuse,
-    }
-    if archCommandSucceeded(run(["test", "!", "-e", SPLIT_LOCK_RULE], .Quiet)) { .Replace } else { .Refuse }
-}
-
-priv fn backupSplitLockRule(run: (Vec<str>, haoshoku_runtime.OutputMode) -> haoshoku_runtime.Outcome)
-    -> Option<str> needs { std.sys.Clock } {
-    let dir = run(["install", "-d", "-o", "root", "-g", "root", "-m", "0700", SPLIT_LOCK_BACKUPS], .Quiet)
-    if !archCommandSucceeded(dir) { return .None }
-    let stamp = std.sys.Clock.wall().ns / 1000000
-    let stem = "$SPLIT_LOCK_BACKUPS/haoshoku-split-lock.bak.$stamp"
-    for suffix in 0..SPLIT_LOCK_BACKUP_LIMIT {
-        let path = if suffix == 0 { stem.clone() } else { "$stem.$suffix" }
-        match splitLockExit(run(["test", "!", "-e", path.clone()], .Quiet)) {
-            .Some(0) => {
-                let copy = run(["install", "-T", "-o", "root", "-g", "root", "-m", "0400",
-                    SPLIT_LOCK_RULE, path.clone()], .Quiet)
-                if archCommandSucceeded(copy) { return .Some(path) }
-                return .None
-            },
-            .Some(1) => (),
-            _ => return .None,
-        }
-    }
-    .None
-}
-
-priv fn warnSplitLockPublish(run: (Vec<str>, haoshoku_runtime.OutputMode) -> haoshoku_runtime.Outcome,
-    warn: str -> (), message: str) {
-    if archCommandSucceeded(run(["rm", "-f", SPLIT_LOCK_NEW], .Quiet)) { warn(message) }
-    else { warn("$message Could not remove $SPLIT_LOCK_NEW.") }
-}
-
-priv fn publishSplitLockRule(stage: str, rule: str,
-    run: (Vec<str>, haoshoku_runtime.OutputMode) -> haoshoku_runtime.Outcome, warn: str -> ()) -> bool {
-    // sudoers includedir ignores names containing a dot. Only rename activates the validated file.
-    let install = run(["install", "-T", "-o", "root", "-g", "root", "-m", "0440", stage.clone(),
-        SPLIT_LOCK_NEW], .Forward)
-    if !archCommandSucceeded(install) {
-        warnSplitLockPublish(run, warn, "Could not stage the new split-lock sudoers rule; the live rule was left as it was.")
-        return false
-    }
-    // Read one extra byte to distinguish an exact copy from one with trailing data.
-    let copied = run(["head", "-c", "${rule.len() + 1}", SPLIT_LOCK_NEW], .Capture)
-    if !archCommandSucceeded(copied) || copied.stdoutCapped || copied.stdout != rule {
-        warnSplitLockPublish(run, warn,
-            "Could not verify the staged root-owned split-lock sudoers rule; the live rule was left as it was.")
-        return false
-    }
-    if !archCommandSucceeded(run(["visudo", "-cf", SPLIT_LOCK_NEW], .Forward)) {
-        warnSplitLockPublish(run, warn, "Could not validate the new split-lock sudoers rule; the live rule was left as it was.")
-        return false
-    }
-    let renamed = run(["mv", "-fT", SPLIT_LOCK_NEW, SPLIT_LOCK_RULE], .Forward)
-    if !archCommandSucceeded(renamed) {
-        let message = if renamed.signal != 0 || renamed.timedOut {
-            "Could not confirm replacing the split-lock sudoers rule; check the live rule."
-        } else {
-            "Could not replace the split-lock sudoers rule; the live rule was left as it was."
-        }
-        warnSplitLockPublish(run, warn, message)
-        return false
-    }
-    true
-}
-
-priv fn installSplitLockRule(stage: str, rule: str, initial: std.sys.Stat,
-    run: (Vec<str>, haoshoku_runtime.OutputMode) -> haoshoku_runtime.Outcome, info: str -> (), warn: str -> ()) -> bool
-    needs { std.sys.Fs, std.sys.Clock } {
-    if !archCommandSucceeded(run(["visudo", "-cf", stage.clone()], .Capture)) {
-        warn("visudo is missing or rejected the split-lock sudoers rule. No sudoers files were changed. Run 'sudo visudo -c' to check your sudoers configuration.")
-        return false
-    }
-    match splitLockExit(run(["test", "-d", SPLIT_LOCK_RULE], .Quiet)) {
-        .Some(0) => { warn("Refusing to replace directory $SPLIT_LOCK_RULE."); return false },
-        .Some(1) => (),
-        _ => { warn("Could not check whether $SPLIT_LOCK_RULE is a directory."); return false },
-    }
-    match inspectSplitLockTarget(stage, run) {
-        .Identical => { info("Split-lock sudoers rule is already configured."); return true },
-        .Replace => (),
-        .Refuse => { warn("Could not identify the existing split-lock sudoers rule; not installed."); return false },
-        .BackUp => {
-            let .Some(backup) = backupSplitLockRule(run) else {
-                warn("Could not back up $SPLIT_LOCK_RULE. A sudo command may have failed or the $SPLIT_LOCK_BACKUP_LIMIT backup name checks may be exhausted. The rule was not installed.")
-                return false
-            }
-            info("Backed up existing $SPLIT_LOCK_RULE to $backup.")
-        },
-    }
-    if !(verifySplitLockStage(stage, initial, rule) ?? false) {
-        warn("Could not re-verify the staged split-lock sudoers rule; not installed.")
-        return false
-    }
-    if !publishSplitLockRule(stage, rule, run, warn) { return false }
-    info("Games launched through haoshoku-gaming-workspace now run without the split-lock penalty.")
-    true
-}
-
-/// RunLog callers execute the command separately and route the outcome through
-/// recordSplitLockCommand with the supplied log mode before returning the original outcome.
 pub fn configureSplitLockSudoers(username: str, tmpDir: str, nonInteractiveSudo: bool,
     which: str -> bool, runner: (Vec<str>, haoshoku_runtime.Options, SplitLockLogMode) -> haoshoku_runtime.Outcome,
     info: str -> (), warn: str -> ()) -> bool needs { std.sys.Fs, std.sys.Clock } {
     if !validSplitLockUser(username) { warn("Refusing unexpected username"); return false }
-    for tool in ["cmp", "stat", "head", "sudo"] {
-        if !which(tool) {
-            warn("$tool is required to configure the split-lock sudoers rule; not installed.")
-            return false
-        }
-    }
-    try {
-        let dir = splitLockStageDir(tmpDir)?
-        defer std.sys.Fs.remove_tree(dir) catch {
-            std.sys.IoError { .. } => warn("Could not remove split-lock staging directory $dir.")
-        }
-        let stage = std.path.join(dir, "haoshoku-split-lock")
-        let rule = splitLockRule(username)
-        let initial = writeSplitLockStage(stage, rule)?
-        installSplitLockRule(stage, rule, initial, { args, output =>
-            let argv: Vec<str> = if nonInteractiveSudo { ["sudo", "-n"] } else { ["sudo"] }
-            for arg in args { argv.push(arg.clone()) }
-            let stderr: haoshoku_runtime.OutputMode = if output is .Capture { .Quiet } else { output }
-            let logMode: SplitLockLogMode = if output is .Capture {
-                .OmitCapturedOutput
-            } else if output is .Quiet && (args[0] == "test" || args[0] == "cmp") {
-                .Probe
-            } else { .LogFailureOutput }
-            runner(argv, haoshoku_runtime.Options { stdout: output, stderr }, logMode)
-        }, info, warn)
-    } catch {
-        std.sys.IoError { .. } => { warn("Could not stage the split-lock sudoers rule; not installed."); false },
+    let spec = RootFileSpec { target: .SplitLockRule, label: "split-lock sudoers rule",
+        content: splitLockRule(username), nonInteractiveSudo, preCheck: .Some(RootFileCheck {
+            proves: "visudo accepts the staged sudoers rule.",
+            failureMessage: "visudo is missing or rejected the split-lock sudoers rule. No sudoers files were changed. Run 'sudo visudo -c' to check your sudoers configuration.",
+        }) }
+    match installRootFile(spec, tmpDir, which, { argv, options, mode =>
+        runner(argv, options, match mode {
+            .LogFailureOutput => .LogFailureOutput, .Probe => .Probe, .OmitCapturedOutput => .OmitCapturedOutput,
+        })
+    }, { => true }, info, warn) {
+        .Unchanged => { info("Split-lock sudoers rule is already configured."); true },
+        .Installed => { info("Games launched through haoshoku-gaming-workspace now run without the split-lock penalty."); true },
+        .Failed => false,
     }
 }
