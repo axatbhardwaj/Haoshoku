@@ -1,6 +1,8 @@
 **
 !native/
 !native/**
+!common/
+!common/omarchy-plugins.json
 !package.json
 !scripts/native-ci/Dockerfile
 !scripts/native-ci/caller.blood

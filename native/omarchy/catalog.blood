@@ -1,0 +1,140 @@
+namespace haoshoku_omarchy
+
+/// Packaged assets are relative to the executable. Fixture supplies JSON text.
+pub enum PluginCatalogSource { Packaged, Root(str), Fixture(str) }
+pub enum PluginSource { Remote(str), Local(str) }
+pub struct PluginSpec {
+    id: str,
+    source: PluginSource,
+    manualAuth: Option<str>,
+    disableOnInstall: Option<Vec<str>>,
+}
+pub struct PluginCatalogError { message: str }
+
+priv fn invalidCatalog(reason: str) -> PluginCatalogError {
+    PluginCatalogError { message: "Invalid common/omarchy-plugins.json ($reason)" }
+}
+
+priv fn checkCatalogRows(document: std.json.Cursor, rows: std.json.Cursor)
+    fails { PluginCatalogError, std.json.Bad } {
+    if !document.at_end() { fail invalidCatalog("trailing data") }
+    if rows.kind()? != .Array { fail invalidCatalog("expected an array") }
+}
+
+/// JSON.parse selects the final occurrence of a decoded property name.
+priv fn catalogId(row: std.json.Cursor) -> Option<str> fails { std.json.Bad } {
+    if row.kind()? != .Object { return .None }
+    let id: Option<std.json.Cursor> = .None
+    let fields = row
+    while fields.next_field()? is .Some(field) {
+        if field.key_eq("id") { id = .Some(field.value) }
+    }
+    if id is .Some(value) && value.kind()? == .Str { return .Some(value.as_str()?) }
+    .None
+}
+
+priv fn catalogDisplacement(value: std.json.Cursor) -> Vec<str> fails { std.json.Bad } {
+    let targets: Vec<str> = []
+    if value.kind()? == .Null { return targets }
+    let items = value
+    while items.next_elem()? is .Some(item) { targets.push(item.as_str()?) }
+    targets
+}
+
+priv fn readPluginSpec(row: std.json.Cursor) -> PluginSpec
+    fails { PluginCatalogError, std.json.Bad } {
+    let .Some(id) = catalogId(row)? else { fail invalidCatalog("missing string plugin id") }
+    let url: Option<std.json.Cursor> = .None
+    let path: Option<std.json.Cursor> = .None
+    let auth: Option<std.json.Cursor> = .None
+    let disable: Option<std.json.Cursor> = .None
+    let fields = row
+    while fields.next_field()? is .Some(field) {
+        if field.key_eq("url") { url = .Some(field.value) }
+        else if field.key_eq("localPath") { path = .Some(field.value) }
+        else if field.key_eq("manualAuth") { auth = .Some(field.value) }
+        else if field.key_eq("disableOnInstall") { disable = .Some(field.value) }
+    }
+
+    let source: PluginSource = if path is .Some(local) && pluginJsonTruthy(local)? {
+        // A local ID becomes a destination filename in the installer.
+        if id.is_empty() || id == "." || id == ".." || id.contains("/") || id.contains("\0") {
+            fail invalidCatalog("local plugin id must be a single filename")
+        }
+        .Local(local.as_str()?)
+    } else {
+        let .Some(remote) = url else { fail invalidCatalog("missing plugin source") }
+        .Remote(remote.as_str()?)
+    }
+    let manualAuth: Option<str> = if auth is .Some(value) && pluginJsonTruthy(value)? {
+        .Some(value.as_str()?)
+    } else { .None }
+    let disableOnInstall: Option<Vec<str>> = if disable is .Some(value) {
+        .Some(catalogDisplacement(value)?)
+    } else { .None }
+    PluginSpec { id, source, manualAuth, disableOnInstall }
+}
+
+priv fn readCatalog(text: str) -> Vec<PluginSpec> fails { PluginCatalogError, std.json.Bad } {
+    let document = std.json.Cursor.new(text)
+    let .Some(rows) = document.next_doc()? else { fail invalidCatalog("missing JSON document") }
+    checkCatalogRows(document, rows)?
+    let entries: Vec<PluginSpec> = []
+    while rows.next_elem()? is .Some(row) { entries.push(readPluginSpec(row)?) }
+    entries
+}
+
+/// Install metadata stays in catalog order, including repeated IDs.
+pub fn parsePluginCatalog(text: str) -> Vec<PluginSpec> fails { PluginCatalogError } {
+    readCatalog(text) catch {
+        std.json.Bad { .. } => fail invalidCatalog("invalid JSON or field type"),
+        PluginCatalogError { message } => fail PluginCatalogError { message },
+    }
+}
+
+priv fn readCatalogIds(text: str) -> Vec<str> fails { PluginCatalogError, std.json.Bad } {
+    let document = std.json.Cursor.new(text)
+    let .Some(rows) = document.next_doc()? else { fail invalidCatalog("missing JSON document") }
+    checkCatalogRows(document, rows)?
+    let ids: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    while rows.next_elem()? is .Some(row) {
+        if row.kind()? == .Null { fail invalidCatalog("expected a plugin id row") }
+        if catalogId(row)? is .Some(id) && seen.insert(id.clone()) { ids.push(id) }
+    }
+    ids
+}
+
+/// Bar and doctor only look up IDs. Installer fields can be absent or unused.
+pub fn parsePluginCatalogIds(text: str) -> Vec<str> fails { PluginCatalogError } {
+    readCatalogIds(text) catch {
+        std.json.Bad { .. } => fail invalidCatalog("invalid JSON"),
+        PluginCatalogError { message } => fail PluginCatalogError { message },
+    }
+}
+
+priv fn catalogText(source: PluginCatalogSource) -> str
+    needs { std.sys.Fs, std.sys.Process } fails { PluginCatalogError } {
+    let text = try {
+        let root = match source {
+            .Packaged => haoshoku_files.projectRoot()?,
+            .Root(path) => path.clone(),
+            .Fixture(value) => return value.clone(),
+        }
+        std.sys.Fs.read_text(std.path.join(root, "common/omarchy-plugins.json"))?
+    } catch {
+        std.sys.IoError { .. } => fail PluginCatalogError { message: "Cannot read common/omarchy-plugins.json" },
+        std.Malformed { .. } => fail invalidCatalog("invalid UTF-8"),
+    }
+    text
+}
+
+pub fn loadPluginCatalog(source: PluginCatalogSource = .Packaged) -> Vec<PluginSpec>
+    needs { std.sys.Fs, std.sys.Process } fails { PluginCatalogError } {
+    parsePluginCatalog(catalogText(source)?)?
+}
+
+pub fn loadPluginCatalogIds(source: PluginCatalogSource = .Packaged) -> Vec<str>
+    needs { std.sys.Fs, std.sys.Process } fails { PluginCatalogError } {
+    parsePluginCatalogIds(catalogText(source)?)?
+}

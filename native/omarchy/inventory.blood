@@ -1,0 +1,122 @@
+namespace haoshoku_omarchy
+
+pub struct PluginState {
+    id: str,
+    enabled: Option<bool> = .None,
+    clonedFrom: Option<str> = .None,
+}
+
+pub struct PluginInventory {
+    /// Object records in list order, including repeated IDs.
+    entries: Vec<PluginState>,
+    installedIds: Vec<str>,
+    activeCloneIds: Vec<str>,
+    /// A present clone with no named source has a truthy non-string source.
+    activeClones: Map<str, Option<str>>,
+}
+
+@derive(Copy)
+pub enum SnapshotIssue {
+    CommandFailed(u8),
+    IncompleteOutput,
+    OutputTooLong,
+    InvalidJson,
+    NotArray,
+    NoFirstParty,
+}
+
+pub enum PluginSnapshot {
+    Ready(PluginInventory),
+    Unavailable(SnapshotIssue),
+}
+
+priv fn pluginJsonTruthy(value: std.json.Cursor) -> bool fails { std.json.Bad } {
+    match value.kind()? {
+        .Null => false,
+        .Bool => value.as_bool()?,
+        .Str => !value.as_str()?.is_empty(),
+        .Number => (value.as_f64() ?? 1.0) != 0.0,
+        _ => true,
+    }
+}
+
+priv fn parseEntry(row: std.json.Cursor) -> Option<(PluginState, bool)> fails { std.json.Bad } {
+    if row.kind()? != .Object { return .None }
+
+    let id: Option<std.json.Cursor> = .None
+    let enabled: Option<std.json.Cursor> = .None
+    let clonedFrom: Option<std.json.Cursor> = .None
+    let fields = row
+    while fields.next_field()? is .Some(field) {
+        if field.key_eq("id") { id = .Some(field.value) }
+        else if field.key_eq("enabled") { enabled = .Some(field.value) }
+        else if field.key_eq("clonedFrom") { clonedFrom = .Some(field.value) }
+    }
+
+    let .Some(name) = id else { return .None }
+    if name.kind()? != .Str { return .None }
+    let state: Option<bool> = .None
+    if enabled is .Some(value) && value.kind()? != .Null {
+        state = .Some(pluginJsonTruthy(value)?)
+    }
+    let source: Option<str> = .None
+    let active = false
+    if clonedFrom is .Some(value) && pluginJsonTruthy(value)? {
+        active = state == .Some(true)
+        if value.kind()? == .Str { source = .Some(value.as_str()?) }
+    }
+    .Some((PluginState { id: name.as_str()?, enabled: state, clonedFrom: source }, active))
+}
+
+priv fn parseInventory(text: str) -> PluginSnapshot fails { std.json.Bad } {
+    let docs = std.json.Cursor.new(text)
+    let .Some(array) = docs.next_doc()? else { return .Unavailable(.InvalidJson) }
+    if !docs.at_end() { return .Unavailable(.InvalidJson) }
+    if array.kind()? != .Array { return .Unavailable(.NotArray) }
+
+    let entries: Vec<PluginState> = []
+    let installedIds: Vec<str> = []
+    let installed: Set<str> = Set.new()
+    let activeCloneIds: Vec<str> = []
+    let activeClones: Map<str, Option<str>> = Map.new()
+    let firstParty = false
+    while array.next_elem()? is .Some(row) {
+        let .Some((state, active)) = parseEntry(row)? else { continue }
+        if state.id.starts_with("omarchy.") { firstParty = true }
+        if installed.insert(state.id.clone()) { installedIds.push(state.id.clone()) }
+        if active {
+            // Map construction keeps the first key position and the last qualifying value.
+            if activeClones.lookup(state.id).is_none() { activeCloneIds.push(state.id.clone()) }
+            activeClones.insert(state.id.clone(), state.clonedFrom.clone())
+        }
+        entries.push(state)
+    }
+    if !firstParty { return .Unavailable(.NoFirstParty) }
+    .Ready(PluginInventory { entries, installedIds, activeCloneIds, activeClones })
+}
+
+/// The shell scan is ready once an object contains a first-party string ID.
+pub fn parsePluginSnapshot(text: str) -> PluginSnapshot {
+    parseInventory(text) catch { std.json.Bad { .. } => .Unavailable(.InvalidJson) }
+}
+
+pub fn pluginSnapshotFailure(issue: SnapshotIssue) -> str {
+    match issue {
+        .CommandFailed(code) => "Omarchy plugin list exited with code $code",
+        .IncompleteOutput => "Omarchy plugin list was interrupted",
+        .OutputTooLong => "Omarchy plugin list output was too long",
+        .InvalidJson => "Omarchy plugin list returned invalid JSON",
+        .NotArray => "Omarchy plugin list did not return a JSON array",
+        .NoFirstParty => "Omarchy plugin list contained no first-party plugin ids",
+    }
+}
+
+/// Callers own capability gates, reporting and any subsequent effects.
+pub fn readPluginSnapshot(env: Vec<str>, cwd: str,
+    runner: (Vec<str>, haoshoku_runtime.Options) -> haoshoku_runtime.Outcome) -> PluginSnapshot {
+    let listed = haoshoku_shared.runOmarchy(["omarchy", "plugin", "list", "--json"], env, cwd, runner)
+    if listed.stdoutCapped { return .Unavailable(.OutputTooLong) }
+    if listed.signal != 0 || listed.timedOut { return .Unavailable(.IncompleteOutput) }
+    if listed.code != 0 { return .Unavailable(.CommandFailed(listed.code)) }
+    parsePluginSnapshot(listed.stdout)
+}

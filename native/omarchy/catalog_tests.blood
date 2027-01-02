@@ -1,0 +1,145 @@
+namespace haoshoku_omarchy
+
+priv const LEGACY_CATALOG: str = r#"[
+    {"id":"io.github.thetrueferret.decent-workspaces",
+     "url":"https://github.com/TheTrueFerret/omarchy-decent-workspaces.git",
+     "manualAuth":"GitHub CLI auth (`gh auth login`)",
+     "disableOnInstall":["omarchy.workspaces","omarchy.workspaces-secondary"],
+     "bar":{"section":"left","index":1},"settings":{"maxWorkspaceId":11}},
+    {"id":"jankeesvw.meeting-recorder","localPath":"/tmp/meeting-recorder.Y0/.assets/plugin",
+     "manualAuth":null,"disableOnInstall":[]},
+    {"id":"new.plugin","url":"https://example.invalid/new.git"}
+]"#
+
+test "catalog preserves plugin order, source, auth and displacement intent" {
+    let rows = parsePluginCatalog(LEGACY_CATALOG)?
+    assert [row.id.clone() for row in rows] == [
+        "io.github.thetrueferret.decent-workspaces", "jankeesvw.meeting-recorder", "new.plugin",
+    ]
+    let .Remote(url) = rows[0].source else { assert false; return }
+    assert url == "https://github.com/TheTrueFerret/omarchy-decent-workspaces.git"
+    assert rows[0].manualAuth == .Some("GitHub CLI auth (`gh auth login`)")
+    let .Some(targets) = rows[0].disableOnInstall else { assert false; return }
+    assert targets == ["omarchy.workspaces", "omarchy.workspaces-secondary"]
+    let .Local(path) = rows[1].source else { assert false; return }
+    assert path == "/tmp/meeting-recorder.Y0/.assets/plugin"
+    assert rows[1].manualAuth == .None && rows[2].manualAuth == .None
+    let .Some(empty) = rows[1].disableOnInstall else { assert false; return }
+    assert empty.is_empty() && rows[2].disableOnInstall.is_none()
+    assert parsePluginCatalog("[]")?.is_empty()
+}
+
+priv fn refusesCatalog(text: str) {
+    let _ = parsePluginCatalog(text) catch {
+        PluginCatalogError { message } => {
+            assert !message.contains("private-marker")
+            return
+        }
+    }
+    assert false
+}
+
+test "catalog refuses malformed documents and mistyped installer fields" {
+    for text in ["", "false", "{}", "[] []", "[", "[{},]", r#"[{"id":"local","localPath":"/tmp/local","metadata":01}]"#] {
+        refusesCatalog(text)
+    }
+    for fields in [
+        r#""id":false,"localPath":"/tmp/local""#,
+        r#""id":"local","url":42"#,
+        r#""id":"local","localPath":[] "#,
+        r#""id":"local","localPath":"/tmp/local","manualAuth":true"#,
+        r#""id":"local","localPath":"/tmp/local","disableOnInstall":"omarchy.audio""#,
+        r#""id":"local","localPath":"/tmp/local","disableOnInstall":[42]"#,
+    ] {
+        refusesCatalog("[{$fields}]")
+    }
+}
+
+test "local plugin ids cannot name the plugin directory or escape it" {
+    for id in ["", ".", "..", "../widget", "widget/one", r#"widget\u0000one"#] {
+        refusesCatalog("[{\"id\":\"$id\",\"localPath\":\"/tmp/local\"}]")
+    }
+    let ids = parsePluginCatalogIds(r#"[{"id":"widget/one","localPath":"/tmp/local"}]"#)?
+    assert ids == ["widget/one"]
+}
+
+priv fn refusesCatalogSource(source: PluginCatalogSource, reason: str) needs { std.sys.Fs, std.sys.Process } {
+    let _ = loadPluginCatalog(source) catch {
+        PluginCatalogError { message } => {
+            assert message.contains(reason)
+            return
+        }
+    }
+    assert false
+}
+
+test "catalog selects fixture text or the caller root and rejects invalid UTF-8 bytes" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let root = tmp.path()
+        let path = "$root/common/omarchy-plugins.json"
+        let fromText = loadPluginCatalog(.Fixture(LEGACY_CATALOG))?
+        assert loadPluginCatalogIds(.Fixture(r#"[{"id":"fixture"}]"#))? == ["fixture"]
+        assert fromText.len() == 3
+        refusesCatalogSource(.Root(root.clone()), "Cannot read")
+        std.sys.Fs.make_dir_all("$root/common")?
+        std.sys.write_text(path, LEGACY_CATALOG)?
+        assert loadPluginCatalog(.Root(root.clone()))?[1].id == "jankeesvw.meeting-recorder"
+        assert loadPluginCatalogIds(.Root(root.clone()))?[1] == "jankeesvw.meeting-recorder"
+        let bytes = LEGACY_CATALOG.into_bytes().into_vec()
+        bytes[16] = 255
+        std.sys.Fs.write(path, bytes)?
+        refusesCatalogSource(.Root(root), "UTF-8")
+    }
+}
+
+test "catalog IDs are first-seen and independent of installer fields" {
+    let text = r#"[{"id":"bare"},{"id":"has extras","url":false,"manualAuth":[]},
+        {"id":"bare","localPath":42},{"id":"last"}]"#
+    assert parsePluginCatalogIds(text)? == ["bare", "has extras", "last"]
+}
+
+test "catalog preserves duplicates and JavaScript source precedence" {
+    let rows = parsePluginCatalog(r#"[
+        {"id":"repeat","url":"https://example.invalid:443/a?tag=1","disableOnInstall":["repeat","stock","stock"]},
+        {"id":"space name","localPath":"/tmp/with spaces/plugin","url":"https://example.invalid/fallback","disableOnInstall":null},
+        {"id":"repeat","url":"https://example.invalid/again"}
+    ]"#)?
+    assert [row.id.clone() for row in rows] == ["repeat", "space name", "repeat"]
+    let .Remote(url) = rows[0].source else { assert false; return }
+    assert url == "https://example.invalid:443/a?tag=1"
+    let .Local(path) = rows[1].source else { assert false; return }
+    assert path == "/tmp/with spaces/plugin"
+    let .Some(targets) = rows[0].disableOnInstall else { assert false; return }
+    assert targets == ["repeat", "stock", "stock"]
+    let .Some(empty) = rows[1].disableOnInstall else { assert false; return }
+    assert empty.is_empty() && rows[2].disableOnInstall.is_none()
+}
+
+test "catalog uses last decoded key and the final value's type" {
+    let rows = parsePluginCatalog(r#"[{"id":42,"id":"local","localPath":false,
+        "url":"https://example.invalid/old","u\u0072l":"https://example.invalid/new",
+        "manualAuth":"old","manualAuth":""}]"#)?
+    assert rows[0].id == "local" && rows[0].manualAuth == .None
+    let .Remote(url) = rows[0].source else { assert false; return }
+    assert url == "https://example.invalid/new"
+}
+
+test "shipped plugin catalog loads from the native workspace" {
+    provide { std.sys.Host } {
+        let catalog = loadPluginCatalog(.Root("..")) catch {
+            PluginCatalogError { message } => {
+                std.sys.Stdio.write_err_bytes_no_sigpipe("$message\n") ?? ()
+                fail PluginCatalogError { message }
+            },
+        }
+        for plugin in catalog {
+            if plugin.id == "jankeesvw.meeting-recorder" && plugin.source is .Local(path) {
+                assert !path.is_empty()
+                return
+            }
+        }
+        assert false
+    }
+}
