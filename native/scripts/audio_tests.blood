@@ -1,0 +1,480 @@
+namespace haoshoku_scripts
+
+priv const AUDIO_TEST_GROUPS: [str; 3] = [
+    "pipewire/pipewire.conf.d", "pipewire/pipewire-pulse.conf.d", "wireplumber/wireplumber.conf.d"
+]
+
+priv const AUDIO_TEST_MARKER: [u8] = b"# Managed by Haoshoku: device-routed WirePlumber drop-in\n"
+
+priv fn liveAudio(root: str, index: u64) -> str { "$root/home/.config/${AUDIO_TEST_GROUPS[index]}" }
+priv fn repoPipewire(root: str, index: u64) -> str { "$root/repo/configs/audio/${AUDIO_TEST_GROUPS[index]}" }
+priv fn repoWireplumber(root: str, device: str) -> str { "$root/repo/configs/audio/wireplumber/$device" }
+
+priv fn markedAudio(bytes: [u8]) -> Vec<u8> {
+    let marked = AUDIO_TEST_MARKER.to_vec()
+    for byte in bytes { marked.push(byte) }
+    marked
+}
+
+priv fn seedAudio(dir: str, name: str, bytes: [u8], mode: u32 = 0o600)
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(dir)?
+    let path = "$dir/$name"
+    std.sys.Fs.write(path, bytes.to_vec())?
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close(move fd)?
+    std.sys.set_file_mode(fd, mode)?
+}
+
+priv struct AudioTestRun { complete: bool, messages: Vec<str>, warnings: Vec<str> }
+
+priv fn runAudio(root: str, device: Option<str>, backup: bool = false) -> AudioTestRun
+    needs { std.sys.Fs, std.sys.Clock } {
+    let messages: Vec<str> = []
+    let warnings: Vec<str> = []
+    let home = "$root/home"
+    let repo = "$root/repo"
+    let complete = if backup {
+        backupAudioConfig(home, repo, device, { msg => messages.push(msg.clone()) }, { msg => warnings.push(msg.clone()) })
+    } else {
+        syncAudioConfig(home, repo, device, { msg => messages.push(msg.clone()) }, { msg => warnings.push(msg.clone()) })
+    }
+    AudioTestRun { complete: complete, messages: messages, warnings: warnings }
+}
+
+priv fn warnsAboutBoth(result: AudioTestRun, path: str, target: str) -> bool {
+    result.warnings.any({ msg => msg.contains(path) && msg.contains(target) })
+}
+
+priv fn assertAudioFile(path: str, bytes: [u8], mode: u32)
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    assert std.sys.Fs.read(path)? == bytes
+    assert (std.sys.Fs.lstat(path)?.mode.to_u32() & 0o777) == mode
+}
+
+priv layer RejectAudioIo(calls: Atomic<u64>): std.sys.Fs needs { std.sys.Fs } {
+    fn stat(path: str) -> std.sys.Stat fails { std.sys.IoError } {
+        calls.fetch_add(1, .Relaxed)
+        fail std.sys.io(.Denied, path)
+    }
+    fn stat_os(path: std.path.OsPath) -> std.sys.Stat fails { std.sys.IoError } {
+        calls.fetch_add(1, .Relaxed)
+        fail std.sys.io(.Denied, path.to_str() ?? "")
+    }
+    fn list(path: str) -> Vec<std.sys.DirEntry> fails { std.sys.IoError } {
+        calls.fetch_add(1, .Relaxed)
+        fail std.sys.io(.Denied, path)
+    }
+    fn create_dir_mode(path: str, _mode: u32) fails { std.sys.IoError } {
+        calls.fetch_add(1, .Relaxed)
+        fail std.sys.io(.Denied, path)
+    }
+    ..
+}
+
+priv fn runRejectedAudio(device: str, backup: bool, calls: Atomic<u64>) -> AudioTestRun
+    needs { std.sys.Fs, std.sys.Clock } {
+    provide { RejectAudioIo(calls) } { runAudio("/unused-audio-path", .Some(device.clone()), backup) }
+}
+
+test "audio refuses worker and unknown devices before touching the filesystem" {
+    provide { std.sys.SystemFs, std.sys.Clock.Fixed } {
+        for device in ["iobox", "iosatellite", "axat-vps", "unknown", "../pc", ""] {
+            for backup in [false, true] {
+                let calls = Atomic.new(0u64)
+                let result = runRejectedAudio(device, backup, calls)
+                assert calls.load(.Relaxed) == 0
+                assert !result.complete && result.messages.is_empty()
+                let expected = if device == "iobox" || device == "iosatellite" || device == "axat-vps" {
+                    "Audio configuration is not supported on $device."
+                } else { "Unknown audio deviceType '$device'. Choose pc or laptop." }
+                assert result.warnings == [expected]
+            }
+        }
+    }
+}
+
+test "audio sync uses shipped paths and stamps raw WirePlumber bytes exactly once" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close()?
+        let root = temp.path()
+        for index in 0..2 {
+            let repo = repoPipewire(root, index)
+            seedAudio(repo, "portable.conf", b"portable")?
+            seedAudio(repo, "empty.conf", b"")?
+            seedAudio(repo, "ignored.conf.bak", b"backup")?
+            std.sys.Fs.make_dir_all("$repo/folder.conf")?
+            seedAudio("$root/repo/configs/${AUDIO_TEST_GROUPS[index]}", "wrong.conf", b"old layout")?
+            seedAudio("$root/repo/configs/audio/pc/${AUDIO_TEST_GROUPS[index]}", "wrong.conf", b"old layout")?
+        }
+        let raw: Vec<u8> = [0xff, 0x00, 0xfe]
+        let pc = repoWireplumber(root, "pc")
+        seedAudio(pc, "raw.conf", raw)?
+        seedAudio(pc, "marked.conf", markedAudio(b"already marked"))?
+        seedAudio(pc, "empty.conf", b"")?
+        seedAudio(repoWireplumber(root, "laptop"), "laptop.conf", b"laptop")?
+        let wire = liveAudio(root, 2)
+        for _run in 0..2 {
+            let result = runAudio(root, .Some("pc"))
+            assert result.complete && result.warnings.is_empty()
+            for index in 0..2 {
+                let live = liveAudio(root, index)
+                assert std.sys.Fs.read("$live/portable.conf")? == b"portable"
+                assert std.sys.Fs.read("$live/empty.conf")? == b""
+                assert std.sys.Fs.list(live)?.len() == 2
+            }
+            assert std.sys.Fs.read("$wire/raw.conf")? == markedAudio(raw)
+            assert std.sys.Fs.read("$wire/marked.conf")? == markedAudio(b"already marked")
+            assert std.sys.Fs.read("$wire/empty.conf")? == AUDIO_TEST_MARKER
+            assert std.sys.Fs.list(wire)?.len() == 3
+        }
+        assert std.sys.Fs.read("$pc/raw.conf")? == raw
+    }
+}
+
+test "audio sync versions modified files without writing unchanged files" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close()?
+        let root = temp.path()
+        let stamp = std.sys.Clock.wall().ns / 1000000
+        for index in 0..3 {
+            let repo = if index == 2 { repoWireplumber(root, "pc") } else { repoPipewire(root, index) }
+            seedAudio(repo, "active.conf", b"new")?
+            let live = liveAudio(root, index)
+            seedAudio(live, "active.conf", b"old")?
+            seedAudio(live, "active.conf.bak.$stamp", b"occupied")?
+        }
+        let first = runAudio(root, .Some("pc"))
+        assert first.complete && first.warnings.is_empty()
+        let before: Vec<std.sys.Stat> = []
+        for index in 0..3 { before.push(std.sys.Fs.lstat("${liveAudio(root, index)}/active.conf")?) }
+        let rerun = runAudio(root, .Some("pc"))
+        assert rerun.complete && rerun.warnings.is_empty()
+        assert !rerun.messages.any({ msg => msg.contains("Copied") || msg.contains("Saved") })
+        for index in 0..3 {
+            let live = liveAudio(root, index)
+            let expected = if index == 2 { markedAudio(b"new") } else { b"new".to_vec() }
+            assertAudioFile("$live/active.conf", expected, 0o600)?
+            assert std.sys.Fs.read("$live/active.conf.bak.$stamp.1")? == b"old"
+            assert std.sys.Fs.read("$live/active.conf.bak.$stamp")? == b"occupied"
+            assert std.sys.Fs.lstat("$live/active.conf")? == before[index]
+            assert !std.sys.Fs.exists("$live/active.conf.bak.$stamp.2")?
+            assert std.sys.Fs.list(live)?.filter({ entry => entry.name.ends_with(".conf") }).len() == 1
+        }
+    }
+}
+
+test "audio sync archives stale PC rules on laptop and unset transitions and preserves user collisions" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close()?
+        for device in ["laptop", "unset"] {
+            let root = "${temp.path()}/$device"
+            let wire = liveAudio(root, 2)
+            let pc = repoWireplumber(root, "pc")
+            let laptop = repoWireplumber(root, "laptop")
+            let archive = "$root/home/.config/haoshoku/backups"
+            let stamp = std.sys.Clock.wall().ns / 1000000
+            let raw: Vec<u8> = [0xff, 0xfe]
+            seedAudio(repoPipewire(root, 0), "portable.conf", b"portable")?
+            seedAudio(repoPipewire(root, 1), "portable.conf", b"portable")?
+            seedAudio(pc, "retired.conf", b"old")?
+            seedAudio(laptop, "laptop.conf", b"laptop")?
+            assert runAudio(root, .Some("pc")).complete
+            // A marked live file is still owned after its checkout contents change.
+            seedAudio(pc, "retired.conf", b"changed")?
+            seedAudio(pc, "legacy.conf", raw)?
+            seedAudio(wire, "legacy.conf", raw)?
+            seedAudio(pc, "linked-live.conf", raw)?
+            seedAudio(root, "live-target", raw)?
+            std.sys.Fs.symlink("$root/live-target", "$wire/linked-live.conf")?
+            seedAudio(pc, "collision.conf", b"managed variant")?
+            seedAudio(wire, "collision.conf", b"my rules")?
+            seedAudio(wire, "unlisted.conf", markedAudio(b"outside variant scope"))?
+            seedAudio(wire, "linked.conf", markedAudio(b"linked checkout file"))?
+            std.sys.Fs.symlink("legacy.conf", "$pc/linked.conf")?
+            seedAudio(wire, "linked-variant.conf", markedAudio(b"linked checkout variant"))?
+            seedAudio(root, "linked-variant.conf", b"linked variant payload")?
+            std.sys.Fs.symlink(root, repoWireplumber(root, "linked-variant"))?
+
+            let selection: Option<str> = if device == "unset" { .None } else { .Some("laptop") }
+            let result = runAudio(root, selection)
+            assert result.complete
+            assert result.warnings.any({ msg => msg.contains("user-authored") && msg.contains("collision.conf") })
+            assert result.warnings.any({ msg => msg.contains("skipping device-specific WirePlumber drop-ins") }) == (device == "unset")
+            assert !std.sys.Fs.exists("$wire/retired.conf")? && !std.sys.Fs.exists("$wire/legacy.conf")?
+            assert std.sys.Fs.read("$archive/retired.conf.$stamp")? == markedAudio(b"old")
+            assert std.sys.Fs.read("$archive/legacy.conf.$stamp")? == raw
+            assert std.sys.Fs.read("$archive/linked-live.conf.$stamp")? == raw
+            assertAudioFile("$root/live-target", raw, 0o600)?
+            assert !std.sys.Fs.exists("$wire/linked-live.conf")?
+            assert std.sys.Fs.list(archive)?.len() == 3
+            assert std.sys.Fs.list(archive)?.all({ entry => !entry.name.ends_with(".conf") })
+            assertAudioFile("$wire/collision.conf", b"my rules", 0o600)?
+            assertAudioFile("$wire/unlisted.conf", markedAudio(b"outside variant scope"), 0o600)?
+            assertAudioFile("$wire/linked.conf", markedAudio(b"linked checkout file"), 0o600)?
+            assertAudioFile("$wire/linked-variant.conf", markedAudio(b"linked checkout variant"), 0o600)?
+            assert std.sys.Fs.exists("$wire/laptop.conf")? == (device == "laptop")
+            if device == "laptop" { assert std.sys.Fs.read("$wire/laptop.conf")? == markedAudio(b"laptop") }
+        }
+    }
+}
+
+test "audio skips missing and empty source directories in both directions" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close()?
+        for backup in [false, true] {
+            let root = if backup { "${temp.path()}/backup" } else { "${temp.path()}/sync" }
+            let empty = if backup { liveAudio(root, 1) } else { repoPipewire(root, 1) }
+            let missing = if backup { liveAudio(root, 0) } else { repoPipewire(root, 0) }
+            let resultRoot = if backup { "$root/repo" } else { "$root/home" }
+            std.sys.Fs.make_dir_all(empty)?
+            let result = runAudio(root, .Some("pc"), backup)
+            assert result.complete
+            assert result.warnings.any({ msg => msg.contains(missing) && msg.contains("No ") })
+            assert result.warnings.any({ msg => msg.contains(empty) && msg.contains("empty") })
+            assert !std.sys.Fs.exists(resultRoot)?
+        }
+    }
+}
+
+test "audio backup without a device saves portable rules and skips WirePlumber" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close()?
+        let root = temp.path()
+        for index in 0..3 { seedAudio(liveAudio(root, index), "live.conf", b"live")? }
+        let result = runAudio(root, .None, true)
+        assert result.complete
+        assert result.warnings.len() == 1
+        assert result.warnings[0].contains("skipping device-specific WirePlumber backup")
+        for index in 0..2 { assert std.sys.Fs.read("${repoPipewire(root, index)}/live.conf")? == b"live" }
+        assert !std.sys.Fs.exists("$root/repo/configs/audio/wireplumber")?
+        assert !std.sys.Fs.exists("$root/repo/configs/wireplumber")?
+        assert !std.sys.Fs.exists("$root/repo/configs/pipewire")?
+    }
+}
+
+test "audio copies preserve private modes and owner write in both directions under the active umask" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close()?
+        let root = temp.path()
+        let probe = "$root/umask-probe"
+        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(probe), .CreateNew, 0o666)?
+        std.sys.Fs.close(move fd)?
+        let inheritedMode = std.sys.Fs.lstat(probe)?.mode.to_u32() & 0o666
+        for backup in [false, true] {
+            let work = if backup { "$root/backup" } else { "$root/sync" }
+            let checkout = repoPipewire(work, 0)
+            let live = liveAudio(work, 0)
+            let (src, dest) = if backup { (live, checkout) } else { (checkout, live) }
+            seedAudio(src, "private.conf", b"private", 0o600)?
+            seedAudio(src, "group.conf", b"group", 0o640)?
+            seedAudio(src, "readonly-source.conf", b"read-only source", 0o444)?
+            seedAudio(src, "preserve.conf", b"updated", 0o644)?
+            seedAudio(dest, "preserve.conf", b"old", 0o600)?
+            for _run in 0..2 {
+                let result = runAudio(work, .None, backup)
+                assert result.complete
+                assertAudioFile("$dest/private.conf", b"private", 0o600 & inheritedMode)?
+                assertAudioFile("$dest/group.conf", b"group", 0o640 & inheritedMode)?
+                assertAudioFile("$dest/readonly-source.conf", b"read-only source", 0o644 & inheritedMode)?
+                assertAudioFile("$dest/preserve.conf", b"updated", 0o600)?
+                assertAudioFile("$src/readonly-source.conf", b"read-only source", 0o444)?
+            }
+
+            seedAudio(src, "locked.conf", b"changed")?
+            seedAudio(dest, "locked.conf", b"keep", 0o444)?
+            let blocked = runAudio(work, .None, backup)
+            assert !blocked.complete
+            assert blocked.warnings.any({ msg => msg.contains("$dest/locked.conf") && msg.contains("read-only") })
+            assertAudioFile("$dest/locked.conf", b"keep", 0o444)?
+            assert !std.sys.Fs.exists("$dest/locked.conf.bak")?
+        }
+    }
+}
+
+test "audio sync follows working device links and keeps live files shadowed by invalid links" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close()?
+        let root = temp.path()
+        let current = repoWireplumber(root, "pc")
+        let inactive = repoWireplumber(root, "laptop")
+        let live = liveAudio(root, 2)
+        let managed = markedAudio(b"keep")
+        let payload: Vec<u8> = [0xff, 0xfe]
+        seedAudio(current, "payload", payload)?
+        std.sys.Fs.symlink("payload", "$current/working.conf")?
+        for (name, target) in [("broken.conf", "missing"), ("loop.conf", "loop.conf"), ("directory.conf", root.clone())] {
+            std.sys.Fs.symlink(target, "$current/$name")?
+            seedAudio(inactive, name, b"inactive")?
+            seedAudio(live, name, managed)?
+        }
+        seedAudio(current, "unreadable.conf", b"unreadable", 0o000)?
+        seedAudio(inactive, "unreadable.conf", b"inactive")?
+        seedAudio(live, "unreadable.conf", managed)?
+        let result = runAudio(root, .Some("pc"))
+        assert !result.complete
+        for name in ["broken.conf", "loop.conf", "directory.conf"] {
+            assert result.warnings.any({ msg => msg.contains("$current/$name") })
+            assertAudioFile("$live/$name", managed, 0o600)?
+        }
+        let readable = std.sys.Fs.read("$current/unreadable.conf") catch {
+            std.sys.IoError { kind: .Denied, .. } => [],
+            std.sys.IoError { kind, path } => fail std.sys.io(kind, path),
+        }
+        if readable.is_empty() {
+            assert result.warnings.any({ msg => msg.contains("$current/unreadable.conf") })
+            assertAudioFile("$live/unreadable.conf", managed, 0o600)?
+        }
+        assert std.sys.Fs.read("$live/working.conf")? == markedAudio(payload)
+        assert !std.sys.Fs.exists("$root/home/.config/haoshoku/backups")?
+    }
+}
+
+test "audio backup follows live links and checkout folders and leaves matching checkout links quiet" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close()?
+        let root = temp.path()
+        let checkout = repoPipewire(root, 0)
+        let folder = "$root/linked-checkout"
+        std.sys.Fs.make_dir_all(std.path.parent(checkout)?)?
+        std.sys.Fs.make_dir_all(folder)?
+        std.sys.Fs.symlink(folder, checkout)?
+        seedAudio(root, "match", b"same")?
+        std.sys.Fs.symlink("$root/match", "$checkout/match.conf")?
+        let raw: Vec<u8> = [0xff, 0xfe]
+        let marked = markedAudio(raw)
+        for index in 0..3 {
+            let live = liveAudio(root, index)
+            if index == 2 { seedAudio(live, "payload", marked)? }
+            else { seedAudio(live, "payload", raw)? }
+            std.sys.Fs.symlink("payload", "$live/working.conf")?
+            for artifact in ["ignored.conf.bak", "ignored.conf.bak.1", "ignored.conf.orig", "ignored.conf.haoshoku-first-capture"] {
+                seedAudio(live, artifact, b"backup")?
+            }
+        }
+        seedAudio(liveAudio(root, 0), "match.conf", b"same")?
+        seedAudio(liveAudio(root, 0), "empty.conf", b"")?
+        for _run in 0..2 {
+            let result = runAudio(root, .Some("pc"), true)
+            assert result.complete && result.warnings.is_empty()
+            assert !result.messages.any({ msg => msg.contains("Copied") && msg.contains("match.conf") })
+            for index in 0..3 {
+                let dest = if index == 2 { repoWireplumber(root, "pc") } else { repoPipewire(root, index) }
+                let live = liveAudio(root, index)
+                assert std.sys.Fs.read("$dest/working.conf")? == raw
+                assert std.sys.Fs.read_link("$live/working.conf")? == "payload"
+                assert std.sys.Fs.list(dest)?.all({ entry => entry.name.ends_with(".conf") })
+            }
+            assert std.sys.Fs.read("$folder/empty.conf")? == b""
+            assert std.sys.Fs.read_link(checkout)? == folder
+            assert std.sys.Fs.read_link("$folder/match.conf")? == "$root/match"
+        }
+    }
+}
+
+test "audio backup names both sides of unsafe checkout links and continues past invalid links" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close()?
+        let root = temp.path()
+        let live = liveAudio(root, 0)
+        let checkout = repoPipewire(root, 0)
+        seedAudio(root, "other", b"keep")?
+        std.sys.Fs.make_dir_all(checkout)?
+        for (name, target) in [("different.conf", "$root/other"), ("broken.conf", "$root/missing"),
+            ("loop.conf", "loop.conf"), ("directory.conf", root.clone())] {
+            seedAudio(live, name, b"live")?
+            std.sys.Fs.symlink(target, "$checkout/$name")?
+        }
+        std.sys.Fs.symlink("missing-live", "$live/broken-live.conf")?
+        std.sys.Fs.symlink("loop-live.conf", "$live/loop-live.conf")?
+        std.sys.Fs.symlink(root, "$live/directory-live.conf")?
+        seedAudio(live, "z-next.conf", b"copied")?
+        let result = runAudio(root, .None, true)
+        assert !result.complete
+        for (name, target) in [("different.conf", "$root/other"), ("broken.conf", "$root/missing"),
+            ("loop.conf", "loop.conf"), ("directory.conf", root.clone())] {
+            assert warnsAboutBoth(result, "$checkout/$name", target)
+            assert std.sys.Fs.read_link("$checkout/$name")? == target
+        }
+        for name in ["broken-live.conf", "loop-live.conf", "directory-live.conf"] {
+            assert result.warnings.any({ msg => msg.contains("$live/$name") })
+            assert !std.sys.Fs.exists("$checkout/$name")?
+        }
+        assert !std.sys.Fs.exists("$root/missing")?
+        assertAudioFile("$root/other", b"keep", 0o600)?
+        assert std.sys.Fs.read("$checkout/z-next.conf")? == b"copied"
+        assert std.sys.Fs.list(checkout)?.all({ entry => entry.name.ends_with(".conf") })
+    }
+}
+
+test "audio sync then backup strips one exact marker and writes only the shipped layout" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close()?
+        let root = temp.path()
+        let pc = repoWireplumber(root, "pc")
+        let wire = liveAudio(root, 2)
+        let raw: Vec<u8> = [0xfe, 0x00, 0xff]
+        for index in 0..2 { seedAudio(repoPipewire(root, index), "portable.conf", b"original")? }
+        seedAudio(pc, "device.conf", b"original")?
+        assert runAudio(root, .Some("pc")).complete
+        for index in 0..2 { seedAudio(liveAudio(root, index), "portable.conf", b"updated")? }
+        seedAudio(wire, "device.conf", markedAudio(raw))?
+        seedAudio(wire, "empty.conf", AUDIO_TEST_MARKER)?
+        seedAudio(wire, "near-match.conf", b"# Managed by Haoshoku: device-routed WirePlumber drop-in\r\nkeep")?
+        let result = runAudio(root, .Some("pc"), true)
+        assert result.complete && result.warnings.is_empty()
+        assert std.sys.Fs.read("$pc/device.conf")? == raw
+        assert std.sys.Fs.read("$pc/empty.conf")? == b""
+        assert std.sys.Fs.read("$pc/near-match.conf")? == b"# Managed by Haoshoku: device-routed WirePlumber drop-in\r\nkeep"
+        assert std.sys.Fs.list(pc)?.len() == 3
+        for index in 0..2 {
+            let repo = repoPipewire(root, index)
+            assert std.sys.Fs.read("$repo/portable.conf")? == b"updated"
+            assert std.sys.Fs.list(repo)?.len() == 1
+        }
+        assert !std.sys.Fs.exists("$root/repo/configs/audio/pc")?
+        assert !std.sys.Fs.exists("$root/repo/configs/pipewire")?
+    }
+}
+
+test "audio refuses both symlink directions and hard-link aliases before writing" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close()?
+        let root = temp.path()
+        let live = liveAudio(root, 2)
+        let checkout = repoWireplumber(root, "pc")
+        seedAudio(live, "hard.conf", b"hard")?
+        seedAudio(live, "checkout-link.conf", b"live")?
+        seedAudio(checkout, "live-link.conf", b"checkout")?
+        std.sys.Fs.link_os(std.path.OsPath.from_str("$live/hard.conf"), std.path.OsPath.from_str("$checkout/hard.conf"))?
+        std.sys.Fs.symlink("$live/checkout-link.conf", "$checkout/checkout-link.conf")?
+        std.sys.Fs.symlink("$checkout/live-link.conf", "$live/live-link.conf")?
+        let before = std.sys.Fs.lstat("$checkout/hard.conf")?
+        for backup in [false, true] {
+            let result = runAudio(root, .Some("pc"), backup)
+            assert !result.complete
+            assert !result.messages.any({ msg => msg.contains("Audio config synced") || msg.contains("Audio config backed up") })
+            for name in ["hard.conf", "checkout-link.conf", "live-link.conf"] {
+                assert warnsAboutBoth(result, "$live/$name", "$checkout/$name")
+            }
+            assert std.sys.Fs.lstat("$checkout/hard.conf")? == before
+            assertAudioFile("$checkout/hard.conf", b"hard", 0o600)?
+            assertAudioFile("$checkout/live-link.conf", b"checkout", 0o600)?
+            assertAudioFile("$live/checkout-link.conf", b"live", 0o600)?
+            assert std.sys.Fs.read_link("$checkout/checkout-link.conf")? == "$live/checkout-link.conf"
+            assert std.sys.Fs.read_link("$live/live-link.conf")? == "$checkout/live-link.conf"
+            assert std.sys.Fs.list(checkout)?.len() == 3 && std.sys.Fs.list(live)?.len() == 3
+        }
+    }
+}
