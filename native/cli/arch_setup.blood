@@ -44,7 +44,8 @@ priv fn archSetupSteps(ctx: Context, execute: (Vec<str>, haoshoku_runtime.Option
         let options = haoshoku_runtime.Options { env: .Some(ctx.env.clone()), stdout: .Forward, stderr: .Forward }
         let .Some(gaming) = archPackages(ctx, device, worker, omarchy, options, { argv, opts =>
             let probe = (argv.len() >= 2 && argv[0] == "pacman" && (argv[1] == "-Si" || argv[1] == "-Q")) ||
-                (argv.len() >= 3 && argv[0] == "paru" && argv[1] == "-Si" && argv[2] == "--aur")
+                (argv.len() >= 3 && (argv[0] == "yay" || argv[0] == "paru") &&
+                    argv[1] == "-Si" && argv[2] == "--aur")
             loggedCommand(argv, opts, execute, probe)
         })? else { return 1u8 }
         if gaming is .Cancelled { return 130u8 }
