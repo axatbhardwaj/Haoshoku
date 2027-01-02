@@ -17,7 +17,11 @@ fn configureDiscordSettings(path: str, enabledThemes: Vec<str>, client: str,
             publication: .InPlace, backup: .None,
         }) { input => editDiscordSetting(input, path, parent, enabledThemes, backupDirectories)? }?
     } catch {
-        DiscordSettingsError.InvalidJson | std.Malformed { .. } | std.json.Bad { .. } => {
+        std.Malformed { .. } => {
+            warn("Invalid UTF-8 in $client settings at $path. Settings left unchanged.")
+            return .Invalid
+        },
+        DiscordSettingsError.InvalidJson | std.json.Bad { .. } => {
             warn("Invalid $client settings; expected a readable JSON object within the nesting limit. Settings left unchanged.")
             return .Invalid
         },
@@ -37,7 +41,6 @@ fn configureDiscordSettings(path: str, enabledThemes: Vec<str>, client: str,
         std.sys.IoError { kind, path: failed } => {
             let reason = kind.message()
             warn("Could not update $client settings at $path: $reason.")
-            if kind is .Denied || kind is .NotPermitted || kind is .NotDir { return .Invalid }
             fail std.sys.io(kind, failed)
         },
     }
