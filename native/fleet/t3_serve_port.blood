@@ -58,25 +58,16 @@ pub fn resolveT3ServeConfig(home: str) -> T3TailscaleCheck needs { std.sys.Fs } 
 
 priv fn resolveT3ServeSnapshot(home: str) -> (T3TailscaleCheck, Option<Vec<u8>>) needs { std.sys.Fs } {
     match readT3ServeDropIn(home) {
-        .Read(bytes, _) => (parseT3ServeConfig(bytes), bytes.clone()),
+        .Read(bytes, _) => (readT3ServeLines(bytes), bytes.clone()),
         .Held(reason) => (.Held(reason.clone()), .None),
     }
 }
 
-priv fn t3ServeSettingHeld(name: str) -> T3TailscaleCheck {
-    .Held("Cannot use T3 drop-in $T3_SERVE_DROP_IN: $name. Check the setting before retrying.")
+priv fn t3ServeConfigHeld(reason: str) -> T3TailscaleCheck {
+    .Held("Cannot use T3 drop-in $T3_SERVE_DROP_IN: $reason. Check the file before retrying.")
 }
 
-priv fn serveSettingName(name: str, fallback: str) -> str {
-    if name.is_empty() || name.len() > 80 { return fallback.clone() }
-    for i in 0..name.len() {
-        let byte = name.byte(i)
-        if !std.text.is_ascii_alnum(byte) && byte != '_' && byte != '-' { return fallback.clone() }
-    }
-    name.clone()
-}
-
-priv fn serveSpace(byte: u8) -> bool { byte == ' ' || byte == '\t' || byte == '\r' }
+priv fn serveSpace(byte: u8) -> bool { byte == ' ' || byte == '\t' }
 
 priv fn trimServeLine(text: str) -> str {
     let start = std.text.skip_bytes(text, 0, serveSpace)
@@ -85,66 +76,33 @@ priv fn trimServeLine(text: str) -> str {
     text[start..end].clone()
 }
 
-priv fn serveAssignments(text: str) -> Option<Vec<str>> {
-    let tokens: Vec<str> = []
-    let at = 0
-    while at < text.len() {
-        let quoted = text.byte(at) == '"'
-        let start = if quoted { at + 1 } else { at }
-        let end = if quoted { text.find_from("\"", start) ?? return .None }
-            else { std.text.skip_bytes(text, start, { byte => !serveSpace(byte) }) }
-        let token = text[start..end].clone()
-        if token.is_empty() || token.contains("\"") || token.contains("'") || token.contains("\\") { return .None }
-        at = if quoted { end + 1 } else { end }
-        if at < text.len() && !serveSpace(text.byte(at)) { return .None }
-        tokens.push(token)
-        at = std.text.skip_bytes(text, at, serveSpace)
-    }
-    if tokens.is_empty() { .None } else { .Some(tokens) }
-}
-
-priv fn parseT3ServeConfig(bytes: Option<Vec<u8>>) -> T3TailscaleCheck {
-    let content = std.text.from_utf8(bytes ?? []) ?? return t3ServeSettingHeld("invalid UTF-8")
-    if content.contains("\u{0}") { return t3ServeSettingHeld("invalid NUL byte") }
+priv fn readT3ServeLines(bytes: Option<Vec<u8>>) -> T3TailscaleCheck {
+    let content = std.text.from_utf8(bytes ?? []) ?? return t3ServeConfigHeld("unreadable content")
+    if content.contains("\u{0}") { return t3ServeConfigHeld("unreadable content") }
     let service = false
     let enabled = false
     let port: Option<u16> = .None
-    for raw in content.split("\n") {
-        let line = trimServeLine(raw)
+    let lines = content.split("\n")
+    for i in 0..lines.len() {
+        let raw = lines[i]
+        let line = trimServeLine(if i + 1 < lines.len() { raw.strip_suffix("\r") ?? raw } else { raw.clone() })
+        let lineNo = i + 1
+        let unsupported = t3ServeConfigHeld("unsupported line $lineNo")
+        if line.contains("\r") || line.ends_with("\\") { return unsupported }
         if line.is_empty() || line.starts_with("#") || line.starts_with(";") { continue }
-        if line.ends_with("\\") { return t3ServeSettingHeld("line continuation") }
-        if line.starts_with("[") {
-            if line != "[Service]" {
-                let name = if line.ends_with("]") { serveSettingName(line[1..line.len() - 1].clone(), "unknown") } else { "unknown" }
-                return t3ServeSettingHeld("$name section")
-            }
-            service = true
-            continue
-        }
-        let cut = line.find("=") ?? return t3ServeSettingHeld("unrecognized setting line")
-        let key = trimServeLine(line[0..cut])
-        if !service || key != "Environment" {
-            return t3ServeSettingHeld(serveSettingName(key, "unknown setting"))
-        }
-        let rawValue = trimServeLine(line[cut + 1..line.len()])
-        let .Some(tokens) = serveAssignments(rawValue) else { return t3ServeSettingHeld("Environment") }
-        for token in tokens {
-            let split = token.find("=") ?? return t3ServeSettingHeld("Environment")
-            let name = token[0..split].clone()
-            let value = token[split + 1..token.len()].clone()
-            if name == "T3CODE_TAILSCALE_SERVE" {
-                if value != "true" { return t3ServeSettingHeld(name) }
-                enabled = true
-            } else if name == "T3CODE_TAILSCALE_SERVE_PORT" {
-                let number = value.parse_u64() ?? return t3ServeSettingHeld(name)
-                if number == 0 || number > 65535 || value != "$number" { return t3ServeSettingHeld(name) }
-                let selected = number.to_u16()
-                if port.is_some() && port != .Some(selected) { return t3ServeSettingHeld(name) }
-                port = .Some(selected)
-            } else {
-                return t3ServeSettingHeld(serveSettingName(name, "unknown Environment setting"))
-            }
-        }
+        if line == "[Service]" { service = true; continue }
+        if !service { return unsupported }
+        let setting = line.strip_prefix("Environment=") ?? return unsupported
+        let value = if setting.starts_with("\"") {
+            setting[1..setting.len()].strip_suffix("\"") ?? return unsupported
+        } else { setting.clone() }
+        if value == "T3CODE_TAILSCALE_SERVE=true" { enabled = true; continue }
+        let digits = value.strip_prefix("T3CODE_TAILSCALE_SERVE_PORT=") ?? return unsupported
+        let number = digits.parse_u64() ?? return unsupported
+        if number == 0 || number > 65535 || digits != "$number" { return unsupported }
+        let selected = number.to_u16()
+        if port.is_some() && port != .Some(selected) { return unsupported }
+        port = .Some(selected)
     }
     let desired = if port.is_none() { "[Service]\n$T3_SERVE_FLAG" }
         else if enabled { content.clone() }
@@ -172,31 +130,45 @@ pub fn checkT3ServePort(port: u16, env: Vec<str>,
     if !fleetProbeSucceeded(status) { return .NotConfirmed("Tailscale Serve status is not confirmed. $inspect") }
     let unreadable = T3ServePortStatus.NotConfirmed("Tailscale Serve status is not confirmed (unreadable JSON). $inspect")
     let doc = std.json.Value.parse(status.stdout) ?? return unreadable
-    if !(doc is .Object { .. }) { return unreadable }
-    let tcp = doc.get_view("TCP") ?? .Null
-    let web = doc.get_view("Web") ?? .Null
-    if !(tcp is .Object { .. } || tcp is .Null) || !(web is .Object { .. } || web is .Null) { return unreadable }
-
     let occupied = T3ServePortStatus.Occupied("Tailscale Serve port $port already belongs to another service. Inspect with tailscale serve status --json before retrying.")
+    let background = checkT3ServeScope(doc, port, occupied, unreadable)
+    if !(background is .Available) { return background }
+    let foreground = doc.get_view("Foreground") ?? .Null
+    if foreground is .Null { return .Available }
+    let .Object { values: sessions, .. } = foreground else { return unreadable }
+    for i in 0..sessions.len() {
+        let result = checkT3ServeScope(sessions[i], port, occupied, unreadable)
+        if !(result is .Available) { return result }
+    }
+    .Available
+}
+
+priv fn checkT3ServeScope(scope: std.json.Value, port: u16,
+    occupied: T3ServePortStatus, unreadable: T3ServePortStatus) -> T3ServePortStatus {
+    if !(scope is .Object { .. }) { return unreadable.clone() }
+    let tcp = scope.get_view("TCP") ?? .Null
+    let web = scope.get_view("Web") ?? .Null
+    if !(tcp is .Object { .. } || tcp is .Null) || !(web is .Object { .. } || web is .Null) { return unreadable.clone() }
+
     let listener = tcp.get_view("$port") ?? .Null
     if !(listener is .Null) {
-        if !(listener is .Object { .. }) { return unreadable }
-        if !t3ServeHttpsListener(listener) { return occupied }
+        if !(listener is .Object { .. }) { return unreadable.clone() }
+        if !t3ServeHttpsListener(listener) { return occupied.clone() }
     }
     let found = false
     if web is .Object { keys: hosts, values: entries } {
         for i in 0..hosts.len() {
             if !hosts[i].ends_with(":$port") { continue }
             let handlers = entries[i].get_view("Handlers") ?? .Null
-            let .Object { keys: routes, values: proxies } = handlers else { return unreadable }
+            let .Object { keys: routes, values: proxies } = handlers else { return unreadable.clone() }
             for j in 0..routes.len() {
-                if !(proxies[j] is .Object { .. }) { return unreadable }
-                if !t3ServeRootProxy(routes[j], proxies[j]) { return occupied }
+                if !(proxies[j] is .Object { .. }) { return unreadable.clone() }
+                if !t3ServeRootProxy(routes[j], proxies[j]) { return occupied.clone() }
                 found = true
             }
         }
     }
-    if !(listener is .Null) && !found { occupied } else { .Available }
+    if !(listener is .Null) && !found { occupied.clone() } else { .Available }
 }
 
 priv fn serveDnsLabel(label: str) -> bool {
@@ -210,6 +182,7 @@ priv fn serveDnsLabel(label: str) -> bool {
 
 /// Derive a T3 HTTPS URL from the selected listener and its root proxy.
 pub fn t3ServeHttpsUrl(config: std.json.Value, port: u16) -> Option<str> {
+    if port == 0 { return .None }
     let tcp = config.get_view("TCP") ?? .Null
     if !t3ServeHttpsListener(tcp.get_view("$port") ?? .Null) { return .None }
     let web = config.get_view("Web") ?? .Null
