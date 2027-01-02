@@ -83,8 +83,11 @@ priv fn barManifestFailure(text: str) -> str {
 
 test "bar manifest rejects malformed documents and invalid schema fields" {
     let head = r#"{"schemaVersion":2,"position":"top","background":"none","widgets":{},"meta":"#
+    let limit = "${"[".repeat(127)}0${"]".repeat(127)}"
+    assert barManifestFailure("$head$limit}").is_empty()
+    let pastLimit = "[${limit}]"
     let nested = "${"[".repeat(257)}0${"]".repeat(257)}"
-    for text in ["", "false", "{}", "{", "[] []", "$head$nested}",
+    for text in ["", "false", "{}", "{", "[] []", "$head$pastLimit}", "$head$nested}",
         r#"{"schemaVersion":2,"position":"top","background":"none","widgets":{},"meta":[1,]}"#,
         r#"{"schemaVersion":1,"position":"top","background":"none","widgets":{}}"#,
         r#"{"schemaVersion":"2","position":"top","background":"none","widgets":{}}"#,
