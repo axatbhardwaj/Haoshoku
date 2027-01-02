@@ -1,7 +1,7 @@
 namespace haoshoku_packages
 
 test "keep hidden resources, bundled programs and the single QML helper" {
-    let files = [
+    let files: Vec<str> = [
         "common/packages.txt", "configs/kde/.directory", "configs/kwin/contents/code/main.js",
         "configs/omarchy/hooks/theme-set.d/theme", "configs/worktree-cleanup/tests/cache.sh",
         "deskback/wallpaper.jpg", "icons/logo.png", "src/helpers/kde_connect_commands_writer.qml"
