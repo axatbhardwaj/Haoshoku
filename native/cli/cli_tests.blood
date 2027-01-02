@@ -104,7 +104,7 @@ test "unavailable commands and full setup stop before logging or running anythin
     ]
     for (os, tty, args) in cases {
         provide { std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Stdio.Capture, std.sys.SystemEnv,
-            std.sys.SystemFs, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Signals.Live, std.os.Libc } {
+            std.sys.SystemFs, std.os.Libc } {
             let temp = std.r#test.TempDir.new()?
             defer temp.close()?
             let ctx = fixture(temp.path())
