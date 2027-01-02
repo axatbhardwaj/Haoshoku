@@ -64,7 +64,7 @@ test "standalone actions record the invocation and final status in a disposable 
     }
 }
 
-test "unavailable commands and Debian setup stop before logging or running anything" {
+test "unavailable commands stop before logging or running anything" {
     let cases: Vec<(haoshoku_arguments.Os, bool, Vec<str>)> = [
         (.Arch, false, ["--audio"]),
         (.Arch, false, ["--audio-backup"]),
@@ -92,11 +92,7 @@ test "unavailable commands and Debian setup stop before logging or running anyth
         (.Debian, false, ["--server-t3-code"]),
         (.Debian, false, ["--server-hermes-relay"]),
         (.Debian, false, ["--server-executor", "https://executor.example.test"]),
-        (.Debian, true, []),
-        (.Debian, false, []),
         (.Unknown, false, []),
-        (.Arch, false, ["--os=debian-server"]),
-        (.Debian, false, ["--os", "debian-server"]),
     ]
     for (os, tty, args) in cases {
         provide { std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Stdio.Capture, std.sys.SystemEnv,
