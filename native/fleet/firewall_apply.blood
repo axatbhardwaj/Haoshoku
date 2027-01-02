@@ -1,0 +1,164 @@
+namespace haoshoku_fleet
+
+pub enum FirewallOutcome { Configured, Incomplete(str), Cancelled }
+
+/// What could cut off access: the current connection, and a rule that blocks or might block SSH over Tailscale.
+pub struct FirewallRisk { pub route: SshRoute, pub block: Option<FirewallRule> }
+
+priv const FIREWALL_RETRY: str = "run haoshoku --os debian-server"
+
+/// Each command with what it puts in place. The first one adds the IPv4 and the IPv6 rule.
+priv const FIREWALL_STEPS: Vec<(str, str)> = [
+    ("sudo ufw allow in on tailscale0 to any app OpenSSH", "SSH over Tailscale for IPv4 and IPv6"),
+    ("sudo ufw default deny incoming", "other incoming connections denied by default"),
+    ("sudo ufw default allow outgoing", "outgoing connections allowed by default"),
+    ("sudo ufw allow http", "HTTP allowed"),
+    ("sudo ufw allow https", "HTTPS allowed"),
+    ("sudo ufw enable", "UFW turned on"),
+]
+
+priv struct FirewallStart { addresses: Vec<str>, view: FirewallView }
+
+/// Set up UFW so that SSH works over Tailscale and nothing is taken away before that is confirmed. Deletes no rule.
+/// A risk goes to confirmRisk before the first command, with the Tailscale addresses and whether UFW is on. It returns none
+/// when nobody can be asked. A yes there replaces the usual question.
+pub fn setupFirewall(
+    inspect: (Vec<str>, haoshoku_runtime.Options) -> haoshoku_runtime.Outcome,
+    run: (Vec<str>, haoshoku_runtime.Options) -> haoshoku_runtime.Outcome,
+    prompt: (str, bool) -> haoshoku_runtime.Confirmation,
+    evidence: RouteEvidence,
+    confirmRisk: (Vec<str>, FirewallRisk, bool) -> Option<haoshoku_runtime.Confirmation>,
+) -> FirewallOutcome {
+    let profiles = FirewallProfiles.new()
+    let start = checkFirewallStart(mut profiles, inspect) catch {
+        FirewallProblem { message } => return .Incomplete("$message. Nothing was changed. Then $FIREWALL_RETRY again.")
+    }
+    let address = start.addresses[0].clone()
+    let active = start.view.active
+    let risk = FirewallRisk { route: detectConnectionRoute(start.addresses, evidence), block: findBlockingRule(start.view) }
+    let confirmed = false
+    if risk.block.is_some() || !(risk.route is .TailscalePort22 | .LocalConsole) {
+        match confirmRisk(start.addresses, risk, active) {
+            .Some(.Accepted) => confirmed = true,
+            .Some(.Declined) => return .Incomplete(firewallSkipped(risk, address)),
+            .Some(.Cancelled) => return .Cancelled,
+            .None => if onRiskWithoutPrompt(risk, address) is .Some(stop) { return stop },
+        }
+    }
+
+    let enable = FIREWALL_STEPS.len() - 1
+    for step in 0..enable {
+        if !firewallStep(step, run) { return .Incomplete(firewallStopped("${FIREWALL_STEPS[step].0} failed", step, active, address)) }
+        if step > 0 { continue }
+        let missing = missingTailnetSsh(mut profiles, inspect) catch { FirewallProblem { message } => return .Incomplete(firewallStopped(message, step, active, address)) }
+        if !missing.is_empty() { return .Incomplete(firewallStopped(missing, step, active, address)) }
+    }
+    match if confirmed { haoshoku_runtime.Confirmation.Accepted } else { prompt("Enable UFW now?", true) } {
+        .Accepted => if !firewallStep(enable, run) { return .Incomplete(firewallStopped("${FIREWALL_STEPS[enable].0} failed", enable, active, address)) },
+        .Declined => if !active { return .Incomplete("UFW is off and was not turned on. The rules are saved but not in use. To finish, $FIREWALL_RETRY again.") },
+        .Cancelled => return .Cancelled,
+    }
+    checkFirewallResult(start.view.publicSsh(), address, mut profiles, inspect)
+}
+
+/// The only place that decides about a risk when nobody can be asked. Returning none would go on.
+priv fn onRiskWithoutPrompt(risk: FirewallRisk, address: str) -> Option<FirewallOutcome> { .Some(.Incomplete(firewallSkipped(risk, address))) }
+
+priv fn firewallSkipped(risk: FirewallRisk, address: str) -> str {
+    let reasons: Vec<str> = match risk.route {
+        .TailscalePort22 | .LocalConsole => [],
+        .RiskyAddress => ["this SSH connection does not use a Tailscale address of this machine"],
+        .RiskyPort => ["this SSH connection does not use port 22"],
+        .Unknown => ["setup could not tell how you are connected"],
+    }
+    let advice: Vec<str> = if reasons.is_empty() { [] } else { ["Connect with ssh $address or use a local console"] }
+    if risk.block is .Some(rule) {
+        reasons.push("the UFW rule \"${rule.text}\" blocks or might block SSH over Tailscale")
+        advice.push("Remove or change that rule")
+    }
+    "The firewall step was not done and nothing was changed, because ${std.text.join(reasons, " and ")}. ${std.text.join(advice, ". ")}. Then $FIREWALL_RETRY again."
+}
+
+priv fn profileReport(name: str, inspect: (Vec<str>, haoshoku_runtime.Options) -> haoshoku_runtime.Outcome) -> Option<str> {
+    firewallReport(["sudo", "ufw", "app", "info", name.clone()], inspect)
+}
+
+/// Everything that has to be right before the first command.
+priv fn checkFirewallStart(mut profiles: FirewallProfiles, inspect: (Vec<str>, haoshoku_runtime.Options) -> haoshoku_runtime.Outcome) -> FirewallStart fails { FirewallProblem } {
+    let addresses = checkDebianTailnet(inspect)?
+    let ssh = ufwProfile("OpenSSH", mut profiles, { name => profileReport(name, inspect) }) ?? false
+    if !ssh { fail FirewallProblem { message: "The UFW profile OpenSSH is missing, cannot be read or does not include TCP 22. Check it with sudo ufw app info OpenSSH" } }
+    let status = firewallReport(["sudo", "ufw", "status"], inspect) ?? fail FirewallProblem { message: "sudo ufw status failed" }
+    let added = firewallReport(["sudo", "ufw", "show", "added"], inspect) ?? fail FirewallProblem { message: "sudo ufw show added failed" }
+    let view = readFirewall(status, added, mut profiles, { name => profileReport(name, inspect) })?
+    let config = firewallReport(["sudo", "cat", "/etc/default/ufw"], inspect) ?? ""
+    if [line.clone() for line in config.split("\n") if line.starts_with("IPV6=")] != ["IPV6=yes"] {
+        fail FirewallProblem { message: "IPv6 support in UFW is not confirmed. Set IPV6=yes in /etc/default/ufw" }
+    }
+    FirewallStart { addresses, view }
+}
+
+priv fn firewallStep(step: u64, run: (Vec<str>, haoshoku_runtime.Options) -> haoshoku_runtime.Outcome) -> bool {
+    fleetProbeSucceeded(run(FIREWALL_STEPS[step].0.split(" "), haoshoku_runtime.Options { stdout: .Forward, stderr: .Forward }))
+}
+
+priv fn readFirewallStatus(mut profiles: FirewallProfiles, inspect: (Vec<str>, haoshoku_runtime.Options) -> haoshoku_runtime.Outcome) -> FirewallView fails { FirewallProblem } {
+    let status = firewallReport(["sudo", "ufw", "status"], inspect) ?? fail FirewallProblem { message: "sudo ufw status failed" }
+    readActiveFirewall(status, mut profiles, { name => profileReport(name, inspect) })?
+}
+
+/// Which SSH rules on tailscale0 are missing, or an empty text. UFW lists no rules while it is off and never says whether a
+/// saved rule exists for IPv6, so its two rule files answer then.
+priv fn missingTailnetSsh(mut profiles: FirewallProfiles, inspect: (Vec<str>, haoshoku_runtime.Options) -> haoshoku_runtime.Outcome) -> str fails { FirewallProblem } {
+    let view = readFirewallStatus(mut profiles, inspect)?
+    if view.active { return missingFamilies(view.tailnetSsh(.Ipv4), view.tailnetSsh(.Ipv6)) }
+    let ipv4 = firewallReport(["sudo", "cat", "/etc/ufw/user.rules"], inspect) ?? fail FirewallProblem { message: "sudo cat /etc/ufw/user.rules failed" }
+    let ipv6 = firewallReport(["sudo", "cat", "/etc/ufw/user6.rules"], inspect) ?? fail FirewallProblem { message: "sudo cat /etc/ufw/user6.rules failed" }
+    missingFamilies(savedTailnetSsh(ipv4, "0.0.0.0/0"), savedTailnetSsh(ipv6, "::/0"))
+}
+
+priv fn missingFamilies(ipv4: bool, ipv6: bool) -> str {
+    let missing = match (ipv4, ipv6) { (true, true) => return "", (false, true) => "IPv4 rule", (true, false) => "IPv6 rule", (false, false) => "IPv4 and IPv6 rule" }
+    "the $missing for SSH over Tailscale is missing"
+}
+
+/// UFW writes every saved rule as action, protocol, port, destination, source port, source, two profiles and interface.
+priv fn savedTailnetSsh(rules: str, any: str) -> bool {
+    for line in rules.split("\n") {
+        let words = line.split(" ")
+        if words.len() < 12 || !line.starts_with("### tuple ### allow ") || words[11] != "in_tailscale0" { continue }
+        let ssh = (words[4] == "tcp" || words[4] == "any") && (ufwPorts(words[5]) ?? .None) == .Some(true)
+        if ssh && words[6] == any && words[7] == "any" && words[8] == any && words[9] == "OpenSSH" && words[10] == "-" { return true }
+    }
+    false
+}
+
+/// Why setup stopped at this step, what is in place, what is not, and the way back in.
+priv fn firewallStopped(reason: str, step: u64, active: bool, address: str) -> str {
+    let done = [FIREWALL_STEPS[i].1.clone() for i in 0..step]
+    let open = [FIREWALL_STEPS[i].1.clone() for i in step + 1..FIREWALL_STEPS.len()]
+    let text = "Firewall setup stopped: $reason. In place: ${if done.is_empty() { "nothing new" } else { std.text.join(done, ", ") }}. Not confirmed: ${FIREWALL_STEPS[step].1}."
+    if !open.is_empty() { text.push(" Not done: ${std.text.join(open, ", ")}.") }
+    text.push(if active { " UFW was already on, so changes apply now." } else if open.is_empty() { " UFW may or may not be on." } else { " UFW is still off, so nothing is enforced yet." })
+    text.push(if step == 0 { " No access was taken away. Once SSH over Tailscale is allowed, you can use ssh $address." } else { " To get back in, use ssh $address." })
+    text.push(" Check sudo ufw status, then $FIREWALL_RETRY again.")
+    text
+}
+
+/// Read the active rules once more. Only a complete result counts as configured.
+priv fn checkFirewallResult(publicBefore: bool, address: str, mut profiles: FirewallProfiles, inspect: (Vec<str>, haoshoku_runtime.Options) -> haoshoku_runtime.Outcome) -> FirewallOutcome {
+    let advice = "To get back in, use ssh $address. Check sudo ufw status, then $FIREWALL_RETRY again."
+    let view = readFirewallStatus(mut profiles, inspect) catch {
+        FirewallProblem { message } => return .Incomplete("All firewall commands ran, but the result is not confirmed: $message. $advice")
+    }
+    if !view.active { return .Incomplete("All firewall commands ran, but UFW is not active. $advice") }
+    let missing = missingFamilies(view.tailnetSsh(.Ipv4), view.tailnetSsh(.Ipv6))
+    if !missing.is_empty() { return .Incomplete("UFW is active, but $missing. $advice") }
+    if findBlockingRule(view) is .Some(rule) {
+        return .Incomplete("UFW is active, but the rule \"${rule.text}\" still comes before the rule that allows SSH over Tailscale. Remove it or move it down. $advice")
+    }
+    if publicBefore || view.publicSsh() {
+        return .Incomplete("UFW is active, but public SSH rules remain. No existing rules were deleted. Confirm that ssh $address works, then remove the public IPv4 and IPv6 SSH rules yourself and $FIREWALL_RETRY again.")
+    }
+    .Configured
+}

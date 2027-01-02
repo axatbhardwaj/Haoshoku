@@ -1,0 +1,57 @@
+namespace haoshoku_fleet
+
+/// How the person running setup is connected. Unknown never means SSH.
+@derive(Copy, Eq)
+pub enum SshRoute { TailscalePort22, LocalConsole, RiskyAddress, RiskyPort, Unknown }
+
+pub struct RouteProcess { pub pid: u64, pub name: str }
+
+/// What the caller has read about its own connection. Leave out anything that cannot be read.
+pub struct RouteEvidence {
+    /// SSH_CONNECTION, SSH_CLIENT and SSH_TTY, each none only if it is not set.
+    pub sshConnection: Option<str> = .None,
+    pub sshClient: Option<str> = .None,
+    pub sshTty: Option<str> = .None,
+    /// Whether standard input is a terminal, and the device behind it.
+    pub isTty: bool = false,
+    pub terminal: Option<str> = .None,
+    /// Every parent process, nearest first. A list that does not end with process 1 counts as cut off.
+    pub parents: Vec<RouteProcess> = [],
+}
+
+priv fn detectConnectionRoute(addresses: Vec<str>, evidence: RouteEvidence) -> SshRoute {
+    if evidence.sshConnection is .Some(connection) {
+        let (server, port) = sshServer(connection) ?? return .Unknown
+        if port != 22 { return .RiskyPort }
+        return if addresses.contains(server) { .TailscalePort22 } else { .RiskyAddress }
+    }
+    if evidence.sshClient.is_some() || evidence.sshTty.is_some() || !evidence.isTty || !consoleDevice(evidence.terminal ?? "") { return .Unknown }
+    let remote = evidence.parents.any({ parent => ufwOneOf(parent.name, ["sshd", "sshd-session", "dropbear", "mosh-server"]) })
+    let complete = !evidence.parents.is_empty() && evidence.parents[evidence.parents.len() - 1].pid == 1
+    if complete && !remote { .LocalConsole } else { .Unknown }
+}
+
+/// The server side of SSH_CONNECTION, which holds client address, client port, server address and server port.
+priv fn sshServer(connection: str) -> Option<(str, u16)> {
+    let parts = connection.split(" ")
+    if parts.len() != 4 { return .None }
+    let _ = std.sys.IpAddr.parse(parts[0]) ?? return .None
+    let _ = t3PortNumber(parts[1]) ?? return .None
+    // An IPv4 address on an IPv6 socket is written as ::ffff:100.64.0.1.
+    let lower = std.text.ascii_lower_str(parts[2])
+    let plain = if lower.starts_with("::ffff:") && lower.contains(".") { lower[7..lower.len()].clone() } else { lower.clone() }
+    let server = std.sys.IpAddr.parse(plain) ?? return .None
+    let port = t3PortNumber(parts[3]) ?? return .None
+    .Some((server.text(), port))
+}
+
+/// A screen, serial or hypervisor console. Never /dev/pts, which SSH, sudo and tmux use too.
+priv fn consoleDevice(path: str) -> bool {
+    if path == "/dev/console" { return true }
+    for (prefix, first, last) in [("/dev/tty", 1u64, 63u64), ("/dev/ttyS", 0, 63), ("/dev/hvc", 0, 7), ("/dev/ttyAMA", 0, 7)] {
+        let digits = path.strip_prefix(prefix) ?? continue
+        let number = digits.parse_u64() ?? continue
+        if digits == "$number" && number >= first && number <= last { return true }
+    }
+    false
+}

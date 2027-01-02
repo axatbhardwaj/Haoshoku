@@ -1,0 +1,71 @@
+namespace haoshoku_fleet
+
+/// Run one reading command in the C locale without input. None if it failed.
+priv fn firewallReport(argv: Vec<str>, inspect: (Vec<str>, haoshoku_runtime.Options) -> haoshoku_runtime.Outcome) -> Option<str> {
+    let command: Vec<str> = ["env", "LC_ALL=C"]
+    for word in argv { command.push(word.clone()) }
+    let result = inspect(command, haoshoku_runtime.Options { ignoreInput: true })
+    if fleetProbeSucceeded(result) { .Some(result.stdout.clone()) } else { .None }
+}
+
+/// The Tailscale addresses of this machine, IPv4 first, once Tailscale runs and tailscale0 has all of them.
+priv fn checkDebianTailnet(inspect: (Vec<str>, haoshoku_runtime.Options) -> haoshoku_runtime.Outcome) -> Vec<str> fails { FirewallProblem } {
+    let status = firewallReport(["tailscale", "status", "--json"], inspect) ?? ""
+    let .Some(addresses) = tailnetAddresses(std.json.Value.parse(status) ?? .Null) else {
+        fail FirewallProblem { message: "Tailscale is not installed or not ready. Install it, log in and start the tailnet" }
+    }
+    let links = firewallReport(["ip", "-j", "address", "show", "dev", "tailscale0"], inspect) ?? ""
+    if !tailnetLinkReady(std.json.Value.parse(links) ?? .Null, addresses) {
+        fail FirewallProblem { message: "The network interface tailscale0 is not ready. Start the tailnet and check that tailscale0 has its addresses" }
+    }
+    addresses
+}
+
+priv fn jsonText(value: std.json.Value, key: str) -> str { (value.get_view(key) ?? .Null).as_str() ?? "" }
+
+priv fn jsonTrue(value: std.json.Value, key: str) -> bool { (value.get_view(key) ?? .Null).as_bool() == .Some(true) }
+
+/// Each address in its standard spelling, or none if Tailscale is not online or reports anything unexpected.
+priv fn tailnetAddresses(status: std.json.Value) -> Option<Vec<str>> {
+    let machine = status.get_view("Self") ?? .Null
+    let network = jsonText(status.get_view("CurrentTailnet") ?? .Null, "Name")
+    if jsonText(status, "BackendState") != "Running" || !jsonTrue(status, "TUN") || !jsonTrue(machine, "Online") || network.trim().is_empty() { return .None }
+    let listed = machine.get_view("TailscaleIPs") ?? .Null
+    let ipv4: Vec<str> = []
+    let ipv6: Vec<str> = []
+    for i in 0..listed.len() {
+        let ip = std.sys.IpAddr.parse((listed.at_view(i) ?? .Null).as_str() ?? "") ?? return .None
+        let text = ip.text()
+        if !tailnetRange(text) || ipv4.contains(text) || ipv6.contains(text) { return .None }
+        if ip is .V4(_) { ipv4.push(text) } else { ipv6.push(text) }
+    }
+    for address in ipv6 { ipv4.push(address.clone()) }
+    if ipv4.is_empty() { .None } else { .Some(ipv4) }
+}
+
+/// Tailscale hands out 100.64.0.0/10 and fd7a:115c:a1e0::/48.
+priv fn tailnetRange(address: str) -> bool {
+    if address.starts_with("fd7a:115c:a1e0:") { return true }
+    let parts = address.split(".")
+    let second = if parts.len() == 4 && parts[0] == "100" { parts[1].parse_u64() ?? 0 } else { 0 }
+    second >= 64 && second <= 127
+}
+
+/// Exactly one interface, named tailscale0 and up, with every address once.
+priv fn tailnetLinkReady(links: std.json.Value, addresses: Vec<str>) -> bool {
+    let link = links.at_view(0) ?? .Null
+    if links.len() != 1 || jsonText(link, "ifname") != "tailscale0" || ((link.get_view("ifindex") ?? .Null).as_u64() ?? 0) == 0 { return false }
+    let flags = link.get_view("flags") ?? .Null
+    let up = false
+    for i in 0..flags.len() { up = up || (flags.at_view(i) ?? .Null).as_str() == .Some("UP") }
+    let listed = link.get_view("addr_info") ?? .Null
+    for address in addresses {
+        let found: u64 = 0
+        for i in 0..listed.len() {
+            let entry = listed.at_view(i) ?? .Null
+            if jsonText(entry, "local") == address && jsonText(entry, "family") == (if address.contains(":") { "inet6" } else { "inet" }) { found += 1 }
+        }
+        if found != 1 { return false }
+    }
+    up
+}
