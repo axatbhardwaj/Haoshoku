@@ -55,3 +55,127 @@ test "sudo session starts its timer after authentication and clears that handle"
         assert false
     }
 }
+
+priv fn fakeAuth(argv: Vec<str>, opts: haoshoku_runtime.Options) -> haoshoku_runtime.Outcome {
+    assert argv == ["sudo", "-v"] && !opts.ignoreInput
+    haoshoku_runtime.Outcome { code: 0 }
+}
+
+test "invalid timers and refused authentication never start refresh" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let marker = tmp.join("tick")?
+        let args: Vec<str> = ["/usr/bin/touch", marker.clone()]
+        let rejected = withLiveSudoSession(.None, 1, { _, _ =>
+            haoshoku_runtime.Outcome { code: 1 }
+        }, args) { => assert false; 0u8 }
+        assert rejected.is_none()
+        for i in 0..2 {
+            let interval: u64 = if i == 0 { 0 } else { 1 }
+            let command: Vec<str> = if i == 0 { ["/usr/bin/touch", marker.clone()] } else { [] }
+            if startLiveSudoSession(.None, interval, .Some(fakeAuth), command) is .Some(unexpected) {
+                stopLiveSudoSession(move unexpected)
+                assert false
+            }
+        }
+        assert !std.sys.Fs.exists(marker)?
+    }
+}
+
+priv fn waitForTicks(marker: str, count: u64) needs { std.sys.Clock, std.sys.Fs } {
+    let start = std.sys.Clock.now()
+    while (std.sys.Fs.read_text(marker) ?? "").split("\n").len() <= count {
+        assert std.sys.Clock.now().saturating_sub(start) < 6000000000
+        std.sys.Clock.sleep(std.time.millis(20))
+    }
+}
+
+priv fn waitForGroupExit(group: str) needs { std.sys.Clock, std.sys.Fs } fails { std.sys.IoError } {
+    let start = std.sys.Clock.now()
+    loop {
+        let alive = false
+        for entry in std.sys.Fs.list("/proc")? {
+            if (std.num.parse_u64(entry.name) ?? 0) == 0 { continue }
+            let stat = std.sys.Fs.read_text("/proc/${entry.name}/stat") ?? ""
+            let fields = stat.split(" ")
+            if fields.len() > 4 && fields[4] == group && fields[2] != "Z" { alive = true }
+        }
+        if !alive { return }
+        assert std.sys.Clock.now().saturating_sub(start) < 2000000000
+        std.sys.Clock.sleep(std.time.millis(20))
+    }
+}
+
+priv fn failSetup() -> u8 fails { std.NotFound } { fail std.NotFound {} }
+
+test "live refresh preserves literal arguments and stops on explicit close, return and failure" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let script = tmp.join("fake sudo")?
+        let injected = tmp.join("injected")?
+        let literal = "two words; $(touch $injected)"
+        std.sys.write_text(script, r#"read -r pid comm state parent group rest < /proc/self/stat
+printf '%s' "$group" > "$1.group"
+printf '%s\n' "$2" >> "$1"
+echo unexpected
+echo unexpected >&2
+exit 1
+"#)?
+        for i in 0..3 {
+            let marker = tmp.join("ticks-$i")?
+            let args: Vec<str> = ["/bin/sh", script.clone(), marker.clone(), literal.clone()]
+            if i == 0 {
+                let .Some(session) = startLiveSudoSession(.None, 1, .Some(fakeAuth), args) else { assert false; return }
+                waitForTicks(marker, 2)
+                stopLiveSudoSession(move session)
+            } else {
+                let result = try withLiveSudoSession(.None, 1, fakeAuth, args) { =>
+                    waitForTicks(marker, 1)
+                    if i == 2 { return failSetup()? }
+                    7u8
+                }
+                if i == 2 { assert result.is_err() }
+                else { assert result? == .Some(7u8) }
+            }
+            let ticks = std.sys.Fs.read_text(marker)?
+            assert ticks.starts_with("$literal\n") && !std.sys.Fs.exists(injected)?
+            let group = std.sys.Fs.read_text("$marker.group")?
+            assert (std.num.parse_u64(group) ?? 0) > 1
+            waitForGroupExit(group)?
+            assert std.sys.Fs.read_text(marker)? == ticks
+        }
+    }
+}
+
+priv fn writeFakeSudo(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Truncate)?
+    defer std.sys.Fs.close(move fd)?
+    std.sys.Fs.write_all(fd, r#"#!/bin/sh
+printf '%s\n' "$*" >> "$HOME/argv"
+"#)?
+    std.sys.set_file_mode(fd, 0o700)?
+}
+
+test "the default commands use the supplied fake sudo path" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let dir = tmp.path()
+        writeFakeSudo(tmp.join("sudo")?)?
+        std.sys.Fs.symlink("/bin/sleep", tmp.join("sleep")?)?
+        let marker = tmp.join("argv")?
+        let .Some(session) = startLiveSudoSession(.Some(["HOME=$dir", "PATH=$dir"]), 1) else { assert false; return }
+        waitForTicks(marker, 2)
+        stopLiveSudoSession(move session)
+        assert std.sys.Fs.read_text(marker)? == "-v\n-n -v\n"
+    }
+}
+
+test "spawn refusal skips the scoped action" {
+    provide { std.sys.Process.Test } {
+        let session = withLiveSudoSession(.None, 1, fakeAuth, ["/bin/false"]) { => assert false; 0u8 }
+        assert session.is_none()
+    }
+}
