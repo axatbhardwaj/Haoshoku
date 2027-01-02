@@ -1,0 +1,80 @@
+namespace haoshoku_scripts
+
+test "reads the first default and does not fall through an empty match" {
+    let source = b"inode/directory=outside.desktop\n[Added Associations]\ninode/directory=added.desktop\n  [ Default Applications ] \r\n #inode/directory=comment.desktop\n \tinode/directory \t= \tfirst.desktop;second.desktop; \r\ninode/directory=ignored.desktop\n"
+    assert defaultHandler(source, b"inode/directory") == .Some(b"first.desktop;second.desktop;".to_vec())
+    assert defaultHandler(source, b"application/pdf").is_none()
+    let empty = b"[Default Applications]\r\ninode/directory = \t\r\ninode/directory=ignored.desktop"
+    assert defaultHandler(empty, b"inode/directory").is_none()
+}
+
+test "updates or removes defaults across repeated sections without changing other lines" {
+    let source = b"; intro\n[Default Applications]\r\n# directory\r\n inode/directory = local.desktop\r\napplication/pdf=viewer.desktop\r\ninode/directory=duplicate.desktop\n\n[Added Associations]\ninode/directory=shared.desktop;\n[Default Applications]\ninode/directory=late.desktop\n"
+    let updated = b"; intro\n[Default Applications]\r\n# directory\r\ninode/directory=folio.desktop\r\napplication/pdf=viewer.desktop\r\n\n[Added Associations]\ninode/directory=shared.desktop;\n[Default Applications]\n"
+    let removed = b"; intro\n[Default Applications]\r\n# directory\r\napplication/pdf=viewer.desktop\r\n\n[Added Associations]\ninode/directory=shared.desktop;\n[Default Applications]\n"
+    let handler = Option<Vec<u8>>.Some(b"folio.desktop".to_vec())
+    assert withDefaultHandler(source, b"inode/directory", handler) == updated
+    assert withDefaultHandler(source, b"inode/directory", .None) == removed
+    assert withDefaultHandler(removed, b"inode/directory", .None) == removed
+    assert withDefaultHandler(updated, b"inode/directory", handler) == updated
+}
+
+test "inserts below the first default header using that header's line ending" {
+    let source = b"[ Added Associations ]\ninode/directory=keep.desktop;\n\t[Default Applications] \r\n# keep\r\n[Default Applications]\napplication/pdf=reader.desktop"
+    let expected = b"[ Added Associations ]\ninode/directory=keep.desktop;\n\t[Default Applications] \r\ninode/directory=folio.desktop\r\n# keep\r\n[Default Applications]\napplication/pdf=reader.desktop"
+    let handler = Option<Vec<u8>>.Some(b"folio.desktop".to_vec())
+    assert withDefaultHandler(source, b"inode/directory", handler) == expected
+    assert withDefaultHandler(b"[Default Applications]", b"inode/directory", handler) ==
+        b"[Default Applications]\ninode/directory=folio.desktop"
+    assert withDefaultHandler(b"", b"inode/directory", handler) ==
+        b"[Default Applications]\ninode/directory=folio.desktop\n"
+    assert withDefaultHandler(b"# keep", b"inode/directory", handler) ==
+        b"[Default Applications]\ninode/directory=folio.desktop\n\n# keep"
+}
+
+test "leaves routed, empty, commented and non-default browser entries intact" {
+    let source = std.bytes.Bytes.new()
+    source.push_bytes(b"text/html=outside.desktop\n[Default Applications]\r\n  text/html = firefox.desktop;alternate.desktop; \r\nx-scheme-handler/http = omarchy-browser.desktop;other.desktop;\r\nx-scheme-handler/https = haoshoku-browser.desktop;other.desktop;\r\nx-scheme-handler/about= ;other.desktop\r\nx-scheme-handler/unknown=alternate.desktop\napplication/pdf=firefox.desktop\n# text/html=comment.desktop ")
+    source.push_byte(0xff)
+    source.push_bytes(b"\r\n[Other]\r\ntext/html=extension.desktop")
+    let expected = std.bytes.Bytes.new()
+    expected.push_bytes(b"text/html=outside.desktop\n[Default Applications]\r\ntext/html=haoshoku-browser.desktop\r\nx-scheme-handler/http = omarchy-browser.desktop;other.desktop;\r\nx-scheme-handler/https = haoshoku-browser.desktop;other.desktop;\r\nx-scheme-handler/about= ;other.desktop\r\nx-scheme-handler/unknown=haoshoku-browser.desktop\napplication/pdf=firefox.desktop\n# text/html=comment.desktop ")
+    expected.push_byte(0xff)
+    expected.push_bytes(b"\r\n[Other]\r\ntext/html=extension.desktop")
+    let actual = withRoutedBrowserHandlers(source.view_of())
+    assert actual == expected.view_of()
+    assert withRoutedBrowserHandlers(actual) == actual
+    for mime in ["x-scheme-handler/http", "x-scheme-handler/https"] {
+        let single = std.bytes.Bytes.new()
+        single.push_bytes(b"[Default Applications]\n")
+        single.push_bytes(mime)
+        single.push_bytes(b"=firefox.desktop")
+        let routed = withRoutedBrowserHandlers(single.view_of())
+        assert defaultHandler(routed, mime) == .Some(b"haoshoku-browser.desktop".to_vec())
+    }
+}
+
+test "removes only exact retired desktop handlers from defaults and added associations" {
+    let source = b"x-scheme-handler/claude=com.anthropic.Claude.desktop\n[Default Applications]\r\n x-scheme-handler/claude = claude-cli.desktop ; com.anthropic.Claude.desktop; other.desktop; \r\nx-scheme-handler/codex=chatgpt.desktop;chatgpt.desktop\r\napplication/pdf=chatgpt.desktop\n[ Added Associations ]\r\nx-scheme-handler/codex=chatgpt.desktop;codex-cli.desktop\r\n x-scheme-handler/claude = my.com.anthropic.Claude.desktop; \r\n[Removed Associations]\nx-scheme-handler/claude=com.anthropic.Claude.desktop;\nx-scheme-handler/codex=chatgpt.desktop;\n"
+    let expected = b"x-scheme-handler/claude=com.anthropic.Claude.desktop\n[Default Applications]\r\nx-scheme-handler/claude=claude-cli.desktop;other.desktop;\r\napplication/pdf=chatgpt.desktop\n[ Added Associations ]\r\nx-scheme-handler/codex=codex-cli.desktop\r\n x-scheme-handler/claude = my.com.anthropic.Claude.desktop; \r\n[Removed Associations]\nx-scheme-handler/claude=com.anthropic.Claude.desktop;\nx-scheme-handler/codex=chatgpt.desktop;\n"
+    assert withoutRetiredDesktopAppHandlers(source) == expected
+    assert withoutRetiredDesktopAppHandlers(expected) == expected
+    assert withoutRetiredDesktopAppHandlers(b"[Default Applications]\nx-scheme-handler/codex=chatgpt.desktop") ==
+        b"[Default Applications]"
+}
+
+test "keeps raw bytes in surviving associations and comments when stripping handlers" {
+    let source = std.bytes.Bytes.new()
+    source.push_bytes(b"[Default Applications]\r\nx-scheme-handler/codex=chatgpt.desktop;cli")
+    source.push_byte(0xff)
+    source.push_bytes(b".desktop;\r\n# saved ")
+    source.push_byte(0xfe)
+    source.push_bytes(b"\r\n\r\n")
+    let expected = std.bytes.Bytes.new()
+    expected.push_bytes(b"[Default Applications]\r\nx-scheme-handler/codex=cli")
+    expected.push_byte(0xff)
+    expected.push_bytes(b".desktop;\r\n# saved ")
+    expected.push_byte(0xfe)
+    expected.push_bytes(b"\r\n\r\n")
+    assert withoutRetiredDesktopAppHandlers(source.view_of()) == expected.view_of()
+}
