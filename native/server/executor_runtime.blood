@@ -170,7 +170,8 @@ pub fn preflightExecutorRuntime(dir: str, digest: Option<str>,
     }
 
     let inspectOut = match runPreflightCmd(["docker", "inspect", EXECUTOR_CONTAINER, "--format", INSPECT_FORMAT],
-        "inspecting the Executor container", "docker inspect executor-selfhost", runner) {
+        "inspecting the Executor container",
+        "docker inspect executor-selfhost --format '{{json .HostConfig.PortBindings}} {{json .State.Running}}'", runner) {
         .Output(s) => s, .TimedOut(m) => return .TimedOut(m), .Failed(m) => return .Conflict(m),
     }
     let .Some(doc) = parseJsonObject(inspectOut.trim()) else {
