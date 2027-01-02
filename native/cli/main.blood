@@ -17,19 +17,27 @@ fn console(level: str, message: str) needs { std.sys.Stdio, std.sys.Env } {
 
 priv fn dispatch(ctx: Context, decision: haoshoku_arguments.Decision,
     execute: (Vec<str>, haoshoku_runtime.Options) -> haoshoku_runtime.Outcome) -> u8
-    needs { std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.os.Libc, Journal } {
+    needs { std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Net,
+        std.sys.Tty, std.sys.Poll, std.sys.Signals, std.os.Libc, Journal } {
     if decision.mode is .Refused {
         log("error", decision.message)
         return decision.code
     }
-    action(ctx, decision, { argv, options =>
-        let probe = decision.mode is .WorktreeCleanup && argv == ["systemctl", "--user", "--version"]
-        if !probe { log("dim", haoshoku_runtime.formatExecuting(argv)) }
-        let result = execute(argv, options)
-        if probe { Journal.probe(argv, result) }
-        else { Journal.command(argv, result) }
-        result
-    }) catch {
+    try {
+        match decision.mode {
+            .GamingSplitLock => if splitLock(ctx, false, execute) { 0u8 } else { 1u8 },
+            .Cancelled => { info(decision.message); 0u8 },
+            .Setup => {
+                if decision.message.is_empty() { info("Starting setup for: arch") }
+                else { info("Starting setup for: cachyos"); warn(decision.message) }
+                runArchSetup(ctx, execute)?
+            },
+            _ => action(ctx, decision, { argv, options =>
+                let probe = decision.mode is .WorktreeCleanup && argv == ["systemctl", "--user", "--version"]
+                loggedCommand(argv, options, execute, probe)
+            })?,
+        }
+    } catch {
         std.sys.IoError { path, kind } => { log("error", "$path: ${kind.message()}"); 1 },
         std.Malformed { .. } => { log("error", "Could not read the configuration."); 1 },
         haoshoku_shared.FleetError { message } => { log("error", message); 1 },
@@ -41,7 +49,8 @@ priv fn dispatch(ctx: Context, decision: haoshoku_arguments.Decision,
 priv fn loggedDispatch(state: view std.sync.Mutex<haoshoku_runtime.RunLog>, ctx: Context,
     decision: haoshoku_arguments.Decision,
     execute: (Vec<str>, haoshoku_runtime.Options) -> haoshoku_runtime.Outcome) -> u8
-    needs { std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.os.Libc } {
+    needs { std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Net,
+        std.sys.Tty, std.sys.Poll, std.sys.Signals, std.os.Libc } {
     provide { Recording(state) } {
         if !(decision.mode is .Refused && decision.message.starts_with("error:")) {
             std.sys.Stdio.write_out_no_sigpipe(haoshoku_runtime.cliBanner(haoshoku_runtime.useColor(1))) ?? ()
@@ -52,10 +61,15 @@ priv fn loggedDispatch(state: view std.sync.Mutex<haoshoku_runtime.RunLog>, ctx:
 
 fn runCli(args: Vec<str>, ctx: Context,
     execute: (Vec<str>, haoshoku_runtime.Options) -> haoshoku_runtime.Outcome) -> u8
-    needs { std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.os.Libc } {
+    needs { std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Net,
+        std.sys.Tty, std.sys.Poll, std.sys.Signals, std.os.Libc } {
     let host = haoshoku_arguments.Host { os: ctx.os, linux: ctx.linux, tty: ctx.tty }
     let decision = haoshoku_arguments.decide(args, host)
-    if unavailable(decision.mode, args) {
+    // Resolve the menu before opening a run log, since Debian is still unavailable.
+    if decision.mode is .SelectOS || (decision.mode is .ConfirmSetup && decision.target is .Arch) {
+        decision = setupDecision(ctx, decision, haoshoku_runtime.promptSelect, haoshoku_runtime.promptUser)
+    }
+    if unavailable(decision, args, host) {
         console("error", "This command is not available in this version.")
         return 1
     }
