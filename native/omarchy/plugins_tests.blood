@@ -1,0 +1,256 @@
+namespace haoshoku_omarchy
+
+priv const PLUGIN_SETUP_LIST: Vec<str> = ["omarchy", "plugin", "list", "--json"]
+priv const PLUGIN_SETUP_RECORDER: str = "jankeesvw.meeting-recorder"
+
+priv struct PluginSetupFixture {
+    catalog: PluginCatalogSource,
+    version: haoshoku_shared.OmarchyProbe = .Supplied(.Some(haoshoku_runtime.Outcome { code: 0, stdout: "Omarchy 4.6.0\n" })),
+    /// The version a probe command reports.
+    probed: str = "Omarchy 4.0.0\n",
+    list: haoshoku_runtime.Outcome,
+    failing: Vec<Vec<str>> = [],
+}
+
+priv struct PluginSetupTrace {
+    calls: Vec<Vec<str>>,
+    infos: Vec<str>,
+    successes: Vec<str>,
+    warnings: Vec<str>,
+    /// The returned summary, or the error when the deployment failed.
+    summary: str,
+    error: Option<str>,
+}
+
+priv fn pluginSetupList(text: str) -> haoshoku_runtime.Outcome {
+    haoshoku_runtime.Outcome { code: 0, stdout: text.clone() }
+}
+
+priv fn pluginSetupSummary(result: PluginSetupResult) -> str {
+    let parts: Vec<str> = []
+    if result.refusal is .Some(message) { parts.push("refused: $message") }
+    if result.snapshotUnavailable { parts.push("snapshot unavailable") }
+    for (name, ids) in [("installed", result.installed.clone()), ("enabled", result.enabled.clone()),
+        ("ready", result.alreadyReady.clone()), ("failed", result.failed.clone()),
+        ("configured", result.configured.clone())] {
+        if !ids.is_empty() { parts.push("$name: ${std.text.join(ids, ",")}") }
+    }
+    for failure in result.configureFailed { parts.push("not disabled: ${failure.id}>${failure.targetId}") }
+    for item in result.manualAuthChecklist { parts.push("auth: ${item.id}=${item.requirement}") }
+    std.text.join(parts, " | ")
+}
+
+priv fn runPluginSetup(home: str, fixture: PluginSetupFixture) -> PluginSetupTrace
+    needs { std.sys.Fs, std.sys.Process } {
+    let calls: Vec<Vec<str>> = []
+    let infos: Vec<str> = []
+    let successes: Vec<str> = []
+    let warnings: Vec<str> = []
+    let error: Option<str> = .None
+    let result = configureOmarchyPlugins(PluginSetupRequest {
+        home: home.clone(), env: ["SENTINEL=kept", "OMARCHY_PATH=/live/shim"],
+        catalog: fixture.catalog.clone(), version: fixture.version.clone(),
+    }, { argv, opts =>
+        assert opts.env == .Some(["SENTINEL=kept", "OMARCHY_PATH=/usr/share/omarchy"])
+        calls.push(argv.clone())
+        if fixture.failing.contains(argv) { return haoshoku_runtime.Outcome { code: 7 } }
+        if argv == ["omarchy", "version"] { return pluginSetupList(fixture.probed) }
+        if argv == PLUGIN_SETUP_LIST { return fixture.list.clone() }
+        haoshoku_runtime.Outcome { code: 0 }
+    }, { line => infos.push(line.clone()) }, { line => successes.push(line.clone()) },
+        { line => warnings.push(line.clone()) }) catch {
+        PluginSetupError { message } => {
+            error = .Some(message)
+            PluginSetupResult {}
+        },
+    }
+    PluginSetupTrace { calls, infos, successes, warnings, summary: pluginSetupSummary(result), error }
+}
+
+test "plugin setup refuses an old or undetected Omarchy before doing anything" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close()?
+        let probes: Vec<(haoshoku_shared.OmarchyProbe, Vec<Vec<str>>)> =
+            [(.Unattempted, [["omarchy", "version"]]), (.Supplied(.None), [])]
+        for (version, calls) in probes {
+            let trace = runPluginSetup(temp.path(), PluginSetupFixture {
+                catalog: .Root(".."), version: version.clone(), probed: "Omarchy 3.8.5\n", list: pluginSetupList("[]"),
+            })
+            assert trace.calls == calls && trace.error.is_none()
+            assert trace.summary == "refused: ${haoshoku_shared.OMARCHY_V4_REFUSAL}"
+            assert trace.warnings == [haoshoku_shared.OMARCHY_V4_REFUSAL] && trace.infos.is_empty()
+        }
+        assert std.sys.Fs.list(temp.path())?.is_empty()
+    }
+}
+
+test "plugin setup fails before listing plugins when the catalog cannot be used" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close()?
+        let catalogs: Vec<(PluginCatalogSource, str)> =
+            [(.Root(temp.path().clone()), "Cannot read"), (.Fixture("[{"), "Invalid")]
+        for (catalog, reason) in catalogs {
+            let trace = runPluginSetup(temp.path(), PluginSetupFixture {
+                catalog: catalog.clone(), list: pluginSetupList("[]"),
+            })
+            assert (trace.error ?? "").starts_with("$reason common/omarchy-plugins.json")
+            assert trace.calls.is_empty() && trace.infos.is_empty()
+        }
+    }
+}
+
+test "plugin setup changes nothing without a complete plugin list" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close()?
+        let complete = r#"[{"id":"omarchy.menu","enabled":true}]"#
+        let lists: Vec<(haoshoku_runtime.Outcome, str)> = [
+            (haoshoku_runtime.Outcome { code: 1 }, "exited with code 1"),
+            (haoshoku_runtime.Outcome { code: 143, signal: 15, stdout: complete.clone() }, "was interrupted"),
+            (haoshoku_runtime.Outcome { code: 0, stdout: complete, stdoutCapped: true }, "was too long"),
+            (pluginSetupList(r#"[{"id":"omarchy.menu""#), "invalid JSON"),
+            (pluginSetupList("{}"), "did not return a JSON array"),
+            (pluginSetupList(r#"[{"id":"third.party"}]"#), "no first-party plugin ids"),
+        ]
+        for (list, reason) in lists {
+            let trace = runPluginSetup(temp.path(), PluginSetupFixture {
+                catalog: .Fixture(r#"[{"id":"new.bar","url":"https://example.invalid/new.git","manualAuth":"API token"}]"#),
+                version: .Unattempted, list: list.clone(),
+            })
+            assert trace.calls == [["omarchy", "version"], PLUGIN_SETUP_LIST]
+            assert trace.summary == "snapshot unavailable | auth: new.bar=API token"
+            assert trace.warnings.len() == 1 && trace.warnings[0].contains(reason)
+            assert trace.warnings[0].starts_with("SKIPPING ALL OMARCHY PLUGIN WORK: ")
+            assert trace.infos == ["Omarchy plugins needing manual auth:", "  - new.bar: API token"]
+        }
+        assert std.sys.Fs.list(temp.path())?.is_empty()
+    }
+}
+
+test "plugin setup adds, enables and keeps plugins in order and continues past failures" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close()?
+        let trace = runPluginSetup(temp.path(), PluginSetupFixture {
+            catalog: .Fixture(r#"[
+                {"id":"bad.add","url":"https://example.invalid/bad.git","disableOnInstall":["omarchy.audio"]},
+                {"id":"new.audio","url":"https://example.invalid/audio.git","disableOnInstall":["omarchy.audio","omarchy.off","omarchy.gone"]},
+                {"id":"bad.enable","url":"https://example.invalid/enable.git"},
+                {"id":"off.bar","url":"https://example.invalid/off.git","disableOnInstall":["omarchy.menu"],"manualAuth":"Pairing"},
+                {"id":"ready.bar","url":"https://example.invalid/ready.git","disableOnInstall":["omarchy.menu"]},
+                {"id":"new.menu","url":"https://example.invalid/menu.git","disableOnInstall":["omarchy.menu","omarchy.audio"]},
+                {"id":"new.last","url":"https://example.invalid/last.git"}]"#),
+            list: pluginSetupList(r#"[{"id":"omarchy.menu","enabled":true},{"id":"omarchy.audio","enabled":true},
+                {"id":"omarchy.off","enabled":false},{"id":"bad.enable","enabled":false},{"id":"off.bar"},
+                {"id":"ready.bar","enabled":true}]"#),
+            failing: [["omarchy", "plugin", "add", "https://example.invalid/bad.git", "--enable", "--yes"],
+                ["omarchy", "plugin", "enable", "bad.enable"], ["omarchy", "plugin", "disable", "omarchy.menu"]],
+        })
+        assert trace.calls == [
+            PLUGIN_SETUP_LIST,
+            ["omarchy", "plugin", "add", "https://example.invalid/bad.git", "--enable", "--yes"],
+            ["omarchy", "plugin", "add", "https://example.invalid/audio.git", "--enable", "--yes"],
+            ["omarchy", "plugin", "disable", "omarchy.audio"],
+            ["omarchy", "plugin", "enable", "bad.enable"],
+            ["omarchy", "plugin", "enable", "off.bar"],
+            ["omarchy", "plugin", "add", "https://example.invalid/menu.git", "--enable", "--yes"],
+            ["omarchy", "plugin", "disable", "omarchy.menu"],
+            ["omarchy", "plugin", "disable", "omarchy.audio"],
+            ["omarchy", "plugin", "add", "https://example.invalid/last.git", "--enable", "--yes"],
+        ]
+        assert trace.summary == "installed: new.audio,new.menu,new.last | enabled: off.bar | ready: ready.bar | failed: bad.add,bad.enable | configured: new.audio | not disabled: new.menu>omarchy.menu | auth: off.bar=Pairing"
+        assert trace.warnings == [
+            "Omarchy plugin bad.add install failed (exit code 7) — continuing.",
+            "Omarchy plugin bad.enable enable failed (exit code 7) — continuing.",
+            "Omarchy plugin new.menu disableOnInstall action failed for omarchy.menu — keeping the installed plugin.",
+        ]
+        assert trace.successes == ["Installed Omarchy plugin new.audio.", "Enabled Omarchy plugin off.bar.",
+            "Installed Omarchy plugin new.menu.", "Installed Omarchy plugin new.last."]
+        assert trace.infos == ["Omarchy plugins needing manual auth:", "  - off.bar: Pairing"]
+        assert trace.error.is_none() && std.sys.Fs.list(temp.path())?.is_empty()
+    }
+}
+
+test "plugin setup links local plugins and continues past a missing source or a link error" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close()?
+        let (home, plugins, source) = localPluginFixture(temp.path())?
+        // Another owner's file blocks the replacement of this outdated link.
+        std.sys.Fs.make_dir_all(plugins)?
+        std.sys.Fs.symlink("$home/gone", "$plugins/blocked.bar")?
+        let stage = "$plugins/.blocked.bar.haoshoku-link"
+        std.sys.write_text(stage, "mine")?
+        let trace = runPluginSetup(home, PluginSetupFixture {
+            catalog: .Fixture("[{\"id\":\"gone.bar\",\"localPath\":\"$source-gone\"},{\"id\":\"blocked.bar\",\"localPath\":\"$source\"},{\"id\":\"mine.bar\",\"localPath\":\"$source\"}]"),
+            list: pluginSetupList(r#"[{"id":"omarchy.menu","enabled":true}]"#),
+            failing: [["omarchy-shell", "shell", "rescanPlugins"]],
+        })
+        assert trace.calls == [PLUGIN_SETUP_LIST, ["omarchy-shell", "shell", "rescanPlugins"],
+            ["omarchy", "plugin", "enable", "mine.bar"]]
+        assert trace.summary == "installed: mine.bar | failed: gone.bar,blocked.bar" && trace.error.is_none()
+        assert trace.warnings.len() == 2 && trace.successes == ["Installed Omarchy plugin mine.bar."]
+        assert trace.warnings[0] == "Omarchy plugin gone.bar local path $source-gone is missing (install its package first) — continuing."
+        assert trace.warnings[1].starts_with("Omarchy plugin blocked.bar install failed ($stage: ")
+        assert std.sys.Fs.read_link("$plugins/mine.bar")? == source
+        assert std.sys.Fs.read_link("$plugins/blocked.bar")? == "$home/gone"
+    }
+}
+
+test "plugin setup adds the recorder action only when Meeting Recorder is available" {
+    provide { std.sys.Host } {
+        let cases = [("", "installed", true), (r#","enabled":false"#, "enabled", true),
+            (r#","enabled":true"#, "ready", true), (r#","enabled":false"#, "failed", false)]
+        for (state, outcome, written) in cases {
+            let temp = std.r#test.TempDir.new()?
+            defer temp.close()?
+            let (home, _, source) = localPluginFixture(temp.path())?
+            let listed = if outcome == "installed" { "" } else { ",{\"id\":\"$PLUGIN_SETUP_RECORDER\"$state}" }
+            let failing: Vec<Vec<str>> = if written { [] } else { [["omarchy", "plugin", "enable", PLUGIN_SETUP_RECORDER]] }
+            let trace = runPluginSetup(home, PluginSetupFixture {
+                catalog: .Fixture("[{\"id\":\"$PLUGIN_SETUP_RECORDER\",\"localPath\":\"$source\"}]"),
+                list: pluginSetupList("[{\"id\":\"omarchy.menu\"}$listed]"), failing,
+            })
+            assert trace.summary == "$outcome: $PLUGIN_SETUP_RECORDER" && trace.error.is_none()
+            let config = recorderFixturePath(home)
+            assert std.sys.Fs.exists(config)? == written
+            if written { assert std.sys.Fs.read_text(config)? == PLUGIN_ACTION_TEXT }
+        }
+    }
+}
+
+// The plugins command and full setup let setup probe the version. The migration
+// supplies the version it already read. All three use the shipped catalog.
+test "plugin setup gives each caller a full summary or one recorder failure without a checklist" {
+    provide { std.sys.Host } {
+        let ids = loadPluginCatalogIds(.Root(".."))?
+        let rows = ["{\"id\":\"$id\",\"enabled\":true}" for id in ids]
+        let list = pluginSetupList("[{\"id\":\"omarchy.menu\"},${std.text.join(rows, ",")}]")
+        let supplied: haoshoku_shared.OmarchyProbe = .Supplied(.Some(pluginSetupList("Omarchy 4.6.0\n")))
+        let callers: Vec<(haoshoku_shared.OmarchyProbe, Vec<Vec<str>>)> =
+            [(.Unattempted, [["omarchy", "version"], PLUGIN_SETUP_LIST]), (supplied, [PLUGIN_SETUP_LIST])]
+        for (version, calls) in callers {
+            let temp = std.r#test.TempDir.new()?
+            defer temp.close()?
+            let ready = runPluginSetup(temp.path(), PluginSetupFixture {
+                catalog: .Root(".."), version: version.clone(), list: list.clone(),
+            })
+            assert ready.calls == calls && ready.error.is_none()
+            assert ready.summary.starts_with("ready: ${std.text.join(ids, ",")} | auth: ")
+            assert ready.infos[0] == "Omarchy plugins needing manual auth:" && ready.infos.len() == 4
+
+            let locked = std.r#test.TempDir.new()?
+            defer locked.close()?
+            let config = recorderFixture(locked.path(), std.bytes.of_str("# mine\n"), 0o400)?
+            let failed = runPluginSetup(locked.path(), PluginSetupFixture {
+                catalog: .Root(".."), version: version.clone(), list: list.clone(),
+            })
+            let denied: std.sys.IoKind = .Denied
+            assert failed.error == .Some("Cannot update the Meeting Recorder config $config: ${denied.message()}")
+            assert failed.calls == calls && failed.infos.is_empty()
+            assert std.sys.Fs.read_text(config)? == "# mine\n" && pluginFixtureMode(config)? == 0o400
+        }
+    }
+}
