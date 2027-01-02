@@ -1,54 +1,104 @@
 namespace haoshoku_runtime
 
-pub fn cliBanner() -> str {
-    r#" _   _      _      ___    ____   _   _    ___    _  __  _   _
-| | | |    / \    / _ \  / ___| | | | |  / _ \  | |/ / | | | |
-| |_| |   / _ \  | | | | \___ \ | |_| | | | | | | ' /  | | | |
-|  _  |  / ___ \ | |_| |  ___) ||  _  | | |_| | | . \  | |_| |
-|_| |_| /_/   \_\ \___/  |____/ |_| |_|  \___/  |_|\_\  \___/
-  Haoshoku: Color of the Supreme King. Dominate your setup.
-"#
+pub fn useColor(fd: i32) -> bool needs { std.sys.Stdio, std.sys.Env } {
+    std.sys.Stdio.is_tty(fd) && (std.sys.Env.var("NO_COLOR") ?? "").is_empty() &&
+        (std.sys.Env.var("FORCE_COLOR") ?? "") != "0" && (std.sys.Env.var("TERM") ?? "") != "dumb"
 }
 
-pub fn cliHelp(version: str) -> str {
-    let help = "${cliBanner()}\nUsage: haoshoku [options]\n\nHaoshoku ${bounded(version)}: portable setup for Arch / Omarchy and Debian Server.\n\nOptions:\n"
-    help.push(r#"  -V, --version                      output the version number
-  --os <type>                        Specify the target OS (arch, debian-server)
-  --fleet-ssh                        Configure Tailscale SSH and managed SSH files on an Arch fleet host
-  --server-t3-code                   Configure the T3 Code headless service over Tailscale on Debian (keeps Grok CLI on PATH)
-  --tailscale-t3                     Configure Tailscale login and T3 Code phone access on Arch
-  --server-hermes-relay              Configure Hermes relay transport on Debian
-  --server-executor <https-origin>   Provision Executor on Debian (opt-in; HTTPS origin (Tailscale Serve or public proxy))
-  --gh-stack                         Install GitHub's gh-stack extension for stacked pull requests
-  --audio                            Sync audio config from configs/audio/ to ~/.config/
-  --audio-backup                     Backup audio config from ~/.config/ to configs/audio/
-  --mimeapps                         Sync mimeapps.list to ~/.config/ and open Ardia links in main Ardia
-  --mimeapps-backup                  Backup mimeapps.list from ~/.config/ to configs/mimeapps/
-  --ardia                            Install ardia-bin from Ardia's signed [ardia] repo (Arch x64) and apply Ardia's main-window link setting
-  --allow-db-refresh                 With --ardia, authorize pacman database sync/upgrade when [ardia] is not yet synced
-  --darkline                         Install verified Darkline binaries on Linux (static CLI only on Debian Server)
-  --worktree-cleanup                 Deploy disk cleanup to ~/.local/share/disk-cleanup/ and enable the daily disk-cleanup timer
-  --worktree-cleanup-backup          Backup live disk-cleanup scripts, config and systemd units to configs/worktree-cleanup/
-  --device-type <type>               Set device type (pc, laptop, iobox or iosatellite)
-  --scripts                          Deploy user scripts (configs/scripts/ → ~/.local/bin/) and prune retired entries
-  --workspaces                       Deploy the Omarchy binding and workspace overlays plus the gaming helper, register the overlay requires in ~/.config/hypr/hyprland.lua, and back up then retire legacy workspace files once nothing uses them
-  --gaming                           Ensure the gaming autostart defaults (Steam on, Omakade off) in ~/.config/haoshoku/gaming.json
-  --gaming-split-lock                Install the sudoers rule that lets game launches lift the kernel split-lock penalty while they run
-  --gaming-steam-autostart <state>   Set Steam login autostart into special:steam (enabled or disabled)
-  --gaming-omakade-autostart <state> Set Omakade login autostart; it opens on gaming slot 4 (enabled or disabled)
-  --omarchy-plugins                  Configure the Omarchy plugins declared in common/omarchy-plugins.json
-  --kde-connect-commands             Add Haoshoku remote commands to every paired KDE Connect device
-  --omarchy-bar                      Deploy configs/omarchy/bar.json into the bar key of Omarchy shell.json
-  --omarchy-bar-backup               Backup the bar key from Omarchy shell.json to configs/omarchy/bar.json
-  --omarchy-appearance               Apply the Omarchy theme, background, font, and optional GTK icon theme from configs/omarchy/appearance.json
-  --omarchy-doctor                   Read-only check that classifies Omarchy 4.6 drift (broken, schema-drift, personal, unverified); exits 1 only when something is broken
-  --vicinae                          Restore missing Vicinae files on an Omarchy desktop
-  --icon-theme <name>                Set the current user's GTK icon theme
-  --discord-theme                    Deploy the Omarchy theme's Vencord CSS into Vesktop/Vencord from configs/discord/theme.json
-  --brave-managed-policies           Configure Brave managed policies used by Omarchy browser theming
-  --share-log [path]                 Share the latest run log, or a specified log
-  -h, --help                         display help for command
-"#)
+priv fn foreground(text: str, code: str, color: bool) -> str {
+    if !color || text.is_empty() { return text.clone() }
+    "\x1b[${code}m$text\x1b[39m"
+}
+
+pub fn cliBanner(color: bool = false) -> str {
+    let art = ""
+    art.push("  _   _      _       ___    ____    _   _    ___    _  __  _   _ \n")
+    art.push(" | | | |    / \\     / _ \\  / ___|  | | | |  / _ \\  | |/ / | | | |\n")
+    art.push(" | |_| |   / _ \\   | | | | \\___ \\  | |_| | | | | | | ' /  | | | |\n")
+    art.push(" |  _  |  / ___ \\  | |_| |  ___) | |  _  | | |_| | | . \\  | |_| |\n")
+    art.push(" |_| |_| /_/   \\_\\  \\___/  |____/  |_| |_|  \\___/  |_|\\_\\  \\___/ \n")
+    art.push(std.text.repeat(" ", 65))
+    let subtitle = "  Haoshoku: Color of the Supreme King. Dominate your setup."
+    if color { return "${foreground(art, "38;5;183", true)}\n\x1b[2m$subtitle\x1b[22m\n\n" }
+    "$art\n$subtitle\n\n"
+}
+
+priv fn helpOptions() -> Vec<(str, str)> {
+    [
+        ("-V, --version", "output the version number"),
+        ("--os <type>", "Specify the target OS (arch, debian-server)"),
+        ("--fleet-ssh", "Configure Tailscale SSH and managed SSH files on an Arch fleet host"),
+        ("--server-t3-code", "Configure the T3 Code headless service over Tailscale on Debian (keeps Grok CLI on PATH)"),
+        ("--tailscale-t3", "Configure Tailscale login and T3 Code phone access on Arch"),
+        ("--server-hermes-relay", "Configure Hermes relay transport on Debian"),
+        ("--server-executor <https-origin>", "Provision Executor on Debian (opt-in; HTTPS origin (Tailscale Serve or public proxy))"),
+        ("--gh-stack", "Install GitHub's gh-stack extension for stacked pull requests"),
+        ("--audio", "Sync audio config from configs/audio/ to ~/.config/"),
+        ("--audio-backup", "Backup audio config from ~/.config/ to configs/audio/"),
+        ("--mimeapps", "Sync mimeapps.list to ~/.config/ and open Ardia links in main Ardia"),
+        ("--mimeapps-backup", "Backup mimeapps.list from ~/.config/ to configs/mimeapps/"),
+        ("--ardia", "Install ardia-bin from Ardia's signed [ardia] repo (Arch x64) and apply Ardia's main-window link setting"),
+        ("--allow-db-refresh", "With --ardia, authorize pacman database sync/upgrade when [ardia] is not yet synced"),
+        ("--darkline", "Install verified Darkline binaries on Linux (static CLI only on Debian Server)"),
+        ("--worktree-cleanup", "Deploy disk cleanup to ~/.local/share/disk-cleanup/ and enable the daily disk-cleanup timer"),
+        ("--worktree-cleanup-backup", "Backup live disk-cleanup scripts, config and systemd units to configs/worktree-cleanup/"),
+        ("--device-type <type>", "Set device type (pc, laptop, iobox or iosatellite)"),
+        ("--scripts", "Deploy user scripts (configs/scripts/ → ~/.local/bin/) and prune retired entries"),
+        ("--workspaces", "Deploy the Omarchy binding and workspace overlays plus the gaming helper, register the overlay requires in ~/.config/hypr/hyprland.lua, and back up then retire legacy workspace files once nothing uses them"),
+        ("--gaming", "Ensure the gaming autostart defaults (Steam on, Omakade off) in ~/.config/haoshoku/gaming.json"),
+        ("--gaming-split-lock", "Install the sudoers rule that lets game launches lift the kernel split-lock penalty while they run"),
+        ("--gaming-steam-autostart <state>", "Set Steam login autostart into special:steam (enabled or disabled)"),
+        ("--gaming-omakade-autostart <state>", "Set Omakade login autostart; it opens on gaming slot 4 (enabled or disabled)"),
+        ("--omarchy-plugins", "Configure the Omarchy plugins declared in common/omarchy-plugins.json"),
+        ("--kde-connect-commands", "Add Haoshoku remote commands to every paired KDE Connect device"),
+        ("--omarchy-bar", "Deploy configs/omarchy/bar.json into the bar key of Omarchy shell.json"),
+        ("--omarchy-bar-backup", "Backup the bar key from Omarchy shell.json to configs/omarchy/bar.json"),
+        ("--omarchy-appearance", "Apply the Omarchy theme, background, font, and optional GTK icon theme from configs/omarchy/appearance.json"),
+        ("--omarchy-doctor", "Read-only check that classifies Omarchy 4.6 drift (broken, schema-drift, personal, unverified); exits 1 only when something is broken"),
+        ("--vicinae", "Restore missing Vicinae files on an Omarchy desktop"),
+        ("--icon-theme <name>", "Set the current user's GTK icon theme"),
+        ("--discord-theme", "Deploy the Omarchy theme's Vencord CSS into Vesktop/Vencord from configs/discord/theme.json"),
+        ("--brave-managed-policies", "Configure Brave managed policies used by Omarchy browser theming"),
+        ("--share-log [path]", "Share the latest run log, or a specified log"),
+        ("-h, --help", "display help for command"),
+    ]
+}
+
+// The caller writes the first row's indent; later rows repeat it.
+priv fn wrapWords(words: Vec<str>, indent: u64, width: u64) -> str {
+    let text = ""
+    let used = indent
+    for word in words {
+        let size = word.char_count()
+        if used > indent {
+            if used + 1 + size > width {
+                text.push("\n${std.text.repeat(" ", indent)}")
+                used = indent
+            } else {
+                text.push(" ")
+                used += 1
+            }
+        }
+        text.push(word)
+        used += size
+    }
+    text
+}
+
+pub fn cliHelp(width: u64 = 80, color: bool = false) -> str {
+    let about = "Haoshoku: portable setup for Arch / Omarchy and Debian Server."
+    let help = "${cliBanner(color)}Usage: haoshoku [options]\n\n${wrapWords(about.split(" "), 0, width)}\n\nOptions:\n"
+    let options = helpOptions()
+    let column: u64 = 0
+    for (flag, _) in options { column = std.num.max(column, flag.len() + 4) }
+    for (flag, description) in options {
+        // Keep paths and other long words intact, stacking the row if needed.
+        let words = description.split(" ")
+        let stacked = words.any({ word => column + word.char_count() > width })
+        let indent = if stacked { 2u64 } else { column }
+        let gap = if stacked { "\n  " } else { std.text.repeat(" ", column - flag.len() - 2) }
+        help.push("  $flag$gap${wrapWords(words, indent, width)}\n")
+    }
     help
 }
 
@@ -58,6 +108,13 @@ pub fn formatExecuting(argv: Vec<str>) -> str {
     "Executing: $line"
 }
 
-pub fn formatConsoleLine(level: str, message: str) -> str {
-    "[${bounded(level)}] ${bounded(message)}"
+pub fn formatConsoleLine(level: str, message: str, color: bool = false) -> str {
+    let (symbol, code) = match level {
+        "info" => ("ℹ ", "34"),
+        "success" => ("✔ ", "32"),
+        "warning" => ("⚠ ", "33"),
+        "error" => ("✖ ", "31"),
+        _ => ("", "90"),
+    }
+    "${foreground(symbol, code, color)}${foreground(bounded(message), code, color)}"
 }
