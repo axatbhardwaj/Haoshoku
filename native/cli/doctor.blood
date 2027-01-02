@@ -1,0 +1,32 @@
+namespace haoshoku_cli
+
+priv fn stockPath(path: str) -> bool needs { std.sys.Fs } {
+    let root = "${haoshoku_shared.OMARCHY_PATH}/default/hypr"
+    let resolved = std.sys.Fs.resolve(path) ?? ""
+    resolved == root || resolved.starts_with("$root/")
+}
+
+priv fn stockEntries(path: str) -> Option<Vec<haoshoku_omarchy.DoctorStockEntry>> needs { std.sys.Fs } {
+    if !stockPath(path) { return .None }
+    let entries = std.sys.Fs.list(path) catch { std.sys.IoError { .. } => return .None }
+    let result: Vec<haoshoku_omarchy.DoctorStockEntry> = []
+    for entry in entries {
+        if entry.kind is .Dir { result.push(.Directory(entry.name.clone())) }
+        else if entry.kind is .File { result.push(.File(entry.name.clone())) }
+    }
+    .Some(result)
+}
+
+fn doctor(ctx: Context, runner: (Vec<str>, haoshoku_runtime.Options) -> haoshoku_runtime.Outcome)
+    -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    let device = haoshoku_shared.readDeviceType(ctx.home, { message => console("warning", message) })
+    let report = haoshoku_omarchy.runOmarchyDoctor(device, ctx.env, haoshoku_shared.omarchyWhich, runner,
+        { path => readText(std.path.join(ctx.root, path)) },
+        { path => readText(std.path.join(ctx.home, path)) },
+        { path => (try haoshoku_files.followSettingPath(std.path.join(ctx.home, path))).is_ok() },
+        stockEntries, { path => if stockPath(path) { readText(path) } else { .None } },
+        { path => haoshoku_omarchy.readLiveBar(std.path.join(ctx.home, path)) })
+    let text = haoshoku_omarchy.formatDoctorReport(report)
+    std.sys.Stdio.write_out_no_sigpipe("$text\n") ?? ()
+    haoshoku_omarchy.doctorExitCode(report.findings)
+}
