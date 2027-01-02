@@ -139,12 +139,13 @@ test "URL credentials win over ports, quotes and delimiters" {
         let safe = redactLog("https://user:12${mark}SYNTHALPHA@host/x")
         assert safe.starts_with("https://[REDACTED]") && !safe.contains("SYN")
     }
-    for tail in [".", ", retry", ")", ";", "]", "?ok=1", "#fragment", ":", ">", "}", "|", "`"] {
+    for tail in [".", ", retry", ")", ";", "]", "?ok=1", "#fragment", ":", ">", "}", "|"] {
         let endpoint = "http://localhost:3000$tail"
         assert redactLog(endpoint) == endpoint
     }
-    check_mask(r#"cmd "token=SYNTHALPHA" "--flag" "keep""#, "cmd \"token=[REDACTED]$MASK_NOTICE")
-    check_mask("cmd 'password=SYNTHALPHA' 'keep'", "cmd 'password=[REDACTED]$MASK_NOTICE")
+    assert redactLog("see `http://localhost:3000`, ok") == "see `http://localhost:3000`, ok"
+    check_mask("cmd \"token=SYNTHALPHA\" \"--flag\" \"keep\"\nReady", "cmd \"token=[REDACTED]\nReady")
+    check_mask("cmd 'password=SYNTHALPHA' 'keep'\nReady", "cmd 'password=[REDACTED]\nReady")
     check_mask("token=SYNTHALPHA\x00MODE=one\x00OK=two\x00", "token=[REDACTED] MODE=one OK=two ")
 }
 
@@ -166,7 +167,7 @@ test "SS2 and SS3 consume a single payload in ESC and C1 forms" {
 }
 
 test "words between separate quoted arguments stay hidden after a private value" {
-    check_mask(r#"cmd "token=SYNTHALPHA" retry "keep""#, "cmd \"token=[REDACTED]$MASK_NOTICE")
+    check_mask("cmd \"token=SYNTHALPHA\" retry \"keep\"\nReady", "cmd \"token=[REDACTED]\nReady")
     for s in ["token=' SYNTHALPHA' keep", "Bearer \"abc token=\"SYNTHALPHA keep"] {
         let safe = redactLog(s)
         assert safe.contains("[REDACTED]") && !safe.contains("SYN")
@@ -185,11 +186,12 @@ test "interrupted names and crossing quote spans stay private" {
         ("Bearer ", "\"a Bearer \"hidden SYNTHALPHA\""), ("\"--token\",", "\"a\r\nSYNTHALPHA\",\"ok\"")] {
         check_stop("$label$value", label)
     }
-    // Quotes that open before the value cannot prove where it ends.
+    // The quote around a whole text also ends the value inside it.
     for (before, after) in [("cmd \"token=", "\" --flag=\"keep\""), ("can't use 'password=", "'. retry"),
-        ("{\"msg\":\"bad token=", "\"} exit 22"), ("cmd \"token=", "'\" retry")] {
-        check_stop("${before}SYNTHALPHA$after", before)
+        ("{\"msg\":\"bad token=", "\"} exit 22")] {
+        check_mask("${before}SYNTHALPHA$after\nReady", "$before[REDACTED]\nReady")
     }
+    check_stop("cmd \"token=SYNTHALPHA'\" retry", "cmd \"token=")
     check_mask(r#"cmd \"token=SYNTHALPHA\" \"keep\""#, r#"cmd \"token=[REDACTED]"#)
     for tail in [":", ">", "}", "|", "`"] {
         assert !redactLog("http://u:pa${tail}SYNTHALPHA").contains("SYN")
@@ -226,9 +228,10 @@ test "a possible wrapper closer can independently open a credential" {
 
 test "diagnostic wrappers keep the text before a private value" {
     for (before, after) in [("{\"msg\":\"bad 'token=", "' ok\"} exit 22"), ("{\"msg\":\"bad \\\"token=", "\\\" ok\"} exit 22"),
-        ("cmd \"token=", "'s error\" exit 22"), ("cmd 'token=", "\"s error' exit 22"), ("[ \"token=", "\", \"keep\" ]")] {
+        ("cmd \"token=", "'s error\" exit 22"), ("cmd 'token=", "\"s error' exit 22")] {
         check_stop("${before}SYNTHALPHA$after", before)
     }
+    check_mask("[ \"token=SYNTHALPHA\", \"keep\" ]\nReady", "[ \"token=[REDACTED]\nReady")
     for value in ["\"a\",SYNTHALPHA", "'a']SYNTHALPHA", "\"\" SYNTHALPHA", "'' SYNTHALPHA"] {
         check_mask("password=$value keep\nReady", "password=[REDACTED]\nReady")
     }
