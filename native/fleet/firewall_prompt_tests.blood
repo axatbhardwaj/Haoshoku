@@ -1,0 +1,139 @@
+namespace haoshoku_fleet
+
+priv struct RiskAnswer { answer: Option<haoshoku_runtime.Confirmation>, warned: str, asked: u64 }
+
+/// Ask about one risk with a pretend terminal.
+priv fn askAboutRisk(risk: FirewallRisk, active: bool, isTty: bool, reply: haoshoku_runtime.Confirmation) -> RiskAnswer {
+    let none: Vec<str> = []
+    let warned = std.sync.Mutex.new(move none)
+    let asked = std.sync.Mutex.new(0u64)
+    let answer = firewallRiskConfirm(["100.64.0.1", "fd7a:115c:a1e0::1"], risk, FirewallPromptState { active, isTty }, { message =>
+        warned.with { mut lines => lines.push(message.clone()) }
+    }, { question, initial =>
+        assert !initial && question.contains("turn UFW on")
+        asked.with { mut count => count += 1 }
+        reply
+    })
+    RiskAnswer { answer, warned: std.text.join(std.sync.Mutex.into_inner(move warned), "\n"), asked: std.sync.Mutex.into_inner(move asked) }
+}
+
+priv fn blockedBy(text: str) -> Option<FirewallRule> { .Some(FirewallRule { action: .Deny, family: .Ipv4, text: text.clone() }) }
+
+priv fn warningFor(route: SshRoute, block: Option<FirewallRule>, active: bool) -> str {
+    let run = askAboutRisk(FirewallRisk { route, block: block.clone() }, active, true, .Declined)
+    assert run.asked == 1 && run.warned.contains("ssh 100.64.0.1") && run.warned.contains("second session")
+    run.warned.clone()
+}
+
+test "firewall question says when setup cannot tell how the user is connected" {
+    let text = warningFor(.Unknown, .None, false)
+    assert text.contains("could not tell how you are connected") && !text.contains("SSH connection") && !text.contains("UFW rule")
+}
+
+test "firewall question names a risky address or port" {
+    let address = warningFor(.RiskyAddress, .None, false)
+    assert address.contains("SSH connection does not use a Tailscale address") && !address.contains("port 22")
+    let port = warningFor(.RiskyPort, .None, false)
+    assert port.contains("SSH connection does not use port 22") && port.contains("unless a rule allows it")
+}
+
+test "firewall question shows the rule and when changes take effect" {
+    let on = warningFor(.LocalConsole, blockedBy("22/tcp   DENY   Anywhere"), true)
+    assert on.contains("\"22/tcp   DENY   Anywhere\"") && on.contains("UFW is already on") && on.contains("right away")
+    assert !on.contains("SSH connection") && !on.contains("you are connected")
+    let off = warningFor(.TailscalePort22, blockedBy("ufw deny Mail"), false)
+    assert off.contains("\"ufw deny Mail\"") && off.contains("UFW is off") && !off.contains("right away")
+    let both = warningFor(.Unknown, blockedBy("ufw deny 22/tcp"), true)
+    assert both.contains("could not tell how you are connected") && both.contains("\"ufw deny 22/tcp\"") && !both.contains("SSH connection")
+}
+
+test "firewall question returns the answer and is skipped without a terminal" {
+    let risk = FirewallRisk { route: .Unknown, block: .None }
+    assert askAboutRisk(risk, false, true, .Accepted).answer is .Some(.Accepted)
+    assert askAboutRisk(risk, false, true, .Declined).answer is .Some(.Declined)
+    assert askAboutRisk(risk, false, true, .Cancelled).answer is .Some(.Cancelled)
+    let skipped = askAboutRisk(risk, true, false, .Accepted)
+    assert skipped.answer is .Some(.Declined) && skipped.asked == 0
+    assert skipped.warned.contains("could not tell how you are connected") && skipped.warned.contains("nothing is changed")
+    assert skipped.warned.contains("ssh 100.64.0.1") && skipped.warned.contains("haoshoku --os debian-server")
+}
+
+/// The rules from before this run, as UFW shows them while it is on and as it saves them.
+priv struct QuestionFirewall { active: bool = false, rows: str = "", added: str = "(None)" }
+
+priv struct QuestionRun { outcome: str, steps: str, warned: str }
+
+/// Run the whole firewall step with the question. The steps list questions and commands in order.
+priv fn setupWithQuestion(evidence: RouteEvidence, firewall: QuestionFirewall, isTty: bool, reply: haoshoku_runtime.Confirmation) -> QuestionRun {
+    let none: Vec<str> = []
+    let steps = std.sync.Mutex.new(none.clone())
+    let warned = std.sync.Mutex.new(move none)
+    let outcome = setupFirewall({ argv, options =>
+        assert options.ignoreInput
+        let (allowed, enabled) = steps.with { mut done => (done.contains(ALLOW_TAILNET), done.contains(ENABLE_UFW)) }
+        let rows = firewall.rows.clone()
+        if allowed { rows.push("\nOpenSSH on tailscale0   ALLOW   Anywhere\nOpenSSH (v6) on tailscale0   ALLOW   Anywhere (v6)") }
+        let report = match std.text.join(argv[2..].to_vec(), " ") {
+            "tailscale status --json" => TAILNET_STATUS.clone(),
+            "ip -j address show dev tailscale0" => TAILNET_LINK.clone(),
+            "sudo ufw app info OpenSSH" => ufwProfileText("OpenSSH", "22/tcp"),
+            "sudo ufw status" => if firewall.active || enabled { ufwStatusText(rows) } else { "Status: inactive\n" },
+            "sudo ufw show added" => ufwAddedText(firewall.added),
+            "sudo cat /etc/default/ufw" => "IPV6=yes\n",
+            "sudo cat /etc/ufw/user.rules" => fakeUserRules(allowed, "0.0.0.0/0"),
+            "sudo cat /etc/ufw/user6.rules" => fakeUserRules(allowed, "::/0"),
+            _ => "",
+        }
+        haoshoku_runtime.Outcome { code: if report.is_empty() { 1 } else { 0 }, stdout: report }
+    }, { argv, _ =>
+        steps.with { mut done => done.push(std.text.join(argv, " ")) }
+        haoshoku_runtime.Outcome { code: 0 }
+    }, { message, _ =>
+        steps.with { mut done => done.push(message.clone()) }
+        haoshoku_runtime.Confirmation.Accepted
+    }, evidence, { addresses, risk, active =>
+        firewallRiskConfirm(addresses, risk, FirewallPromptState { active, isTty }, { message =>
+            warned.with { mut lines => lines.push(message.clone()) }
+        }, { _, _ =>
+            steps.with { mut done => done.push("risk question") }
+            reply
+        })
+    })
+    let text = match outcome { .Configured => "configured", .Cancelled => "cancelled", .Incomplete(reason) => reason.clone() }
+    QuestionRun { outcome: text, steps: std.text.join(std.sync.Mutex.into_inner(move steps), ", "), warned: std.text.join(std.sync.Mutex.into_inner(move warned), "\n") }
+}
+
+test "firewall question comes before the first change and a yes is asked only once" {
+    let run = setupWithQuestion(RouteEvidence {}, QuestionFirewall {}, true, .Accepted)
+    assert run.outcome == "configured" && run.steps == "risk question, $ALLOW_TAILNET, $WEB_AND_DEFAULTS, $ENABLE_UFW"
+}
+
+test "firewall runs no command after a no, without a terminal or on Ctrl+C" {
+    for (evidence, added) in [(RouteEvidence {}, "(None)"), (consoleEvidence(), "ufw deny 22/tcp")] {
+        for (isTty, asked) in [(true, "risk question"), (false, "")] {
+            let run = setupWithQuestion(evidence, QuestionFirewall { added: added.clone() }, isTty, .Declined)
+            assert run.steps == asked && run.outcome.contains("not done and nothing was changed") && run.outcome.contains("haoshoku --os debian-server")
+        }
+        let run = setupWithQuestion(evidence, QuestionFirewall { added: added.clone() }, true, .Cancelled)
+        assert run.outcome == "cancelled" && run.steps == "risk question"
+    }
+}
+
+test "firewall asks about a deny below a public allow and never goes on without a terminal" {
+    let rows = "22/tcp   ALLOW   Anywhere\n22/tcp   DENY   Anywhere"
+    let added = "ufw allow 22/tcp\nufw deny 22/tcp"
+    // The connection itself is safe, so the rule is the only reason to ask.
+    let evidence = sshEvidence("100.64.0.9 50000 100.64.0.1 22")
+    for (active, block) in [(false, "ufw deny 22/tcp"), (true, "22/tcp   DENY   Anywhere")] {
+        let no = setupWithQuestion(evidence, QuestionFirewall { active, rows: rows.clone(), added: added.clone() }, true, .Declined)
+        assert no.steps == "risk question" && no.warned.contains("\"$block\"") && !no.warned.contains("SSH connection")
+        assert no.outcome.contains("not done and nothing was changed") && no.outcome.contains("\"$block\"")
+        let skipped = setupWithQuestion(evidence, QuestionFirewall { active, rows: rows.clone(), added: added.clone() }, false, .Accepted)
+        assert skipped.steps.is_empty() && skipped.warned.contains("\"$block\"") && skipped.warned.contains("no terminal")
+        assert skipped.outcome.contains("not done and nothing was changed") && skipped.outcome.contains("haoshoku --os debian-server")
+        // Every command runs after a yes, but setup removes no rule, so the last check still names the deny.
+        let yes = setupWithQuestion(evidence, QuestionFirewall { active, rows: rows.clone(), added: added.clone() }, true, .Accepted)
+        assert yes.steps == "risk question, $ALLOW_TAILNET, $WEB_AND_DEFAULTS, $ENABLE_UFW"
+        assert yes.outcome.contains("\"22/tcp   DENY   Anywhere\" still comes before the rule that allows SSH over Tailscale")
+    }
+}
