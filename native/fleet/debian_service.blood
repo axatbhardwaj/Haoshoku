@@ -77,7 +77,7 @@ pub fn configureDebianT3(inputs: DebianT3Inputs,
     if inputs.uid != 0 && !operator(cli) { warn("Could not verify the Tailscale operator. Check operator access before using Serve.") }
 
     let backupHold = configureDebianDropIns(inputs.home, inputs.uid, tailscale.content, serveBefore,
-        info, warn, mut report.dropIns)
+        tailscale.savedPort, info, warn, mut report.dropIns)
     if backupHold is .Some(reason) { return .Held(report, reason.clone()) }
     if debianManager(inputs.home, cli, desktopPlan, update, runner, mut report) is .Some(reason) {
         return .Held(report, reason.clone())
