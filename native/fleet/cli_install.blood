@@ -7,8 +7,7 @@ pub struct PreparedT3Cli {
     env: Vec<str>,
     warning: Option<str> = .None,
 }
-/// Only Accepted confirms CLI preparation and cleanup. Start service work
-/// after that result, so CLI recovery can never undo a service upgrade.
+/// A service refusal returns Held and leaves the confirmed CLI in place.
 pub enum T3CliPreparation { Accepted(PreparedT3Cli), Held(str) }
 
 priv const CLI_PREREQUISITES: str =
@@ -21,8 +20,10 @@ priv const CLI_SERVICE_REFUSED: str = "The service declined the prepared T3 CLI.
 /// Use the returned absolute executable with the supplied environment when
 /// ~/.local/bin is missing from PATH.
 /// Run both entry points as the owner of the trusted home. Pending CLI changes
-/// recover on the next call. Accept the verified executable immediately,
-/// then configure the service after this function returns Accepted.
+/// recover on the next call. Both confirm a published CLI after alias version
+/// readback and layout validation, then finish backup cleanup before accept.
+/// The temporary accept callback remains until Debian T3 connection wiring
+/// removes it from both entry points.
 pub fn prepareT3Cli(home: str, env: Vec<str>, latest: str,
     runner: (Vec<str>, haoshoku_runtime.Options) -> haoshoku_runtime.Outcome,
     accept: PreparedT3Cli -> bool) -> T3CliPreparation needs { std.sys.Fs } {
@@ -30,9 +31,8 @@ pub fn prepareT3Cli(home: str, env: Vec<str>, latest: str,
 }
 
 /// The Arch caller provides a fresh identity check before filesystem effects.
-/// Accept the verified CLI before doing service work. The callback runs
-/// while CLI backups are still available. Wait for Accepted before starting
-/// the service. Surface the optional warning for a shadowed packaged CLI.
+/// As on Debian, accept runs after CLI confirmation and cleanup.
+/// Surface the optional warning for a shadowed packaged CLI.
 pub fn prepareArchT3Cli(home: str, ambient: Vec<str>, latest: str, guard: () -> bool,
     runner: (Vec<str>, haoshoku_runtime.Options) -> haoshoku_runtime.Outcome,
     accept: PreparedT3Cli -> bool) -> T3CliPreparation needs { std.sys.Fs } {
@@ -79,13 +79,14 @@ priv fn prepareCli(home: str, ambient: Vec<str>, latest: str, arch: Option<ArchC
 
     if !cliLayoutUnchanged(paths, lock) { return .Held(CLI_LAYOUT_GUIDANCE) }
     if !guard() { return .Held(CLI_IDENTITY_GUIDANCE) }
-    let result = activateCli(paths, before, selection, npm, env, latest, guard, runner, accept)
+    let result = activateCli(paths, before, selection, npm, env, latest, guard, runner)
         ?? .Held("T3 CLI publication failed. Verify ~/.local permissions and keep bin and lib/node_modules on the staging filesystem.")
     if !cliLayoutUnchanged(paths, lock) { return .Held(CLI_RECOVERY_GUIDANCE) }
     if result is .Accepted {
         markCliAccepted(paths) catch { std.sys.IoError { .. } => return .Held(CLI_RECOVERY_GUIDANCE) }
     }
     recoverCli(paths) catch { std.sys.IoError { .. } => return .Held(CLI_RECOVERY_GUIDANCE) }
+    if result is .Accepted(cli) && !accept(cli) { return .Held(CLI_SERVICE_REFUSED) }
     result
 }
 
@@ -105,8 +106,8 @@ priv fn cliNpmTool(env: Vec<str>, arch: bool,
 
 priv fn activateCli(paths: CliPaths, before: CliLive, selection: CliSelection, npm: Option<str>,
     env: Vec<str>, latest: str, guard: () -> bool,
-    runner: (Vec<str>, haoshoku_runtime.Options) -> haoshoku_runtime.Outcome,
-    accept: PreparedT3Cli -> bool) -> T3CliPreparation needs { std.sys.Fs } fails { std.sys.IoError } {
+    runner: (Vec<str>, haoshoku_runtime.Options) -> haoshoku_runtime.Outcome)
+    -> T3CliPreparation needs { std.sys.Fs } fails { std.sys.IoError } {
     let prefix = paths.prefix
     ensureCliDirectory(prefix)?
     ensureCliDirectory("$prefix/bin")?
@@ -155,9 +156,7 @@ priv fn activateCli(paths: CliPaths, before: CliLive, selection: CliSelection, n
     let warning: Option<str> = if selection is .Npm(_, shadow) {
         cliShadowWarning(shadow, alias, version)
     } else { .None }
-    let cli = PreparedT3Cli { executable: alias, latest: latest.clone(), version, env: env.clone(), warning }
-    if !accept(cli) { return .Held(CLI_SERVICE_REFUSED) }
-    .Accepted(cli)
+    .Accepted(PreparedT3Cli { executable: alias, latest: latest.clone(), version, env: env.clone(), warning })
 }
 
 priv fn stagedCli(paths: CliPaths, stage: str, latest: str, previous: Vec<str>, env: Vec<str>,
