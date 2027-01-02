@@ -34,8 +34,8 @@ priv fn rootFileLayout(target: RootFileTarget) -> RootFileLayout {
         .Fail2banJail => ("/etc/fail2ban", "jail.local", "0644", "haoshoku-fail2ban"),
     }
     let postCheckArgv: Option<Vec<str>> = match target {
-        .LogindLidPolicy => .Some(["systemd-analyze", "cat-config", "systemd/logind.conf"]),
-        .Fail2banJail => .Some(["fail2ban-client", "-t"]),
+        .LogindLidPolicy => .Some(["timeout", "--kill-after=5", "60", "systemd-analyze", "--no-pager", "cat-config", "systemd/logind.conf"]),
+        .Fail2banJail => .Some(["timeout", "--kill-after=5", "60", "fail2ban-client", "-t"]),
         .SplitLockRule => .None,
     }
     // The dot prefix and .new suffix keep the sibling outside config discovery.
@@ -294,7 +294,7 @@ pub fn installRootFile(spec: RootFileSpec, tmpDir: str, which: str -> bool,
         return .Failed
     }
     let tools: Vec<str> = if layout.mode == "0440" { ["cmp", "stat", "head", "sudo"] } else { ["cmp", "stat", "head", "sudo", "chmod"] }
-    if layout.postCheckArgv is .Some(argv) { tools.push(argv[0].clone()) }
+    if layout.postCheckArgv is .Some(argv) { tools.push(argv[0].clone()); tools.push(argv[3].clone()) }
     for tool in tools {
         if which(tool) { continue }
         warn("$tool is required to configure the ${spec.label}; not installed.")
@@ -313,7 +313,7 @@ pub fn installRootFile(spec: RootFileSpec, tmpDir: str, which: str -> bool,
             let logMode: RootFileLogMode = if output is .Capture { .OmitCapturedOutput }
                 else if output is .Quiet && (args[0] == "test" || args[0] == "cmp") { .Probe }
                 else { .LogFailureOutput }
-            runner(argv, haoshoku_runtime.Options { stdout: output, stderr }, logMode)
+            runner(argv, haoshoku_runtime.Options { stdout: output, stderr, timeoutMs: if output is .Capture && args[0] == "timeout" { 70_000 } else { 0 } }, logMode)
         }, postCheckPasses, info, warn)
     } catch { std.sys.IoError { .. } => { warn("Could not stage the ${spec.label}; not installed."); .Failed } }
 }
