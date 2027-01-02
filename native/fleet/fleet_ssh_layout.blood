@@ -99,7 +99,8 @@ priv fn readFleetSshFile(path: str, step: str) -> FleetSshFile
 
 /// Whether this user can write the file itself. A writable folder would still allow replacing it. Opening
 /// changes nothing. A read-only mount and a file protected from changes count as well.
-priv fn fleetSshWritable(path: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+/// A mode is set on the very file that was opened, so never on one that became read-only before.
+priv fn fleetSshWritable(path: str, mode: Option<u32> = .None) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
     let fd = std.sys.Fs.open(path, .ReadWriteNoFollow) catch {
         std.sys.IoError { kind, .. } => {
             if kind is .Denied || kind is .NotPermitted { return false }
@@ -107,8 +108,13 @@ priv fn fleetSshWritable(path: str) -> bool needs { std.sys.Fs } fails { std.sys
             fail std.sys.io(kind, path)
         },
     }
-    std.sys.Fs.close(move fd)?
+    defer std.sys.Fs.close(move fd)?
+    if mode is .Some(bits) && std.sys.Fs.stat_fd(fd)?.mode.to_u32() & 0o777 != bits { std.sys.set_file_mode(fd, bits)? }
     true
+}
+
+priv fn behindFleetSshLink(file: FleetSshFile) -> str {
+    if file.target == file.path { "" } else { " The file behind it is ${file.target}." }
 }
 
 /// What the user has to do about a config that setup may not write. Names the file behind a link.
@@ -116,8 +122,8 @@ priv fn readOnlyFleetSshConfig(file: FleetSshFile, held: Option<str>) -> str {
     let skipped = "Skipped ${file.path}: it is read-only for this user, so it was left alone"
     let line = "By hand, add the line Include $FLEET_SSH_FRAGMENT. It must come first in the file and appear only once, in this spelling"
     let note = held.clone() ?? "$skipped. $line. Then retry haoshoku --fleet-ssh."
-    if file.target != file.path { note.push(" The file behind it is ${file.target}.") }
-    "$note Fleet SSH is not finished and the generated files are not in use until then."
+    let unused = "Without an Include that loads them, the generated files are not in use."
+    "$note${behindFleetSshLink(file)} Fleet SSH is not finished. $unused"
 }
 
 priv fn fleetSshBytes(file: FleetSshFile) -> Option<Vec<u8>> {
