@@ -41,14 +41,15 @@ test "firewall refuses malformed addresses, ports and protocols in both views" {
     for to in ["203.0.113.5/33 80/tcp", "2001:db8::5/129 80/tcp", "203.0.113.5/garbage 80/tcp", "2001:db8::5/64/extra 80/tcp", "203.0.113.5/24/8 80/tcp",
         "banana 80/tcp", "203.0.113.05 80/tcp", "203.0.113.0/33/udp", "2001:db8::/129/esp", "2001:db8::/64/udp/extra", "Anywhere/icmp", "Anywhere/UDP",
         "Anywhere/", "Anywhere/ipv6 (v6)", "2001:db8::/64/igmp", "22/esp", "0/tcp", "70000/udp", "25:20/tcp", "Web/udp"] {
-        assert ufwRefused(ufwActiveAnswer("$to   ALLOW   Anywhere"))
+        for action in ["ALLOW", "DENY"] { assert ufwRefused(ufwActiveAnswer("$to   $action   Anywhere")) }
     }
-    for row in ["Anywhere/gre   ALLOW   22/gre", "Anywhere   ALLOW   53/extra", "22/tcp   ALLOW   53/udp"] { assert ufwRefused(ufwActiveAnswer(row)) }
+    for row in ["Anywhere/gre   ALLOW   22/gre", "Anywhere   ALLOW   53/extra", "22/tcp   ALLOW   53/udp"] { assert ufwRefused(ufwActiveAnswer(row)) && ufwRefused(ufwActiveAnswer(row.replace("ALLOW", "REJECT"))) }
     for rule in ["to banana port 80 proto tcp", "to 203.0.113.5/33 port 80 proto tcp", "to 2001:db8::5/129 port 80", "from 203.0.113.5/x to any port 80",
         "from banana to any port 80", "to 203.0.113.05 port 80", "to 2001:db8::/129 proto esp", "to 2001:db8::/64 proto extra", "to any proto udp proto extra",
         "to any proto icmp", "to any proto UDP", "to any proto", "to 2001:db8::/64 proto ipv6", "from 2001:db8::/64 proto igmp", "to any port 22 proto esp",
         "from any port 22 to any proto gre", "to any port 22/udp proto tcp", "to any port 22/tcp proto udp", "from any port 53/tcp to any proto udp",
-        "to any port 0", "to any port 25:20 proto udp", "to any port 65536", "to any app OpenSSH", "to any app OpenSSH proto udp", "22/esp", "0/tcp"] {
-        assert ufwRefused(ufwSavedAnswer("ufw allow $rule"))
+        "to any port 0", "to any port 25:20 proto udp", "to any port 65536", "to any app OpenSSH proto udp", "22/esp", "0/tcp"] {
+        for action in ["allow", "deny"] { assert ufwRefused(ufwSavedAnswer("ufw $action $rule")) }
     }
+    assert ufwRefused(ufwSavedAnswer("ufw allow to any app OpenSSH"))
 }
