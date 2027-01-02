@@ -1,0 +1,155 @@
+namespace haoshoku_omarchy
+
+pub struct PluginSetupRequest {
+    home: str,
+    env: Vec<str> = [],
+    cwd: str = "",
+    catalog: PluginCatalogSource = .Packaged,
+    version: haoshoku_shared.OmarchyProbe = .Unattempted,
+}
+
+pub struct PluginAuthItem { id: str, requirement: str }
+
+/// Installing `id` should have disabled `targetId`, which is still enabled.
+pub struct PluginDisableFailure { id: str, targetId: str }
+
+/// Each list holds plugin ids in catalog order.
+pub struct PluginSetupResult {
+    refusal: Option<str> = .None,
+    snapshotUnavailable: bool = false,
+    installed: Vec<str> = [],
+    enabled: Vec<str> = [],
+    alreadyReady: Vec<str> = [],
+    failed: Vec<str> = [],
+    configured: Vec<str> = [],
+    configureFailed: Vec<PluginDisableFailure> = [],
+    manualAuthChecklist: Vec<PluginAuthItem> = [],
+}
+
+/// The whole deployment failed. Single plugin failures are in the result instead.
+pub struct PluginSetupError { message: str }
+
+priv const MEETING_RECORDER_PLUGIN: str = "jankeesvw.meeting-recorder"
+
+priv fn printPluginChecklist(checklist: Vec<PluginAuthItem>, info: str -> ()) {
+    if checklist.is_empty() { return }
+    info("Omarchy plugins needing manual auth:")
+    for item in checklist { info("  - ${item.id}: ${item.requirement}") }
+}
+
+/// Returns why the plugin could not be installed.
+priv fn installPlugin(plugin: PluginSpec, home: str, run: Vec<str> -> haoshoku_runtime.Outcome) -> Option<str>
+    needs { std.sys.Fs } {
+    let id = plugin.id
+    let added = match plugin.source {
+        .Remote(url) => run(["omarchy", "plugin", "add", url.clone(), "--enable", "--yes"]),
+        .Local(source) => {
+            let link = linkLocalPlugin(home, id, source) catch {
+                std.sys.IoError { kind, path } => return .Some("install failed ($path: ${kind.message()})"),
+            }
+            if link == .SourceMissing {
+                return .Some("local path $source is missing (install its package first)")
+            }
+            // Enabling reports whether the shell found the plugin.
+            let _ = run(["omarchy-shell", "shell", "rescanPlugins"])
+            run(["omarchy", "plugin", "enable", id.clone()])
+        },
+    }
+    if appearanceCommandOk(added) { return .None }
+    .Some("install failed (exit code ${added.code})")
+}
+
+/// Runs only after a fresh install, so a widget the user turned back on stays on.
+priv fn disableReplacedPlugins(plugin: PluginSpec, enabledBefore: Map<str, bool>, mut result: PluginSetupResult,
+    run: Vec<str> -> haoshoku_runtime.Outcome, warn: str -> ()) {
+    let .Some(targets) = plugin.disableOnInstall else { return }
+    let id = plugin.id
+    let complete = true
+    for target in targets {
+        if !(enabledBefore.get(target) ?? false) { continue }
+        if appearanceCommandOk(run(["omarchy", "plugin", "disable", target.clone()])) { continue }
+        complete = false
+        result.configureFailed.push(PluginDisableFailure { id: id.clone(), targetId: target.clone() })
+        warn("Omarchy plugin $id disableOnInstall action failed for $target — keeping the installed plugin.")
+    }
+    if complete { result.configured.push(id.clone()) }
+}
+
+priv fn reconcilePlugins(plugins: Vec<PluginSpec>, home: str, enabledBefore: Map<str, bool>,
+    mut result: PluginSetupResult, run: Vec<str> -> haoshoku_runtime.Outcome, success: str -> (), warn: str -> ())
+    needs { std.sys.Fs } {
+    for plugin in plugins {
+        let id = plugin.id
+        match enabledBefore.lookup(id) {
+            .Some(true) => result.alreadyReady.push(id.clone()),
+            .Some(false) => {
+                let enabled = run(["omarchy", "plugin", "enable", id.clone()])
+                if appearanceCommandOk(enabled) {
+                    success("Enabled Omarchy plugin $id.")
+                    result.enabled.push(id.clone())
+                } else {
+                    warn("Omarchy plugin $id enable failed (exit code ${enabled.code}) — continuing.")
+                    result.failed.push(id.clone())
+                }
+            },
+            .None => {
+                if installPlugin(plugin, home, run) is .Some(reason) {
+                    warn("Omarchy plugin $id $reason — continuing.")
+                    result.failed.push(id.clone())
+                } else {
+                    success("Installed Omarchy plugin $id.")
+                    result.installed.push(id.clone())
+                    disableReplacedPlugins(plugin, enabledBefore, mut result, run, warn)
+                }
+            },
+        }
+    }
+}
+
+/// Install and enable the catalog's plugins. Plugins are never removed, and one
+/// plugin's failure does not stop the others. The runner owns execution.
+pub fn configureOmarchyPlugins(request: PluginSetupRequest,
+    runner: (Vec<str>, haoshoku_runtime.Options) -> haoshoku_runtime.Outcome,
+    info: str -> (), success: str -> (), warn: str -> ()) -> PluginSetupResult
+    needs { std.sys.Fs, std.sys.Process } fails { PluginSetupError } {
+    if haoshoku_shared.checkOmarchyV4(request.version, request.env, runner, warn) is .Refused(message) {
+        return PluginSetupResult { refusal: .Some(message.clone()) }
+    }
+    let plugins = loadPluginCatalog(request.catalog) catch {
+        PluginCatalogError { message } => fail PluginSetupError { message },
+    }
+    let result = PluginSetupResult {}
+    for plugin in plugins {
+        if plugin.manualAuth is .Some(requirement) {
+            result.manualAuthChecklist.push(PluginAuthItem { id: plugin.id.clone(), requirement: requirement.clone() })
+        }
+    }
+
+    // A repeated id keeps its last state.
+    let enabledBefore: Map<str, bool> = Map.new()
+    match readPluginSnapshot(request.env, request.cwd, runner) {
+        .Unavailable(issue) => {
+            warn("SKIPPING ALL OMARCHY PLUGIN WORK: ${pluginSnapshotFailure(issue)}. No plugin add, enable, or disable actions were attempted.")
+            printPluginChecklist(result.manualAuthChecklist, info)
+            result.snapshotUnavailable = true
+            return result
+        },
+        .Ready(inventory) => {
+            for state in inventory.entries { enabledBefore.insert(state.id.clone(), state.enabled == .Some(true)) }
+        },
+    }
+
+    reconcilePlugins(plugins, request.home, enabledBefore, mut result,
+        { argv => haoshoku_shared.runOmarchy(argv, request.env, request.cwd, runner) }, success, warn)
+
+    if result.installed.contains(MEETING_RECORDER_PLUGIN) || result.enabled.contains(MEETING_RECORDER_PLUGIN) ||
+        result.alreadyReady.contains(MEETING_RECORDER_PLUGIN) {
+        let _ = ensureMeetingRecorderSuperwhisperAction(request.home) catch {
+            std.sys.IoError { kind, path } => fail PluginSetupError {
+                message: "Cannot update the Meeting Recorder config $path: ${kind.message()}",
+            },
+        }
+    }
+    printPluginChecklist(result.manualAuthChecklist, info)
+    result
+}
