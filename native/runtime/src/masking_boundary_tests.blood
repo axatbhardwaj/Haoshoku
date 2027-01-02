@@ -187,3 +187,44 @@ test "a closed backtick command keeps the next line readable" {
         check_mask("$before$after\nnext", "$before[REDACTED]\nnext", ["SYN", "VAL"])
     }
 }
+
+test "a value with a leading separator hides the rest of its line and later lines" {
+    for (shown, rest) in [("password:", "&tok SYNTH_VAL"), ("token=", "&token=a SYNTH_VAL"), ("password=", ";a SYNTH_VAL"),
+        ("--token ", ";a SYNTH_VAL"), ("token =\t", ";a SYNTH_VAL"), ("password=\n\n", ";a SYNTH_VAL")] {
+        check_mask("$shown$rest\nReady", "$shown[REDACTED]$MASK_NOTICE", ["SYN", "VAL"])
+        check_mask("$shown$rest".replace(" SYNTH_VAL", "\nfirst SYNTH_VAL"), "$shown[REDACTED]$MASK_NOTICE", ["fir", "SYN", "VAL"])
+    }
+    check_mask("--password \n= ; first SYNTH_VAL\nReady", "--password \n[REDACTED] ; [REDACTED]$MASK_NOTICE", ["fir", "SYN", "VAL"])
+    // An earlier value on the same run does not hide where this one starts.
+    check_mask("A=1\x00API_TOKEN=a\nb token=c\x00SYNTH_VAL ok", "A=1 API_TOKEN=[REDACTED]\n[REDACTED] ok", ["SYN", "VAL"])
+    for mark in ["&", ";"] {
+        check_mask("token=abc;password=${mark}mno SYNTH_VAL", "token=[REDACTED]$MASK_NOTICE", ["abc", "mno", "SYN", "VAL"])
+        check_mask("token=abc;password=${mark}mno\nSYNTH_VAL", "token=[REDACTED]$MASK_NOTICE", ["abc", "mno", "SYN", "VAL"])
+    }
+}
+
+test "an option value missing right after its equals sign withholds what follows" {
+    for option in ["--token=", "--password="] {
+        for gap in [" ", "\t", "  ", "\x1b[0m "] {
+            let shown = gap.replace("\x1b[0m", "")
+            check_mask("run $option$gap!vault SYNTH_VAL", "run $option$shown[REDACTED]$MASK_NOTICE", ["vau", "SYN", "VAL"])
+            check_mask("run $option${gap}first\nsecond SYNTH_VAL", "run $option$shown[REDACTED]$MASK_NOTICE", ["fir", "SYN", "VAL"])
+        }
+        for gap in ["\n", "\r\n", "\x1b[0m\n"] {
+            check_mask("run $option${gap}first SYNTH_VAL\nSYNTH_VAL", "run $option$MASK_NOTICE", ["fir", "SYN", "VAL"])
+        }
+        // Terminal codes can swallow the whole option, so nothing precedes the value.
+        let swallowed = "\x1bO-\x1bO-\x1bOt\x1bOo\x1bOk\x1bOe\x1bOn\x1bO="
+        for gap in ["", " "] { check_mask("$swallowed${gap}SYNTH_VAL", if gap.is_empty() { "[REDACTED]" } else { " [REDACTED]$MASK_NOTICE" }) }
+        check_mask("run $option", "run $option", [])
+        check_mask("run ${option}SYNTH_VAL keep\nReady", "run $option[REDACTED] keep\nReady", ["SYN", "VAL"])
+    }
+}
+
+test "URL parameters hide a private value and keep the next line" {
+    for lead in ["", "https://api.test/"] {
+        check_mask("$lead?token=SYNTH_VAL&ok=1 keep\nnext", "$lead?token=[REDACTED] keep\nnext", ["SYN", "VAL"])
+        check_mask("$lead?ok=1&token=SYNTH_VAL keep\nnext", "$lead?ok=1&token=[REDACTED] keep\nnext", ["SYN", "VAL"])
+        check_mask("$lead?token=&user=x keep\nnext", "$lead?token=[REDACTED]$MASK_NOTICE", ["user"])
+    }
+}
