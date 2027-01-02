@@ -175,7 +175,6 @@ pub fn syncWorktreeCleanup(home: str, projectRoot: str, runner: Vec<str> -> Clea
 
 priv struct CleanupSnapshot {
     dest: str,
-    label: str,
     bytes: Vec<u8>,
     mode: u32,
 }
@@ -186,29 +185,26 @@ priv fn captureCleanupFile(src: str, dest: str, warn: str -> (), mut complete: b
     let source = haoshoku_files.inspectSettingPath(src)?
     let .Live(stat) = source.state else { fail std.sys.io(.Invalid, src) }
     let bytes = haoshoku_files.readSettingFile(source.target, stat)?
-    let target = dest.clone()
-    let label = dest.clone()
-    if haoshoku_files.inspectPresentSettingPath(dest)? is .Some(previous) {
-        if haoshoku_files.sameSettingDestination(source, previous) { fail std.sys.io(.Invalid, "$src and $dest resolve to the same file") }
-        if previous.state is .Live(other) && haoshoku_files.readSettingFile(previous.target, other)? == bytes { return .None }
-        if !previous.links.is_empty() {
-            label = "$dest (linked to ${previous.target})"
-            target = previous.target.clone()
+    let copy = CleanupSnapshot { dest: dest.clone(), bytes, mode: haoshoku_files.settingMode(stat) | 0o200 }
+    let .Some(entry) = haoshoku_files.settingEntry(dest)? else { return .Some(copy) }
+    let alias = "$src and $dest resolve to the same file"
+    if entry.kind is .Symlink {
+        if (try haoshoku_files.followSettingPath(dest)).ok() is .Some(other) && other.kind is .File {
+            if haoshoku_files.sameSettingEntry(stat, other) { fail std.sys.io(.Invalid, alias) }
+            let current = try haoshoku_files.readSettingFile(std.sys.Fs.resolve(dest)?, other)
+            if current.ok() is .Some(data) && data == copy.bytes { return .None }
         }
-        if !haoshoku_files.settingWritable(previous)? {
-            warn("Skipped worktree-cleanup checkout file $label because it is read-only.")
-            complete = false
-            return .None
-        }
+        let target = std.sys.Fs.read_link(dest)?
+        warn("Skipped linked worktree-cleanup checkout file $dest (linked to $target).")
+    } else {
+        let previous = haoshoku_files.inspectSettingPath(dest)?
+        if haoshoku_files.sameSettingDestination(source, previous) { fail std.sys.io(.Invalid, alias) }
+        if previous.state is .Live(other) && haoshoku_files.readSettingFile(previous.target, other)? == copy.bytes { return .None }
+        if haoshoku_files.settingWritable(previous)? { return .Some(copy) }
+        warn("Skipped worktree-cleanup checkout file $dest because it is read-only.")
     }
-    .Some(CleanupSnapshot { dest: target, label, bytes, mode: haoshoku_files.settingMode(stat) })
-}
-
-priv fn writeCleanupSnapshot(move fd: std.os.Fd, bytes: [u8], mode: u32)
-    needs { std.sys.Fs } fails { std.sys.IoError } {
-    defer std.sys.Fs.close(move fd)?
-    std.sys.Fs.write_all(fd, bytes)?
-    std.sys.set_file_mode(fd, mode)?
+    complete = false
+    .None
 }
 
 /// Snapshot live files into the checkout after validating all source and destination pairs.
@@ -230,11 +226,15 @@ pub fn backupWorktreeCleanup(home: str, projectRoot: str, info: str -> (), warn:
         let stage = std.sys.AtomicFile.create(copy.dest, 0o600)?
         let (temp, fd) = stage.into_parts()
         errdefer std.sys.Fs.remove_os(temp) ?? ()
-        writeCleanupSnapshot(move fd, copy.bytes, copy.mode)?
+        {
+            defer std.sys.Fs.close(move fd)?
+            std.sys.Fs.write_all(fd, copy.bytes)?
+            std.sys.set_file_mode(fd, copy.mode)?
+        }
         std.sys.Fs.rename_os(temp, std.path.OsPath.from_str(copy.dest))?
-        info("Backed up ${copy.label}")
+        info("Backed up ${copy.dest}")
     }
     if complete { success("worktree-cleanup backed up to configs/worktree-cleanup/") }
-    else { warn("Worktree-cleanup backup is incomplete. Read-only checkout files were skipped.") }
+    else { warn("Worktree-cleanup backup is incomplete. See skipped checkout files above.") }
     complete
 }
