@@ -125,5 +125,13 @@ test "dictation checks Omarchy v4 only after retirement and warns once on refusa
             assert trace.warnings == [haoshoku_shared.OMARCHY_V4_REFUSAL]
             assert trace.result.message == .Some(haoshoku_shared.OMARCHY_V4_REFUSAL)
         }
+
+        let clipped = dictationTestFixture(tmp.path(), DictationFixture {
+            version: haoshoku_runtime.Outcome { code: 0, stdout: "4.6.1", stdoutCapped: true },
+        })
+        assert !clipped.result.ok && clipped.result.desktop == .Some(false)
+        assert clipped.calls == DICTATION_TEST_COMMANDS.slice(0, 5)
+        let .Some(message) = clipped.result.message else { assert false; return }
+        assert message.contains("output was too long") && clipped.warnings == [message.clone()]
     }
 }
