@@ -1,0 +1,165 @@
+namespace haoshoku_desktop
+
+@derive(Copy)
+priv enum DiscordSettingsError { InvalidJson, BackupAlias, ClosedFolder, ReadOnly }
+
+@derive(Copy)
+enum DiscordSettingsOutcome { Updated, Invalid, ReadOnly }
+
+fn configureDiscordSettings(path: str, enabledThemes: Vec<str>, client: str,
+    backupDirectories: Vec<str>, warn: str -> ()) -> DiscordSettingsOutcome
+    needs { std.sys.Fs, std.sys.Clock, std.os.Libc } fails { std.sys.IoError } {
+    let parent = haoshoku_files.settingParent(path)?
+    let result = try {
+        // Keep the CLI's settings-directory creation before a missing-file write.
+        std.sys.Fs.make_dir_all(parent)?
+        haoshoku_files.updateSetting(path, haoshoku_files.SettingOptions {
+            publication: .InPlace, backup: .None,
+        }) { input => editDiscordSetting(input, path, parent, enabledThemes, backupDirectories)? }?
+    } catch {
+        DiscordSettingsError.InvalidJson | std.Malformed { .. } | std.json.Bad { .. } => {
+            warn("Invalid $client settings; expected a readable JSON object within the nesting limit. Settings left unchanged.")
+            return .Invalid
+        },
+        DiscordSettingsError.BackupAlias => {
+            warn("Could not update $client settings at $path: the path leads to a Discord theme backup.")
+            return .Invalid
+        },
+        DiscordSettingsError.ReadOnly => {
+            let target = std.sys.Fs.resolve(path) ?? path.clone()
+            warn("Skipping $client settings update at $path because $target is read-only.")
+            return .ReadOnly
+        },
+        DiscordSettingsError.ClosedFolder => {
+            warn("Skipping $client settings update because its folder $parent is not writable.")
+            return .ReadOnly
+        },
+        std.sys.IoError { kind, path: failed } => {
+            let reason = kind.message()
+            warn("Could not update $client settings at $path: $reason.")
+            if kind is .Denied || kind is .NotPermitted || kind is .NotDir { return .Invalid }
+            fail std.sys.io(kind, failed)
+        },
+    }
+    match result {
+        .Unchanged | .Written { .. } => .Updated,
+        .Denied { target } => {
+            warn("Skipping $client settings update at $path because ${target ?? path} is read-only.")
+            .ReadOnly
+        },
+        .Refused(refused) => {
+            let reason = match refused.reason {
+                .BrokenChain => "the link chain ends at a missing file",
+                .Loop => "the path contains a symbolic link loop",
+                .InaccessibleFolder => "the folder cannot be accessed",
+                .NotRegularFile => "the target is not a regular file",
+                .BackupAlias => "the path leads to a backup",
+            }
+            warn("Could not update $client settings at $path: $reason (${refused.path}).")
+            .Invalid
+        },
+        .ChangedSinceRead { target, .. } => {
+            warn("Could not update $client settings at $path: $target changed while it was being read.")
+            .Invalid
+        },
+        .WriteFailed { target, kind, .. } => {
+            warn("Could not write $client settings at $target: ${kind.message()}.")
+            fail std.sys.io(kind, target)
+        },
+    }
+}
+
+priv fn editDiscordSetting(input: haoshoku_files.SettingInput, path: str, parent: str,
+    enabledThemes: Vec<str>, backupDirectories: Vec<str>) -> Option<Vec<u8>>
+    needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError, std.Malformed, std.json.Bad, DiscordSettingsError } {
+    if input.location.isLink && discordSettingsBackupAlias(path, backupDirectories)? {
+        fail DiscordSettingsError.BackupAlias
+    }
+    if !(input.location.kind is .Live) {
+        return .Some(std.bytes.of_str(newDiscordSettings(enabledThemes)))
+    }
+    let text = std.text.from_utf8(input.before)?
+    let updated = discordSettingsText(text, enabledThemes)?
+    if updated == text { return .None }
+    // Shared in-place publication needs no directory write. CM deliberately
+    // skips ordinary settings in a closed folder but preserves linked writes.
+    if !input.location.isLink && !discordFolderWritable(parent) {
+        fail DiscordSettingsError.ClosedFolder
+    }
+    if (input.location.mode ?? 0) & 0o222 == 0 { fail DiscordSettingsError.ReadOnly }
+    .Some(std.bytes.of_str(updated))
+}
+
+priv fn discordFolderWritable(path: str) -> bool needs { std.os.Libc } {
+    let cwd = std.os.DirFd.from_raw(std.os.AT_FDCWD)
+    let writable = cwd.access_bytes(path, 3) // POSIX W_OK | X_OK
+    let _ = std.os.DirFd.into_raw(move cwd)
+    writable
+}
+
+// Files validates the chain itself. Discord only checks its extra backup
+// directory namespace, including intermediate entries that point elsewhere.
+priv fn discordSettingsBackupAlias(path: str, directories: Vec<str>) -> bool
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let protected: Vec<str> = []
+    for directory in directories {
+        protected.push(std.path.normalize(directory))
+        let physical: Option<str> = try std.sys.Fs.resolve(directory)
+        if physical is .Some(root) { protected.push(root) }
+    }
+    let hop = path.clone()
+    for _ in 0..=40 {
+        let physical = haoshoku_files.physicalSettingEntry(hop)?
+        for root in protected {
+            if physical.starts_with("$root/") { return true }
+        }
+        let entry = haoshoku_files.settingEntry(physical)?
+        if !(entry is .Some(file) && file.kind is .Symlink) { return false }
+        let link = std.sys.Fs.read_link(physical)?
+        hop = if link.starts_with("/") { link.clone() }
+            else { std.path.join(haoshoku_files.settingParent(physical)?, link) }
+    }
+    false
+}
+priv fn newDiscordSettings(themes: Vec<str>) -> str {
+    let value = if themes.is_empty() {
+        "[]"
+    } else {
+        let entries: Vec<str> = []
+        for theme in themes { entries.push("\t\t${std.json.encode(theme)}") }
+        "[\n${std.text.join(entries, ",\n")}\n\t]"
+    }
+    "{\n\t\"enabledThemes\": $value\n}\n"
+}
+
+priv fn discordSettingsText(settings: str, enabledThemes: Vec<str>) -> str
+    fails { DiscordSettingsError, std.json.Bad } {
+    let replacement = std.json.encode(enabledThemes)
+    discordPatchJson(settings, "enabledThemes", replacement, { current =>
+        if (try std.json.decode<Vec<str>>(current)) is .Ok(themes) { themes == enabledThemes } else { false }
+    })?
+}
+
+/// Replace the effective top-level field's value, or insert one field. Validate
+/// the whole object first and use spans so unowned values are never re-encoded.
+priv fn discordPatchJson(settings: str, key: str, replacement: str, sameValue: str -> bool) -> str
+    fails { DiscordSettingsError, std.json.Bad } {
+    if !isDiscordJsonObject(settings)? { fail DiscordSettingsError.InvalidJson }
+    let fields = std.json.Cursor.new(settings)
+    let last: Option<u64> = .None
+    let value: Option<(u64, u64)> = .None
+    while fields.next_field()? is .Some(field) {
+        let end = fields.offset()
+        last = .Some(end)
+        if field.key_eq(key) { value = .Some((end - field.value.raw()?.len(), end)) }
+    }
+    if value is .Some((start, end)) {
+        let .Some(current) = settings.get_view(start, end) else { fail DiscordSettingsError.InvalidJson }
+        if sameValue(current.to_owned()) { return settings.clone() }
+        return "${settings[..start]}$replacement${settings[end..]}"
+    }
+    let bytes = std.bytes.of_str(settings)
+    let insert = last.unwrap_or(std.json.skip_ws(bytes.view_of(), 0) + 1)
+    let separator = if last.is_some() { ", " } else { "" }
+    "${settings[..insert]}$separator${std.json.encode(key)}:$replacement${settings[insert..]}"
+}
