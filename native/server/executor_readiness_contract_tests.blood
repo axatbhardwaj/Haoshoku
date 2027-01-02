@@ -1,0 +1,156 @@
+namespace haoshoku_server
+
+priv fn paddedJson(baseJson: str, targetBytes: u64) -> str {
+    let prefix = "${baseJson[0..baseJson.len() - 1]},\"padding\":\""
+    let suffix = "\"}"
+    let remaining = targetBytes - prefix.len() - suffix.len()
+    let pairs = remaining / 2
+    let rem = remaining % 2
+    let pad = "${"é".repeat(pairs)}${"x".repeat(rem)}"
+    let out = "$prefix$pad$suffix"
+    assert out.len() == targetBytes
+    out
+}
+
+test "verifyExecutorReady enforces exact 16384B pass vs 16385B fail on all four endpoints" {
+    provide { std.sys.Host } {
+        let targets: Vec<(str, str)> = [
+            ("http://127.0.0.1:4788/api/health", OK_HEALTH),
+            ("http://127.0.0.1:4788/.well-known/oauth-authorization-server", okMetadata(TEST_ORIGIN)),
+            ("$TEST_ORIGIN/api/health", OK_HEALTH),
+            ("$TEST_ORIGIN/.well-known/oauth-authorization-server", okMetadata(TEST_ORIGIN)),
+        ]
+        for (target, base) in targets {
+            for (size, expected) in [(16384u64, true), (16385u64, false)] {
+                let body = paddedJson(base, size)
+                let files: Vec<str> = []
+                let hit = false
+                let ok = verifyExecutorReady(TEST_ORIGIN, TEST_CURL, .None, { argv, _ =>
+                    let url = flagValue(argv, "--url")
+                    if url != target { return okProbeResponse(argv, TEST_ORIGIN, mut files) }
+                    hit = true
+                    let out = flagValue(argv, "--output")
+                    files.push(out.clone())
+                    std.sys.write_text(out, body) catch { std.sys.IoError { .. } => assert false }
+                    haoshoku_runtime.Outcome { code: 0, stdout: writeOut("200", "application/json", url) }
+                }, { _ => () })
+                assert hit && ok == expected
+                assertFilesRemoved(files)?
+            }
+        }
+    }
+}
+
+test "verifyExecutorReady validates issuer normalization and rejects bad issuers and endpoints" {
+    provide { std.sys.Host } {
+        let defaultOrigin = "https://gateway.example"
+        let files443: Vec<str> = []
+        assert verifyExecutorReady(defaultOrigin, TEST_CURL, .None, { argv, _ =>
+            let url = flagValue(argv, "--url")
+            let out = flagValue(argv, "--output")
+            files443.push(out.clone())
+            let body = if url.ends_with("/api/health") { OK_HEALTH.clone() } else {
+                "{\"issuer\":\"https://gateway.example:443/api/auth\",\"authorization_endpoint\":\"$defaultOrigin/api/auth/mcp/authorize\",\"token_endpoint\":\"$defaultOrigin/api/auth/mcp/token\",\"registration_endpoint\":\"$defaultOrigin/api/auth/mcp/register\"}"
+            }
+            std.sys.write_text(out, body) catch { std.sys.IoError { .. } => assert false }
+            haoshoku_runtime.Outcome { code: 0, stdout: writeOut("200", "application/json", url) }
+        }, { _ => assert false })
+        assertFilesRemoved(files443)?
+
+        let badIssuers = [
+            "\"https://wrong.example:8444/api/auth\"",
+            "\"http://gateway.example:8444/api/auth\"",
+            "\"https://gateway.example:9444/api/auth\"",
+            "\"https://user@gateway.example:8444/api/auth\"",
+            "\"https://:pass@gateway.example:8444/api/auth\"",
+            "\"https://user:pass@gateway.example:8444/api/auth\"",
+            "\"https://gateway.example:8444/api/auth?x=1\"",
+            "\"https://gateway.example:8444/api/auth?\"",
+            "\"https://gateway.example:8444/api/auth#frag\"",
+            "\"https://gateway.example:8444/api/auth#\"",
+            "\"not-a-url\"",
+            "123",
+        ]
+        for base in ["http://127.0.0.1:4788", TEST_ORIGIN] {
+            let metaUrl = "$base/.well-known/oauth-authorization-server"
+            for badIssuer in badIssuers {
+                let badMeta = "{\"issuer\":$badIssuer,\"authorization_endpoint\":\"$TEST_ORIGIN/api/auth/mcp/authorize\",\"token_endpoint\":\"$TEST_ORIGIN/api/auth/mcp/token\",\"registration_endpoint\":\"$TEST_ORIGIN/api/auth/mcp/register\"}"
+                let files: Vec<str> = []
+                assert !verifyExecutorReady(TEST_ORIGIN, TEST_CURL, .None, { argv, _ =>
+                    let url = flagValue(argv, "--url")
+                    if url != metaUrl { return okProbeResponse(argv, TEST_ORIGIN, mut files) }
+                    let out = flagValue(argv, "--output")
+                    files.push(out.clone())
+                    std.sys.write_text(out, badMeta) catch { std.sys.IoError { .. } => assert false }
+                    haoshoku_runtime.Outcome { code: 0, stdout: writeOut("200", "application/json", url) }
+                }, { _ => () })
+                assertFilesRemoved(files)?
+            }
+            let badEndpoints = [
+                "{\"issuer\":\"$TEST_ORIGIN/api/auth\",\"authorization_endpoint\":\"$TEST_ORIGIN/unexpected\",\"token_endpoint\":\"$TEST_ORIGIN/api/auth/mcp/token\",\"registration_endpoint\":\"$TEST_ORIGIN/api/auth/mcp/register\"}",
+                "{\"issuer\":\"$TEST_ORIGIN/api/auth\",\"authorization_endpoint\":\"$TEST_ORIGIN/api/auth/mcp/authorize\",\"token_endpoint\":\"$TEST_ORIGIN/unexpected\",\"registration_endpoint\":\"$TEST_ORIGIN/api/auth/mcp/register\"}",
+                "{\"issuer\":\"$TEST_ORIGIN/api/auth\",\"authorization_endpoint\":\"$TEST_ORIGIN/api/auth/mcp/authorize\",\"token_endpoint\":\"$TEST_ORIGIN/api/auth/mcp/token\",\"registration_endpoint\":\"$TEST_ORIGIN/unexpected\"}",
+            ]
+            for badMeta in badEndpoints {
+                let files: Vec<str> = []
+                assert !verifyExecutorReady(TEST_ORIGIN, TEST_CURL, .None, { argv, _ =>
+                    let url = flagValue(argv, "--url")
+                    if url != metaUrl { return okProbeResponse(argv, TEST_ORIGIN, mut files) }
+                    let out = flagValue(argv, "--output")
+                    files.push(out.clone())
+                    std.sys.write_text(out, badMeta) catch { std.sys.IoError { .. } => assert false }
+                    haoshoku_runtime.Outcome { code: 0, stdout: writeOut("200", "application/json", url) }
+                }, { _ => () })
+                assertFilesRemoved(files)?
+            }
+        }
+    }
+}
+
+test "verifyExecutorReady enforces strict UTF-8 and strict JSON (DG a)" {
+    provide { std.sys.Host } {
+        let badPayloads = [
+            "{\"status\":\"ok\",\"note\":\"\\uD800\"}",
+            "{\"status\":\"ok\",\"note\":\"\\uDC00\"}",
+            "{\"status\":\"ok\",\"status\":\"ok\"}",
+            "{\"status\":\"ok\"}{\"extra\":1}",
+            "[]", "null", "\"ok\"", "{bad",
+        ]
+        for payload in badPayloads {
+            let files: Vec<str> = []
+            assert !verifyExecutorReady(TEST_ORIGIN, TEST_CURL, .None, { argv, _ =>
+                let out = flagValue(argv, "--output")
+                files.push(out.clone())
+                std.sys.write_text(out, payload) catch { std.sys.IoError { .. } => assert false }
+                haoshoku_runtime.Outcome { code: 0, stdout: writeOut("200", "application/json", flagValue(argv, "--url")) }
+            }, { _ => () })
+            assertFilesRemoved(files)?
+        }
+
+        let badUtf8Files: Vec<str> = []
+        assert !verifyExecutorReady(TEST_ORIGIN, TEST_CURL, .None, { argv, _ =>
+            let out = flagValue(argv, "--output")
+            badUtf8Files.push(out.clone())
+            let bytes = std.bytes.Bytes.new()
+            bytes.push_str(r#"{"status":"ok","bad":""#)
+            bytes.push_byte(255)
+            bytes.push_str(r#""}"#)
+            std.sys.Fs.write(out, bytes.into_vec()) catch { std.sys.IoError { .. } => assert false }
+            haoshoku_runtime.Outcome { code: 0, stdout: writeOut("200", "application/json", flagValue(argv, "--url")) }
+        }, { _ => () })
+        assertFilesRemoved(badUtf8Files)?
+
+        let pairFiles: Vec<str> = []
+        assert verifyExecutorReady(TEST_ORIGIN, TEST_CURL, .None, { argv, _ =>
+            let url = flagValue(argv, "--url")
+            if !url.ends_with("/api/health") { return okProbeResponse(argv, TEST_ORIGIN, mut pairFiles) }
+            let out = flagValue(argv, "--output")
+            pairFiles.push(out.clone())
+            std.sys.write_text(out, "{\"status\":\"ok\",\"emoji\":\"\\uD83D\\uDE00\"}") catch {
+                std.sys.IoError { .. } => assert false
+            }
+            haoshoku_runtime.Outcome { code: 0, stdout: writeOut("200", "application/json", url) }
+        }, { _ => assert false })
+        assertFilesRemoved(pairFiles)?
+    }
+}
