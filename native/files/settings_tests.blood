@@ -342,6 +342,49 @@ test "updateSetting reports the saved backup when publication detects a same-siz
     }
 }
 
+// Another program edits the setting after the last check before the backup,
+// then puts it back before publication checks it again.
+priv layer EditAroundBackup(live: str, mode: u32): std.sys.Fs needs { std.sys.Fs } {
+    fn list(dir: str) -> Vec<std.sys.DirEntry> fails { std.sys.IoError } {
+        let entries = std.sys.Fs.list(dir)?
+        fixture(live, "edited meanwhile", 0o666)?
+        entries
+    }
+    fn open_mode_os(path: std.path.OsPath, how: std.sys.OpenHow, create: u32) -> std.os.Fd fails { std.sys.IoError } {
+        if (path.to_str() ?? "").contains(".bak.") {
+            assert std.sys.Fs.read(live)? == b"edited meanwhile"
+            fixture(live, "old", mode)?
+        }
+        std.sys.Fs.open_mode_os(path, how, create)?
+    }
+    ..
+}
+
+test "updateSetting backs up the checked bytes when the file changes and returns in between" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed } {
+        let cases: Vec<(bool, u32, u32)> = [(false, 0o600, 0o600), (false, 0o640, 0o640), (false, 0o755, 0o644), (true, 0o600, 0o600)]
+        for (linked, mode, savedMode) in cases {
+            let tmp = std.r#test.TempDir.new()?
+            defer tmp.close()?
+            let path = tmp.join("setting")?
+            let live = if linked { tmp.join("live")? } else { path.clone() }
+            fixture(live, "old", mode)?
+            if linked { std.sys.Fs.symlink("live", path)? }
+            let stamp = std.sys.Clock.wall().ns / 1000000
+            let saved = "$path.bak.$stamp"
+            provide { EditAroundBackup(live, mode) } {
+                let .Written { target, backup, .. } = updateFixture(path)? else { assert false; return }
+                assert target == live && backup == .Some(saved.clone())
+            }
+            for copy in [saved, "$path.bak", "$path.haoshoku-first-capture"] {
+                assert std.sys.Fs.read_text(copy)? == "old"
+                assert permissions(copy)? == savedMode
+            }
+            assert std.sys.Fs.read(live)? == b"new" && permissions(live)? == mode
+        }
+    }
+}
+
 test "settings identify a final link separately from a linked folder" {
     provide { std.sys.Host } {
         let tmp = std.r#test.TempDir.new()?
