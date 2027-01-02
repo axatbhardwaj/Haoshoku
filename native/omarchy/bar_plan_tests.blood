@@ -188,14 +188,17 @@ test "bar planner treats wrong appearance types as drift and omits empty anchors
 test "bar planner skips a broken desired value and repairs a broken live value" {
     let manifest = parseBarManifest(r#"{"schemaVersion":2,"position":"top","background":"none",
         "widgets":{"left":["omarchy.clock"]},
-        "settings":{"omarchy.clock":{"nested":{"text":"\uD800"},"format":"healthy"}}}"#)?
+        "settings":{"omarchy.clock":{"nested":{"text":"\uD800"},"format":"healthy","direct":"�"}}}"#)?
     let live = barPlanLive(r#"{"ignored":"\uDC00","bar":{"layout":{"left":[
         {"id":"omarchy.clock","format":"\uD800"}
     ]}}}"#)?
     let plan = planBar(manifest, live, barPlanInventory(r#"{"id":"personal.widget"}"#)?)
     assert plan.commands == [["omarchy","bar","set","omarchy.clock","format","healthy"]]
-    assert plan.blocked.len() == 1 && plan.blocked[0].source == "omarchy.clock"
+    assert plan.blocked.len() == 2 && plan.blocked[0].source == "omarchy.clock"
     assert plan.blocked[0].key == "nested" && plan.blocked[0].reason is .BrokenCharacter
+    assert plan.blocked[1].key == "direct" && plan.blocked[1].reason is .BrokenCharacter
+    let landed = barPlanLive(r#"{"bar":{"layout":{"left":[{"id":"omarchy.clock","format":"healthy"}]}}}"#)?
+    assert readbackBarDrift(manifest, landed, plan).is_empty()
 }
 
 test "bar readback keeps initial omissions and matches landed settings on the original clone" {
