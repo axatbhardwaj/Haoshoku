@@ -2,7 +2,13 @@ import fs from "node:fs";
 import path from "node:path";
 import { spawn } from "bun";
 import chalk from "chalk";
-import { recordCommand, recordOutput, redactLog } from "./run_log.js";
+import {
+	createOutputTail,
+	recordCommand,
+	recordOutput,
+	redactArgv,
+	redactLog,
+} from "./run_log.js";
 
 function printLog(level, msg, failure = true) {
 	recordOutput(level, msg, failure);
@@ -46,35 +52,20 @@ function commandArgv(command, options) {
 }
 function commandName(command) {
 	return Array.isArray(command)
-		? JSON.stringify(command.map(redactLog))
-		: command;
+		? JSON.stringify(redactArgv(command))
+		: redactLog(command);
 }
 
-// Drain concurrently, keeping a bounded tail. Never retain a partial leading
-// line after truncation: its missing prefix might have identified a secret.
+// Drain concurrently, forwarding live output and keeping a bounded tail.
 async function drainCommandOutput(stream, destination) {
 	const decoder = new TextDecoder("utf-8", { ignoreBOM: true });
-	let tail = "";
-	let capped = false;
-	let skipping = false;
+	const tail = createOutputTail();
 	for await (const chunk of stream) {
 		if (destination) destination.write(chunk);
-		let text = decoder.decode(chunk, { stream: true });
-		if (skipping) {
-			const newline = text.indexOf("\n");
-			if (newline < 0) continue;
-			text = text.slice(newline + 1);
-			skipping = false;
-		}
-		tail += text;
-		if (tail.length > 65_536) {
-			const newline = tail.indexOf("\n", tail.length - 65_536);
-			tail = newline < 0 ? "" : tail.slice(newline + 1);
-			skipping = newline < 0;
-			capped = true;
-		}
+		tail.push(decoder.decode(chunk, { stream: true }));
 	}
-	return `${capped ? "[output capped]\n" : ""}${tail}${skipping ? "" : decoder.decode()}`;
+	tail.push(decoder.decode());
+	return tail.toString();
 }
 
 export async function runCommand(command, options = { check: true }) {
@@ -125,7 +116,7 @@ export async function runCommand(command, options = { check: true }) {
 		);
 		if (!options.expectFailure) {
 			log.error(`Failed to execute command: ${name}`, false);
-			console.error(error);
+			console.error(redactLog(error?.stack ?? error));
 		}
 		if (options.returnExitCode) return 127;
 		return false;
