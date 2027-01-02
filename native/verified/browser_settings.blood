@@ -187,7 +187,7 @@ pub fn configureBraveOriginFlags(home: str, original: BrowserOriginal, systemFla
         return BrowserStep { status: .Skipped, messages: [.Info("Brave Origin not found. Skipping flags configuration.")] }
     }
     let config = originalConfig(original, false)
-    let overrides = planBraveOriginFlags(true, config, .None, .None)
+    let overrides = planBraveOriginFlags(config, .None, .None)
     if overrides.skipped { return stoppedStep(overrides.warning) }
     let label = "~/.config/brave-origin-flags.conf"
     let path = std.path.join(home, ".config/brave-origin-flags.conf")
@@ -206,7 +206,7 @@ pub fn configureBraveOriginFlags(home: str, original: BrowserOriginal, systemFla
             seen = file.location.target.clone()
             // A link can still appear after the check above.
             if file.location.isLink { stopped = linked.clone(); return .None }
-            let plan = planBraveOriginFlags(true, config, system, user)
+            let plan = planBraveOriginFlags(config, system, user)
             let .Some(text) = plan.bytes else { return .None }
             if file.location.kind is .Live && std.text.from_utf8_lossy(file.before.view_of()) == text { return .None }
             .Some(text.clone().into_bytes().into_vec())
