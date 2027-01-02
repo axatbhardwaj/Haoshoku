@@ -1,0 +1,186 @@
+namespace haoshoku_server
+
+priv const EXECUTOR_CONTAINER: str = "executor-selfhost"
+priv const INSPECT_FORMAT: str = r#"{"image":{{json .Config.Image}},"user":{{json .Config.User}},"running":{{json .State.Running}},"ports":{{json .HostConfig.PortBindings}},"mounts":{{json .Mounts}},"labels":{{json .Config.Labels}}}"#
+priv const EXPOSED_GUIDANCE: str = "Existing port 4788 listener or Executor container is reachable from outside 127.0.0.1 and was left untouched; setup is incomplete. Stop or rebind it (for example: docker stop executor-selfhost) so only 127.0.0.1:4788 is bound, then retry."
+
+pub enum ExecutorPreflightResult {
+    Ok,
+    Exposed(str),
+    Conflict(str),
+    TimedOut(str),
+}
+
+priv enum CmdResult { Output(str), TimedOut(str), Failed(str) }
+
+@derive(Copy)
+priv struct PsSummary {
+    named: bool = false,
+    otherPortConflict: bool = false,
+    exposed: bool = false,
+    malformed: bool = false,
+}
+
+@derive(Copy)
+priv struct SsSummary { loopback: bool = false, conflict: bool = false, exposed: bool = false }
+
+priv fn runPreflightCmd(argv: Vec<str>, step: str,
+    runner: (Vec<str>, haoshoku_runtime.Options) -> haoshoku_runtime.Outcome) -> CmdResult {
+    let opts = haoshoku_runtime.Options {
+        ignoreInput: true, timeoutMs: CHECK_TIMEOUT_MS, stdout: .Capture, stderr: .Quiet,
+    }
+    let out = runner(argv, opts)
+    if out.timedOut { return .TimedOut("Timed out while $step; Executor status is not confirmed.") }
+    if out.code != 0 || out.signal != 0 || out.stdoutCapped {
+        return .Failed("Failed while $step (${failureStatus(out)}).")
+    }
+    .Output(out.stdout)
+}
+
+priv fn splitFields(line: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let start: u64 = 0
+    let inWord = false
+    for i in 0..line.len() {
+        let b = line.byte(i)
+        let ws = b == 32 || b == 9 || b == 13
+        if ws && inWord { out.push(line[start..i].clone()); inWord = false }
+        else if !ws && !inWord { start = i; inWord = true }
+    }
+    if inWord { out.push(line[start..line.len()].clone()) }
+    out
+}
+
+priv fn parsePsListing(stdout: str) -> PsSummary {
+    let summary = PsSummary {}
+    for rawLine in stdout.split("\n") {
+        let line = rawLine.trim()
+        if line.is_empty() { continue }
+        let .Some(doc) = parseJsonObject(line) else { summary.malformed = true; continue }
+        let .Some(names) = (doc.get_view("Names") ?? .Null).as_str() else { summary.malformed = true; continue }
+        let .Some(ports) = (doc.get_view("Ports") ?? .Null).as_str() else { summary.malformed = true; continue }
+        let isExecutor = names == EXECUTOR_CONTAINER
+        if isExecutor { summary.named = true }
+        for rawItem in ports.split(",") {
+            let parts = rawItem.trim().split("->")
+            if parts.len() < 2 { continue }
+            let hostPart = parts[0].trim()
+            if isExecutor && !hostPart.starts_with("127.0.0.1:") && !hostPart.starts_with("[::1]:") { summary.exposed = true; continue }
+            if !hostPart.ends_with(":4788") { continue }
+            if hostPart == "127.0.0.1:4788" || hostPart == "[::1]:4788" {
+                if !isExecutor { summary.otherPortConflict = true }
+            } else {
+                summary.exposed = true
+            }
+        }
+    }
+    summary
+}
+
+priv fn parseSsListeners(stdout: str) -> SsSummary {
+    let summary = SsSummary {}
+    for rawLine in stdout.split("\n") {
+        let line = rawLine.trim()
+        if line.is_empty() { continue }
+        let fields = splitFields(line)
+        if fields.len() < 4 { summary.conflict = true; continue }
+        let addr = fields[3]
+        if addr == "127.0.0.1:4788" { summary.loopback = true }
+        else if addr == "[::1]:4788" { summary.conflict = true }
+        else { summary.exposed = true }
+    }
+    summary
+}
+
+priv fn inspectPortBindings(doc: std.json.Value, running: bool) -> ExecutorPreflightResult {
+    let .Object { keys, values } = doc.get_view("ports") ?? .Null else {
+        return .Conflict("Executor container port bindings are missing or malformed.")
+    }
+    if keys.len() == 0 { return .Conflict("Executor container has no port bindings.") }
+    if keys.len() != 1 || keys[0] != "4788/tcp" {
+        return if running { .Exposed(EXPOSED_GUIDANCE) }
+            else { .Conflict("Executor container publishes unexpected ports.") }
+    }
+    let bindings = values[0]
+    let .Some(first) = bindings.at_view(0) else {
+        return .Conflict("Executor container 4788/tcp binding is missing or malformed.")
+    }
+    if bindings.at_view(1).is_some() {
+        return if running { .Exposed(EXPOSED_GUIDANCE) }
+            else { .Conflict("Executor container has multiple 4788/tcp bindings.") }
+    }
+    let .Some(hostIp) = (first.get_view("HostIp") ?? .Null).as_str() else {
+        return .Conflict("Executor container port binding HostIp is missing or malformed.")
+    }
+    let .Some(hostPort) = (first.get_view("HostPort") ?? .Null).as_str() else {
+        return .Conflict("Executor container port binding HostPort is missing or malformed.")
+    }
+    if hostIp != "127.0.0.1" {
+        return if running && hostIp != "::1" { .Exposed(EXPOSED_GUIDANCE) }
+            else { .Conflict("Executor container is not bound to 127.0.0.1.") }
+    }
+    if hostPort != "4788" { return .Conflict("Executor container is not bound to host port 4788.") }
+    .Ok
+}
+
+priv fn inspectIdentityOk(doc: std.json.Value, dir: str, digest: str) -> bool {
+    if (doc.get_view("image") ?? .Null).as_str() != .Some(digest.clone()) { return false }
+    if (doc.get_view("user") ?? .Null).as_str() != .Some("65532:65532") { return false }
+    let .Some(mounts) = doc.get_view("mounts") else { return false }
+    let .Some(mount) = mounts.at_view(0) else { return false }
+    if mounts.at_view(1).is_some() { return false }
+    if (mount.get_view("Type") ?? .Null).as_str() != .Some("bind") { return false }
+    if (mount.get_view("Source") ?? .Null).as_str() != .Some(std.path.join(dir, "data")) { return false }
+    if (mount.get_view("Destination") ?? .Null).as_str() != .Some("/data") { return false }
+    if (mount.get_view("RW") ?? .Null).as_bool() != .Some(true) { return false }
+    let .Some(labels) = doc.get_view("labels") else { return false }
+    if !(labels is .Object { .. }) { return false }
+    if (labels.get_view("com.docker.compose.project") ?? .Null).as_str() != .Some("haoshoku-executor") { return false }
+    (labels.get_view("com.docker.compose.service") ?? .Null).as_str() == .Some("executor")
+}
+
+pub fn preflightExecutorRuntime(dir: str, digest: Option<str>,
+    runner: (Vec<str>, haoshoku_runtime.Options) -> haoshoku_runtime.Outcome)
+    -> ExecutorPreflightResult {
+    let psOut = match runPreflightCmd(["docker", "ps", "-a", "--format", "{{json .}}"],
+        "listing Docker containers", runner) {
+        .Output(s) => s, .TimedOut(m) => return .TimedOut(m), .Failed(m) => return .Conflict(m),
+    }
+    let ps = parsePsListing(psOut)
+    if ps.exposed { return .Exposed(EXPOSED_GUIDANCE) }
+    if ps.malformed { return .Conflict("Docker container listing was malformed.") }
+
+    let ssOut = match runPreflightCmd(["ss", "-H", "-ltn", "sport = :4788"],
+        "checking port 4788 listeners", runner) {
+        .Output(s) => s, .TimedOut(m) => return .TimedOut(m), .Failed(m) => return .Conflict(m),
+    }
+    let ss = parseSsListeners(ssOut)
+    if ss.exposed { return .Exposed(EXPOSED_GUIDANCE) }
+
+    let .Some(expectedDigest) = digest else {
+        if ps.named || ps.otherPortConflict || ss.loopback || ss.conflict {
+            return .Conflict("Existing container or port 4788 listener conflicts with a fresh Executor deployment.")
+        }
+        return .Ok
+    }
+    if !ps.named || ps.otherPortConflict || ss.conflict {
+        return .Conflict("Existing Executor container is missing or conflicts with another listener on port 4788.")
+    }
+
+    let inspectOut = match runPreflightCmd(["docker", "inspect", EXECUTOR_CONTAINER, "--format", INSPECT_FORMAT],
+        "inspecting the Executor container", runner) {
+        .Output(s) => s, .TimedOut(m) => return .TimedOut(m), .Failed(m) => return .Conflict(m),
+    }
+    let .Some(doc) = parseJsonObject(inspectOut.trim()) else {
+        return .Conflict("Executor container inspect output was malformed.")
+    }
+    let running = (doc.get_view("running") ?? .Null).as_bool() == .Some(true)
+    let ports = inspectPortBindings(doc, running)
+    if ports is .Exposed(msg) { return .Exposed(msg.clone()) }
+    if !running { return .Conflict("Existing Executor container is not running.") }
+    if ports is .Conflict(msg) { return .Conflict(msg.clone()) }
+    if !inspectIdentityOk(doc, dir, expectedDigest) {
+        return .Conflict("Existing Executor container does not match the managed deployment.")
+    }
+    .Ok
+}
