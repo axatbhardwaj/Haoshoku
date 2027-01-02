@@ -1,0 +1,309 @@
+namespace haoshoku_desktop
+
+priv fn zedFixturePaths(root: str) -> ZedPaths {
+    resolveZedPaths(root, root, .Some("$root/live"), .Some("$root/saved"))
+}
+
+priv fn zedTestMode(stat: std.sys.Stat) -> u32 { stat.mode.to_u32() & 0o777 }
+
+priv fn zedNoteHas(notes: Vec<str>, parts: Vec<str>) -> bool {
+    for note in notes {
+        let matches = for part in parts {
+            if !note.contains(part) { break false }
+        } else { true }
+        if matches { return true }
+    }
+    false
+}
+
+test "Zed sync uses shared publication and preserves linked target permissions" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close()?
+        let root = temp.path()
+        let paths = zedFixturePaths(root)
+        let live = "${paths.zedConfigDir}/settings.json"
+        let target = "$root/content"
+        let independent = "$root/other-name"
+        let stamp = std.sys.Clock.wall().ns / 1000000
+        desktopFixture("${paths.backupDir}/settings.json", "new", 0o644)?
+        desktopFixture("$live.orig", "private original", 0o600)?
+        desktopFixture("$live.bak.$stamp", "already saved", 0o600)?
+        desktopFixture(target, "old", 0o640)?
+        std.sys.Fs.link_os(std.path.OsPath.from_str(target), std.path.OsPath.from_str(independent))?
+        std.sys.Fs.symlink("content", "$root/hop")?
+        std.sys.Fs.symlink("../hop", live)?
+        let notes: Vec<str> = []
+        syncZedConfigWithWarnings(paths, { msg => notes.push(msg.clone()) })?
+        let backup = "$live.bak.$stamp.1"
+        assert zedNoteHas(notes, [live.clone(), target.clone(), backup.clone()])
+        assert zedNoteHas(notes, ["other hard links"])
+        assert std.sys.Fs.read_link(live)? == "../hop" && std.sys.Fs.read_link("$root/hop")? == "content"
+        assert std.sys.Fs.read_text(target)? == "new" && zedTestMode(std.sys.Fs.lstat(target)?) == 0o640
+        assert std.sys.Fs.read_text(independent)? == "old"
+        assert std.sys.Fs.read_text(backup)? == "old" && zedTestMode(std.sys.Fs.lstat(backup)?) == 0o640
+        assert std.sys.Fs.read_text("$live.haoshoku-first-capture")? == "private original"
+        assert zedTestMode(std.sys.Fs.lstat("$live.haoshoku-first-capture")?) == 0o600
+        let repeat: Vec<str> = []
+        syncZedConfigWithWarnings(paths, { msg => repeat.push(msg.clone()) })?
+        assert repeat.is_empty() && !std.sys.Fs.exists("$live.bak.$stamp.2")?
+        std.sys.Fs.write("${paths.backupDir}/settings.json", "changed".into_bytes().into_vec())?
+        let fd = std.sys.Fs.open(target, .Read)?
+        defer std.sys.Fs.close(move fd)?
+        std.sys.set_file_mode(fd, 0o400)?
+        syncZedConfigWithWarnings(paths, { msg => repeat.push(msg.clone()) })?
+        assert zedNoteHas(repeat, [live.clone(), target.clone(), "read-only"])
+        assert std.sys.Fs.read_text(target)? == "new" && zedTestMode(std.sys.Fs.lstat(target)?) == 0o400
+        assert !std.sys.Fs.exists("$live.bak.$stamp.2")?
+    }
+}
+
+test "Zed sync leaves a closed ordinary folder alone and follows a writable linked file in place" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close()?
+        for linked in [false, true] {
+            let root = temp.join("case-$linked")?
+            let paths = zedFixturePaths(root)
+            let live = "${paths.zedConfigDir}/settings.json"
+            let directory = if linked { "$root/closed" } else { paths.zedConfigDir.clone() }
+            let target = "$directory/settings.json"
+            desktopFixture("${paths.backupDir}/settings.json", "new")?
+            desktopFixture(target, "old", 0o600)?
+            desktopFixture("${paths.backupDir}/themes/independent.json", "independent")?
+            std.sys.Fs.make_dir_all("${paths.zedConfigDir}/themes")?
+            if linked {
+                std.sys.Fs.make_dir_all(paths.zedConfigDir)?
+                std.sys.Fs.symlink(target, live)?
+            }
+            let original = std.sys.Fs.lstat(target)?
+            let fd = std.sys.Fs.open(directory, .Read)?
+            defer std.sys.Fs.close(move fd)?
+            std.sys.set_file_mode(fd, 0o500)?
+            let notes: Vec<str> = []
+            let result = try syncZedConfigWithWarnings(paths, { msg => notes.push(msg.clone()) })
+            std.sys.set_file_mode(fd, 0o700)?
+            assert result.is_ok() && zedNoteHas(notes, [directory])
+            assert std.sys.Fs.lstat(target)?.inode == original.inode
+            assert zedTestMode(std.sys.Fs.lstat(target)?) == 0o600
+            assert std.sys.Fs.read_text("${paths.zedConfigDir}/themes/independent.json")? == "independent"
+            if linked {
+                assert std.sys.Fs.read_link(live)? == target
+                assert std.sys.Fs.read_text(target)? == "new"
+                assert std.sys.Fs.read_text("$live.bak")? == "old"
+            } else {
+                assert std.sys.Fs.read_text(target)? == "old"
+                assert !std.sys.Fs.exists("$live.bak")?
+            }
+        }
+    }
+}
+
+test "Zed export leaves linked themes intact with both names and continues regular themes" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close()?
+        let root = temp.path()
+        let paths = zedFixturePaths(root)
+        let from = "${paths.zedConfigDir}/themes"
+        let to = "${paths.backupDir}/themes"
+        let actual = "$root/user-theme"
+        desktopFixture(actual, "user bytes", 0o600)?
+        desktopFixture("$from/a.json", "linked update")?
+        desktopFixture("$from/b.json", "regular update")?
+        std.sys.Fs.make_dir_all(to)?
+        std.sys.Fs.symlink(actual, "$to/a.json")?
+        let notes: Vec<str> = []
+        backupZedConfig(paths, { msg => notes.push(msg.clone()) })?
+        assert notes.len() == 1 && zedNoteHas(notes, ["$to/a.json", actual.clone()])
+        assert std.sys.Fs.read_link("$to/a.json")? == actual
+        assert std.sys.Fs.read_text(actual)? == "user bytes" && zedTestMode(std.sys.Fs.lstat(actual)?) == 0o600
+        assert std.sys.Fs.read_text("$to/b.json")? == "regular update"
+        assert !std.sys.Fs.exists("$to.bak.1")?
+    }
+}
+
+test "Zed export refuses aliases to raw settings before any affected transfer writes" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close()?
+        for scenario in ["keymap-link", "theme-hard-link", "legacy-original", "hard-linked-original",
+            "sanitized-output", "settings-to-keymap", "same-export"] {
+            let root = temp.join(scenario)?
+            let paths = zedFixturePaths(root)
+            let live = paths.zedConfigDir
+            let saved = paths.backupDir
+            let raw = r#"{"token":"synthetic-private-value","keep":1}"#
+            let original = "$live/settings.json"
+            let copy = "$saved/settings.json"
+            desktopFixture(original, raw, 0o600)?
+            desktopFixture("$live/themes/independent.json", "independent")?
+            std.sys.Fs.make_dir_all("$saved/themes")?
+            match scenario {
+                "keymap-link" => std.sys.Fs.symlink(original, "$live/keymap.json")?,
+                "theme-hard-link" => std.sys.Fs.link_os(std.path.OsPath.from_str(original),
+                    std.path.OsPath.from_str("$live/themes/raw.json"))?,
+                "legacy-original" | "hard-linked-original" => {
+                    desktopFixture("$root/target", "prior")?
+                    std.sys.Fs.symlink("$root/target", copy)?
+                    if scenario == "legacy-original" { std.sys.Fs.symlink(original, "$copy.orig")? }
+                    else { std.sys.Fs.link_os(std.path.OsPath.from_str(original), std.path.OsPath.from_str("$copy.orig"))? }
+                },
+                "settings-to-keymap" => {
+                    desktopFixture("$live/keymap.json", "personal keymap", 0o600)?
+                    std.sys.Fs.symlink("$live/keymap.json", copy)?
+                },
+                "sanitized-output" => {
+                    desktopFixture(copy, r#"{"keep":0}"#)?
+                    desktopFixture("$live/keymap.json", "new keymap")?
+                    std.sys.Fs.symlink(copy, "$saved/keymap.json")?
+                },
+                _ => std.sys.Fs.symlink(original, copy)?,
+            }
+            let notes: Vec<str> = []
+            backupZedConfig(paths, { msg => notes.push(msg.clone()) })?
+            assert !std.text.join(notes, "\n").contains("synthetic-private")
+            assert zedNoteHas(notes, ["aliases"]) || zedNoteHas(notes, ["same file"]) || zedNoteHas(notes, ["backup could not be saved"])
+            assert std.sys.Fs.read_text(original)? == raw
+            assert std.sys.Fs.read_text("$saved/themes/independent.json")? == "independent"
+            assert !std.sys.Fs.exists("$saved/themes/raw.json")?
+            assert !std.sys.Fs.exists("$copy.haoshoku-first-capture")?
+            if scenario == "settings-to-keymap" {
+                assert std.sys.Fs.read_text("$live/keymap.json")? == "personal keymap"
+                assert !std.sys.Fs.exists("$copy.bak")?
+            } else if scenario.ends_with("-original") { assert std.sys.Fs.read_text("$root/target")? == "prior" }
+            else if scenario == "same-export" { assert std.sys.Fs.read_link(copy)? == original }
+            else { assert !std.sys.Fs.read_text(copy)?.contains("synthetic-private") }
+        }
+    }
+}
+
+test "Zed sync and export exclude only project guidance and its supported backups" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close()?
+        for sync in [false, true] {
+            let paths = zedFixturePaths(temp.join("case-$sync")?)
+            let from = if sync { paths.backupDir } else { paths.zedConfigDir }
+            let to = if sync { paths.zedConfigDir } else { paths.backupDir }
+            for name in ["AGENTS.md", "CLAUDE.md", "AGENTS.md.bak.3.8.orig", "CLAUDE.md.haoshoku-first-capture"] {
+                desktopFixture("$from/themes/$name", "guidance")?
+            }
+            for name in ["ocean.json", "ocean.json.bak.2", "AGENTS.md.bak.4x", "CLAUDE.md.orig.0"] {
+                desktopFixture("$from/themes/$name", "ordinary")?
+            }
+            if sync { syncZedTheme(paths)? } else { backupZedConfig(paths, { _ => () })? }
+            assert std.sys.Fs.list("$to/themes")?.len() == 4
+            for name in ["ocean.json", "ocean.json.bak.2", "AGENTS.md.bak.4x", "CLAUDE.md.orig.0"] {
+                assert std.sys.Fs.read_text("$to/themes/$name")? == "ordinary"
+            }
+        }
+    }
+}
+
+test "Zed sync creates a single missing target but skips a broken chain and continues" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close()?
+        let root = temp.path()
+        let paths = zedFixturePaths(root)
+        let live = paths.zedConfigDir
+        let saved = paths.backupDir
+        desktopFixture("$saved/settings.json", "blocked settings", 0o600)?
+        desktopFixture("$saved/keymap.json", "accepted keymap", 0o640)?
+        desktopFixture("$saved/themes/fixture.json", "accepted theme")?
+        std.sys.Fs.make_dir_all(live)?
+        std.sys.Fs.symlink("omitted", "$root/hop")?
+        std.sys.Fs.symlink("../hop", "$live/settings.json")?
+        std.sys.Fs.symlink("../keymap-target", "$live/keymap.json")?
+        let notes: Vec<str> = []
+        syncZedConfigWithWarnings(paths, { msg => notes.push(msg.clone()) })?
+        assert zedNoteHas(notes, ["settings.json", "chain"])
+        assert !std.sys.Fs.exists("$root/omitted")?
+        assert std.sys.Fs.read_link("$live/keymap.json")? == "../keymap-target"
+        assert std.sys.Fs.read_text("$root/keymap-target")? == "accepted keymap"
+        assert zedTestMode(std.sys.Fs.lstat("$root/keymap-target")?) == 0o640
+        assert std.sys.Fs.read_text("$live/themes/fixture.json")? == "accepted theme"
+    }
+}
+
+test "Zed standalone exports protect linked originals and stay quiet when read-only outputs match" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close()?
+        let root = temp.path()
+        let paths = zedFixturePaths(root)
+        let live = paths.zedConfigDir
+        let saved = paths.backupDir
+        let stamp = std.sys.Clock.wall().ns / 1000000
+        desktopFixture("$live/settings.json", r#"{"keep":true}"#, 0o640)?
+        desktopFixture("$live/keymap.json", "new", 0o640)?
+        std.sys.Fs.make_dir_all(saved)?
+        desktopFixture("$root/old-keymap", "old", 0o600)?
+        std.sys.Fs.symlink("../old-keymap", "$saved/keymap.json")?
+        let warnings: Vec<str> = []
+        let receipts: Vec<str> = []
+        backupZedConfigWithInfo(paths, { msg => warnings.push(msg.clone()) }, { msg => receipts.push(msg.clone()) })?
+        let capture = "$saved/keymap.json.bak.$stamp"
+        assert warnings.is_empty() && zedNoteHas(receipts, ["$saved/keymap.json", "$root/old-keymap", capture.clone()])
+        assert std.sys.Fs.read_text(capture)? == "old" && zedTestMode(std.sys.Fs.lstat(capture)?) == 0o600
+        assert std.sys.Fs.read_text("$root/old-keymap")? == "new"
+        let fd = std.sys.Fs.open("$saved/settings.json", .Read)?
+        defer std.sys.Fs.close(move fd)?
+        std.sys.set_file_mode(fd, 0o400)?
+        let repeat: Vec<str> = []
+        let repeatReceipts: Vec<str> = []
+        backupZedConfigWithInfo(paths, { msg => repeat.push(msg.clone()) }, { msg => repeatReceipts.push(msg.clone()) })?
+        assert repeat.is_empty() && repeatReceipts.is_empty() && zedTestMode(std.sys.Fs.lstat("$saved/settings.json")?) == 0o400
+    }
+}
+test "Zed sync preserves private settings modes on replacements and captures" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close()?
+        let stamp = std.sys.Clock.wall().ns / 1000000
+        for mode in [0o600u32, 0o640u32] {
+            let paths = zedFixturePaths(temp.join("case-$mode")?)
+            let live = "${paths.zedConfigDir}/settings.json"
+            desktopFixture(live, "user settings", mode)?
+            desktopFixture("${paths.backupDir}/settings.json", "shipped settings", 0o644)?
+            syncZedConfig(paths)?
+            assert std.sys.Fs.read_text(live)? == "shipped settings"
+            assert zedTestMode(std.sys.Fs.lstat(live)?) == mode
+            for suffix in [".haoshoku-first-capture", ".bak", ".bak.$stamp"] {
+                assert std.sys.Fs.read_text("$live$suffix")? == "user settings"
+                assert zedTestMode(std.sys.Fs.lstat("$live$suffix")?) == mode
+            }
+        }
+    }
+}
+
+test "Zed sanitized settings exports cap fresh and existing backups to the source mode" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close()?
+        let probe = std.path.OsPath.from_str(temp.join("normal-creation-mode")?)
+        let fd = std.sys.Fs.open_mode_os(probe, .CreateNew, 0o666)?
+        defer std.sys.Fs.close(move fd)?
+        let normalMode = zedTestMode(std.sys.Fs.stat_fd(fd)?)
+        for mode in [0o600u32, 0o640u32] {
+            let paths = zedFixturePaths(temp.join("case-$mode")?)
+            let live = "${paths.zedConfigDir}/settings.json"
+            let saved = "${paths.backupDir}/settings.json"
+            let original = r#"{"theme":"fixture","token":"synthetic-private-token"}"#
+            desktopFixture(live, original, mode)?
+            backupZedConfig(paths, { _ => () })?
+            let bytes = std.sys.Fs.read(saved)?
+            assert zedTestMode(std.sys.Fs.lstat(saved)?) == (normalMode & mode)
+            assert !std.sys.Fs.read_text(saved)?.contains("synthetic-private")
+
+            std.sys.Fs.remove(saved)?
+            desktopFixture(saved, bytes, 0o644)?
+            backupZedConfig(paths, { _ => () })?
+            assert zedTestMode(std.sys.Fs.lstat(saved)?) == mode
+            assert std.sys.Fs.read(saved)? == bytes
+            assert std.sys.Fs.read_text(live)? == original
+            assert zedTestMode(std.sys.Fs.lstat(live)?) == mode
+        }
+    }
+}
