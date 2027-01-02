@@ -74,6 +74,7 @@ priv fn maskFormatLine(raw: str, argv: bool, continued: bool, laterNul: bool,
     // when an earlier field has actual content.
     let last = text.len()
     while last > 0 && !masks.values[last - 1] { last -= 1 }
+    let block = last > 0 && maskBlockValue(text, last - 1)
     state.pending = masks.missingValue || (last > 0 && maskValueContent(text, last - 1) == text.len())
     if argv && masks.joined <= text.len() {
         let prefix = text[0..masks.joined].clone().replace("\x01", " ")
@@ -108,26 +109,14 @@ priv fn maskFormatLine(raw: str, argv: bool, continued: bool, laterNul: bool,
             safe.push("[REDACTED]")
         }
         if quoted {
-            // An earlier inch mark can balance the opening quote of the
-            // value. Also read the masked suffix from a fresh quote state.
-            let value = text[i..text.len()]
-            let field = masks.values[i]
-            let quote = text.byte(i)
-            // A quote attached to a nested field's payload can look like
-            // the outer closing quote. Check that final value on its own.
-            let nested = field && (quote == 34 || quote == 39) && last > i + 1 && last < text.len() &&
-                text.byte(last - 1) == quote && std.text.is_ascii_alnum(text.byte(last))
-            let stop = swallowed || maskEditedEscape(text, boundaries) ||
-                maskOpenLine(text, true) || maskOpenLine(text, false) ||
-                maskOpenLine(value, true) || maskOpenLine(value, false) ||
-                (field && maskOpenLine(value, true, true)) ||
-                (nested && maskOpenLine(text[last - 1..text.len()], true))
+            let stop = swallowed || block || masks.unsettled || maskEditedEscape(text, boundaries) ||
+                maskOpenReading(text, i, masks)
             return (safe.replace("\x01", " "), masks.sensitive, stop)
         }
         covered = end
     }
     safe.push(text[covered..text.len()])
-    (safe.replace("\x01", " "), masks.sensitive, false)
+    (safe.replace("\x01", " "), masks.sensitive, block)
 }
 
 // argv has known argument boundaries. Joined flags own their full tail.
