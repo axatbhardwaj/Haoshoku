@@ -1,0 +1,260 @@
+namespace haoshoku_fleet
+
+pub struct T3DesktopInputs {
+    home: str,
+    uid: u64,
+    env: Vec<str>,
+    appArchives: Vec<str> = ["/usr/lib/t3code/resources/app.asar",
+        "/usr/lib/t3code-nightly/resources/app.asar", "/opt/T3 Code/resources/app.asar"],
+    systemApplications: str = "/usr/share/applications",
+    cli: Option<PreparedT3Cli> = .None,
+}
+
+pub enum T3DesktopPreflight { Ok(DebianT3Desktop), Held(str) }
+
+priv struct T3DesktopHold { message: str }
+
+priv fn desktopHold(path: str, action: str) -> T3DesktopHold {
+    let label = std.path.OsPath.from_str(path).display_safe()
+    T3DesktopHold { message: "$label: $action, then retry." }
+}
+
+priv fn desktopEnv(input: T3DesktopInputs, key: str) -> Option<str> {
+    for entry in input.env {
+        if (try entry.strip_prefix("$key=")).ok() is .Some(value) { return .Some(value.clone()) }
+    }
+    .None
+}
+
+priv fn desktopBasePath(value: str, home: str) -> Option<str> {
+    let path = if (try value.strip_prefix("~/")).ok() is .Some(relative) { "$home/$relative" } else { value.clone() }
+    if !path.starts_with("/") || path.contains("%") || path.contains("\u{0}") ||
+        path.contains("\n") || path.contains("\r") { return .None }
+    .Some(std.path.normalize(path))
+}
+
+/// Read the target of an existing entry, including a linked regular file.
+/// A failed target read belongs to the entry, even when the target is missing.
+priv fn desktopRead(path: str) -> Option<str> needs { std.sys.Fs } fails { T3DesktopHold } {
+    try {
+        if haoshoku_files.settingEntry(path)?.is_none() { return .None }
+        let fd = std.sys.Fs.open(path, .ReadNonBlock)?
+        defer std.sys.Fs.close(move fd)?
+        .Some(std.sys.Fs.read_regular_bounded_fd(fd, std.u64.MAX)?.to_str()?)
+    } catch { _ => fail desktopHold(path, "Make the file readable and resolve any broken link") }
+}
+
+priv fn desktopList(path: str) -> std.os.DirListing needs { std.sys.Fs } fails { T3DesktopHold } {
+    try {
+        if haoshoku_files.settingEntry(path)?.is_none() { return std.os.DirListing { entries: [], invalid: [] } }
+        std.sys.Fs.list_lossless(path)?
+    } catch { _ => fail desktopHold(path, "Make the directory readable and resolve any broken link") }
+}
+
+priv fn desktopUnitProperties(show: str) -> Option<Map<str, str>> {
+    let properties: Map<str, str> = Map.new()
+    let keys: Vec<str> = ["LoadState", "Environment", "ExecStart", "EnvironmentFiles"]
+    for line in show.split("\n") {
+        if line.is_empty() { continue }
+        let std.text.Pair { before: key, after: value } = std.text.split_once(line, "=") ?? return .None
+        if !keys.contains(key) || properties.get_view(key).is_some() { return .None }
+        properties.insert(key.clone(), value.clone())
+    }
+    let state = properties.get_view("LoadState") ?? ""
+    if state == "loaded" || state == "not-found" { .Some(properties) } else { .None }
+}
+
+/// Accept ordinary systemd assignment words and hold on ambiguous escapes.
+priv fn desktopUnitBases(value: str, home: str) -> Option<Vec<str>> {
+    if value.contains("\\") || value.contains("\u{0}") || value.contains("$'") { return .None }
+    let bases: Vec<str> = []
+    let word: Vec<u8> = []
+    let quote: u8 = 0
+    for i in 0..value.len() + 1 {
+        let c = if i == value.len() { ' ' } else { value.byte(i) }
+        if quote != 0 {
+            if c == quote { quote = 0 } else { word.push(c) }
+        } else if c == '\'' || c == '"' {
+            quote = c
+        } else if c == ' ' || c == '\t' {
+            let text = std.text.from_utf8_slice(word.view_of()) ?? return .None
+            if (try text.strip_prefix("T3CODE_HOME=")).ok() is .Some(path) {
+                bases.push(desktopBasePath(path.replace("%h", home), home) ?? return .None)
+            }
+            word.clear()
+        } else { word.push(c) }
+    }
+    if quote != 0 { .None } else { .Some(bases) }
+}
+
+priv fn desktopEffectiveBase(input: T3DesktopInputs, properties: Map<str, str>, desktopBase: str,
+    explicitBase: bool, opManaged: bool) -> DebianT3Desktop fails { T3DesktopHold } {
+    let unit = debianServiceUnit(input.home)
+    let held = desktopHold(unit, "Check the loaded unit and remove conflicting base directory overrides")
+    let state = properties.get_view("LoadState") ?? ""
+    let env = properties.get_view("Environment") ?? ""
+    let start = properties.get_view("ExecStart") ?? ""
+    let envFiles = properties.get_view("EnvironmentFiles") ?? ""
+    let opEnv = "${input.home}/$T3_OP_ENV"
+    if !envFiles.is_empty() && (!opManaged || (envFiles != opEnv && envFiles != "$opEnv (ignore_errors=yes)")) {
+        fail held
+    }
+    if start.contains("--base-dir") { fail held }
+    if state == "not-found" {
+        if !env.is_empty() || !start.is_empty() || !envFiles.is_empty() { fail held }
+        return DebianT3Desktop { baseDir: desktopBase.clone(), serviceLoaded: false }
+    }
+    let bases = desktopUnitBases(env, input.home) ?? fail held
+    if bases.len() != 1 || (explicitBase && bases[0] != desktopBase) { fail held }
+    DebianT3Desktop { baseDir: bases[0].clone(), serviceLoaded: true }
+}
+
+priv fn desktopPendingAgrees(text: str, input: T3DesktopInputs, base: str) -> bool {
+    if text.contains("\u{0}") { return false }
+    let pending = ""
+    for raw in text.split("\n") {
+        let line = raw.trim()
+        if line.starts_with("#") || line.starts_with(";") { continue }
+        let logical = "$pending$line"
+        if (try logical.strip_suffix("\\")).ok() is .Some(prefix) { pending = "$prefix "; continue }
+        pending = ""
+        let std.text.Pair { before: key, after: value } = std.text.split_once(logical, "=") ?? continue
+        match key.trim() {
+            "EnvironmentFile" => return false,
+            "ExecStart" => if value.contains("--base-dir") || value.contains("\\") { return false },
+            "Environment" => {
+                let bases = desktopUnitBases(value, input.home) ?? return false
+                for candidate in bases { if candidate != base { return false } }
+            },
+            _ => (),
+        }
+    }
+    pending.is_empty()
+}
+
+priv fn desktopLauncherMatches(name: str) -> bool {
+    let lower = std.text.ascii_lower_str(name)
+    lower.ends_with(".desktop") && (lower.contains("t3code") || lower.contains("t3-code"))
+}
+
+priv fn findT3Desktop(input: T3DesktopInputs, hasDesktopCommand: str -> bool)
+    -> Option<str> needs { std.sys.Fs } fails { T3DesktopHold } {
+    for command in ["t3code", "t3code-nightly"] {
+        if hasDesktopCommand(command) { return .Some(command.clone()) }
+    }
+    for path in input.appArchives {
+        let exists = std.sys.Fs.exists(path) catch { _ => fail desktopHold(path, "Check the desktop installation") }
+        if exists { return .Some(std.path.OsPath.from_str(path).display_safe()) }
+    }
+    let local = "${input.home}/.local/share/applications"
+    let xdg = desktopEnv(input, "XDG_DATA_HOME") ?? ""
+    let dirs: Vec<str> = if xdg.starts_with("/") { [local, "$xdg/applications", input.systemApplications.clone()] }
+        else { [local, input.systemApplications.clone()] }
+    for dir in dirs {
+        let entries = desktopList(dir)?
+        // Launcher names suffice even when the launcher itself cannot be read.
+        for entry in entries.entries {
+            if desktopLauncherMatches(entry.name) { return .Some(std.path.OsPath.from_str("$dir/${entry.name}").display_safe()) }
+        }
+        for raw in entries.invalid {
+            if desktopLauncherMatches(std.text.from_utf8_lossy(raw.view_of())) {
+                return .Some(std.path.OsPath.from_str(dir).join(raw.view_of()).display_safe())
+            }
+        }
+    }
+    .None
+}
+
+priv fn checkDesktopPreferences(bases: Vec<str>, desktopBase: str, baseDir: str, app: Option<str>)
+    needs { std.sys.Fs } fails { T3DesktopHold } {
+    let appConflict: Option<str> = if desktopBase != baseDir && app is .Some(label) {
+        .Some("Align the desktop and service base directories for $label")
+    } else { .None }
+    let seen: Vec<str> = []
+    let missing = false
+    for base in bases {
+        if seen.contains(base) { continue }
+        seen.push(base.clone())
+        let path = "$base/userdata/desktop-settings.json"
+        let .Some(contents) = desktopRead(path)? else { missing = missing || base == desktopBase; continue }
+        if base != baseDir {
+            fail desktopHold(path, appConflict ?? "Resolve the conflicting desktop settings base directory")
+        }
+        if appConflict.is_some() { continue }
+        let settings = std.json.Value.parse(contents) ?? .Null
+        let local = (settings.get_view("localEnvironmentEnabled") ?? .Null).as_bool()
+        let channel = settings.get_view("updateChannel")
+        if local != .Some(false) || (channel.is_some() && (channel ?? .Null).as_str() != .Some("latest")) {
+            let where = if app is .Some(label) { " in $label" } else { "" }
+            fail desktopHold(path, "Disable Local environment and select the Stable update channel$where")
+        }
+    }
+    if appConflict is .Some(action) { fail T3DesktopHold { message: "$action, then retry." } }
+    if missing && app is .Some(label) {
+        fail desktopHold("$desktopBase/userdata/desktop-settings.json",
+            "To configure the desktop, open $label, disable Local environment and select the Stable update channel")
+    }
+}
+
+/// Inspect desktop and service inputs before any setup changes.
+pub fn preflightT3Desktop(input: T3DesktopInputs,
+    runner: (Vec<str>, haoshoku_runtime.Options) -> haoshoku_runtime.Outcome,
+    hasDesktopCommand: str -> bool) -> T3DesktopPreflight needs { std.sys.Fs, std.os.Libc } {
+    try {
+        for key in ["T3CODE_DEV_SERVER_URL", "T3CODE_DESKTOP_DEV_SERVER_URL"] {
+            if !(desktopEnv(input, key) ?? "").is_empty() { fail desktopHold(key, "Unset the development override") }
+        }
+        let defaultBase = std.path.normalize("${input.home}/.t3")
+        let requested = desktopEnv(input, "T3CODE_HOME")
+        let desktopBase = if requested is .Some(value) {
+            desktopBasePath(value, input.home) ?? fail desktopHold("T3CODE_HOME", "Set an absolute base directory")
+        } else { defaultBase.clone() }
+        let unit = debianServiceUnit(input.home)
+        let show = runner(["systemctl", "--user", "show", "t3code.service",
+            "--property=LoadState,Environment,ExecStart,EnvironmentFiles"], haoshoku_runtime.Options {
+            env: .Some(input.env.clone()), timeoutMs: 5000, ignoreInput: true, stdout: .Capture, stderr: .Quiet,
+        })
+        let hold = desktopHold(unit, "Check the unit state and service properties")
+        if !fleetProbeSucceeded(show) { fail hold }
+        let properties = desktopUnitProperties(show.stdout) ?? fail hold
+        let dir = "$unit.d"
+        let entries = desktopList(dir)?
+        let opDrop = "$dir/haoshoku-op.conf"
+        let opManaged = if desktopRead(opDrop)? is .Some(contents) {
+            if contents != "[Service]\nEnvironmentFile=-%h/$T3_OP_ENV\n" {
+                fail desktopHold(opDrop, "Restore the managed operator drop-in or remove the override")
+            }
+            if checkOpEnvironment(input.home, input.uid) is .Invalid {
+                fail desktopHold("${input.home}/$T3_OP_ENV", "Use a user-owned mode 0600 service account file with a single token assignment")
+            }
+            true
+        } else { false }
+        let desktop = desktopEffectiveBase(input, properties, desktopBase, requested.is_some(), opManaged)?
+        let files: Vec<str> = [unit.clone()]
+        for raw in entries.invalid {
+            let path = std.path.OsPath.from_str(dir).join(raw.view_of())
+            if path.ends_with_bytes(std.bytes.of_str(".conf").view_of()) {
+                fail T3DesktopHold { message: "${path.display_safe()}: Rename the drop-in to a readable filename, then retry." }
+            }
+        }
+        for entry in entries.entries {
+            if entry.name.ends_with(".conf") && !(opManaged && entry.name == "haoshoku-op.conf") {
+                files.push("$dir/${entry.name}")
+            }
+        }
+        for path in files {
+            if desktopRead(path)? is .Some(text) {
+                if !desktopPendingAgrees(text, input, desktop.baseDir) {
+                    fail desktopHold(path, "Remove conflicting base directory or environment file overrides")
+                }
+            }
+        }
+        let app = findT3Desktop(input, hasDesktopCommand)?
+        // Report unreadable settings in the loaded base before a conflicting default.
+        let bases: Vec<str> = if desktop.baseDir != desktopBase { [desktop.baseDir.clone(), defaultBase, desktopBase.clone()] }
+            else { [defaultBase, desktopBase.clone()] }
+        checkDesktopPreferences(bases, desktopBase, desktop.baseDir, app)?
+        if input.cli is .Some(cli) && inspectDebianT3Record(desktop, cli) is .Held(message) { return .Held(message.clone()) }
+        .Ok(desktop)
+    } catch { T3DesktopHold { message } => .Held(message) }
+}
