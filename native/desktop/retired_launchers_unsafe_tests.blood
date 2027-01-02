@@ -1,0 +1,231 @@
+namespace haoshoku_desktop
+
+priv fn fillRetiredLaunchers(home: str, dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    desktopFixture("$dir/$CLAUDE_NAME", OLD_CLAUDE)?
+    desktopFixture("$dir/$WORK_NAME", OLD_WORK)?
+    desktopFixture("$dir/$DEFI_NAME", oldDefi(home))?
+    desktopFixture("$dir/$AGENTS_NAME", OLD_AGENTS_GHOSTTY)?
+}
+
+priv fn skippedLaunchers(call: LauncherCall, dir: str, reason: str) -> str {
+    let names = if call is .Mime { CLAUDE_NAME } else { "$WORK_NAME, $DEFI_NAME, $AGENTS_NAME" }
+    "Skipped retired launcher check in $dir because $reason; remove any stale $names manually."
+}
+
+test "a linked or non-directory parent leaves every launcher beneath it alone" {
+    provide { std.sys.Host } {
+        for call in [LauncherCall.Mime, .Plasma] {
+            for parent in [".local", ".local/share", ".local/share/applications"] {
+                for linked in [true, false] {
+                    withLauncherHome { home, dir =>
+                        let unsafe = "$home/$parent"
+                        std.sys.Fs.remove_tree("$home/.local")?
+                        std.sys.Fs.make_dir_all(haoshoku_files.settingParent(unsafe)?)?
+                        if linked {
+                            let rest = dir[unsafe.len()..dir.len()]
+                            fillRetiredLaunchers(home, "$home/elsewhere$rest")?
+                            std.sys.Fs.symlink("$home/elsewhere", unsafe)?
+                        } else {
+                            desktopFixture(unsafe, "a file\n")?
+                        }
+                        let before = parityTree(home)?
+                        let notes = runLauncherCall(call, home, dir)?
+                        assert notes.info.is_empty()
+                        assert notes.warn == [skippedLaunchers(call, dir, "$unsafe is not a plain directory")]
+                        assertSameParityTree(home, before)?
+                    }?
+                }
+            }
+        }
+    }
+}
+
+test "a missing launcher folder stays quiet and is not created" {
+    provide { std.sys.Host } {
+        for call in [LauncherCall.Mime, .Plasma] {
+            for parent in ["", ".local", ".local/share", ".local/share/applications"] {
+                withLauncherHome { home, dir =>
+                    std.sys.Fs.remove_tree(if parent.is_empty() { home.clone() } else { "$home/$parent" })?
+                    let notes = runLauncherCall(call, home, dir)?
+                    assert notes.info.is_empty() && notes.warn.is_empty()
+                    assert !std.sys.Fs.exists(dir)?
+                }?
+            }
+        }
+    }
+}
+
+test "launchers outside the caller's home are left alone" {
+    provide { std.sys.Host } {
+        for call in [LauncherCall.Mime, .Plasma] {
+            withLauncherHome { home, dir =>
+                let other = "$home-two"
+                let outside = "$other/.local/share/applications"
+                fillRetiredLaunchers(other, outside)?
+                let before = parityTree(other)?
+                for asked in [outside.clone(), "$home/../home-two/.local/share/applications"] {
+                    let notes = runLauncherCall(call, home, asked)?
+                    assert notes.info.is_empty()
+                    assert notes.warn == [skippedLaunchers(call, outside, "it is not inside $home")]
+                    assertSameParityTree(other, before)?
+                }
+                assert std.sys.Fs.list(dir)?.is_empty()
+            }?
+        }
+    }
+}
+
+test "a linked home and a trailing slash still use the caller's own home" {
+    provide { std.sys.Host } {
+        withLauncherHome { home, dir =>
+            let linked = "$home-link"
+            std.sys.Fs.symlink(home, linked)?
+            for asked in [linked, "$home/"] {
+                let base = std.path.normalize(asked)
+                fillRetiredLaunchers(base, dir)?
+                let mime = runLauncherCall(.Mime, asked, "$base/.local/share/applications")?
+                let plasma = runLauncherCall(.Plasma, asked, "$base/.local/share/applications")?
+                assert mime.info.len() == 1 && plasma.info.is_empty()
+                assert mime.warn.is_empty() && plasma.warn.is_empty()
+                assert std.sys.Fs.list(dir)?.is_empty()
+            }
+        }?
+    }
+}
+
+test "Plasma keeps links, folders and unreadable launchers and continues with the rest" {
+    provide { std.sys.Host } {
+        for shape in ["live", "broken", "folder", "unreadable"] {
+            withLauncherHome { home, dir =>
+                let path = "$dir/$DEFI_NAME"
+                desktopFixture("$home/mine", oldDefi(home))?
+                match shape {
+                    "live" => std.sys.Fs.symlink("$home/mine", path)?,
+                    "broken" => std.sys.Fs.symlink("missing", path)?,
+                    "folder" => desktopFixture("$path/keep", oldDefi(home))?,
+                    _ => desktopFixture(path, oldDefi(home), 0)?,
+                }
+                let entry = std.sys.Fs.lstat(path)?
+                if shape == "unreadable" {
+                    // Root could read it. This case needs an ordinary user, as in CI.
+                    let attempt = try std.sys.Fs.read(path)
+                    assert attempt is .Err(error) && error.kind is .Denied
+                }
+                desktopFixture("$dir/$WORK_NAME", OLD_WORK)?
+                desktopFixture("$dir/$AGENTS_NAME", OLD_AGENTS_SESSION)?
+                let notes = runLauncherCall(.Plasma, home, dir)?
+                let reason = if shape == "unreadable" { "it cannot be read" } else { "it is not a regular file" }
+                assert notes.warn == [keptLauncher(dir, DEFI_NAME, reason)]
+                assert notes.info.is_empty()
+                assert std.sys.Fs.list(dir)?.len() == 1
+                assert haoshoku_files.sameSettingFile(entry, std.sys.Fs.lstat(path)?)
+                assertDesktopFile("$home/mine", oldDefi(home), 0o644)?
+                if shape == "folder" { assertDesktopFile("$path/keep", oldDefi(home), 0o644)? }
+            }?
+        }
+    }
+}
+
+test "an entry that changed after the check is not removed" {
+    provide { std.sys.Host } {
+        withLauncherHome { home, dir =>
+            let path = "$dir/$WORK_NAME"
+            desktopFixture(path, OLD_WORK)?
+            let checked = std.sys.Fs.lstat(path)?
+            desktopFixture("$dir/new", OLD_WORK)?
+            std.sys.Fs.rename("$dir/new", path)?
+            assert removeCheckedLauncher(home, dir, path, checked)? is .Kept(_)
+            assertDesktopFile(path, OLD_WORK, 0o644)?
+            let replaced = std.sys.Fs.lstat(path)?
+            std.sys.Fs.link_os(std.path.OsPath.from_str(path), std.path.OsPath.from_str("$dir/other"))?
+            assert removeCheckedLauncher(home, dir, path, replaced)? is .Kept(_)
+            assertDesktopFile(path, OLD_WORK, 0o644)?
+            std.sys.Fs.remove(path)?
+            assert removeCheckedLauncher(home, dir, path, replaced)? is .Absent
+            assertDesktopFile("$dir/other", OLD_WORK, 0o644)?
+        }?
+    }
+}
+
+test "a parent linked during a warning protects the launchers still to come" {
+    provide { std.sys.Host } {
+        withLauncherHome { home, dir =>
+            let share = "$home/.local/share"
+            let moved = "$home/elsewhere"
+            fillRetiredLaunchers(home, dir)?
+            std.sys.Fs.remove("$dir/$WORK_NAME")?
+            desktopFixture("$dir/$WORK_NAME", "mine\n")?
+            let info: Vec<str> = []
+            let warn: Vec<str> = []
+            // The same files stay reachable, so only the parent check can tell.
+            pruneRetiredPlasmaLaunchers(home, dir, { msg => info.push(msg.clone()) }) { msg =>
+                if warn.is_empty() {
+                    std.sys.Fs.rename(share, moved) ?? ()
+                    std.sys.Fs.symlink(moved, share) ?? ()
+                }
+                warn.push(msg.clone())
+            }?
+            assert std.sys.Fs.read_link(share)? == moved
+            assert info.is_empty()
+            assert warn == [keptLauncher(dir, WORK_NAME, "it is not exactly as Haoshoku generated it"),
+                "Skipped retired launcher check in $dir because $share is not a plain directory; remove any stale $DEFI_NAME, $AGENTS_NAME manually."]
+            assertDesktopFile("$moved/applications/$WORK_NAME", "mine\n", 0o644)?
+            assertDesktopFile("$moved/applications/$DEFI_NAME", oldDefi(home), 0o644)?
+            assertDesktopFile("$moved/applications/$AGENTS_NAME", OLD_AGENTS_GHOSTTY, 0o644)?
+        }?
+    }
+}
+
+test "a parent linked after the bytes were checked stops the removal" {
+    provide { std.sys.Host } {
+        withLauncherHome { home, dir =>
+            let path = "$dir/$WORK_NAME"
+            desktopFixture(path, OLD_WORK)?
+            let checked = std.sys.Fs.lstat(path)?
+            std.sys.Fs.rename("$home/.local", "$home/elsewhere")?
+            std.sys.Fs.symlink("$home/elsewhere", "$home/.local")?
+            assert removeCheckedLauncher(home, dir, path, checked)? is .Unsafe(reason) && reason == "$home/.local is not a plain directory"
+            assertDesktopFile(path, OLD_WORK, 0o644)?
+        }?
+    }
+}
+
+test "a same-size edit in place after the check is not removed" {
+    provide { std.sys.Host } {
+        withLauncherHome { home, dir =>
+            let path = "$dir/$WORK_NAME"
+            let edited = OLD_WORK.replace("Profile 1", "Profile 2")
+            desktopFixture(path, OLD_WORK)?
+            let checked = std.sys.Fs.lstat(path)?
+            let fd = std.sys.Fs.open(path, .ReadWriteNoFollow)?
+            defer std.sys.Fs.close(move fd)?
+            // Write until the file's clock has ticked, rather than sleep for a guess.
+            for _ in 0..1000000 {
+                let _ = std.sys.Fs.write_at(fd, 0, edited)?
+                if std.sys.Fs.lstat(path)?.changed != checked.changed { break }
+            }
+            let current = std.sys.Fs.lstat(path)?
+            assert haoshoku_files.sameSettingFile(checked, current) && checked.changed != current.changed
+            assert removeCheckedLauncher(home, dir, path, checked)? is .Kept(_)
+            assertDesktopFile(path, edited, 0o644)?
+        }?
+    }
+}
+
+test "a folder that refuses removal reports the failure and keeps the launcher" {
+    provide { std.sys.Host } {
+        for call in [LauncherCall.Mime, .Plasma] {
+            withLauncherHome { home, dir =>
+                fillRetiredLaunchers(home, dir)?
+                let folder = std.sys.Fs.open(dir, .ReadNonBlockNoFollow)?
+                defer std.sys.Fs.close(move folder)?
+                std.sys.set_file_mode(folder, 0o555)?
+                let before = parityTree(home)?
+                let result = try runLauncherCall(call, home, dir)
+                std.sys.set_file_mode(folder, 0o755)?
+                assert result is .Err(error) && error.kind is .Denied
+                assertSameParityTree(home, before)?
+            }?
+        }
+    }
+}
