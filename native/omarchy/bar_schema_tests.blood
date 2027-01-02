@@ -123,3 +123,9 @@ test "bar manifest refuses settings for undeclared widgets and non-object settin
         assert !message.is_empty() && !message.contains("private-marker")
     }
 }
+
+test "duplicate decoded bar widget declarations identify the duplicate ID" {
+    let bad = r#"{"schemaVersion":2,"position":"top","background":"none",
+        "widgets":{"left":["omarchy.\ud800"],"center":["omarchy.�"]}}"#
+    assert barManifestFailure(bad).contains("omarchy.�")
+}
