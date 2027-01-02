@@ -11,6 +11,7 @@ import sys
 
 VERSION = "0.0.26"
 ORIGINAL_MEMBERS = ("arguments", "files", "runtime", "versioning")
+PROGRAM_MEMBERS = ("cli", "cutover")
 TOKEN = re.compile(r'//[^\n]*|/\*[\s\S]*?\*/|"(?:\\.|[^"\\])*"|[A-Za-z_]\w*|[^\s]')
 
 
@@ -66,7 +67,8 @@ def workspace_members(native):
         fields = manifest_fields(path, "Package")
         require(fields.get("name") == [f'"{name}"'], f"{path} must declare {name}")
         require("toolchain" not in fields, f"{path} must use the workspace toolchain pin")
-        require("entry" not in fields, f"{path} must be a library without a program entry")
+        if directory.name not in PROGRAM_MEMBERS:
+            require("entry" not in fields, f"{path} must be a library without a program entry")
         caps = "".join(fields.get("caps", ["[", "]"]))
         require(re.fullmatch(r"\[(?:\.[A-Z][A-Za-z0-9]*)*\]", caps), f"invalid caps in {path}")
         members.append(Member(directory, name, caps[1:-1].split(".")[1:], "ffi" in fields))
@@ -92,7 +94,10 @@ def check_and_discover(native, members):
 
     scope = [arg for member in members for arg in ("--in", member.path.name)]
     symbols = blood_json(native, "map", "--all", *scope)
-    mains = [row["name"] for row in symbols if row["kind"] == "fn" and row["name"].endswith(".main")]
+    allowed = {f"haoshoku_{name}.main": name for name in PROGRAM_MEMBERS}
+    mains = [row["name"] for row in symbols
+             if row["kind"] == "fn" and row["name"].endswith(".main")
+             and allowed.get(row["name"]) != Path(row["file"]).parts[0]]
     require(not mains, f"Native library defines a program main: {mains}")
 
     tests = [row for row in symbols if row["kind"] == "test"]
@@ -149,6 +154,7 @@ def caps_list(caps):
 
 
 def standalone_caller(root, work, members):
+    members = [member for member in members if member.path.name not in PROGRAM_MEMBERS]
     # Blood 0.0.26 resolves local deps inside one workspace. Use a second,
     # disposable workspace to build the caller against copies of the libraries.
     workspace = work / "import-workspace"

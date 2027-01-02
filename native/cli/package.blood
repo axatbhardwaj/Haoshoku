@@ -1,0 +1,32 @@
+Package {
+    name: "haoshoku_cli"
+    caps: [.Process, .Clock, .Stdio, .Env, .Fs, .Net, .Tty]
+    ffi: Ffi {}
+    deps: [
+        Dep { name: "haoshoku_arguments", caps: [] },
+        Dep { name: "haoshoku_versioning", caps: [] },
+        Dep { name: "haoshoku_files", caps: [.Fs, .Process, .Clock] },
+        Dep { name: "haoshoku_scripts", caps: [.Fs, .Process, .Clock] },
+        Dep { name: "haoshoku_shared", caps: [.Process, .Clock, .Stdio, .Env, .Fs, .Net, .Tty] },
+        Dep {
+            name: "haoshoku_runtime"
+            caps: [.Process, .Clock, .Stdio, .Env, .Fs, .Net, .Tty]
+            allow_ffi: true
+        },
+        Dep {
+            name: "haoshoku_desktop"
+            caps: [.Process, .Clock, .Stdio, .Env, .Fs, .Net, .Tty]
+            allow_ffi: true
+        },
+        Dep {
+            name: "haoshoku_omarchy"
+            caps: [.Process, .Clock, .Stdio, .Env, .Fs, .Net, .Tty]
+            allow_ffi: true
+        },
+        Dep {
+            name: "haoshoku_tooling"
+            caps: [.Process, .Clock, .Stdio, .Env, .Fs, .Net, .Tty]
+            allow_ffi: true
+        }
+    ]
+}

@@ -1,0 +1,88 @@
+namespace haoshoku_cli
+
+fn console(level: str, message: str) needs { std.sys.Stdio } {
+    let line = haoshoku_runtime.formatConsoleLine(level, message)
+    if level == "error" || level == "warning" { std.sys.Stdio.write_err_bytes_no_sigpipe("$line\n") ?? () }
+    else { std.sys.Stdio.write_out_no_sigpipe("$line\n") ?? () }
+}
+
+priv fn dispatch(ctx: Context, decision: haoshoku_arguments.Decision,
+    execute: (Vec<str>, haoshoku_runtime.Options) -> haoshoku_runtime.Outcome) -> u8
+    needs { std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.os.Libc, Journal } {
+    if decision.mode is .Refused {
+        log("error", decision.message)
+        return decision.code
+    }
+    action(ctx, decision, { argv, options =>
+        info(haoshoku_runtime.formatExecuting(argv))
+        let result = execute(argv, options)
+        Journal.command(argv, result)
+        result
+    }) catch {
+        std.sys.IoError { path, kind } => { log("error", "$path: ${kind.message()}"); 1 },
+        std.Malformed { .. } => { log("error", "Could not read the configuration."); 1 },
+        haoshoku_shared.FleetError { message } => { log("error", message); 1 },
+        haoshoku_desktop.VicinaeError { message } => { log("error", message); 1 },
+        haoshoku_desktop.KdeConnectError { message } => { log("error", message); 1 },
+    }
+}
+
+priv fn loggedDispatch(state: view std.sync.Mutex<haoshoku_runtime.RunLog>, ctx: Context,
+    decision: haoshoku_arguments.Decision,
+    execute: (Vec<str>, haoshoku_runtime.Options) -> haoshoku_runtime.Outcome) -> u8
+    needs { std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.os.Libc } {
+    provide { Recording(state) } {
+        if !(decision.mode is .Refused && decision.message.starts_with("error:")) {
+            std.sys.Stdio.write_out_no_sigpipe(haoshoku_runtime.cliBanner()) ?? ()
+        }
+        dispatch(ctx, decision, execute)
+    }
+}
+
+fn runCli(args: Vec<str>, ctx: Context,
+    execute: (Vec<str>, haoshoku_runtime.Options) -> haoshoku_runtime.Outcome) -> u8
+    needs { std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.os.Libc } {
+    let host = haoshoku_arguments.Host { os: ctx.os, linux: ctx.linux, tty: ctx.tty }
+    let decision = haoshoku_arguments.decide(args, host)
+    if unavailable(decision.mode, args) {
+        console("error", "This command is not available in this version.")
+        return 1
+    }
+    let version = haoshoku_versioning.currentVersion()
+    if decision.mode is .Help {
+        std.sys.Stdio.write_out_no_sigpipe(haoshoku_runtime.cliHelp(version)) ?? ()
+        return 0
+    }
+    if decision.mode is .Version {
+        std.sys.Stdio.write_out_no_sigpipe("$version\n") ?? ()
+        return 0
+    }
+    if decision.mode is .Refused && !(decision.log is .Normal) {
+        std.sys.Stdio.write_err_bytes_no_sigpipe("${decision.message}\n") ?? ()
+        return decision.code
+    }
+    if ctx.home.is_empty() || ctx.root.is_empty() {
+        console("error", "Could not determine the absolute home and program directories.")
+        return 1
+    }
+    if decision.mode is .OmarchyDoctor { return doctor(ctx, execute) }
+
+    if !(decision.log is .Normal) {
+        std.sys.Stdio.write_out_no_sigpipe(haoshoku_runtime.cliBanner()) ?? ()
+        return provide { NoLog } { dispatch(ctx, decision, execute) }
+    }
+    let header = haoshoku_runtime.systemHeader(version, args, ctx.home)
+    let dir = haoshoku_runtime.logDirectory(ctx.home, ctx.value("XDG_STATE_HOME"))
+    let run = haoshoku_runtime.startRunLog(dir, std.sys.Clock.wall(), header)
+    let state = std.sync.Mutex.new(move run)
+    let code = loggedDispatch(state, ctx, decision, execute)
+    let completed = std.sync.Mutex.into_inner(move state)
+    completed.finish(code)
+    code
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.os.Libc } {
+        runCli(std.os.args(), hostContext(), { argv, options => haoshoku_runtime.execute(argv, options) })
+    }
+}

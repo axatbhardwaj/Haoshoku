@@ -1,0 +1,29 @@
+namespace haoshoku_cli
+
+// The action, its command runner and its message callbacks share one run.
+service Journal {
+    fn output(level: str, message: str);
+    fn command(argv: Vec<str>, result: haoshoku_runtime.Outcome);
+    fn nextStep(step: str, guidance: str);
+}
+
+layer Recording(state: std.sync.Mutex<haoshoku_runtime.RunLog>): Journal needs { std.sys.Fs, std.sys.Stdio } {
+    fn output(level: str, message: str) { state.with { mut run => run.recordOutput(level, message) } }
+    fn command(argv: Vec<str>, result: haoshoku_runtime.Outcome) { state.with { mut run => run.recordCommand(argv, result) } }
+    fn nextStep(step: str, guidance: str) { state.with { mut run => run.recordNextStep(step, guidance) } }
+}
+
+layer NoLog: Journal {
+    fn output(level: str, message: str) {}
+    fn command(argv: Vec<str>, result: haoshoku_runtime.Outcome) {}
+    fn nextStep(step: str, guidance: str) {}
+}
+
+fn log(level: str, message: str) needs { std.sys.Stdio, Journal } {
+    console(level, message)
+    Journal.output(level, message)
+}
+
+fn info(message: str) needs { std.sys.Stdio, Journal } { log("info", message) }
+fn warn(message: str) needs { std.sys.Stdio, Journal } { log("warning", message) }
+fn success(message: str) needs { std.sys.Stdio, Journal } { log("success", message) }

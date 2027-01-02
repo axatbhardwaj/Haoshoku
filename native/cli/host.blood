@@ -1,0 +1,59 @@
+namespace haoshoku_cli
+
+struct Context {
+    home: str,
+    root: str,
+    env: Vec<str>,
+    hostname: str,
+    os: haoshoku_arguments.Os,
+    linux: bool = true,
+    tty: bool = false,
+}
+
+fn Context.value(ctx: Context, key: str) -> str {
+    let prefix = "$key="
+    for pair in ctx.env {
+        if pair.starts_with(prefix) { return pair[prefix.len()..pair.len()].clone() }
+    }
+    ""
+}
+
+// Resolve lexically, without requiring any of the directories to exist.
+fn normalizeAbsolutePath(path: str) -> str {
+    if !std.path.is_abs(path) { return "" }
+    let parts: Vec<str> = []
+    for part in path.split("/") {
+        if part.is_empty() || part == "." { continue }
+        if part == ".." {
+            let _ = parts.pop() catch { std.NotFound { .. } => continue }
+        } else { parts.push(part.clone()) }
+    }
+    "/${std.text.join(parts, "/")}"
+}
+
+fn configRoot(home: str, xdg: str, explicitHome: bool) -> str {
+    if !explicitHome && std.path.is_abs(xdg) { return normalizeAbsolutePath(xdg) }
+    std.path.join(normalizeAbsolutePath(home), ".config")
+}
+
+fn readText(path: str) -> Option<str> needs { std.sys.Fs } {
+    (try std.sys.Fs.read_text(path)).ok()
+}
+
+fn hostContext() -> Context needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let home = normalizeAbsolutePath(std.sys.Env.var("HOME") ?? "")
+    let env: Vec<str> = []
+    for (key, value) in std.sys.Env.vars() {
+        if key == "HOME" { env.push("HOME=$home") }
+        else if key == "XDG_CONFIG_HOME" && std.path.is_abs(value) {
+            env.push("XDG_CONFIG_HOME=${configRoot(home, value, false)}")
+        } else { env.push("$key=$value") }
+    }
+    Context {
+        home, env, root: haoshoku_files.projectRoot() ?? "",
+        hostname: std.sys.Env.hostname() ?? "",
+        linux: (readText("/proc/sys/kernel/ostype") ?? "").trim() == "Linux",
+        tty: std.sys.Stdio.is_tty(0),
+        os: haoshoku_arguments.detectOS(readText("/etc/os-release") ?? ""),
+    }
+}

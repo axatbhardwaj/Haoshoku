@@ -4,6 +4,7 @@ test "help lists every public option and skips retired modes" {
     let banner = cliBanner()
     assert banner == cliBanner() && banner.contains("Haoshoku: Color of the Supreme King. Dominate your setup.")
     let help = cliHelp("1.2.3")
+    assert help.contains("--server-t3-code                   Configure the T3 Code headless service over Tailscale on Debian (keeps Grok CLI on PATH)")
     assert help.contains("1.2.3") && help.contains("Usage: haoshoku [options]")
     let options: Vec<str> = [
         "--os <type>", "--allow-db-refresh", "-h, --help", "-V, --version",

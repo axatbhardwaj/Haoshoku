@@ -1,0 +1,163 @@
+namespace haoshoku_cli
+
+priv fn fixture(home: str) -> Context {
+    Context { home: home.clone(), root: "$home/repo", env: ["HOME=$home", "PATH=$home/bin"],
+        hostname: "fixture", os: .Debian }
+}
+
+priv fn missingCommand(_: Vec<str>, _: haoshoku_runtime.Options) -> haoshoku_runtime.Outcome {
+    haoshoku_runtime.Outcome { code: 127 }
+}
+
+test "absolute paths resolve parent components and explicit home isolates config" {
+    assert normalizeAbsolutePath("/fixture/parent/../chosen") == "/fixture/chosen"
+    assert normalizeAbsolutePath("/../../a//./b/") == "/a/b"
+    assert normalizeAbsolutePath("relative") == ""
+    assert configRoot("/a/../home", "/fixture/parent/../chosen", false) == "/fixture/chosen"
+    assert configRoot("/a/../home", "/other", true) == "/home/.config"
+    assert configRoot("/a/../home", "relative", false) == "/home/.config"
+}
+
+test "help version retired flags and read-only modes never start a log" {
+    provide { std.sys.Host, std.os.Libc } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close()?
+        let ctx = fixture(temp.path())
+        for flag in ["--help", "-h", "--version", "-V", "--omarchy-doctor"] {
+            assert runCli([flag.clone()], ctx, missingCommand) == 0
+        }
+        for flag in ["--3-4-migrate", "--agents", "--agents-backup", "--axstack", "--axstack-check",
+            "--claude", "--claude-backup", "--claude-update", "--codex", "--codex-backup",
+            "--executor-clients", "--executor-targets", "--monitors", "--hyprmoncfg-backup",
+            "--claude-remote-control", "--claude-remote-control-backup", "--claude-stay-awake",
+            "--claude-stay-awake-backup", "--pr-watch", "--pr-watch-backup", "--skills", "--skills-update",
+            "--skills-list", "--agent-skills", "--explainer-theme"] {
+            assert runCli(["--help", flag.clone()], ctx, missingCommand) == 2
+        }
+        assert runCli(["--vicinae"], ctx, missingCommand) == 1
+        assert runCli(["--omarchy-doctor", "--scripts"], ctx, missingCommand) == 2
+        assert std.sys.Fs.list(temp.path())?.is_empty()
+    }
+}
+
+test "standalone actions record the invocation and final status in a disposable home" {
+    provide { std.sys.Host, std.os.Libc } {
+        for (arg, code) in [
+            ("--gh-stack", 1u8), ("--worktree-cleanup", 0), ("--worktree-cleanup-backup", 0),
+            ("--device-type=pc", 0), ("--scripts", 0), ("--kde-connect-commands", 0),
+            ("--omarchy-bar", 1), ("--omarchy-appearance", 1), ("--icon-theme=missing", 1),
+            ("--device-type=invalid", 2)
+        ] {
+            let temp = std.r#test.TempDir.new()?
+            defer temp.close()?
+            let ctx = fixture(temp.path())
+            std.sys.Fs.make_dir_all("${ctx.root}/configs")?
+            std.sys.Fs.write("${ctx.root}/configs/fleet.json", std.sys.Fs.read("../configs/fleet.json")?)?
+            assert runCli([arg.clone()], ctx, missingCommand) == code
+            let dir = haoshoku_runtime.logDirectory(ctx.home, "")
+            let files = haoshoku_runtime.listRunLogs(dir)?
+            assert files.len() == 1
+            let log = std.sys.Fs.read_text("$dir/${files[0]}")?
+            assert log.contains("Argv:") && log.contains("Log:") && !log.contains("not available in this version")
+            if code != 0 { assert log.contains("failed command") }
+        }
+    }
+}
+
+test "unavailable commands and full setup stop before logging or running anything" {
+    let cases: Vec<(haoshoku_arguments.Os, bool, Vec<str>)> = [
+        (.Arch, false, ["--audio"]),
+        (.Arch, false, ["--audio-backup"]),
+        (.Arch, false, ["--mimeapps-backup"]),
+        (.Arch, false, ["--discord-theme"]),
+        (.Arch, false, ["--omarchy-bar-backup"]),
+        (.Arch, false, ["--gaming"]),
+        (.Arch, false, ["--gaming-steam-autostart", "disabled"]),
+        (.Arch, false, ["--gaming-omakade-autostart", "enabled"]),
+        (.Arch, false, ["--gaming-steam-autostart"]),
+        (.Arch, false, ["--gaming-omakade-autostart"]),
+        (.Arch, false, ["--workspaces"]),
+        (.Arch, false, ["--mimeapps"]),
+        (.Arch, false, ["--darkline"]),
+        (.Arch, false, ["--omarchy-plugins"]),
+        (.Arch, false, ["--gaming-split-lock"]),
+        (.Arch, false, ["--brave-managed-policies"]),
+        (.Arch, false, ["--ardia"]),
+        (.Arch, false, ["--ardia", "--allow-db-refresh"]),
+        (.Arch, false, ["--fleet-ssh"]),
+        (.Arch, false, ["--tailscale-t3"]),
+        (.Arch, false, ["--share-log"]),
+        (.Debian, false, ["--ardia"]),
+        (.Debian, false, ["--ardia", "--allow-db-refresh"]),
+        (.Debian, false, ["--fleet-ssh"]),
+        (.Debian, false, ["--tailscale-t3"]),
+        (.Debian, false, ["--server-t3-code"]),
+        (.Debian, false, ["--server-hermes-relay"]),
+        (.Debian, false, ["--server-executor", "https://executor.example.test"]),
+        (.Unknown, true, []),
+        (.Debian, true, []),
+        (.Debian, false, []),
+        (.Unknown, false, []),
+        (.Arch, false, ["--os", "arch"]),
+        (.Arch, false, ["--os", "cachyos"]),
+        (.Debian, false, ["--os", "debian-server"]),
+    ]
+    for (os, tty, args) in cases {
+        provide { std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Stdio.Capture, std.sys.SystemEnv,
+            std.sys.SystemFs, std.os.Libc } {
+            let temp = std.r#test.TempDir.new()?
+            defer temp.close()?
+            let ctx = fixture(temp.path())
+            ctx.os = os
+            ctx.tty = tty
+            assert runCli(args, ctx, { _, _ => assert false; haoshoku_runtime.Outcome { code: 1 } }) == 1
+            let err = std.sys.Stdio.Capture.stderr_text()?
+            assert err.contains("is not available in this version.") && !err.contains("executor.example.test")
+            assert std.sys.Stdio.Capture.stdout_text()?.is_empty()
+            assert std.sys.Fs.list(ctx.home)?.is_empty()
+        }
+    }
+}
+
+test "cleanup deploys the units before running and recording the timer commands" {
+    provide { std.sys.Host, std.os.Libc } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close()?
+        let ctx = fixture(temp.path())
+        ctx.root = ".."
+        let calls: Vec<str> = []
+        let timer = "${ctx.home}/.config/systemd/user/disk-cleanup.timer"
+        assert runCli(["--worktree-cleanup"], ctx, { argv, _ =>
+            assert (std.sys.Fs.exists(timer) ?? false)
+            calls.push(std.text.join(argv, " "))
+            haoshoku_runtime.Outcome { code: 0 }
+        }) == 0
+        assert calls == ["systemctl --user --version", "systemctl --user daemon-reload",
+            "systemctl --user enable --now disk-cleanup.timer"]
+        let dir = haoshoku_runtime.logDirectory(ctx.home, "")
+        let files = haoshoku_runtime.listRunLogs(dir)?
+        let log = std.sys.Fs.read_text("$dir/${files[0]}")?
+        assert log.contains("Executing: systemctl --user daemon-reload") && log.contains("Command:")
+    }
+}
+
+test "doctor probes a broken installation without an action log" {
+    provide { std.sys.Host, std.os.Libc } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close()?
+        let ctx = fixture(temp.path())
+        let bin = "${ctx.home}/bin"
+        std.sys.Fs.make_dir_all(bin)?
+        let fd = std.sys.Fs.open("$bin/omarchy", .Truncate)?
+        defer std.sys.Fs.close(move fd)?
+        std.sys.Fs.write_all(fd, "#!/bin/sh\nexit 1\n")?
+        std.sys.set_file_mode(fd, 0o700)?
+        let probes: Vec<str> = []
+        assert runCli(["--omarchy-doctor"], ctx, { argv, _ =>
+            probes.push(std.text.join(argv, " "))
+            haoshoku_runtime.Outcome { code: 1 }
+        }) == 1
+        assert probes[0] == "omarchy version"
+        assert std.sys.Fs.list(ctx.home)?.len() == 1
+    }
+}
