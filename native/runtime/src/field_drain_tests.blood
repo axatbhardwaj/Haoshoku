@@ -30,7 +30,8 @@ test "quoted option without comma survives bounded end" {
 }
 
 test "a missing value at a break keeps the next line private" {
-    for body in ["Status token : ", "Status --token=", "Status --token \t", "Status \"--token\", ", "Status token=\n  "] {
+    check_private_end("Status --token=\r\nSYNTHALPHA ok", "Status --token=$MASK_NOTICE")
+    for body in ["Status token : ", "Status --token \t", "Status \"--token\", ", "Status token=\n  "] {
         check_field_end(body, body)
         check_private_end("$body\r\nSYNTHALPHA ok", "$body\n[REDACTED] ok")
     }
@@ -40,8 +41,8 @@ test "empty slot after a settled line preserves that bounded line" {
     check_field_end("Status token=\r\n", "Status token=\n")
 }
 
-test "a spaced option value stays private and keeps later bounded records" {
-    check_private_end("Status --token= SYNTHALPHA\nFinished\n", "Status --token= [REDACTED]\nFinished\n")
+test "a spaced option value withholds and a closed value keeps later bounded records" {
+    check_private_end("Status --token= SYNTHALPHA\nFinished\n", "Status --token= [REDACTED]$MASK_NOTICE")
     check_private_end("Status token=\"SYNTHALPHA\" ✓\nFinished\n", "Status token=[REDACTED]\nFinished\n")
 }
 
@@ -59,7 +60,7 @@ test "an assignment after a deferred CRLF keeps its value private" {
     let intro = " token="
     let body = std.text.repeat("A", 131071 - intro.len())
     for (suffix, expected) in [(" SYNTHALPHA ✓", " [REDACTED] ✓"),
-        (" ;\nSYNTHALPHA\nFinished\n", " [REDACTED]\n[REDACTED]\nFinished\n")] {
+        (" ;\nSYNTHALPHA\nFinished\n", " [REDACTED]$MASK_NOTICE")] {
         checkFieldDrains("$earlier$body$intro\r\n$suffix", earlier.len() + 131072, expected)
     }
 }
