@@ -9,28 +9,51 @@ let activeRun;
 
 const MASK = "[REDACTED]";
 const WITHHELD = "[remaining output withheld]";
-// Stands in for a stripped control sequence that carried a quote or backslash.
-const HIDDEN = "\uffff";
+// Noncharacters that stand in for other characters while text is scanned.
+const GLUE = "\ufdd0"; // a separator that does not end a value
 
-// Terminated string sequences (body captured), CSI, then short escapes.
-const ESCAPES =
-	// biome-ignore lint/suspicious/noControlCharactersInRegex: matches terminal control sequences
-	/(?:\x1b[\]PX^_]|[\x90\x98\x9d-\x9f])([^\0\x07\n\r\x1b\x9c]*)(?:\x07|\x1b\\|\x9c)|(?:\x1b\[|\x9b)[0-?]*[ -/]*[@-~]|\x1b[ -/]*[0-~]/g;
-// biome-ignore lint/suspicious/noControlCharactersInRegex: separators become spaces
-const SEPARATORS = /[\v\f\x1c-\x1f]/g;
-// biome-ignore lint/suspicious/noControlCharactersInRegex: all remaining C0/C1 controls
-const CONTROLS = /[\x01-\x08\x0e-\x1b\x7f-\x9f]/g;
+// A truncated control sequence must not take the first letter of these.
+const START =
+	"--(?:password|token)|password|token|bearer|gh[posur]_|github_pat_|sk-|tskey-|https:|@";
+const PARAMETER = "[-\\w/#&.:=?%@~]";
+const CONTROLS = new RegExp(
+	[
+		// Anything that a string terminator closes, then titles and links.
+		`[\\x1b\\x9b][[\\]()#;?]*(?:(?:;${PARAMETER}+)*|[a-z\\d]+(?:;${PARAMETER}*)*)(?:\\x07|\\x1b\\\\|\\x9c)`,
+		"\\x1b\\][^\\x07\\n\\x1b\\x9c]*(?:\\x07|\\x1b\\\\|\\x9c)",
+		// Styles, other complete sequences, then truncated ones.
+		"(?:\\x1b\\[|\\x9b)[\\d:;]*m",
+		`(?:\\x1b\\[|\\x9b)[<=>?]?[\\d;]*(?:[ -.](?!${START}))?(?!${START})[@-Z^-~]`,
+		`[\\x1b\\x9b][[\\]()#;?]*(?:\\d{1,4}(?:;\\d{0,4})*)?(?:(?=${START})|[\\d<=>A-Za-z~])`,
+		`\\x1b(?:[ -/](?!${START}))?(?!${START})[0-~]`,
+		"[\\x01-\\x08\\x0e-\\x1b\\x7f-\\x9f]",
+	].join("|"),
+	"gi",
+);
+// biome-ignore lint/suspicious/noControlCharactersInRegex: matches string terminators
+const TERMINATOR = /(?:\x07|\x1b\\|\x9c)$/;
+// The end of a stripped sequence whose value goes on in the output after it.
+const UNFINISHED_URL =
+	/(https:\/\/login\.tailscale\.com\/a\/)\S*$|(:\/\/)[^\s/:]*(:?)[^\s/]*$/i;
+const UNFINISHED_FIELD =
+	/((?:bearer|(?:--)?(?:password|token)["'\\]*)(?:[\s:=,]+|$))(?:(\\*["']).*|[^\s&;]*)$/i;
+// NULs before a name, a line break or the end, as in `env -0` output.
+const ENTRY = /(?<!\0)\0+(?=[\w.-]+=|[\r\n]|$)/g;
+// biome-ignore lint/suspicious/noControlCharactersInRegex: separators print as spaces
+const SEPARATORS = /[\0\x1c-\x1f]/g;
 
-const TOKEN =
-	/(?:gh[posur]_|github_pat_|tskey-|(?<![A-Za-z0-9])sk-)[\w\uffff-]+/g;
+const TOKEN = /(?:gh[posur]_|github_pat_|tskey-|(?<![A-Za-z0-9])sk-)[\w-]+/g;
+// A prefix that also ends ordinary words counts mid-word only at a gap.
+const SPLIT_TOKEN = /sk-[\w-]+/y;
 const LOGIN_URL = /https:\/\/login\.tailscale\.com\/a\/[^\s"'\\]+/gi;
 // Each match ends where its value starts, so a value is scanned for labels too.
+// The last form has no delimiter and counts only where a control sequence was.
 const LABEL =
-	/bearer\s+|(?:password|token)["'\\\]\uffff]*\s*[:=]+>?\s*|--(?:password|token)(?:["'\\\uffff]+\s*,\s*|["'\\\uffff]*\s+)/gi;
-const AUTHORITY = /[^\s/?#"'`\\\uffff]*/y;
+	/bearer[\s\ufdd0]+|(?:password|token)["'\\\]]*[\s\ufdd0]*[:=]+>?[\s\ufdd0]*|--(?:password|token)(?:["'\\]+[\s\ufdd0]*,[\s\ufdd0]*|["'\\]*[\s\ufdd0]+)|(?:--(?:password|token)|bearer)(?!["'\\]+[\s\ufdd0]*[,\]]|["'\\\]]*(?:[\s:=\ufdd0]|$))/gi;
+const AUTHORITY = /[^\s/?#"'`\\]*/y;
 const PORT = /^\d*[.,)\];!:>}|`&]*$/;
 const WORD = /[^\s&;]*/y;
-const STRUCTURED = /["'`\\$\uffff]/;
+const STRUCTURED = /["'`\\$]/;
 const BLOCK_SCALAR = /^[|>][-+\d]*$/;
 const LIST_STRING =
 	/(?:"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*')(?=\s*(?:[,\]]|$))/my;
@@ -41,20 +64,58 @@ function matchAt(pattern, text, index) {
 	return pattern.exec(text)?.[0];
 }
 
+/** What a stripped sequence leaves behind for the field that it splits. */
+function remainder(before, sequence) {
+	const kept = [UNFINISHED_URL, UNFINISHED_FIELD].flatMap(
+		(pattern) => pattern.exec(sequence)?.slice(1) ?? [],
+	);
+	if (kept.length > 0) return kept.join("");
+	if (!/[:=@]/.test(sequence)) return "";
+	const line = before.slice(-1000);
+	if (/[:=]/.test(sequence) && /(?:password|token)\s*$/i.test(line)) return ":";
+	return sequence.includes("@") && /:\/\/[^\s/]+$/.test(line) ? "@" : "";
+}
+
+/** Strip control characters, keeping the positions they were stripped from. */
 function normalize(value) {
-	return String(value)
-		.replace(ESCAPES, (sequence, body = sequence) =>
-			/["'`\\]/.test(body) ? HIDDEN : "",
-		)
-		.replace(/\r\n?|\0/g, "\n")
-		.replace(SEPARATORS, " ")
-		.replace(CONTROLS, "");
+	const raw = String(value)
+		.replace(ENTRY, "\n")
+		.replace(/\r\n?/g, "\n")
+		.replace(SEPARATORS, GLUE)
+		.replace(/[\v\f]/g, " ");
+	const gaps = new Set();
+	const hidden = [];
+	let text = "";
+	let from = 0;
+	for (const match of raw.matchAll(CONTROLS)) {
+		text += raw.slice(from, match.index);
+		from = match.index + match[0].length;
+		const sequence = match[0].replace(TERMINATOR, "");
+		// A stripped quote or backslash still counts as part of its line.
+		if (/["'`\\]/.test(sequence)) hidden.push({ at: text.length });
+		gaps.add(text.length);
+		if (sequence.length > 1) text += remainder(text, sequence);
+		gaps.add(text.length);
+	}
+	return { text: text + raw.slice(from), gaps, hidden };
+}
+
+/** Index of the first mark at or after a position. */
+function firstFrom(marks, position) {
+	let low = 0;
+	let high = marks.length;
+	while (low < high) {
+		const middle = (low + high) >>> 1;
+		if (marks[middle].at < position) low = middle + 1;
+		else high = middle;
+	}
+	return low;
 }
 
 /** Whether a line's quoting or trailing escape runs on past its end. */
 function continuesPast(text, from, to, isPrivate) {
 	const line = text.slice(from, to);
-	if (line.includes(HIDDEN) || /(?<!\\)(?:\\\\)*\\$/.test(line)) return true;
+	if (/(?<!\\)(?:\\\\)*\\$/.test(line)) return true;
 	let open = "";
 	let depth = 0;
 	for (const match of line.matchAll(/(?<!\\)(\\*)(["'`])/g)) {
@@ -78,7 +139,7 @@ function continuesPast(text, from, to, isPrivate) {
 }
 
 /** Locate masked ranges, and the first line whose value may run past it. */
-function scan(text) {
+function scan({ text, gaps, hidden }) {
 	const ranges = [];
 	const words = [];
 	let lineFrom = 0;
@@ -96,38 +157,54 @@ function scan(text) {
 		ranges.push({ start, end });
 		words.push({ start, end: wordEnd });
 	};
+	const hides = (from, to) => hidden[firstFrom(hidden, from)]?.at <= to;
 	let valueFrom = 0;
 	let valueEnd = 0;
-	const addValue = (start, inList = false) => {
-		// A label inside a masked value adds nothing and would rescan it.
-		if (valueFrom <= start && start < valueEnd) return;
+	const addValue = (start, from = start, inList = false) => {
 		if (matchAt(ALREADY_MASKED, text, start)) return;
 		const item = inList && matchAt(LIST_STRING, text, start);
+		// The value of a label inside a masked value is masked already.
+		if (valueFrom <= start && start < valueEnd) return;
 		if (item) {
 			add(start + 1, start + item.length - 1);
 			return;
 		}
 		const word = matchAt(WORD, text, start);
-		if (!word) return;
 		const wordEnd = start + word.length;
+		const structured = STRUCTURED.test(word) || hides(from, wordEnd);
+		if (!word && !structured) return;
 		valueFrom = start;
-		valueEnd = STRUCTURED.test(word) ? endOfLine(start) : wordEnd;
+		valueEnd = structured ? endOfLine(start) : wordEnd;
 		add(start, valueEnd, wordEnd);
 		if (BLOCK_SCALAR.test(word))
 			blockEnd = Math.min(blockEnd, endOfLine(start));
 	};
 
-	for (const pattern of [TOKEN, LOGIN_URL])
-		for (const match of text.matchAll(pattern))
-			add(match.index, match.index + match[0].length);
+	for (const { index, 0: token } of text.matchAll(TOKEN))
+		add(index, index + token.length);
+	let tokenEnd = 0;
+	for (const start of gaps) {
+		const token = start >= tokenEnd && matchAt(SPLIT_TOKEN, text, start);
+		if (!token) continue;
+		tokenEnd = start + token.length;
+		add(start, tokenEnd);
+	}
 	let pending = false;
 	for (const match of text.matchAll(LABEL)) {
-		const start = match.index + match[0].length;
+		const [label] = match;
+		const start = match.index + label.length;
+		if (/\w$/.test(label) && !gaps.has(start)) continue;
+		const delimiter = label.search(/[\s:=\ufdd0]/);
 		pending = start === text.length;
-		addValue(start, match[0].includes(","));
+		addValue(
+			start,
+			delimiter < 0 ? start : match.index + delimiter,
+			label.includes(","),
+		);
 	}
-	for (const match of text.matchAll(/:\/\//g)) {
-		const start = match.index + 3;
+
+	for (const { index } of text.matchAll(/:\/\//g)) {
+		const start = index + 3;
 		const authority = matchAt(AUTHORITY, text, start);
 		const at = authority.lastIndexOf("@");
 		const colon = authority.indexOf(":");
@@ -140,6 +217,9 @@ function scan(text) {
 		)
 			addValue(start + colon + 1);
 	}
+	for (const { index, 0: link } of text.matchAll(LOGIN_URL))
+		add(index, index + link.length);
+
 	ranges.sort((a, b) => a.start - b.start);
 	words.sort((a, b) => a.start - b.start);
 
@@ -148,18 +228,22 @@ function scan(text) {
 	let checked = -1;
 	for (const { start } of words) {
 		if (start <= checked) continue;
-		const newline = text.indexOf("\n", start);
-		checked = newline < 0 ? text.length : newline;
 		const from = text.lastIndexOf("\n", start - 1) + 1;
-		if (checked >= blockEnd || continuesPast(text, from, checked, isPrivate))
+		checked = endOfLine(start);
+		if (
+			checked >= blockEnd ||
+			hides(from, checked) ||
+			continuesPast(text, from, checked, isPrivate)
+		)
 			return { ranges, cut: checked, pending };
 	}
 	return { ranges, cut: -1, pending };
 }
 
 export function redactLog(value) {
-	const text = normalize(value);
-	const { ranges, cut } = scan(text);
+	const normalized = normalize(value);
+	const { text } = normalized;
+	const { ranges, cut } = scan(normalized);
 	const limit = cut < 0 ? text.length : cut;
 	let safe = "";
 	let covered = 0;
@@ -171,14 +255,14 @@ export function redactLog(value) {
 	}
 	safe += text.slice(covered, limit);
 	if (text.slice(limit).trim()) safe += `\n${WITHHELD}`;
-	return safe.replaceAll(HIDDEN, "");
+	return safe.replaceAll(GLUE, " ");
 }
 
 /** Redact arguments, including a value held in the element after its flag. */
 export function redactArgv(argv) {
 	let isValue = false;
 	return argv.map((arg) => {
-		const text = normalize(arg);
+		const { text } = normalize(arg);
 		const masked = isValue;
 		isValue = /^--(?:password|token)$/i.test(text);
 		if (masked) return MASK;
@@ -212,7 +296,7 @@ export function createOutputTail() {
 		return { found, quoted };
 	};
 	const finishLongLine = () => {
-		const end = longLine ? tail.search(/[\r\n\0]/) : -1;
+		const end = longLine ? tail.search(/[\r\n]/) : -1;
 		if (end < 0) return;
 		drop(end + 1);
 		longLine = null;
@@ -227,7 +311,7 @@ export function createOutputTail() {
 			finishLongLine();
 			if (tail.length <= TAIL_LIMIT) return;
 			const from = tail.length - TAIL_LIMIT;
-			const end = tail.slice(from).search(/[\r\n\0]/);
+			const end = tail.slice(from).search(/[\r\n]/);
 			if (end >= 0) {
 				drop(from + end + 1);
 				return;
