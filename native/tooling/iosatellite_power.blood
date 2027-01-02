@@ -1,0 +1,123 @@
+namespace haoshoku_tooling
+
+priv const LID_KEYS: Vec<str> = ["HandleLidSwitch", "HandleLidSwitchExternalPower", "HandleLidSwitchDocked"]
+priv const DROP_IN_CONTENT: str = "# Managed by Haoshoku: iosatellite always-awake worker\n[Login]\nHandleLidSwitch=ignore\nHandleLidSwitchExternalPower=ignore\nHandleLidSwitchDocked=ignore\n"
+priv const REVERT_HINT: str = "To revert: remove /etc/systemd/logind.conf.d/90-haoshoku-iosatellite.conf (or restore the printed /var/backups/haoshoku backup) and reboot so systemd-logind uses the previous settings (do not restart systemd-logind during a graphical session)."
+
+priv fn parseLidSettings(config: str) -> Map<str, str> {
+    let settings: Map<str, str> = Map.new()
+    let inLogin = false
+    // cat-config concatenates files in precedence order.
+    for raw in config.split("\n") {
+        let line = raw.trim()
+        if line.is_empty() || line.starts_with("#") || line.starts_with(";") { continue }
+        if line.starts_with("[") {
+            inLogin = line == "[Login]"
+            continue
+        }
+        if !inLogin { continue }
+        let equals = line.find("=") ?? line.len()
+        if equals == line.len() { continue }
+        let key = line[0..equals].trim()
+        if LID_KEYS.contains(key) { settings.insert(key.clone(), line[equals + 1..].trim().clone()) }
+    }
+    settings
+}
+
+priv fn captureLidProbe(argv: Vec<str>,
+    runner: (Vec<str>, haoshoku_runtime.Options, RootFileLogMode) -> haoshoku_runtime.Outcome) -> Option<str> {
+    let out = runner(argv, haoshoku_runtime.Options { stdout: .Capture, stderr: .Quiet }, .OmitCapturedOutput)
+    if archCommandSucceeded(out) && !out.stdoutCapped { .Some(out.stdout.clone()) }
+    else { .None }
+}
+
+priv fn parseRunningLidValue(reply: str) -> Option<str> {
+    // busctl writes one string followed by a newline.
+    let end = reply.len() - (if reply.ends_with("\n") { 1 } else { 0 })
+    let line = reply[0..end]
+    if line.len() < 4 || !line.starts_with("s \"") || !line.ends_with("\"") { return .None }
+    let value = line[3..end - 1]
+    for byte in std.bytes.of_str(value) {
+        if byte < 32 || byte > 126 || byte == 34 { return .None }
+    }
+    .Some(value.clone())
+}
+
+priv fn lidInhibitorWordByte(byte: u8) -> bool {
+    std.text.is_ascii_alnum(byte) || byte == 95
+}
+
+priv fn listsLidInhibitor(listing: str) -> bool {
+    let token = "handle-lid-switch"
+    let offset = 0u64
+    while offset < listing.len() {
+        let start = offset + (listing[offset..].find(token) ?? (listing.len() - offset))
+        if start == listing.len() { break }
+        let end = start + token.len()
+        if (start == 0 || !lidInhibitorWordByte(listing.byte(start - 1))) &&
+            (end == listing.len() || !lidInhibitorWordByte(listing.byte(end))) { return true }
+        offset = end
+    }
+    false
+}
+
+pub fn configureIosatellitePower(deviceType: str, tmpDir: str, which: str -> bool,
+    runner: (Vec<str>, haoshoku_runtime.Options, RootFileLogMode) -> haoshoku_runtime.Outcome,
+    info: str -> (), warn: str -> ()) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    if deviceType != "iosatellite" {
+        warn("iosatellite lid power policy applies only to the iosatellite profile (got '$deviceType'); no changes made.")
+        return false
+    }
+    for tool in ["systemd-analyze", "busctl", "systemd-inhibit"] {
+        if !which(tool) {
+            warn("$tool is required to verify the iosatellite lid power policy; no changes made.")
+            return false
+        }
+    }
+
+    let spec = RootFileSpec {
+        target: .LogindLidPolicy,
+        label: "iosatellite lid power policy",
+        content: DROP_IN_CONTENT,
+        nonInteractiveSudo: true,
+        preCheck: .None,
+        postCheck: .Some(RootFileCheck {
+            proves: "systemd-analyze cat-config reports HandleLidSwitch, HandleLidSwitchExternalPower, and HandleLidSwitchDocked all set to ignore.",
+            failureMessage: "Could not verify lid settings from /etc/systemd/logind.conf.d/90-haoshoku-iosatellite.conf. Check with systemd-analyze cat-config systemd/logind.conf.",
+        }),
+    }
+    let outcome = installRootFile(spec, tmpDir, which, runner, { out =>
+        let settings = parseLidSettings(out.stdout)
+        for key in LID_KEYS {
+            if (settings.get(key) ?? "") != "ignore" { return false }
+        }
+        true
+    }, info, warn)
+    if outcome is .Failed { return false }
+
+    let rebootRequired = false
+    for key in LID_KEYS {
+        let reply = captureLidProbe(["busctl", "get-property", "org.freedesktop.login1", "/org/freedesktop/login1",
+            "org.freedesktop.login1.Manager", key.clone()], runner)
+        let value: Option<str> = if reply is .Some(text) { parseRunningLidValue(text) } else { .None }
+        let .Some(setting) = value else {
+            warn("Cannot read running logind $key; inspect systemd-logind before relying on lid policy. $REVERT_HINT")
+            return false
+        }
+        if setting != "ignore" { rebootRequired = true }
+    }
+    if rebootRequired {
+        warn("Reboot required: iosatellite lid policy is saved but not active in logind. Keep the lid open, reboot, then rerun haoshoku --tailscale-t3; closed-lid readiness is unverified. $REVERT_HINT")
+    } else {
+        info("iosatellite logind lid ignores are active; real closed-lid AC job, SSH and T3 checks are still required. $REVERT_HINT")
+    }
+
+    let .Some(inhibitors) = captureLidProbe(["systemd-inhibit", "--list", "--no-legend", "--no-pager"], runner) else {
+        warn("Cannot read systemd lid inhibitors; inspect them before relying on lid policy. $REVERT_HINT")
+        return false
+    }
+    if listsLidInhibitor(inhibitors) {
+        warn("A desktop inhibitor owns handle-lid-switch; verify its lid policy and real closed-lid AC behavior before relying on this worker. $REVERT_HINT")
+    }
+    true
+}
