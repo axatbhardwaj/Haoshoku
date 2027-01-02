@@ -83,7 +83,7 @@ priv fn readManifestWidgets(object: std.json.Value, mut seen: Set<str>) -> Map<s
         let ids: Vec<str> = []
         for j in 0..items.len() {
             let .Str { value: id } = items[j] else { fail invalidBarManifest("widget ID must be a string") }
-            if !seen.insert(id.clone()) { fail invalidBarManifest("duplicate widget ID") }
+            if !seen.insert(id.clone()) { fail invalidBarManifest("duplicate widget ID ${std.json.encode(id)}") }
             ids.push(id.clone())
         }
         widgets.insert(section.clone(), ids)
