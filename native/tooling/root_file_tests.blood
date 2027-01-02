@@ -9,7 +9,7 @@ priv const ROOT_FIXTURE_REJECTED: str = "The live configuration check failed."
 @derive(Copy, Eq)
 priv enum RootFixturePrior { Absent, Dangling, Different, Symlink, Metadata, Identical }
 @derive(Copy, Eq)
-priv enum RootFixtureFault { Stage, Chmod, ChmodSignal, ChmodTimeout, RestoreInstall, RestoreRename, Remove, RenameSignal, Backup, SudoDenied, ParentLink }
+priv enum RootFixtureFault { Stage, Chmod, ChmodSignal, ChmodTimeout, RestoreInstall, RestoreRename, Remove, RenameSignal, Backup, SudoDenied, ParentLink, ParentUnconfirmed }
 
 @derive(Copy, Eq)
 priv enum RootFixtureService { LogindLidPolicy, Fail2banJail }
@@ -20,6 +20,8 @@ priv struct RootFixture {
     check: Option<bool> = .Some(false),
     fault: Option<RootFixtureFault> = .None,
     parentMode: Option<str> = .Some("0:0:755"),
+    missingTool: str = "",
+    postReply: haoshoku_runtime.Outcome = haoshoku_runtime.Outcome { code: 0 },
 }
 
 priv struct RootFixtureTarget {
@@ -29,15 +31,17 @@ priv struct RootFixtureTarget {
     prefix: str,
     leaf: str,
     parent: str,
+    postArgv: Vec<str>,
 }
 
 priv fn rootFixtureTarget(target: RootFixtureService) -> RootFixtureTarget {
     match target {
         .LogindLidPolicy => RootFixtureTarget { path: "/etc/systemd/logind.conf.d/90-haoshoku-iosatellite.conf",
             pending: "/etc/systemd/logind.conf.d/.90-haoshoku-iosatellite.conf.new", target: .LogindLidPolicy,
-            prefix: "haoshoku-iosatellite", leaf: "90-haoshoku-iosatellite.conf", parent: "/etc/systemd/logind.conf.d" },
+            prefix: "haoshoku-iosatellite", leaf: "90-haoshoku-iosatellite.conf", parent: "/etc/systemd/logind.conf.d",
+            postArgv: ["systemd-analyze", "cat-config", "systemd/logind.conf"] },
         .Fail2banJail => RootFixtureTarget { path: "/etc/fail2ban/jail.local", pending: "/etc/fail2ban/.jail.local.new",
-            target: .Fail2banJail, prefix: "haoshoku-fail2ban", leaf: "jail.local", parent: "/etc/fail2ban" },
+            target: .Fail2banJail, prefix: "haoshoku-fail2ban", leaf: "jail.local", parent: "/etc/fail2ban", postArgv: ["fail2ban-client", "-t"] },
     }
 }
 
@@ -67,10 +71,11 @@ priv fn rootFixtureReply(args: Vec<str>, fixture: RootFixture, target: RootFixtu
             }
             let yes = match args[1] {
                 "-L" => (args[2] == path && linked) || (args[2] == parent && parentLink),
-                "-d" => args[2] == parent && fixture.parentMode.is_some(),
+                "-d" => args[2] == parent && fixture.parentMode.is_some() && !(fixture.fault is .Some(.ParentUnconfirmed)),
                 "-f" => args[2] == path && !absent,
                 "!" if args[2] == "-L" => (args[3] == path && !linked) || (args[3] == parent && !parentLink),
-                "!" => args[2] == "-e" && (args[3] == backup || (args[3] == path && absent)),
+                "!" => args[2] == "-e" && (args[3] == backup || (args[3] == path && absent) ||
+                    (args[3] == parent && fixture.parentMode.is_none())),
                 _ => { assert false; false },
             }
             return haoshoku_runtime.Outcome { code: if yes { 0 } else { 1 } }
@@ -125,7 +130,8 @@ priv fn rootFixtureReply(args: Vec<str>, fixture: RootFixture, target: RootFixtu
     haoshoku_runtime.Outcome { code: 0 }
 }
 
-priv fn rootFixtureRun(fixture: RootFixture, files: RootFixtureFiles, staging: str) -> RootFixtureResult
+priv fn rootFixtureRunRecording(fixture: RootFixture, files: RootFixtureFiles, staging: str,
+    recordPostCheck: (Vec<str>, haoshoku_runtime.Outcome, RootFileLogMode) -> ()) -> RootFixtureResult
     needs { std.sys.Fs, std.sys.Clock } {
     let target = rootFixtureTarget(fixture.target)
     let calls: Vec<str> = []
@@ -137,9 +143,17 @@ priv fn rootFixtureRun(fixture: RootFixture, files: RootFixtureFiles, staging: s
         postCheck: if fixture.check.is_some() {
             .Some(RootFileCheck { proves: ROOT_FIXTURE_PROVES, failureMessage: ROOT_FIXTURE_REJECTED })
         } else { .None } }
-    let outcome = installRootFile(spec, staging, { tool => tools.push(tool.clone()); true }, { argv, options, mode =>
+    let outcome = installRootFile(spec, staging, { tool => tools.push(tool.clone()); tool != fixture.missingTool }, { argv, options, mode =>
         assert argv[0..2].to_vec() == ["sudo", "-n"]
         let args = argv[2..].to_vec()
+        if args == target.postArgv {
+            assert options.stdout is .Capture && options.stderr is .Quiet && mode is .OmitCapturedOutput
+            assert (rootFixtureRead(files.live) ?? "") == ROOT_FIXTURE_NEW
+            calls.push(std.text.join(args, " "))
+            let reply = fixture.postReply.clone()
+            recordPostCheck(argv, reply, mode)
+            return reply
+        }
         let normalized: Vec<str> = []
         for arg in args {
             if arg.starts_with("$staging/") {
@@ -158,14 +172,18 @@ priv fn rootFixtureRun(fixture: RootFixture, files: RootFixtureFiles, staging: s
         }
         if args[0] == "mv" && archCommandSucceeded(reply) { swapped = true }
         reply
-    }, { =>
-        let content = rootFixtureRead(files.live) catch { std.sys.IoError { .. } => { assert false; "" } }
-        assert content == ROOT_FIXTURE_NEW
+    }, { reply =>
+        assert reply.stdout == fixture.postReply.stdout
         checks = checks + 1
         fixture.check ?? false
     }, { _ => () }, { message => warnings.push(message.clone()) })
     for entry in std.sys.Fs.list(staging) ?? [] { assert !entry.name.starts_with("${target.prefix}-") }
     RootFixtureResult { outcome, calls, tools, warnings, checks }
+}
+
+priv fn rootFixtureRun(fixture: RootFixture, files: RootFixtureFiles, staging: str) -> RootFixtureResult
+    needs { std.sys.Fs, std.sys.Clock } {
+    rootFixtureRunRecording(fixture, files, staging, { _, _, _ => () })
 }
 
 priv fn rootFixtureFiles(tmp: str, fixture: RootFixture) -> RootFixtureFiles needs { std.sys.Fs } fails { std.sys.IoError } {
@@ -193,8 +211,9 @@ test "root file verifies private staged bytes before chmod and leaves the live f
             let fixture = RootFixture { fault, prior: .Different, check: .Some(true) }
             let files = rootFixtureFiles(tmp.path(), fixture)?
             let result = rootFixtureRun(fixture, files, tmp.path())
-            assert result.tools == ["cmp", "stat", "head", "sudo", "chmod"]
-            assert result.calls[result.calls.len() - 4..].to_vec() == [
+            assert result.tools == ["cmp", "stat", "head", "sudo", "chmod", "fail2ban-client"]
+            let end = result.calls.len() - (if fault.is_some() { 0 } else { 1 })
+            assert result.calls[end - 4..end].to_vec() == [
                 "install -T -o root -g root -m 0600 <stage> /etc/fail2ban/.jail.local.new",
                 "head -c ${ROOT_FIXTURE_NEW.len() + 1} /etc/fail2ban/.jail.local.new",
                 "chmod 0644 /etc/fail2ban/.jail.local.new",
@@ -247,7 +266,7 @@ test "root file checks an identical live file without swapping or rolling back" 
             }
             assert result.calls == ["test ! -L /etc/fail2ban/jail.local", "test -d /etc/fail2ban/jail.local", "test ! -L /etc/fail2ban",
                 "test -d /etc/fail2ban", "stat -L -c %u:%g:%a /etc/fail2ban", "test -f /etc/fail2ban/jail.local",
-                "cmp -s <stage> /etc/fail2ban/jail.local", "stat -c %u:%g:%a /etc/fail2ban/jail.local"]
+                "cmp -s <stage> /etc/fail2ban/jail.local", "stat -c %u:%g:%a /etc/fail2ban/jail.local", "fail2ban-client -t"]
         }
     }
 }
@@ -322,7 +341,8 @@ priv fn rootFixtureMissingParent(target: RootFixtureService)
     assert result.outcome is .Failed && result.checks == 0
     assert result.calls[0..4].to_vec() == ["test ! -L ${layout.path}", "test -d ${layout.path}", "test ! -L $parent", "test -d $parent"]
     if logind {
-        assert result.calls[4] == "install -d -o root -g root -m 0755 $parent" && std.sys.Fs.list(files.parent)?.is_empty()
+        assert result.calls[4..6].to_vec() == ["test ! -e $parent", "install -d -o root -g root -m 0755 $parent"]
+        assert std.sys.Fs.list(files.parent)?.is_empty()
     } else {
         assert result.calls.len() == 4 && !std.sys.Fs.exists(files.parent)?
         assert result.warnings[0].contains("$parent does not exist")
@@ -349,6 +369,23 @@ test "root file gives a neutral refusal when sudo returns one on both link probe
 
 test "root file leaves a newly created logind parent empty when staging fails" {
     provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed } { rootFixtureMissingParent(.LogindLidPolicy)? }
+}
+
+test "root file does not create an unconfirmed logind parent" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let fixture = RootFixture { target: .LogindLidPolicy, fault: .Some(.ParentUnconfirmed), check: .Some(true) }
+        let files = rootFixtureFiles(tmp.path(), fixture)?
+        let result = rootFixtureRun(fixture, files, tmp.path())
+        let layout = rootFixtureTarget(fixture.target)
+        let parent = layout.parent
+        assert result.outcome is .Failed && result.checks == 0
+        assert result.calls == ["test ! -L ${layout.path}", "test -d ${layout.path}",
+            "test ! -L $parent", "test -d $parent", "test ! -e $parent"]
+        assert result.warnings == ["Could not confirm $parent is missing; not creating or changing it."]
+        assert std.sys.Fs.list(files.parent)?.is_empty()
+    }
 }
 
 test "root file requires a check before preflight for targets without visudo" {
@@ -413,7 +450,7 @@ test "root file stops after rollback failure and rechecks on a later run with th
                 for accepted in [false, true] {
                     let rerun = rootFixtureRun(RootFixture { prior: .Identical, check: .Some(accepted) }, files, tmp.path())
                     assert rerun.outcome == (if accepted { .Unchanged } else { .Failed }) && rerun.checks == 1
-                    assert rerun.calls.len() == 8 && rootFixtureRead(files.pending)? == ROOT_FIXTURE_OLD
+                    assert rerun.calls.len() == 9 && rootFixtureRead(files.pending)? == ROOT_FIXTURE_OLD
                 }
                 let republish = rootFixtureRun(RootFixture { prior: .Metadata, check: .Some(true) }, files, tmp.path())
                 assert republish.outcome is .Installed && republish.checks == 1
@@ -445,4 +482,59 @@ test "root file reports a skipped check and the backup when the rename is uncert
 
 test "root file warns that the file stayed uninstalled when backup fails" {
     provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed } { rootFixturePublishFailure(.Backup)? }
+}
+
+priv fn rootFixturePostCheck(target: RootFixtureService)
+    needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
+    let layout = rootFixtureTarget(target)
+    let command = std.text.join(layout.postArgv, " ")
+    let tool = layout.postArgv[0]
+    let tmp = std.r#test.TempDir.new()?
+    defer tmp.close()?
+    let missing = RootFixture { target, prior: .Different, check: .Some(true), missingTool: tool.clone() }
+    let missingFiles = rootFixtureFiles(tmp.path(), missing)?
+    let skipped = rootFixtureRun(missing, missingFiles, tmp.path())
+    assert skipped.outcome is .Failed && skipped.tools.contains(tool) && skipped.calls.is_empty() && skipped.checks == 0
+    assert skipped.warnings[0].contains(tool) && rootFixtureRead(missingFiles.live)? == ROOT_FIXTURE_OLD
+    assert !std.sys.Fs.exists(missingFiles.pending)? && !std.sys.Fs.exists(missingFiles.backup)?
+
+    for prior in [RootFixturePrior.Different, .Identical] {
+        let run = std.r#test.TempDir.new()?
+        defer run.close()?
+        let fixture = RootFixture { target, prior, check: .Some(true) }
+        let files = rootFixtureFiles(run.path(), fixture)?
+        let accepted = rootFixtureRun(fixture, files, run.path())
+        assert accepted.outcome == (if prior is .Different { .Installed } else { .Unchanged })
+        assert accepted.checks == 1 && accepted.calls[accepted.calls.len() - 1] == command
+    }
+    for reply in [
+        haoshoku_runtime.Outcome { code: 1, stdout: "private-check-stdout", stderr: "private-check-stderr" },
+        haoshoku_runtime.Outcome { code: 0, signal: 15 },
+        haoshoku_runtime.Outcome { code: 0, timedOut: true },
+        haoshoku_runtime.Outcome { code: 0, stdoutCapped: true },
+        haoshoku_runtime.Outcome { code: 0, stderrCapped: true },
+    ] {
+        let run = std.r#test.TempDir.new()?
+        defer run.close()?
+        let log = haoshoku_runtime.startRunLog(run.path(), std.time.Timestamp { ns: 0 }, haoshoku_runtime.Header {})
+        let fixture = RootFixture { target, prior: .Different, check: .Some(true), postReply: reply.clone() }
+        let files = rootFixtureFiles(run.path(), fixture)?
+        let rejected = rootFixtureRunRecording(fixture, files, run.path(), { argv, out, mode =>
+            recordRootFileCommand(mut log, argv, out, mode)
+        })
+        assert rejected.outcome is .Failed && rejected.calls.contains(command) && rejected.checks == 0
+        assert rejected.warnings[0].contains("The old file is back.")
+        assert rootFixtureRead(files.live)? == ROOT_FIXTURE_OLD && !std.sys.Fs.exists(files.pending)?
+        log.finish()
+        let recorded = rootFixtureRead(log.path)?
+        assert recorded.contains(tool) && !recorded.contains("private-check-")
+    }
+}
+
+test "root file runs and validates the fixed logind post-check" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed, std.sys.SystemStdio } { rootFixturePostCheck(.LogindLidPolicy)? }
+}
+
+test "root file runs and validates the fixed fail2ban post-check" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed, std.sys.SystemStdio } { rootFixturePostCheck(.Fail2banJail)? }
 }
