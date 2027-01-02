@@ -251,11 +251,7 @@ test "T3 Serve replaces a valid linked drop-in and holds an unknown linked setti
                 assert result is .Ready && std.sys.Fs.lstat(path)?.kind is .File
                 assertServeBackup(path, original, 0o600, events)?
                 assert std.sys.Fs.read_text(path)? == original
-                let mask = std.sys.Env.var("HAOSHOKU_DEBIAN_TEST_UMASK") ?? ""
-                let mode = std.sys.Fs.lstat(path)?.mode.to_u32() & 0o777
-                if mask == "022" { assert mode == 0o644 }
-                if mask == "027" { assert mode == 0o640 }
-                if mask == "077" { assert mode == 0o600 }
+                assert std.sys.Fs.lstat(path)?.mode.to_u32() & 0o777 == 0o600
             } else {
                 let .Held(_, reason) = result else { assert false; return }
                 assert reason.contains("User") && !reason.contains("SYNTHETIC_PRIVATE")
