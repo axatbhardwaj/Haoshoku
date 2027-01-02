@@ -40,8 +40,7 @@ priv fn braveThemeColor(theme: str) -> Option<str> {
 }
 
 /// Pass None for a missing or unreadable chromium.theme. Only Brave gets files.
-pub fn planBraveManagedPolicies(installed: bool, theme: Option<str>) -> Vec<BravePolicy> {
-    if !installed { return [] }
+pub fn planBraveManagedPolicies(theme: Option<str>) -> Vec<BravePolicy> {
     let color = braveThemeColor(theme ?? "") ?? "#1c2027"
     [
         BravePolicy {
