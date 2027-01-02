@@ -1,6 +1,8 @@
+import { randomBytes } from "node:crypto";
 import fs from "node:fs";
 import { tmpdir, userInfo } from "node:os";
 import path from "node:path";
+import { spawn } from "bun";
 
 import { log, runCommand } from "../common/utils.js";
 
@@ -25,6 +27,16 @@ export function splitLockSudoersRule(username) {
 	].join("\n");
 }
 
+function spawnWithoutOutput(argv, options) {
+	const { exited } = spawn(argv, {
+		...options,
+		stdout: "ignore",
+		stderr: "ignore",
+	});
+	// Give runCommand empty streams so its run log cannot capture this output.
+	return { exited, stdout: [], stderr: [] };
+}
+
 export async function configureSplitLockSudoers({
 	username = userInfo().username,
 	tmpDir = tmpdir(),
@@ -32,37 +44,79 @@ export async function configureSplitLockSudoers({
 	runCommandImpl = runCommand,
 	nonInteractiveSudo = false,
 } = {}) {
-	const sudo = nonInteractiveSudo ? "sudo -n" : "sudo";
+	const sudo = nonInteractiveSudo ? ["sudo", "-n"] : ["sudo"];
+	// The sudoers includedir skips dotted names until the final rename.
+	const rootStage = path.join(
+		path.dirname(SPLIT_LOCK_SUDOERS_FILE),
+		`.${path.basename(SPLIT_LOCK_SUDOERS_FILE)}.new.${process.pid}.${randomBytes(8).toString("hex")}`,
+	);
 	const stageDir = fsImpl.mkdtempSync(path.join(tmpDir, "haoshoku-sudoers-"));
 	const stage = path.join(stageDir, "haoshoku-split-lock");
+	let rootStagePending = false;
 
 	try {
+		fsImpl.chmodSync(stageDir, 0o700);
 		fsImpl.writeFileSync(stage, splitLockSudoersRule(username), {
 			mode: 0o600,
+			flag: "wx",
 		});
 
-		// A malformed sudoers drop-in can lock sudo out entirely, so nothing is
-		// installed until visudo accepts the exact bytes.
-		if (!(await runCommandImpl(`${sudo} visudo -cf '${stage}'`))) {
+		rootStagePending = true;
+		if (
+			!(await runCommandImpl([
+				...sudo,
+				"install",
+				"-o",
+				"root",
+				"-g",
+				"root",
+				"-m",
+				"0440",
+				stage,
+				rootStage,
+			]))
+		) {
+			log.warning("Could not stage the split-lock sudoers rule.");
+			return false;
+		}
+		if (
+			!(await runCommandImpl([...sudo, "visudo", "-qcf", rootStage], {
+				stdout: "ignore",
+				stderr: "ignore",
+				spawnImpl: spawnWithoutOutput,
+			}))
+		) {
 			log.warning(
 				"visudo rejected the split-lock sudoers rule; not installed.",
 			);
 			return false;
 		}
 		if (
-			!(await runCommandImpl(
-				`${sudo} install -o root -g root -m 0440 '${stage}' '${SPLIT_LOCK_SUDOERS_FILE}'`,
-			))
+			!(await runCommandImpl([
+				...sudo,
+				"mv",
+				"-fT",
+				rootStage,
+				SPLIT_LOCK_SUDOERS_FILE,
+			]))
 		) {
 			log.warning("Could not install the split-lock sudoers rule.");
 			return false;
 		}
+		rootStagePending = false;
 
 		log.success(
 			"Games launched through haoshoku-gaming-workspace now run without the split-lock penalty.",
 		);
 		return true;
 	} finally {
-		fsImpl.rmSync(stageDir, { recursive: true, force: true });
+		try {
+			if (rootStagePending)
+				await runCommandImpl([...sudo, "rm", "-f", rootStage]);
+		} catch {
+			log.warning("Could not remove the staged split-lock sudoers rule.");
+		} finally {
+			fsImpl.rmSync(stageDir, { recursive: true, force: true });
+		}
 	}
 }
