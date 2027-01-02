@@ -1,0 +1,401 @@
+namespace haoshoku_omarchy
+
+priv const WORKSPACE_BINDINGS_REQUIRE: str = "require(\"hypr.haoshoku.bindings\")"
+priv const WORKSPACE_LAYOUT_REQUIRE: str = "require(\"hypr.haoshoku.workspaces\")"
+priv const WORKSPACE_RETIRED_MODULES: Vec<str> = ["workspace_targets", "primary_app", "voa_desk"]
+priv const WORKSPACE_RETIRED_SCRIPTS: Vec<str> = [
+    "haoshoku-special-workspace", "haoshoku-workspace-target", "haoshoku-primary-app",
+]
+
+priv fn workspaceQuietOptions(env: Vec<str>) -> haoshoku_runtime.Options {
+    // Quiet uses the runtime's bounded 64 KiB retention per stream.
+    haoshoku_runtime.Options { env: .Some(env.clone()), ignoreInput: true, stdout: .Quiet, stderr: .Quiet }
+}
+
+pub fn checkOmarchyFilesGate(env: Vec<str>,
+    runner: (Vec<str>, haoshoku_runtime.Options) -> haoshoku_runtime.Outcome,
+    which: (str, str) -> bool, warn: str -> ()) -> haoshoku_shared.OmarchyGate<()> {
+    let gate = haoshoku_shared.checkOmarchyAtLeast(4, 6, .Unattempted, env, { argv, opts =>
+        let outcome = runner(argv, workspaceQuietOptions(opts.env ?? []))
+        if outcome.stdoutCapped {
+            haoshoku_runtime.Outcome { code: 1 }
+        } else { outcome }
+    }, warn)
+    if gate is .Refused(reason) { return .Refused(reason.clone()) }
+    let capabilities = haoshoku_shared.probeOmarchyCapabilities(env, which)
+    if !capabilities.launchFiles {
+        let missing = std.text.join(capabilities.missing.launchFiles, ", ")
+        let reason = "Omarchy Files capability is incomplete; missing: $missing."
+        warn(reason)
+        return .Refused(reason)
+    }
+    .Accepted(())
+}
+
+priv fn workspaceLineBreak(byte: u8) -> bool { byte == 10 || byte == 13 }
+
+/// Drop only the exact managed lines, then append one pair in load order.
+pub fn reconcileWorkspaceRequires(mainBytes: Vec<u8>) -> Option<Vec<u8>> {
+    let data = mainBytes.view_of()
+    let kept = std.bytes.Bytes.new()
+    let layoutCount: u64 = 0
+    let bindingsCount: u64 = 0
+    let ordered = true
+    let crlf = false
+    let start: u64 = 0
+    while start < data.len() {
+        let end = start
+        while end < data.len() && !workspaceLineBreak(data[end]) { end += 1 }
+        let next = end
+        if next < data.len() {
+            if data[next] == 13 && next + 1 < data.len() && data[next + 1] == 10 {
+                crlf = true
+                next += 1
+            }
+            next += 1
+        }
+        let line = std.text.from_utf8_lossy(data[start..end])
+        if line == WORKSPACE_BINDINGS_REQUIRE {
+            bindingsCount += 1
+            if layoutCount > 0 { ordered = false }
+        } else if line == WORKSPACE_LAYOUT_REQUIRE {
+            layoutCount += 1
+        } else {
+            kept.push_bytes(data[start..next])
+        }
+        start = next
+    }
+    if bindingsCount == 1 && layoutCount == 1 && ordered { return .None }
+    let newline = if crlf { "\r\n" } else { "\n" }
+    if !kept.is_empty() && !workspaceLineBreak(kept.view_of()[kept.len() - 1]) {
+        kept.push_bytes(newline.clone().into_bytes().view_of())
+    }
+    kept.push_bytes("$WORKSPACE_BINDINGS_REQUIRE$newline$WORKSPACE_LAYOUT_REQUIRE$newline".into_bytes().view_of())
+    .Some(kept.into_vec())
+}
+
+// Absence is safe only when the entry itself is absent. A dangling link
+// has an lstat but no target stat, including when it is a parent path.
+priv fn workspaceEntry(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let entry = std.sys.Fs.lstat(path) catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is .NotFound { return .None }
+            fail std.sys.io(kind, path)
+        },
+    }
+    if !(entry.kind is .Symlink) { return .Some(entry) }
+    let target = haoshoku_files.followSettingPath(path) catch {
+        std.sys.IoError { kind, .. } => fail std.sys.io(kind, path),
+    }
+    .Some(target)
+}
+
+priv fn workspaceLookup(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } fails { std.sys.IoError } {
+    if (try std.path.parent(path)) is .Ok(parent) && !parent.is_empty() && parent != path {
+        let .Some(stat) = workspaceLookup(parent)? else { return .None }
+        if !(stat.kind is .Dir) { fail std.sys.io(.NotDir, parent) }
+        if stat.mode.to_u32() & 0o111 == 0 { fail std.sys.io(.Denied, parent) }
+    }
+    workspaceEntry(path)?
+}
+
+priv fn workspaceDirectory(stat: std.sys.Stat, path: str) fails { std.sys.IoError } {
+    if !(stat.kind is .Dir) { fail std.sys.io(.NotDir, path) }
+    if stat.mode.to_u32() & 0o444 == 0 || stat.mode.to_u32() & 0o111 == 0 {
+        fail std.sys.io(.Denied, path)
+    }
+}
+
+priv fn workspaceList(path: str, stat: std.sys.Stat) -> std.os.DirListing
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    workspaceDirectory(stat, path)?
+    std.sys.Fs.list_lossless(path)?
+}
+
+priv fn workspaceRead(path: str, stat: std.sys.Stat, readContent: bool) -> str
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !(stat.kind is .File) { fail std.sys.io(.Invalid, path) }
+    if stat.mode.to_u32() & 0o444 == 0 { fail std.sys.io(.Denied, path) }
+    if readContent {
+        let bytes = std.sys.Fs.read_regular_bounded(path, 16 * 1024 * 1024) catch {
+            std.sys.IoError { kind, .. } => fail std.sys.io(kind, path),
+        }
+        return bytes.to_str() catch { std.Malformed { .. } => fail std.sys.io(.Invalid, path) }
+    }
+    let fd = std.sys.Fs.open(path, .ReadNonBlock)?
+    std.sys.Fs.close(move fd)?
+    ""
+}
+
+pub struct WorkspaceCallers {
+    callers: Vec<str> = [],
+    unreadable: Vec<str> = [],
+}
+
+priv fn noteWorkspaceUnreadable(mut scan: WorkspaceCallers, path: str) {
+    if !scan.unreadable.contains(path) { scan.unreadable.push(path.clone()) }
+}
+
+priv fn workspaceCallsScript(source: str) -> bool {
+    WORKSPACE_RETIRED_SCRIPTS.any({ script => source.contains(script) })
+}
+
+priv fn scanWorkspaceHelper(path: str, mut scan: WorkspaceCallers)
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let .Some(stat) = workspaceLookup(path)? else { return }
+    if workspaceCallsScript(workspaceRead(path, stat, true)?) { scan.callers.push(path.clone()) }
+}
+
+priv fn scanWorkspaceDesktopEntry(path: str, desktopFile: bool) -> bool
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let .Some(stat) = workspaceEntry(path)? else { fail std.sys.io(.NotFound, path) }
+    if !desktopFile && stat.kind is .Dir {
+        workspaceDirectory(stat, path)?
+        return false
+    }
+    let source = workspaceRead(path, stat, desktopFile)?
+    source.split("\n").any({ line => line.starts_with("Exec=") && workspaceCallsScript(line) })
+}
+
+priv fn noteWorkspaceInvalidNames(path: str, listing: std.os.DirListing, mut scan: WorkspaceCallers) {
+    for name in listing.invalid {
+        let hex = std.text.to_hex(name)
+        noteWorkspaceUnreadable(mut scan, "$path/<non-UTF-8 name: $hex>")
+    }
+}
+
+priv fn scanWorkspaceDesktopEntries(dir: str, mut scan: WorkspaceCallers)
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let .Some(stat) = workspaceLookup(dir)? else { return }
+    let listing = workspaceList(dir, stat)?
+    noteWorkspaceInvalidNames(dir, listing, mut scan)
+    for entry in listing.entries {
+        let path = std.path.join(dir, entry.name)
+        let caller = scanWorkspaceDesktopEntry(path, entry.name.ends_with(".desktop")) catch {
+            std.sys.IoError { .. } => { noteWorkspaceUnreadable(mut scan, path); continue },
+        }
+        if caller { scan.callers.push(path) }
+    }
+}
+
+priv fn skipWorkspaceLuaTrivia(source: str, start: u64) -> u64 {
+    let i = start
+    while i < source.len() {
+        i = doctorSkipLuaSpace(source, i)
+        if !source.matches_at(i, "--") { return i }
+        i += 2
+        if doctorLuaLongString(source, i) is .Some(comment) {
+            i = comment.end
+        } else {
+            while i < source.len() && !workspaceLineBreak(source.byte(i)) { i += 1 }
+        }
+    }
+    i
+}
+
+priv fn workspaceRetiredRequire(source: str, start: u64) -> bool {
+    let i = skipWorkspaceLuaTrivia(source, start)
+    let arg = if source.matches_at(i, "(") { skipWorkspaceLuaTrivia(source, i + 1) } else { i }
+    let .Some(literal) = doctorLuaString(source, arg) else { return false }
+    if !literal.closed { return false }
+    let body = literal.bodyStart
+    if source.matches_at(arg, "[") {
+        if source.matches_at(body, "\r\n") || source.matches_at(body, "\n\r") { body += 2 }
+        else if body < literal.bodyEnd && workspaceLineBreak(source.byte(body)) { body += 1 }
+    }
+    let name = source[body..literal.bodyEnd]
+    WORKSPACE_RETIRED_MODULES.any({ module => name == "hypr.haoshoku.$module" })
+}
+
+priv fn workspaceCallsModule(source: str) -> bool {
+    let i: u64 = 0
+    while i < source.len() {
+        i = skipWorkspaceLuaTrivia(source, i)
+        if i >= source.len() { break }
+        if source.matches_at(i, "require") && (i == 0 || !doctorLuaWordByte(source.byte(i - 1))) &&
+            workspaceRetiredRequire(source, i + 7) { return true }
+        if doctorLuaString(source, i) is .Some(literal) { i = literal.end }
+        else { i += std.text.decode_char(source, i).len }
+    }
+    false
+}
+
+priv fn workspaceRetiredFileIds(dir: str, mut scan: WorkspaceCallers) -> Set<std.sys.FileId>
+    needs { std.sys.Fs } {
+    let retired: Set<std.sys.FileId> = Set.new()
+    for module in WORKSPACE_RETIRED_MODULES {
+        let path = std.path.join(dir, "haoshoku/$module.lua")
+        let stat = workspaceLookup(path) catch {
+            std.sys.IoError { path: failed, .. } => { noteWorkspaceUnreadable(mut scan, failed); continue },
+        }
+        if stat is .Some(file) && file.kind is .File {
+            if file.file_id() is .Some(id) { retired.insert(id) }
+            else { noteWorkspaceUnreadable(mut scan, path) }
+        }
+    }
+    retired
+}
+
+priv fn scanWorkspaceLuaTree(dir: str, mut scan: WorkspaceCallers)
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let .Some(_) = workspaceLookup(dir)? else { return }
+    let retired = workspaceRetiredFileIds(dir, mut scan)
+    let visited: Set<std.sys.FileId> = Set.new()
+    let pending: Vec<str> = [dir.clone()]
+    while !pending.is_empty() {
+        let path = pending.pop() catch { std.NotFound { .. } => break }
+        try {
+            let .Some(stat) = workspaceEntry(path)? else { fail std.sys.io(.NotFound, path) }
+            let id = stat.file_id() ?? fail std.sys.io(.Invalid, path)
+            if stat.kind is .Dir {
+                if visited.contains(id) { continue }
+                let listing = workspaceList(path, stat)?
+                visited.insert(id)
+                noteWorkspaceInvalidNames(path, listing, mut scan)
+                for i in 0..listing.entries.len() {
+                    let entry = listing.entries[listing.entries.len() - i - 1]
+                    pending.push(std.path.join(path, entry.name))
+                }
+            } else {
+                let readContent = path.ends_with(".lua") && !retired.contains(id)
+                if workspaceCallsModule(workspaceRead(path, stat, readContent)?) { scan.callers.push(path.clone()) }
+            }
+        } catch { std.sys.IoError { .. } => noteWorkspaceUnreadable(mut scan, path) }
+    }
+}
+
+/// Any uninspected path keeps retirement deferred, even when no caller was found.
+pub fn findRetiredWorkspaceCallers(home: str) -> WorkspaceCallers needs { std.sys.Fs } {
+    let scan = WorkspaceCallers {}
+    for helper in ["haoshoku-browser", "haoshoku-gaming-workspace"] {
+        let path = std.path.join(home, ".local/bin/$helper")
+        scanWorkspaceHelper(path, mut scan) catch {
+            std.sys.IoError { path: failed, .. } => noteWorkspaceUnreadable(mut scan, failed),
+        }
+    }
+    scanWorkspaceDesktopEntries(std.path.join(home, ".local/share/applications"), mut scan) catch {
+        std.sys.IoError { path, .. } => noteWorkspaceUnreadable(mut scan, path),
+    }
+    scanWorkspaceLuaTree(std.path.join(home, ".config/hypr"), mut scan) catch {
+        std.sys.IoError { path, .. } => noteWorkspaceUnreadable(mut scan, path),
+    }
+    scan
+}
+
+priv fn workspaceAssignment(source: str, start: u64, key: str) -> Option<u64> {
+    if !source.matches_at(start, key) { return .None }
+    let equals = doctorSkipLuaSpace(source, start + key.len())
+    if !source.matches_at(equals, "=") { return .None }
+    .Some(doctorSkipLuaSpace(source, equals + 1))
+}
+
+priv fn workspaceNumericMonitorRule(line: str) -> bool {
+    let rule = "hl.workspace_rule("
+    let start = line.find(rule) ?? return false
+    let i = start + rule.len()
+    while i < line.len() {
+        if workspaceAssignment(line, i, "workspace") is .Some(value) && line.matches_at(value, "\"") {
+            let end = std.text.skip_bytes(line, value + 1, { byte => std.text.is_ascii_digit(byte) })
+            if end > value + 1 && line.matches_at(end, "\"") {
+                for j in (end + 1)..line.len() {
+                    if workspaceAssignment(line, j, "monitor").is_some() { return true }
+                }
+            }
+        }
+        i += std.text.decode_char(line, i).len
+    }
+    false
+}
+
+priv fn workspaceMonitorOverride(source: str) -> bool {
+    let prefix = "o.workspaces."
+    let props: Vec<str> = ["enabled", "reconcile", "focus", "move_window", "move_to_monitor"]
+    let i: u64 = 0
+    while i < source.len() {
+        if source.matches_at(i, prefix) &&
+            props.any({ prop => workspaceAssignment(source, i + prefix.len(), prop).is_some() }) { return true }
+        if source.matches_at(i, "function") {
+            let after = i + 8
+            let name = doctorSkipLuaSpace(source, after)
+            if name > after && source.matches_at(name, prefix) { return true }
+        }
+        i += std.text.decode_char(source, i).len
+    }
+    source.split("\n").any(workspaceNumericMonitorRule)
+}
+
+pub enum WorkspaceOverride { Clear, Present(str), Unreadable(str) }
+
+pub fn hasHyprmoncfgWorkspaceOverride(hyprDir: str) -> WorkspaceOverride needs { std.sys.Fs } {
+    let found: WorkspaceOverride = .Clear
+    for name in ["hyprmoncfg-monitors.lua", "monitors.lua"] {
+        let path = std.path.join(hyprDir, name)
+        let source = try {
+            let .Some(stat) = workspaceLookup(path)? else { continue }
+            workspaceRead(path, stat, true)?
+        } catch { std.sys.IoError { path: failed, .. } => return .Unreadable(failed) }
+        if found is .Clear && workspaceMonitorOverride(source) { found = .Present(path) }
+    }
+    found
+}
+
+pub struct WorkspaceReload {
+    reloaded: bool = false,
+    deferred: Option<str> = .None,
+}
+
+priv fn deferWorkspaceReload(reason: str, reloaded: bool, warn: str -> ()) -> WorkspaceReload {
+    warn(reason)
+    WorkspaceReload { reloaded, deferred: .Some(reason.clone()) }
+}
+
+priv fn workspaceRuntimeActive(env: Vec<str>) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let runtime = appearanceEnvValue(env, "XDG_RUNTIME_DIR")
+    if runtime.is_empty() {
+        let uid = std.os.current_euid() ?? fail std.sys.io(.Invalid, "/run/user")
+        runtime = "/run/user/$uid"
+    }
+    let path = std.path.join(runtime, "hypr")
+    let .Some(stat) = workspaceLookup(path)? else { return false }
+    let list = workspaceList(path, stat)?
+    !list.entries.is_empty() || !list.invalid.is_empty()
+}
+
+/// Check reload readiness after the caller has finished staging the overlays.
+pub fn reloadWorkspaceHyprland(hyprDir: str, env: Vec<str>, filesChanged: bool, hasLegacyFiles: bool,
+    runner: (Vec<str>, haoshoku_runtime.Options) -> haoshoku_runtime.Outcome,
+    warn: str -> (), info: str -> ()) -> WorkspaceReload needs { std.sys.Fs } {
+    if !filesChanged && !hasLegacyFiles { return WorkspaceReload {} }
+    if !appearanceEnvValue(env, "HYPRLAND_INSTANCE_SIGNATURE").is_empty() {
+        let reason = match hasHyprmoncfgWorkspaceOverride(hyprDir) {
+            .Present(path) => "a hyprmoncfg workspace override in $path defers the reload",
+            .Unreadable(path) => "cannot read $path to rule out a hyprmoncfg workspace override",
+            .Clear => "",
+        }
+        if !reason.is_empty() {
+            warn("Workspace files staged; $reason. See README/omarchy-workspaces.md, then rerun --workspaces.")
+            return WorkspaceReload { deferred: .Some(reason) }
+        }
+        let reload = runner(["hyprctl", "reload"], haoshoku_runtime.Options {
+            env: .Some(env.clone()), stdout: .Forward, stderr: .Forward,
+        })
+        if !appearanceCommandOk(reload) { return deferWorkspaceReload("hyprctl reload failed", false, warn) }
+
+        let errors = runner(["hyprctl", "configerrors"], workspaceQuietOptions(env))
+        if !appearanceCommandOk(errors) || errors.stdoutCapped {
+            return deferWorkspaceReload("hyprctl configerrors could not confirm a clean reload", true, warn)
+        }
+        if !doctorTrimOutput(errors.stdout).is_empty() {
+            return deferWorkspaceReload("hyprctl configerrors reported errors after the reload", true, warn)
+        }
+        return WorkspaceReload { reloaded: true }
+    }
+    let elsewhere = workspaceRuntimeActive(env) catch {
+        std.sys.IoError { path, .. } => return deferWorkspaceReload("cannot read $path to check for Hyprland sessions", false, warn),
+    }
+    if elsewhere {
+        return deferWorkspaceReload("Hyprland is running but this shell has no HYPRLAND_INSTANCE_SIGNATURE; reload from the desktop session", false, warn)
+    }
+    info("Hyprland is not active; workspace overlays load at the next login.")
+    WorkspaceReload {}
+}
