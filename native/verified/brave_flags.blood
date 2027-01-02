@@ -68,9 +68,8 @@ priv fn skipBraveFlags(reason: str) -> BrowserPlan {
 /// Pass only the pre-repair snapshot. None means stock is absent, never
 /// unreadable. The caller checks availability before reads and compares the
 /// proposed bytes with the destination before writing.
-pub fn planBraveOriginFlags(installed: bool, original: BrowserConfig, system: Option<str>,
+pub fn planBraveOriginFlags(original: BrowserConfig, system: Option<str>,
     user: Option<str>) -> BrowserPlan {
-    if !installed { return BrowserPlan { skipped: true } }
     let overrides = match browserRead(original) {
         .Invalid(reason) => return skipBraveFlags(reason),
         .Valid(root) => braveOverrides(root),
