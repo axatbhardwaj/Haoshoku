@@ -1,0 +1,191 @@
+namespace haoshoku_tooling
+
+priv const EXPECTED_SSHD_JAIL: str = "[sshd]\nenabled = true\nport = ssh\nfilter = sshd\nbackend = systemd\nlogpath = /var/log/auth.log\nmaxretry = 5\nbantime = 3600\nfindtime = 600\n"
+priv const CHECK_JAIL: str = "sudo -n timeout --kill-after=5 60 fail2ban-client -t"
+priv const ENABLE_FAIL2BAN: str = "sudo -n systemctl enable fail2ban"
+priv const RESTART_FAIL2BAN: str = "sudo -n systemctl restart fail2ban"
+priv const FAIL2BAN_CONFIGURED: str = "Fail2ban was enabled and restarted with the SSH jail. Check it with: sudo fail2ban-client status sshd"
+
+priv struct Fail2banFixtureRun {
+    result: Fail2banResult,
+    serviceCalls: Vec<str>,
+    fileCalls: Vec<str>,
+    infos: Vec<str>,
+    warnings: Vec<str>,
+}
+
+priv fn runFail2banFixture(tmp: str, fixture: RootFixture, files: RootFixtureFiles, failingCommand: str = "")
+    -> Fail2banFixtureRun needs { std.sys.Fs, std.sys.Clock } {
+    let target = rootFixtureTarget(.Fail2banJail)
+    let serviceCalls: Vec<str> = []
+    let fileCalls: Vec<str> = []
+    let infos: Vec<str> = []
+    let warnings: Vec<str> = []
+    let tools: Vec<str> = ["cmp", "stat", "head", "sudo", "chmod", "timeout", "fail2ban-client"]
+    let swapped = false
+    let result = configureFail2ban(tmp, { tool => tools.contains(tool) }, { argv, options, mode =>
+        assert argv[0] == "sudo" && argv[1] == "-n"
+        if argv[2] == "systemctl" || argv[2] == "timeout" {
+            let command = std.text.join(argv, " ")
+            serviceCalls.push(command.clone())
+            assert !options.ignoreInput
+            if argv[2] == "timeout" {
+                assert command == CHECK_JAIL && options.timeoutMs == 70_000
+                assert options.stdout is .Capture && options.stderr is .Quiet && mode is .OmitCapturedOutput
+                // Inspect the synthetic live file at the moment the syntax check runs.
+                assert (rootFixtureRead(files.live) ?? "") == EXPECTED_SSHD_JAIL
+            } else {
+                assert options.stdout is .Forward && options.stderr is .Forward && mode is .LogFailureOutput
+            }
+            return haoshoku_runtime.Outcome { code: if command == failingCommand { 1 } else { 0 } }
+        }
+        let args = argv[2..].to_vec()
+        fileCalls.push(args[0].clone())
+        if args[0] == "install" && args[1] == "-T" && args[8].starts_with("$tmp/haoshoku-fail2ban-") {
+            assert args[8].ends_with("/jail.local") && args[9] == target.pending
+            let content = rootFixtureRead(args[8]) ?? ""
+            assert content == EXPECTED_SSHD_JAIL
+            std.sys.write_text(files.pending, content) catch {
+                std.sys.IoError { .. } => { assert false },
+            }
+            return haoshoku_runtime.Outcome { code: 0 }
+        }
+        if args[0] == "cmp" {
+            let matches = (rootFixtureRead(args[2]) ?? "") == (rootFixtureRead(files.live) ?? "missing jail")
+            return haoshoku_runtime.Outcome { code: if matches { 0 } else { 1 } }
+        }
+        let reply = rootFixtureReply(args, fixture, target, files, swapped) catch {
+            std.sys.IoError { .. } => { assert false; haoshoku_runtime.Outcome { code: 1 } },
+        }
+        if args[0] == "mv" && setupStepSucceeded(reply) { swapped = true }
+        reply
+    }, { message => infos.push(message.clone()) }, { message => warnings.push(message.clone()) })
+    for entry in std.sys.Fs.list(tmp) ?? [] { assert !entry.name.starts_with("haoshoku-fail2ban-") }
+    Fail2banFixtureRun { result, serviceCalls, fileCalls, infos, warnings }
+}
+
+priv fn assertFail2banUnconfirmed(run: Fail2banFixtureRun) {
+    assert !run.infos.contains(FAIL2BAN_CONFIGURED) && !run.warnings.contains(FAIL2BAN_CONFIGURED)
+    for line in run.infos { assert !line.contains("active for SSH logins") && !line.contains("are protected") }
+    let warnings = std.text.join(run.warnings, "\n")
+    assert warnings.contains("SSH logins are not confirmed as protected")
+    assert !warnings.contains("active for SSH logins") && !warnings.contains("are protected")
+}
+
+test "Debian Fail2ban validates the installed jail before enabling and restarting" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let fixture = RootFixture {}
+        let files = rootFixtureFiles(tmp.path(), fixture)?
+        let run = runFail2banFixture(tmp.path(), fixture, files)
+        assert run.result is .Configured
+        assert run.infos[0] == "Configuring Fail2ban for SSH protection..."
+        assert run.serviceCalls == [CHECK_JAIL, ENABLE_FAIL2BAN, RESTART_FAIL2BAN]
+        assert rootFixtureRead(files.live)? == EXPECTED_SSHD_JAIL
+        assert !std.sys.Fs.exists(files.pending)? && !std.sys.Fs.exists(files.backup)?
+    }
+}
+
+test "Debian Fail2ban tells operators about SSH bans and how to lift one" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let fixture = RootFixture {}
+        let run = runFail2banFixture(tmp.path(), fixture, rootFixtureFiles(tmp.path(), fixture)?)
+        assert run.infos.contains(FAIL2BAN_CONFIGURED)
+        let warnings = std.text.join(run.warnings, "\n")
+        assert warnings.contains("1 hour") && warnings.contains("3600s")
+        assert warnings.contains("5 failed logins") && warnings.contains("10 minutes")
+        assert warnings.contains("lock you out") && warnings.contains("Tailscale")
+        assert warnings.contains("sudo fail2ban-client set sshd unbanip <ip>")
+    }
+}
+
+test "Debian Fail2ban rechecks an unchanged jail before enabling and restarting" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let fixture = RootFixture {}
+        let files = rootFixtureFiles(tmp.path(), fixture)?
+        let first = runFail2banFixture(tmp.path(), fixture, files)
+        assert first.result is .Configured
+        let rerun = runFail2banFixture(tmp.path(), RootFixture { prior: .Identical }, files)
+        assert rerun.result is .Configured
+        assert rerun.serviceCalls == [CHECK_JAIL, ENABLE_FAIL2BAN, RESTART_FAIL2BAN]
+        assert !rerun.fileCalls.contains("install") && !rerun.fileCalls.contains("mv")
+        assert rootFixtureRead(files.live)? == EXPECTED_SSHD_JAIL && !std.sys.Fs.exists(files.backup)?
+    }
+}
+
+test "Debian Fail2ban rolls back a rejected jail without calling systemctl" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed } {
+        for prior in [RootFixturePrior.Absent, .Different] {
+            let tmp = std.r#test.TempDir.new()?
+            defer tmp.close()?
+            let fixture = RootFixture { prior }
+            let files = rootFixtureFiles(tmp.path(), fixture)?
+            let run = runFail2banFixture(tmp.path(), fixture, files, CHECK_JAIL)
+            assert run.result is .Incomplete(_) && run.serviceCalls == [CHECK_JAIL]
+            assert run.warnings[0].starts_with("Fail2ban rejected /etc/fail2ban/jail.local. Expected: fail2ban-client -t accepted the configuration syntax The ")
+            if prior is .Absent { assert !std.sys.Fs.exists(files.live)? }
+            else {
+                assert rootFixtureRead(files.live)? == ROOT_FIXTURE_OLD
+                assert rootFixtureRead(files.backup)? == ROOT_FIXTURE_OLD
+            }
+            assert !std.sys.Fs.exists(files.pending)?
+            assertFail2banUnconfirmed(run)
+        }
+    }
+}
+
+test "Debian Fail2ban refuses existing and broken jail links before changing the service" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed } {
+        for prior in [RootFixturePrior.Symlink, .Dangling] {
+            let tmp = std.r#test.TempDir.new()?
+            defer tmp.close()?
+            let fixture = RootFixture { prior }
+            let files = rootFixtureFiles(tmp.path(), fixture)?
+            let linkTarget = std.sys.Fs.read_link(files.live)?
+            let run = runFail2banFixture(tmp.path(), fixture, files)
+            assert run.result is .Incomplete(_) && run.serviceCalls.is_empty()
+            assert run.fileCalls == ["test", "test", "readlink"]
+            assert run.warnings[0].contains("/etc/fail2ban/jail.local ->") &&
+                run.warnings[0].contains(linkTarget) && run.warnings[0].contains("by hand")
+            assert std.sys.Fs.read_link(files.live)? == linkTarget
+            if prior is .Symlink { assert rootFixtureRead(linkTarget)? == ROOT_FIXTURE_OLD }
+            else { assert !std.sys.Fs.exists(linkTarget)? }
+            assertFail2banUnconfirmed(run)
+        }
+    }
+}
+
+test "Debian Fail2ban leaves the jail and service untouched when sudo has expired" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let fixture = RootFixture { fault: .Some(.SudoDenied) }
+        let files = rootFixtureFiles(tmp.path(), fixture)?
+        let run = runFail2banFixture(tmp.path(), fixture, files)
+        assert run.result is .Incomplete(_) && run.serviceCalls.is_empty()
+        assert run.fileCalls == ["test", "test"]
+        assert !std.sys.Fs.exists(files.live)? && !std.sys.Fs.exists(files.pending)? && !std.sys.Fs.exists(files.backup)?
+        assertFail2banUnconfirmed(run)
+    }
+}
+
+test "Debian Fail2ban reports enable and restart errors without claiming SSH protection" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed } {
+        for command in [ENABLE_FAIL2BAN, RESTART_FAIL2BAN] {
+            let tmp = std.r#test.TempDir.new()?
+            defer tmp.close()?
+            let fixture = RootFixture {}
+            let run = runFail2banFixture(tmp.path(), fixture, rootFixtureFiles(tmp.path(), fixture)?, command)
+            let expected: Vec<str> = if command == ENABLE_FAIL2BAN { [CHECK_JAIL, ENABLE_FAIL2BAN] }
+                else { [CHECK_JAIL, ENABLE_FAIL2BAN, RESTART_FAIL2BAN] }
+            assert run.result is .Failed(_) && run.serviceCalls == expected
+            assert std.text.join(run.warnings, "\n").contains("sudo systemctl status fail2ban")
+            assertFail2banUnconfirmed(run)
+        }
+    }
+}
