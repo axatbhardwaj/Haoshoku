@@ -29,3 +29,32 @@ test "terminal setup failure reports unavailable instead of a negative answer" {
         assert std.sys.Stdio.Capture.stderr_text()?.contains("unavailable")
     }
 }
+
+test "choice and text prompts never read redirected input" {
+    provide { std.sys.Stdio.Capture, std.os.Libc } {
+        assert promptSelect("OS", ["Arch / Omarchy", "Debian Server"]) is .Unavailable
+        assert promptText("Name", "default") is .Unavailable
+        std.sys.Stdio.Capture.set_tty(true)
+        assert promptSelect("OS", []) is .Unavailable
+        assert std.sys.Stdio.Capture.stderr_text()?.is_empty()
+    }
+}
+
+test "numbered choices use the marked default and retry invalid numbers" {
+    assert selectionLine(.Some(""), 2, 1) == .Some(.Chosen(1))
+    assert selectionLine(.Some(" 1 "), 2, 1) == .Some(.Chosen(0))
+    assert selectionLine(.Some("2"), 2, 0) == .Some(.Chosen(1))
+    for bad in ["0", "3", "two", "-1", "1.5", "18446744073709551616"] {
+        assert selectionLine(.Some(bad.clone()), 2, 0).is_none()
+    }
+}
+
+test "text answers trim edits and both prompts distinguish cancellation from Enter" {
+    assert textLine(.Some(""), "default") == .Value("default")
+    assert textLine(.Some("  A Person  "), "") == .Value("A Person")
+    let interrupts: Vec<Option<str>> = [.None, .Some("\x03"), .Some("\x04")]
+    for line in interrupts {
+        assert textLine(line, "default") is .Cancelled
+        assert selectionLine(line, 2, 1) == .Some(.Cancelled)
+    }
+}

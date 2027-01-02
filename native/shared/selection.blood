@@ -64,15 +64,20 @@ priv fn deviceConfigPath(home: str) -> str needs { std.sys.Fs } fails { std.sys.
     path
 }
 
-priv fn loadDeviceConfig(path: str) -> DeviceConfig
-    needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
-    let empty = std.json.object().finish()
+priv fn deviceStat(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } fails { std.sys.IoError } {
     let stat = std.sys.Fs.lstat(path) catch {
         std.sys.IoError { kind, .. } => {
-            if kind is .NotFound { return DeviceConfig { fields: empty } }
+            if kind is .NotFound { return .None }
             fail std.sys.io(kind, path)
         }
     }
+    .Some(stat)
+}
+
+priv fn loadDeviceConfig(path: str) -> DeviceConfig
+    needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let empty = std.json.object().finish()
+    let .Some(stat) = deviceStat(path)? else { return DeviceConfig { fields: empty } }
     if !(stat.kind is .File) { fail std.sys.io(.Invalid, path) }
     let text = std.sys.Fs.read_text(path)?
     let fields = std.json.Value.parse(text) catch {
@@ -114,7 +119,11 @@ priv fn saveDevice(path: str, config: DeviceConfig, device: str, warn: str -> ()
     if !replaced { object.push("deviceType", .Str { value: device.clone() }) }
     if !config.replacement.is_empty() { warn(config.replacement) }
     let json = std.json.encode_pretty(object.finish())
+    let previous = deviceStat(path)?
     std.sys.write_text(path, "$json\n")?
+    if previous is .Some(entry) && entry.kind is .File && entry.nlink > 1 {
+        warn("Replaced hard-linked file $path. Each other name still holds the old content and is no longer linked to this file.")
+    }
     .Some(device.clone())
 }
 

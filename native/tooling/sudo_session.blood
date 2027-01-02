@@ -34,3 +34,43 @@ pub fn stopSudoSession(move session: SudoSession, stopTimer: u64 -> ()) {
     let SudoSession { timer } = move session
     stopTimer(timer)
 }
+
+priv fn startRefresh(env: Option<Vec<str>>, intervalSecs: u64,
+    authRunner: Option<fn(Vec<str>, haoshoku_runtime.Options) -> haoshoku_runtime.Outcome>,
+    refreshArgv: Vec<str>) -> Option<std.sys.IoChild>
+    needs { std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Env, std.sys.Fs,
+        std.sys.Net, std.sys.Poll, std.sys.Signals } {
+    if intervalSecs == 0 || refreshArgv.is_empty() { return .None }
+    let authenticated = if authRunner is .Some(run) {
+        authenticateSudo({ argv, opts => run(argv, opts).clone() }, env)
+    } else {
+        authenticateSudo({ argv, opts => haoshoku_runtime.execute(argv, opts) }, env)
+    }
+    if !authenticated { return .None }
+    // Only the owner holds the write end. Even when a signal terminates it
+    // inside a blocking action, EOF wakes the shell to kill its own group.
+    let script = r#"interval="$1"; shift
+while sleep "$interval"; do "$@" </dev/null >/dev/null 2>&1 || true; done </dev/null &
+read -r unused
+kill -KILL -$$"#
+    let cmd = std.sys.command("/bin/sh")
+    cmd.args = ["-c", script, "_", "$intervalSecs"]
+    for arg in refreshArgv { cmd.args.push(arg.clone()) }
+    cmd.env = env.clone()
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+        stdin: .Pipe, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true,
+    }) catch { std.sys.IoError { .. } => return .None }
+    .Some(move child)
+}
+
+/// Authenticate before setup and refresh only for the lifetime of the action.
+pub fn withLiveSudoSession<T>(action: () -> T fails E, env: Option<Vec<str>> = .None,
+    intervalSecs: u64 = 60,
+    authRunner: Option<fn(Vec<str>, haoshoku_runtime.Options) -> haoshoku_runtime.Outcome> = .None,
+    refreshArgv: Vec<str> = ["sudo", "-n", "-v"]) -> Option<T>
+    needs { std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Env, std.sys.Fs,
+        std.sys.Net, std.sys.Poll, std.sys.Signals } fails E {
+    let .Some(child) = startRefresh(env, intervalSecs, authRunner, refreshArgv) else { return .None }
+    defer std.sys.IoChild.abort(move child)
+    .Some(action()?)
+}

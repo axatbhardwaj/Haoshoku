@@ -1,0 +1,35 @@
+namespace haoshoku_runtime
+
+test "help lists every public option and skips retired modes" {
+    let banner = cliBanner()
+    assert banner == cliBanner() && banner.contains("Haoshoku: Color of the Supreme King. Dominate your setup.")
+    let help = cliHelp("1.2.3")
+    assert help.contains("1.2.3") && help.contains("Usage: haoshoku [options]")
+    let options: Vec<str> = [
+        "--os <type>", "--allow-db-refresh", "-h, --help", "-V, --version",
+        "--fleet-ssh", "--server-t3-code", "--tailscale-t3", "--server-hermes-relay",
+        "--server-executor <https-origin>", "--gh-stack", "--audio", "--audio-backup",
+        "--mimeapps", "--mimeapps-backup", "--ardia", "--darkline", "--worktree-cleanup",
+        "--worktree-cleanup-backup", "--device-type <type>", "--scripts", "--workspaces",
+        "--gaming", "--gaming-split-lock", "--gaming-steam-autostart <state>",
+        "--gaming-omakade-autostart <state>", "--omarchy-plugins", "--kde-connect-commands",
+        "--omarchy-bar", "--omarchy-bar-backup", "--omarchy-appearance", "--omarchy-doctor",
+        "--vicinae", "--icon-theme <name>", "--discord-theme", "--brave-managed-policies",
+        "--share-log [path]",
+    ]
+    for option in options { assert help.contains("  $option ") }
+    assert !help.contains("--3-4-migrate") && !help.contains("--axstack")
+}
+
+test "console lines mask command values and remove terminal controls" {
+    assert formatExecuting(["git", "status"]) == "Executing: git status"
+    assert formatExecuting(["tool", "one\ntwo\tthree"]) == "Executing: tool one two three"
+    let command = formatExecuting(["tool", "--token", "private value", "--password=secret", "\x1b[31mred\x1b[0m"])
+    assert command.contains("[REDACTED]") && command.contains("red")
+    assert !command.contains("private") && !command.contains("secret") && !command.contains("\x1b")
+    for level in ["info", "warn", "error", "ok"] {
+        assert formatConsoleLine(level, "ready") == "[$level] ready"
+        let line = formatConsoleLine(level, "token=private\x1b[0m")
+        assert !line.contains("private") && !line.contains("\x1b")
+    }
+}

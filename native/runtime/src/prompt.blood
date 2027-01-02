@@ -128,3 +128,89 @@ pub fn withProgress<T>(label: str, action: () -> T fails E) -> T needs { std.sys
     notice("✔ $safe")
     result
 }
+
+@derive(Copy, Eq)
+pub enum Selection { Chosen(u64), Cancelled, Unavailable }
+
+@derive(Eq)
+pub enum TextAnswer { Value(str), Cancelled, Unavailable }
+
+priv fn textLine(line: Option<str>, initial: str) -> TextAnswer {
+    let .Some(value) = line else { return .Cancelled }
+    if value.contains("\x03") || value.contains("\x04") { return .Cancelled }
+    .Value(if value.is_empty() { initial.clone() } else { value.trim() })
+}
+
+// None means the user should try again.
+priv fn selectionLine(line: Option<str>, count: u64, initial: u64) -> Option<Selection> {
+    let .Value(value) = textLine(line, "") else { return .Some(.Cancelled) }
+    if value.is_empty() { return .Some(.Chosen(initial)) }
+    let number = std.num.parse_u64(value) ?? 0
+    if number == 0 || number > count { return .None }
+    .Some(.Chosen(number - 1))
+}
+
+priv fn readLine(message: str) -> Option<str> needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_err_bytes_no_sigpipe(message)?
+    let answer = std.bytes.Bytes.new()
+    let byte = std.bytes.Bytes.new()
+    let state = Escape.Plain
+    while true {
+        byte.clear()
+        if std.sys.Stdio.read_in_max(mut byte, 1)? == 0 { return .None }
+        let c = byte.view_of()[0]
+        if c == 3 || c == 4 { return .None }
+        if c == 10 || c == 13 { break }
+        if c == 27 || !(state is .Plain) {
+            state = escapeByte(state, c)
+            continue
+        }
+        if c == 8 || c == 127 {
+            if answer.len() > 0 {
+                let end = answer.len() - 1
+                while end > 0 && (answer.view_of()[end] & 192) == 128 { end -= 1 }
+                answer.truncate(end)
+                std.sys.Stdio.write_err_bytes_no_sigpipe("\x08 \x08")?
+            }
+            continue
+        }
+        if c < 32 { continue }
+        answer.push_byte(c)
+        std.sys.Stdio.write_err_bytes_no_sigpipe(byte.view_of())?
+    }
+    .Some(std.text.from_utf8_lossy(answer.view_of()))
+}
+
+priv fn promptLine(message: str) -> Option<str>
+    needs { std.sys.Stdio, std.os.Libc } fails { std.sys.IoError } {
+    let enter = std.os.term_exit_enter_raw(0, 2)
+    if enter != 0 { fail std.sys.io(.Other(enter), "terminal entry") }
+    let answer = try readLine(message)
+    let finish = std.os.term_exit_finish_for(2, 1)
+    if finish != 0 { fail std.sys.io(.Other(finish), "terminal restore") }
+    notice("")
+    answer?
+}
+
+pub fn promptSelect(message: str, choices: Vec<str>, initial: u64 = 0) -> Selection
+    needs { std.sys.Stdio, std.os.Libc } {
+    if !std.sys.Stdio.is_tty(0) || initial >= choices.len() { return .Unavailable }
+    let menu = bounded(message)
+    for i in 0..choices.len() {
+        let marker = if i == initial { " (default)" } else { "" }
+        menu.push("\r\n  ${i + 1}. ${bounded(choices[i])}$marker")
+    }
+    menu.push("\r\n> ")
+    loop {
+        let line = promptLine(menu) catch { std.sys.IoError { .. } => return .Unavailable }
+        if selectionLine(line, choices.len(), initial) is .Some(answer) { return answer }
+    }
+}
+
+pub fn promptText(message: str, initial: str = "") -> TextAnswer
+    needs { std.sys.Stdio, std.os.Libc } {
+    if !std.sys.Stdio.is_tty(0) { return .Unavailable }
+    let hint = if initial.is_empty() { "" } else { " [${bounded(initial)}]" }
+    let line = promptLine("${bounded(message)}$hint ") catch { std.sys.IoError { .. } => return .Unavailable }
+    textLine(line, initial)
+}

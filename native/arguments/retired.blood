@@ -2,6 +2,9 @@ namespace haoshoku_arguments
 
 // Match only the name before the first '='. Never interpolate a supplied value.
 priv fn retirement(flag: str) -> Option<Decision> {
+    if flag == "--3-4-migrate" {
+        return .Some(refuse(2, "--3-4-migrate is no longer available. Version 13.5.0 can still do that upgrade.", .Off))
+    }
     if flag == "--agents" || flag == "--agents-backup" {
         return .Some(refuse(2, "$flag has been retired. Manage shared instructions through Axstack context. Existing files are unchanged.", .Off))
     }

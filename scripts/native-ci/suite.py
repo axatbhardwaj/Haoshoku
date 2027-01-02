@@ -126,18 +126,22 @@ def joined_tests(native, expected):
             f"Unexpected tests: {list((selected - expected).elements())}.")
 
 
+def integration_test(native, package, filename):
+    print(f"{package.capitalize()} tests: {filename}", flush=True)
+    result = subprocess.run(
+        [sys.executable, "-B", f"tests/{filename}"], cwd=native / package,
+        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+        stdin=subprocess.DEVNULL,
+    )
+    print(result.stdout, end="", flush=True)
+    require(result.returncode == 0 and
+            re.search(r"\nRan [1-9]\d* tests? in [^\n]+\n\nOK\n?\Z", result.stdout),
+            f"{filename} must execute its tests without skips")
+
+
 def runtime_tests(native):
     for filename in ("forward.py", "records.py"):
-        print(f"Runtime tests: {filename}", flush=True)
-        result = subprocess.run(
-            [sys.executable, "-B", f"tests/{filename}"], cwd=native / "runtime",
-            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
-            stdin=subprocess.DEVNULL,
-        )
-        print(result.stdout, end="", flush=True)
-        require(result.returncode == 0 and
-                re.search(r"\nRan [1-9]\d* tests? in [^\n]+\n\nOK\n?\Z", result.stdout),
-                f"{filename} must execute its tests without skips")
+        integration_test(native, "runtime", filename)
 
 
 def caps_list(caps):
@@ -194,6 +198,8 @@ def main(work):
     joined_tests(native, expected)
     subprocess.run(["blood", "lint"], cwd=native, check=True, stdin=subprocess.DEVNULL)
     runtime_tests(native)
+    if any(member.path.name == "tooling" for member in members):
+        integration_test(native, "tooling", "sudo_session.py")
     standalone_caller(root, work, members)
 
 

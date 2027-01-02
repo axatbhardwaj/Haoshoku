@@ -35,7 +35,7 @@ pub enum Mode {
     Gaming, GamingSplitLock, GamingSteamAutostart, GamingOmakadeAutostart,
     OmarchyPlugins, KdeConnectCommands, OmarchyBar, OmarchyBarBackup,
     OmarchyAppearance, OmarchyDoctor, Vicinae, IconTheme, DiscordTheme,
-    Migrate, BraveManagedPolicies, ShareLog
+    BraveManagedPolicies, ShareLog
 }
 
 /// Only Setup authorizes full setup. Prompt and check modes require a response.
