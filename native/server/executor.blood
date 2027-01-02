@@ -1,0 +1,40 @@
+namespace haoshoku_server
+
+pub struct ExecutorInputs {
+    pub origin: str,
+    pub deploymentDir: str = "/srv/executor",
+    pub uid: u32 = 1,
+    pub env: Option<Vec<str>> = .None,
+}
+
+/// Inspects directory ownership without following symlinks (`stat -c %u:%g`).
+pub fn executorDataOwner(
+    _path: str,
+    _env: Option<Vec<str>>,
+    _runner: (Vec<str>, haoshoku_runtime.Options) -> haoshoku_runtime.Outcome,
+) -> Option<(u32, u32)> needs { std.sys.Fs } {
+    .None
+}
+
+/// Changes directory ownership without following symlinks (`chown -h`).
+pub fn executorChownData(
+    _path: str,
+    _uid: u32,
+    _gid: u32,
+    _env: Option<Vec<str>>,
+    _runner: (Vec<str>, haoshoku_runtime.Options) -> haoshoku_runtime.Outcome,
+) -> bool needs { std.sys.Fs } {
+    false
+}
+
+/// Provisions or verifies a loopback-only Docker Compose Executor deployment.
+pub fn configureExecutorServer(
+    _inputs: ExecutorInputs,
+    _which: str -> Option<str>,
+    _runner: (Vec<str>, haoshoku_runtime.Options) -> haoshoku_runtime.Outcome,
+    _sleep: u64 -> (),
+    _error: str -> (),
+    _success: str -> (),
+) -> bool needs { std.sys.Env, std.sys.Fs } {
+    false
+}
