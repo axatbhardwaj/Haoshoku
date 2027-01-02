@@ -41,6 +41,8 @@ priv fn savedFirewallRules(added: str, mut profiles: FirewallProfiles, lookup: s
     let lines = added.trim_end().split("\n")
     if lines[0] != UFW_ADDED_HEADER { fail unverifiedRule("saved", lines[0], "unknown report header") }
     let rules: Vec<FirewallRule> = []
+    // UFW writes (None) for an empty list, so a header alone is a cut off report.
+    if lines.len() == 1 { fail unverifiedRule("saved", lines[0], "the list of rules is missing") }
     if lines.len() == 2 && lines[1] == "(None)" { return rules }
     for line in lines.slice(1, lines.len()) {
         if line.trim().is_empty() { continue }
