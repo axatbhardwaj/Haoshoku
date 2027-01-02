@@ -1,0 +1,69 @@
+namespace haoshoku_server
+
+priv const PROBE_MAX_BYTES: u64 = 16384
+priv const PROBE_TIMEOUT_MS: u64 = 5000
+
+priv fn is2xxStatus(code: str) -> bool {
+    code.len() == 3 && code.byte(0) == '2' &&
+        std.text.is_ascii_digit(code.byte(1)) && std.text.is_ascii_digit(code.byte(2))
+}
+
+priv fn isJsonContentType(raw: str) -> bool {
+    let base = (std.text.split_once(raw, ";") ?? std.text.Pair { before: raw.clone(), after: "" }).before
+    let kind = std.text.ascii_lower_str(base.trim()).strip_suffix("/json") ?? return false
+    if kind.is_empty() { return false }
+    for i in 0..kind.len() {
+        let b = kind.byte(i)
+        if !(std.text.is_ascii_alnum(b) || b == '-' || b == '.' || b == '+' || b == '_') { return false }
+    }
+    true
+}
+
+priv fn readBoundedProbeFile(path: str) -> Option<str> needs { std.sys.Fs } {
+    let bytes = try {
+        let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
+        defer std.sys.Fs.close(move fd)?
+        if !(std.sys.Fs.stat_fd(fd)?.kind is .File) { return .None }
+        std.sys.Fs.read_regular_bounded_fd(fd, PROBE_MAX_BYTES)?.into_vec()
+    } catch {
+        std.sys.IoError { .. } => return .None,
+    }
+    let text = std.text.from_utf8(bytes) catch { std.Malformed { .. } => return .None }
+    .Some(text)
+}
+
+fn fetchExecutorJson(url: str, loopback: bool, curl: str, env: Option<Vec<str>>,
+    runner: (Vec<str>, haoshoku_runtime.Options) -> haoshoku_runtime.Outcome)
+    -> Option<std.json.Value> needs { std.sys.Env, std.sys.Fs } {
+    let file = std.fs_ops.TempFile.create("haoshoku-executor-probe") catch {
+        std.sys.IoError { .. } => return .None,
+    }
+    defer std.fs_ops.TempFile.remove(move file)
+    let path = file.path()
+    let args: Vec<str> = ["--silent", "--show-error", "--fail"]
+    if loopback {
+        args.push("--proto"); args.push("=http")
+        args.push("--noproxy"); args.push("127.0.0.1")
+    } else {
+        args.push("--proto"); args.push("=https")
+    }
+    for arg in ["--max-redirs", "0", "--max-time", "5", "--max-filesize", "16384",
+        "--output", path.clone(), "--write-out", "%{http_code}\n%{content_type}\n%{url_effective}",
+        "--url", url.clone()] {
+        args.push(arg.clone())
+    }
+    let opts = haoshoku_runtime.Options {
+        env: env.clone(), ignoreInput: true, timeoutMs: PROBE_TIMEOUT_MS,
+        stdout: .Capture, stderr: .Quiet,
+    }
+    let outcome = haoshoku_shared.runCurl(curl, args, opts, runner)
+    if outcome.timedOut || outcome.code != 0 || outcome.signal != 0 || outcome.stdoutCapped {
+        return .None
+    }
+    let lines = outcome.stdout.split("\n")
+    if lines.len() != 3 || !is2xxStatus(lines[0]) || !isJsonContentType(lines[1]) || lines[2] != url {
+        return .None
+    }
+    let .Some(body) = readBoundedProbeFile(path) else { return .None }
+    parseJsonObject(body)
+}
