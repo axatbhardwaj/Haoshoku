@@ -119,6 +119,27 @@ test "unavailable commands and full setup stop before logging or running anythin
     }
 }
 
+test "only errors use stderr and redirected output is plain" {
+    provide { std.sys.SystemEnv, std.sys.Stdio.Capture } {
+        for level in ["info", "success", "warning", "error", "dim"] { console(level, "ready") }
+        assert std.sys.Stdio.Capture.stdout_text()? == "ℹ ready\n✔ ready\n⚠ ready\nready\n"
+        assert std.sys.Stdio.Capture.stderr_text()? == "✖ ready\n"
+    }
+}
+
+test "redirected help uses positive COLUMNS or the default width" {
+    provide { std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Stdio.Capture, std.sys.SystemEnv,
+        std.sys.SystemFs, std.os.Libc } {
+        for (columns, width) in [("120", 120u64), ("0", 80), ("bad", 80)] {
+            let ctx = fixture("")
+            ctx.env.push("COLUMNS=$columns")
+            std.sys.Stdio.Capture.clear_stdout()
+            assert runCli(["--help"], ctx, missingCommand) == 0
+            assert std.sys.Stdio.Capture.stdout_text()? == haoshoku_runtime.cliHelp(width)
+        }
+    }
+}
+
 test "cleanup deploys the units before running and recording the timer commands" {
     provide { std.sys.Host, std.os.Libc } {
         let temp = std.r#test.TempDir.new()?
@@ -138,6 +159,49 @@ test "cleanup deploys the units before running and recording the timer commands"
         let files = haoshoku_runtime.listRunLogs(dir)?
         let log = std.sys.Fs.read_text("$dir/${files[0]}")?
         assert log.contains("Executing: systemctl --user daemon-reload") && log.contains("Command:")
+    }
+}
+
+test "cleanup excludes a missing systemctl and counts a failed reload once" {
+    for available in [false, true] {
+        provide { std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Stdio.Capture, std.sys.SystemEnv,
+            std.sys.SystemFs, std.os.Libc } {
+            let temp = std.r#test.TempDir.new()?
+            defer temp.close()?
+            let ctx = fixture(temp.path())
+            ctx.root = ".."
+            assert runCli(["--worktree-cleanup"], ctx, { argv, _ =>
+                let code: u8 = if !available { 127 } else if argv[2] == "daemon-reload" { 1 } else { 0 }
+                haoshoku_runtime.Outcome { code }
+            }) == 0
+            let dir = haoshoku_runtime.logDirectory(ctx.home, "")
+            let files = haoshoku_runtime.listRunLogs(dir)?
+            assert files.len() == 1
+            let path = "$dir/${files[0]}"
+            let disk = std.sys.Fs.read_text(path)?
+            let out = std.sys.Stdio.Capture.stdout_text()?
+            assert std.sys.Stdio.Capture.stderr_text()?.is_empty()
+            assert out.starts_with(haoshoku_runtime.cliBanner()) && !out.contains("\x1b")
+            assert disk.contains("Probe: [\"systemctl\",\"--user\",\"--version\"]\nExit: ${if available { 0u8 } else { 127 }}\n")
+            if available {
+                assert out.contains("\nExecuting: systemctl --user daemon-reload\n")
+                assert out.contains("⚠ Could not enable the timer automatically.")
+                assert disk.contains("[dim] Executing: systemctl --user daemon-reload\n")
+                assert disk.contains("Command: [\"systemctl\",\"--user\",\"daemon-reload\"]\nExit: 1\n")
+                assert disk.contains("Command: [\"systemctl\",\"--user\",\"enable\",\"--now\",\"disk-cleanup.timer\"]\nExit: 0\n")
+            } else {
+                assert out.contains("⚠ systemctl --user unavailable")
+                assert disk.contains("[warning] systemctl --user unavailable") && !disk.contains("Command:")
+            }
+            for text in [out, disk] {
+                assert !text.contains("Executing: systemctl --user --version")
+                if available {
+                    assert text.ends_with("1 failed command/step: [\"systemctl\",\"--user\",\"daemon-reload\"]. Log: $path\n")
+                } else {
+                    assert !text.contains("failed command") && text.ends_with("Log: $path\n")
+                }
+            }
+        }
     }
 }
 
