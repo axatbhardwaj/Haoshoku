@@ -81,60 +81,41 @@ test "workspace checks append missing requires and leave an ordered pair in plac
     assert reconcileWorkspaceRequires(present).is_none()
 }
 
-test "workspace checks scan the two helpers and only desktop Exec lines" {
-    provide { std.sys.Host } {
-        let tmp = std.r#test.TempDir.new()?
-        defer tmp.close()?
-        let home = tmp.path()
-        let bin = "$home/.local/bin"
-        let apps = "$home/.local/share/applications"
-        std.sys.Fs.make_dir_all(bin)?
-        std.sys.Fs.make_dir_all(apps)?
-        std.sys.write_text("$bin/haoshoku-browser", "exec haoshoku-special-workspace browser\n")?
-        std.sys.write_text("$bin/haoshoku-gaming-workspace", "exec haoshoku-primary-app game\n")?
-        std.sys.write_text("$apps/used.desktop", "Name=Example\r\nExec=env haoshoku-workspace-target\r\n")?
-        std.sys.write_text("$apps/unused.desktop", "Comment=haoshoku-primary-app\nExec=example\n")?
-        std.sys.write_text("$apps/ignored.txt", "Exec=haoshoku-special-workspace\n")?
-        let scan = findRetiredWorkspaceCallers(home)
-        assert scan.callers == ["$bin/haoshoku-browser", "$bin/haoshoku-gaming-workspace", "$apps/used.desktop"]
-        assert scan.unreadable.is_empty()
-    }
+priv fn workspaceTestRaw(path: str, source: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_bytes(source.clone().into_bytes().view_of())
+    bytes.push_byte(0xff)
+    std.sys.Fs.write(path, bytes.into_vec())?
 }
 
-test "workspace checks recognize exact quoted and leveled Lua require arguments" {
+test "workspace checks search raw caller bytes in Lua, desktop subfolders, and helpers" {
     provide { std.sys.Host } {
         let tmp = std.r#test.TempDir.new()?
         defer tmp.close()?
         let home = tmp.path()
-        let hypr = "$home/.config/hypr"
-        std.sys.Fs.make_dir_all(hypr)?
-        let calls: Vec<str> = [
-            "require \"hypr.haoshoku.workspace_targets\"",
-            "require ( 'hypr.haoshoku.primary_app' )",
-            "require [[hypr.haoshoku.voa_desk]]",
-            "require([==[\r\nhypr.haoshoku.voa_desk]==])",
-            "require [=[\n\rhypr.haoshoku.voa_desk]=]",
-            "require [[\rhypr.haoshoku.primary_app]]",
-            "require([[\nhypr.haoshoku.workspace_targets]])",
-            "require --[[old integration]] ( \"hypr.haoshoku.workspace_targets\")",
+        let fixtures: Vec<(str, str)> = [
+            (".config/hypr/1-bind.lua", r#"o.bind("SUPER + M", "Music", "haoshoku-special-workspace music")"#),
+            (".config/hypr/2-load.lua", r#"load([[require("hypr.haoshoku.voa_desk")]])()"#),
+            (".config/hypr/3-pcall.lua", r#"pcall(require, "hypr.haoshoku.primary_app")"#),
+            (".config/hypr/4-dofile.lua", r#"dofile(home .. "/.config/hypr/haoshoku/voa_desk.lua")"#),
+            (".config/hypr/private/5-comment.lua", "-- legacy hypr.haoshoku.workspace_targets\n"),
+            (".local/share/applications/sub/a.desktop", "Exec = haoshoku-special-workspace music\n"),
+            (".local/bin/haoshoku-browser", "exec haoshoku-workspace-target\n"),
+            (".local/bin/haoshoku-gaming-workspace", "exec haoshoku-primary-app\n"),
         ]
-        let expected: Vec<str> = []
-        for i in 0..calls.len() {
-            let path = "$hypr/call-$i.lua"
-            std.sys.write_text(path, calls[i])?
-            expected.push(path.clone())
+        for (relative, source) in fixtures {
+            let path = "$home/$relative"
+            std.sys.Fs.make_dir_all(std.path.parent(path)?)?
+            workspaceTestRaw(path, source)?
         }
-        let noncallers: Vec<str> = [
-            "require('hypr.haoshoku.primary_app_extra')",
-            "require([==[hypr.haoshoku.primary_app]=])",
-            "-- require(\"hypr.haoshoku.voa_desk\")",
-            "require('hypr.haoshoku.workspaces')",
-        ]
-        for i in 0..noncallers.len() {
-            std.sys.write_text("$hypr/other-$i.lua", noncallers[i])?
-        }
+        let privateDir = "$home/.config/hypr/private"
+        workspaceTestMode(privateDir, 0o500)?
+        defer workspaceTestMode(privateDir, 0o700)?
+        workspaceTestRaw("$home/.local/share/applications/ignored.txt", "haoshoku-primary-app")?
+        std.sys.Fs.symlink("..", "$home/.local/share/applications/sub/cycle")?
         let scan = findRetiredWorkspaceCallers(home)
-        assert scan.callers == expected && scan.unreadable.is_empty()
+        assert scan.unreadable.is_empty() && scan.callers.len() == fixtures.len()
+        for (relative, _) in fixtures { assert scan.callers.contains("$home/$relative") }
     }
 }
 
@@ -167,6 +148,62 @@ test "workspace checks follow directory links once and keep each Lua file alias"
     }
 }
 
+test "workspace checks use shipped replacements for old files and their aliases" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let home = tmp.path()
+        let overlay = "$home/.config/hypr/haoshoku"
+        let alias = "$home/.config/hypr/alias.lua"
+        let bin = "$home/.local/bin"
+        std.sys.Fs.make_dir_all(overlay)?
+        std.sys.Fs.make_dir_all(bin)?
+        let fixtures: Vec<(str, str, str)> = [
+            ("$overlay/bindings.lua", "omarchy/haoshoku/bindings.lua", "local binds = {}\n"),
+            ("$overlay/workspaces.lua", "omarchy/haoshoku/workspaces.lua", "local workspaces = {}\n"),
+            ("$bin/haoshoku-gaming-workspace", "scripts/haoshoku-gaming-workspace", "#!/bin/sh\nexit 0\n"),
+        ]
+        let archive = (try std.sys.Fs.lstat("../configs")) is .Err(std.sys.IoError { kind: .NotFound, .. })
+        let stale = "-- haoshoku-special-workspace\nrequire('hypr.haoshoku.voa_desk')\n"
+        let planned: Vec<WorkspacePlannedFile> = []
+        for (path, asset, fallback) in fixtures {
+            std.sys.write_text(path, stale)?
+            let bytes = if archive { fallback.clone().into_bytes().into_vec() }
+                else { std.sys.Fs.read("../configs/$asset")? }
+            planned.push(WorkspacePlannedFile { path: path.clone(), bytes })
+        }
+        std.sys.Fs.symlink("haoshoku/bindings.lua", alias)?
+        let before = findRetiredWorkspaceCallers(home)
+        assert before.callers.len() == 4 && before.unreadable.is_empty()
+        let after = findRetiredWorkspaceCallers(home, planned)
+        assert after.callers.is_empty() && after.unreadable.is_empty()
+
+        planned[0].bytes = stale.clone().into_bytes().into_vec()
+        let stillUsed = findRetiredWorkspaceCallers(home, planned)
+        assert stillUsed.callers.contains(alias) && stillUsed.callers.contains("$overlay/bindings.lua")
+        assert stillUsed.callers.len() == 2 && stillUsed.unreadable.is_empty()
+        assert std.sys.Fs.read_text("$overlay/workspaces.lua")? == stale
+    }
+}
+
+test "workspace checks defer on oversized disk and planned caller content" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let home = tmp.path()
+        let hypr = "$home/.config/hypr"
+        std.sys.Fs.make_dir_all(hypr)?
+        let disk = "$hypr/disk.lua"
+        let planned = "$hypr/planned.lua"
+        std.sys.write_text(disk, "longer than four bytes")?
+        let scan = workspaceScanCallers(home, [WorkspacePlannedFile {
+            path: planned.clone(), bytes: "also longer".into_bytes().into_vec(),
+        }], 4)
+        assert scan.callers.is_empty() && scan.unreadable.len() == 2
+        assert scan.unreadable.contains(disk) && scan.unreadable.contains(planned)
+    }
+}
+
 priv fn workspaceTestMode(path: str, mode: u32) needs { std.sys.Fs } fails { std.sys.IoError } {
     let fd = std.sys.Fs.open(path, .Read)?
     defer std.sys.Fs.close(move fd)?
@@ -183,6 +220,7 @@ test "workspace checks report broken links, closed scan paths, and non-regular e
         let hypr = "$home/.config/hypr"
         std.sys.Fs.make_dir_all(bin)?
         std.sys.Fs.make_dir_all(apps)?
+        std.sys.Fs.make_dir_all("$apps/closed")?
         std.sys.Fs.make_dir_all("$apps/not-a-file.desktop")?
         std.sys.Fs.make_dir_all("$hypr/closed")?
         let closed = "$hypr/closed"
@@ -190,10 +228,21 @@ test "workspace checks report broken links, closed scan paths, and non-regular e
         defer std.sys.Fs.close(move dir)?
         std.sys.set_file_mode(dir, 0o000)?
         defer std.sys.set_file_mode(dir, 0o700)?
+        let sub = std.sys.Fs.open("$apps/closed", .Read)?
+        defer std.sys.Fs.close(move sub)?
+        std.sys.set_file_mode(sub, 0o000)?
+        defer std.sys.set_file_mode(sub, 0o700)?
         std.sys.Fs.symlink("missing", "$bin/haoshoku-browser")?
         std.sys.Fs.symlink("missing", "$apps/broken.desktop")?
         std.sys.Fs.symlink("missing", "$apps/broken-other")?
         std.sys.Fs.symlink("missing", "$hypr/broken-no-extension")?
+        std.sys.Fs.symlink("loop.lua", "$hypr/loop.lua")?
+        let rawName = "$hypr/".into_bytes()
+        rawName.push_byte(0xff)
+        let rawPath = std.path.OsPath.from_bytes(rawName.view_of())
+        let invalid = std.sys.Fs.open_os(rawPath, .CreateNew)?
+        std.sys.Fs.close(move invalid)?
+        defer std.sys.Fs.remove_os(rawPath)?
         for path in ["$bin/haoshoku-gaming-workspace", "$apps/private.desktop", "$hypr/private.lua", "$hypr/private.txt"] {
             std.sys.write_text(path, "hidden\n")?
             workspaceTestMode(path, 0o000)?
@@ -201,11 +250,12 @@ test "workspace checks report broken links, closed scan paths, and non-regular e
         let scan = findRetiredWorkspaceCallers(home)
         assert scan.callers.is_empty()
         for path in ["$bin/haoshoku-browser", "$bin/haoshoku-gaming-workspace", "$apps/broken.desktop",
-            "$apps/broken-other", "$apps/private.desktop", "$apps/not-a-file.desktop",
-            "$hypr/broken-no-extension", closed, "$hypr/private.lua", "$hypr/private.txt"] {
+            "$apps/broken-other", "$apps/private.desktop", "$apps/not-a-file.desktop", "$apps/closed",
+            "$hypr/broken-no-extension", closed, "$hypr/private.lua", "$hypr/private.txt",
+            "$hypr/loop.lua", "$hypr/<non-UTF-8 name: ff>"] {
             assert scan.unreadable.contains(path)
         }
-        assert scan.unreadable.len() == 10
+        assert scan.unreadable.len() == 13
     }
 }
 
@@ -221,7 +271,8 @@ test "workspace checks distinguish optional paths from dangling parent links" {
         std.sys.Fs.symlink("missing", "$home/.config/hypr")?
         let scan = findRetiredWorkspaceCallers(home)
         assert scan.callers.is_empty()
-        assert scan.unreadable == ["$home/.local", "$home/.config/hypr"]
+        assert scan.unreadable.len() == 2
+        assert scan.unreadable.contains("$home/.local") && scan.unreadable.contains("$home/.config/hypr")
     }
 }
 
@@ -245,7 +296,7 @@ test "workspace checks detect each monitor override and defer on an unreadable m
             let .Present(path) = hasHyprmoncfgWorkspaceOverride(hypr) else { assert false; return }
             assert path == secondary
         }
-        std.sys.write_text(secondary, "hl.workspace_rule({ workspace = \"name:test\", monitor = \"DP-1\" })")?
+        workspaceTestRaw(secondary, "hl.workspace_rule({ workspace = \"name:test\", monitor = \"DP-1\" }) -- ")?
         assert hasHyprmoncfgWorkspaceOverride(hypr) is .Clear
         workspaceTestMode(secondary, 0o000)?
         let .Unreadable(path) = hasHyprmoncfgWorkspaceOverride(hypr) else { assert false; return }
@@ -260,13 +311,13 @@ test "workspace checks skip an unchanged rerun and defer active sessions on over
         let hypr = tmp.path()
         let monitor = "$hypr/monitors.lua"
         std.sys.write_text(monitor, "o.workspaces.focus = false")?
-        let untouched = reloadWorkspaceHyprland(hypr, WORKSPACE_TEST_ENV, false, false,
+        let untouched = reloadWorkspaceHyprland(hypr, WORKSPACE_TEST_ENV, WorkspaceReloadNeed { filesChanged: false, hasLegacyFiles: false },
             workspaceTestNoCommand, { _ => assert false }, { _ => assert false })
         assert !untouched.reloaded && untouched.deferred.is_none()
         let warnings: Vec<str> = []
         for unreadable in [false, true] {
             if unreadable { workspaceTestMode(monitor, 0o000)? }
-            let result = reloadWorkspaceHyprland(hypr, WORKSPACE_TEST_ENV, true, true,
+            let result = reloadWorkspaceHyprland(hypr, WORKSPACE_TEST_ENV, WorkspaceReloadNeed { filesChanged: true, hasLegacyFiles: unreadable },
                 workspaceTestNoCommand, { msg => warnings.push(msg.clone()) }, { _ => assert false })
             let .Some(reason) = result.deferred else { assert false; return }
             assert !result.reloaded && reason.contains(monitor)
@@ -274,6 +325,8 @@ test "workspace checks skip an unchanged rerun and defer active sessions on over
         }
         assert warnings.len() == 2
         for warning in warnings { assert warning.contains("README/omarchy-workspaces.md") }
+        assert warnings[0].contains("hyprctl reload") && !warnings[0].contains("rerun --workspaces")
+        assert warnings[1].contains("rerun --workspaces")
     }
 }
 
@@ -285,7 +338,7 @@ test "workspace checks report failed reloads and skip configerrors after them" {
             haoshoku_runtime.Outcome { code: 0, timedOut: true }] {
             let calls: u64 = 0
             let warnings: Vec<str> = []
-            let result = reloadWorkspaceHyprland(tmp.path(), WORKSPACE_TEST_ENV, false, true, { argv, opts =>
+            let result = reloadWorkspaceHyprland(tmp.path(), WORKSPACE_TEST_ENV, WorkspaceReloadNeed { filesChanged: false, hasLegacyFiles: true }, { argv, opts =>
                 calls += 1
                 assert argv == ["hyprctl", "reload"]
                 assert opts.stdout is .Forward && opts.stderr is .Forward && !opts.ignoreInput
@@ -314,7 +367,7 @@ test "workspace checks require a complete clean configerrors after reloading" {
         for i in 0..outcomes.len() {
             let calls: Vec<Vec<str>> = []
             let warnings: Vec<str> = []
-            let result = reloadWorkspaceHyprland(tmp.path(), WORKSPACE_TEST_ENV, true, false, { argv, opts =>
+            let result = reloadWorkspaceHyprland(tmp.path(), WORKSPACE_TEST_ENV, WorkspaceReloadNeed { filesChanged: true, hasLegacyFiles: false }, { argv, opts =>
                 calls.push(argv.clone())
                 assert opts.env == .Some(WORKSPACE_TEST_ENV)
                 if argv == ["hyprctl", "reload"] {
@@ -346,14 +399,14 @@ test "workspace checks distinguish inactive, inaccessible, and remote Hyprland s
         let messages: Vec<str> = []
         for exists in [false, true] {
             if exists { std.sys.Fs.make_dir_all(instances)? }
-            let result = reloadWorkspaceHyprland(runtime, env, true, false, workspaceTestNoCommand,
+            let result = reloadWorkspaceHyprland(runtime, env, WorkspaceReloadNeed { filesChanged: true, hasLegacyFiles: false }, workspaceTestNoCommand,
                 { _ => assert false }, { msg => messages.push(msg.clone()) })
             assert !result.reloaded && result.deferred.is_none()
         }
         assert messages == ["Hyprland is not active; workspace overlays load at the next login.",
             "Hyprland is not active; workspace overlays load at the next login."]
         std.sys.write_text("$instances/session", "")?
-        let elsewhere = reloadWorkspaceHyprland(runtime, env, true, false, workspaceTestNoCommand,
+        let elsewhere = reloadWorkspaceHyprland(runtime, env, WorkspaceReloadNeed { filesChanged: true, hasLegacyFiles: false }, workspaceTestNoCommand,
             { _ => () }, { _ => assert false })
         let .Some(remote) = elsewhere.deferred else { assert false; return }
         assert !elsewhere.reloaded && remote.contains("HYPRLAND_INSTANCE_SIGNATURE")
@@ -361,7 +414,7 @@ test "workspace checks distinguish inactive, inaccessible, and remote Hyprland s
         defer std.sys.Fs.close(move folder)?
         std.sys.set_file_mode(folder, 0o000)?
         defer std.sys.set_file_mode(folder, 0o700)?
-        let closed = reloadWorkspaceHyprland(runtime, env, true, false, workspaceTestNoCommand,
+        let closed = reloadWorkspaceHyprland(runtime, env, WorkspaceReloadNeed { filesChanged: true, hasLegacyFiles: false }, workspaceTestNoCommand,
             { _ => () }, { _ => assert false })
         let .Some(reason) = closed.deferred else { assert false; return }
         assert !closed.reloaded && reason.contains("cannot read") && reason.contains(instances)
