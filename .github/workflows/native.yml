@@ -23,7 +23,7 @@ jobs:
       - name: Build native toolchain image
         shell: bash
         run: |
-          git archive HEAD native package.json scripts/native-ci common/omarchy-plugins.json |
+          git archive HEAD native package.json scripts/native-ci common/omarchy-plugins.json configs/worktree-cleanup |
             docker build --file scripts/native-ci/Dockerfile --tag haoshoku-native-ci -
       - name: Run native suite in isolation
         run: python3 .github/ci/run.py haoshoku-native-ci
