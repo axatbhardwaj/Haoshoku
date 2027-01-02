@@ -11,12 +11,11 @@ import unittest
 CALLER = r"""
 namespace fixture
 pub fn main() -> u8 {
-    provide { std.sys.SystemProcess, std.sys.Clock.Live } {
-        let result = haoshoku_tooling.withLiveSudoSession(.None, 1, { _, _ => haoshoku_runtime.Outcome { code: 0 } },
-            ["/bin/sh", "fake sudo"]) { =>
+    provide { std.sys.Host } {
+        let result = haoshoku_tooling.withLiveSudoSession({ =>
             std.sys.Clock.sleep(std.time.millis(30000))
             0u8
-        }
+        })
         result ?? 1
     }
 }
@@ -28,10 +27,21 @@ class Session(unittest.TestCase):
         for sig in (signal.SIGINT, signal.SIGTERM):
             with self.subTest(signal=sig), tempfile.TemporaryDirectory() as home:
                 marker = Path(home, "ticks")
-                Path(home, "fake sudo").write_text(
-                    'echo "$$" >> ticks\necho unexpected\necho unexpected >&2\nexit 1\n')
+                sudo = Path(home, "sudo")
+                sudo.write_text("""#!/bin/sh
+[ "$*" = "-v" ] && exit 0
+[ "$*" = "-n -v" ] || exit 2
+echo "$$" >> ticks
+echo unexpected
+echo unexpected >&2
+exit 1
+""")
+                sleep = Path(home, "sleep")
+                sleep.write_text('#!/bin/sh\n[ "$1" = 60 ] || exit 2\nexec /bin/sleep 1\n')
+                sudo.chmod(0o700)
+                sleep.chmod(0o700)
                 with sp.Popen([fixture], cwd=home, stdout=sp.PIPE, stderr=sp.PIPE,
-                              start_new_session=True) as child:
+                              env={"HOME": home, "PATH": home}, start_new_session=True) as child:
                     try:
                         deadline = time.monotonic() + 5
                         while not marker.exists() or not marker.stat().st_size:
@@ -49,7 +59,7 @@ class Session(unittest.TestCase):
                         for stat in Path("/proc").glob("[0-9]*/stat"):
                             try:
                                 state, _, pgid, *_ = stat.read_bytes().rsplit(b") ", 1)[1].split()
-                            except FileNotFoundError:
+                            except (FileNotFoundError, ProcessLookupError):
                                 continue
                             if int(pgid) == group:
                                 self.assertEqual(state, b"Z", str(stat))
@@ -70,8 +80,7 @@ Package {
     name: "fixture"
     caps: [.Process, .Clock, .Stdio, .Env, .Fs, .Net, .Tty]
     deps: [
-        Dep { name: "haoshoku_tooling", caps: [.Process, .Clock, .Stdio, .Env, .Fs, .Net, .Tty], allow_ffi: true },
-        Dep { name: "haoshoku_runtime", caps: [.Process, .Clock, .Stdio, .Env, .Fs, .Net, .Tty], allow_ffi: true }
+        Dep { name: "haoshoku_tooling", caps: [.Process, .Clock, .Stdio, .Env, .Fs, .Net, .Tty], allow_ffi: true }
     ]
 }
 """)
