@@ -47,15 +47,15 @@ test "masking reports a withheld stream once and shows no input" {
 }
 
 test "masking treats each argument as its own boundary" {
-    let (joined, separate) = maskDiagnostic("--token=\"SYNTHALPHA\nSYNTHBETA")
+    let (joined, separate) = diagnostic("--token=\"SYNTHALPHA\nSYNTHBETA")
     assert joined == "--token=[REDACTED]" && !separate
-    let (spaced, _) = maskDiagnostic("--password=SYNTHALPHA tail;SYNTHBETA")
+    let (spaced, _) = diagnostic("--password=SYNTHALPHA tail;SYNTHBETA")
     assert spaced == "--password=[REDACTED]"
     for flag in ["--token", "--password", "--token\x1b[0m"] {
-        let (_, hideNext) = maskDiagnostic(flag)
+        let (_, hideNext) = diagnostic(flag)
         assert hideNext
     }
-    let (ordinary, hideNext) = maskDiagnostic("--tokenizer=visible")
+    let (ordinary, hideNext) = diagnostic("--tokenizer=visible")
     assert ordinary == "--tokenizer=visible" && !hideNext
 }
 
@@ -64,13 +64,13 @@ test "masking spends only spare bytes on the notice" {
     for extra in [0u64, 1u64] {
         let plain = std.text.repeat("A", 16384 - mask.len() - MASK_NOTICE.len() + extra - 1)
         let notice = if extra == 0 { MASK_NOTICE } else { "" }
-        let output = maskBounded("$plain\ntoken=\"SYNTHALPHA\nSYNTHBETA")
+        let output = bounded("$plain\ntoken=\"SYNTHALPHA\nSYNTHBETA")
         assert output == "$plain\n$mask$notice"
         assert output.len() == if extra == 0 { 16384 } else { 16385 - MASK_NOTICE.len() }
     }
     let full = std.text.repeat("A", 16384)
-    assert maskBounded(full) == full
-    assert maskBounded("${full}A") == "$full\n[output capped]"
+    assert bounded(full) == full
+    assert bounded("${full}A") == "$full\n[output capped]"
 }
 
 test "masking covers a value behind any interrupted code" {
@@ -152,7 +152,7 @@ test "masking stops at a block whose lines follow the field" {
     for before in ["", "token=abc ", "token=\"abc\" "] {
         for block in ["|", "|-", ">+2", "| # note", "!!str |"] {
             let shown = if before.is_empty() { "password: " } else if before.contains("\"") { "token=" } else { "token=[REDACTED] password: " }
-            let safe = maskByLine("${before}password: $block\n  SYNTHALPHA\n  SYNTHBETA")
+            let safe = byLine("${before}password: $block\n  SYNTHALPHA\n  SYNTHBETA")
             assert safe.starts_with("$shown[REDACTED]") && safe.ends_with(MASK_NOTICE) && !safe.contains("SYN")
         }
     }
