@@ -136,37 +136,77 @@ test "assistant Codex reports npm failures, signals and timeouts" {
     }
 }
 
-priv fn claudeTrace(existing: bool, outcome: haoshoku_runtime.Outcome) -> AssistantTrace {
+priv fn claudeTrace(existing: bool, outcome: haoshoku_runtime.Outcome) -> AssistantTrace needs { std.sys.Fs } {
     let probes: Vec<str> = []
     let commands: Vec<Vec<str>> = []
     let errors: Vec<str> = []
     let result = installClaude("/fixture", assistantOptions(), { name => probes.push(name.clone()); existing },
         { argv, options =>
-            retainsAssistantOptions(options)
+            assert options.env == assistantOptions().env
             commands.push(argv.clone())
-            outcome.clone()
+            if commands.len() == 1 {
+                let _ = fixtureInstallerDownload(argv, options, "curl", "https://claude.ai/install.sh")
+                assistantExit(0)
+            } else {
+                assert argv == ["bash", commands[0][10].clone()]
+                outcome.clone()
+            }
         }, { _ => () }, { message => errors.push(message.clone()) })
     AssistantTrace { result, probes, nodeReads: 0, commands, errors }
 }
 
 test "assistant Claude skips the installer if its command exists" {
-    let trace = claudeTrace(true, assistantExit(7))
-    assert trace.result is .AlreadyInstalled
-    assert trace.probes == ["claude"] && trace.commands.is_empty() && trace.errors.is_empty()
+    provide { std.sys.Host } {
+        let trace = claudeTrace(true, assistantExit(7))
+        assert trace.result is .AlreadyInstalled
+        assert trace.probes == ["claude"] && trace.commands.is_empty() && trace.errors.is_empty()
+    }
 }
 
-test "assistant Claude uses the fixed curl flags and Bash sink and reports failures" {
-    let argv: Vec<str> = ["bash", "-c", r#"set -o pipefail; "$@" | bash"#, "installer", "curl", "-q",
-        "-fsSL", "https://claude.ai/install.sh"]
-    let installed = claudeTrace(false, assistantExit(0))
-    assert installed.result is .Installed && installed.errors.is_empty()
-    assert installed.probes == ["claude", "/fixture/.local/bin/claude"] && installed.commands == [argv.clone()]
+test "assistant Claude runs the staged installer with Bash and reports failures" {
+    provide { std.sys.Host } {
+        for outcome in [assistantExit(0), assistantExit(7), haoshoku_runtime.Outcome { code: 0, signal: 15 },
+            haoshoku_runtime.Outcome { code: 0, timedOut: true }] {
+            let trace = claudeTrace(false, outcome)
+            assert trace.probes == ["claude", "/fixture/.local/bin/claude"] && trace.commands.len() == 2
+            assert !std.sys.Fs.exists(std.path.parent(trace.commands[0][10]) ?? assert false)?
+            if outcome.code == 0 && outcome.signal == 0 && !outcome.timedOut {
+                assert trace.result is .Installed && trace.errors.is_empty()
+            } else {
+                assert trace.result is .InstallFailed && trace.errors == ["Could not install Claude Code."]
+            }
+        }
+    }
+}
 
-    for outcome in [assistantExit(7), haoshoku_runtime.Outcome { code: 0, signal: 15 },
-        haoshoku_runtime.Outcome { code: 0, timedOut: true }] {
-        let trace = claudeTrace(false, outcome)
-        assert trace.result is .InstallFailed && trace.errors.len() == 1
-        assert trace.probes == ["claude", "/fixture/.local/bin/claude"] && trace.commands == [argv.clone()]
+test "assistant Claude never runs a partial or empty download" {
+    provide { std.sys.Host } {
+        for empty in [false, true] {
+            let paths: Vec<str> = []
+            let errors: Vec<str> = []
+            let result = installClaude("/fixture", assistantOptions(), { _ => false },
+                { argv, opts =>
+                    assert paths.is_empty()
+                    paths.push(fixtureInstallerDownload(argv, opts, "curl", "https://claude.ai/install.sh", empty))
+                    assistantExit(if empty { 0 } else { 22 })
+                }, { _ => () }, { message => errors.push(message.clone()) })
+            assert result is .InstallFailed && errors == ["Could not install Claude Code."]
+            assert paths.len() == 1
+            assert !std.sys.Fs.exists(std.path.parent(paths[0]) ?? assert false)?
+        }
+    }
+}
+
+test "assistant Claude fails without running commands when curl is missing or empty" {
+    provide { std.sys.Host } {
+        let missing: Vec<Option<str>> = [.None, .Some("")]
+        for curl in missing {
+            let errors: Vec<str> = []
+            let result = installClaude("/fixture", assistantOptions(), { _ => false },
+                { _, _ => assert false; assistantExit(1) }, { _ => () },
+                { message => errors.push(message.clone()) }, curl)
+            assert result is .InstallFailed && errors == ["Could not install Claude Code."]
+        }
     }
 }
 
