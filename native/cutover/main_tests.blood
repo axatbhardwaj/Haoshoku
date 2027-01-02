@@ -1,0 +1,11 @@
+namespace haoshoku_cutover
+
+test "confirmation accepts Enter and y, declines no and cancels EOF" {
+    provide { std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.feed_text("\nY\nno\n")
+        assert answer(.Confirm("Release?")) == .Some("yes")
+        assert answer(.Confirm("Release?")) == .Some("yes")
+        assert answer(.Confirm("Release?")) == .Some("no")
+        assert answer(.Confirm("Release?")) == .None
+    }
+}

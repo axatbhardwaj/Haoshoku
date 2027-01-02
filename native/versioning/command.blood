@@ -1,7 +1,7 @@
 namespace haoshoku_versioning
 
 priv fn usage() -> str {
-    let options = "Usage: release [--bump=patch|minor|major|custom] [--version=x.y.z] [--yes|-y] [--help|-h]\n"
+    let options = "Usage: haoshoku-cutover [--bump=patch|minor|major|custom] [--version=x.y.z] [--yes|-y] [--help|-h]\n"
     "${options}An explicit version implies custom. --yes skips confirmation. A clean Git tree is required."
 }
 
@@ -20,50 +20,6 @@ priv fn bump_type(name: str, custom: str) -> Bump {
         "major" => .Major,
         _ => .Custom(custom.clone()),
     }
-}
-
-priv fn interrupted(reason: str) -> Outcome {
-    problem("$reason Inspect local release files, commit and tag. You may need to revert changes.")
-}
-
-priv fn edit(manifest: str, native: str, next: str) -> bool needs { Release } {
-    let source = "native/versioning/version.blood"
-    let current = currentVersion()
-    let history = Release.read("CHANGELOG.md")
-    let updated = package_edit(manifest, current, next) ?? ""
-    let dated = changelog(history, next, Release.date())
-    if updated == "" || dated == "" { return false }
-    Release.apply([
-        Change { path: "package.json", before: manifest.clone(), after: updated },
-        Change { path: source, before: native.clone(), after: version_source(next) },
-        Change { path: "CHANGELOG.md", before: history, after: dated },
-    ])
-}
-
-priv fn push_release(name: str) -> Outcome needs { Release } {
-    if Release.git(["add", "package.json", "native/versioning/version.blood", "CHANGELOG.md"]).code != 0 {
-        return interrupted("Git staging failed.")
-    }
-    if Release.git(["commit", "-m", "chore: release $name"]).code != 0 {
-        return interrupted("Git commit failed.")
-    }
-    let head = Release.git(["rev-parse", "HEAD"])
-    let commit = head.output.trim()
-    if head.code != 0 || !hex_id(commit, 40) { return interrupted("Cannot identify release commit.") }
-    if Release.git(["tag", "-a", name.clone(), "-m", "Release $name", commit.clone()]).code != 0 {
-        return interrupted("Annotated tag creation failed.")
-    }
-    let local = Release.git(["rev-parse", "refs/tags/$name^{tag}"])
-    let object = local.output.trim()
-    if local.code != 0 || !hex_id(object, 40) || object == commit {
-        return interrupted("Cannot identify annotated release tag.")
-    }
-    let peeled = Release.git(["rev-parse", "$object^{commit}"])
-    if peeled.code != 0 || peeled.output.trim() != commit {
-        return interrupted("Tag does not point to the release commit.")
-    }
-    let tag = Tag { name: name.clone(), object, commit }
-    push_tag(tag)
 }
 
 pub fn run(args: Vec<str>) -> Outcome needs { Release } {
@@ -105,9 +61,18 @@ pub fn run(args: Vec<str>) -> Outcome needs { Release } {
     }
     let current = parsed.version
     let native = Release.read("native/versioning/version.blood")
-    if !valid_version(current) || current != currentVersion() || native != version_source(current) {
+    if !valid_version(current) || native != version_source(current) {
         return problem("Check package.json and the native version source before releasing.")
     }
+    let history = Release.read("CHANGELOG.md")
+    let released = false
+    let unreleased = false
+    for line in history.split("\n") {
+        if line == "## Unreleased" || line == "## Unreleased\r" { unreleased = true }
+        if line.starts_with("## $current - ") { released = true }
+    }
+    let resume = released && !unreleased
+    if !resume && current != currentVersion() { return problem("Rebuild for version $current.") }
     if name == "" {
         name = Release.prompt(.BumpType) ?? ""
         if name == "" { return cancelled() }
@@ -119,13 +84,35 @@ pub fn run(args: Vec<str>) -> Outcome needs { Release } {
         custom = Release.prompt(.Version) ?? ""
         if custom == "" { return cancelled() }
     }
-    let next = next_version(current, bump_type(name, custom))
-    if next == "" || next == current { return invalid("Expected a different version x.y.z.") }
+    let base = current.clone()
+    if resume {
+        let subject = Release.git(["log", "-1", "--format=%s"])
+        let parent = Release.git(["show", "HEAD^:package.json"])
+        let .Some(previous) = (parse_manifest(parent.output) ?? .None) else {
+            return problem("Cannot identify the previous version. Check git log -1.")
+        }
+        if subject.code != 0 || subject.output.trim() != "chore: release v$current" || parent.code != 0 ||
+            (currentVersion() != current && currentVersion() != previous.version) {
+            return problem("Expected the release commit and matching binary. Check git log -1.")
+        }
+        base = previous.version.clone()
+    }
+    let next = next_version(base, bump_type(name, custom))
+    if next == "" || next == base { return invalid("Expected a different version x.y.z.") }
+    if resume && next != current { return problem("To continue v$current run haoshoku-cutover --version=$current --yes") }
     if !yes && (Release.prompt(.Confirm("Ready to release v$next?")) ?? "") != "yes" {
         return cancelled()
     }
-    if !edit(manifest, native, next) {
-        return problem("Check package.json, native version, Unreleased heading and write permissions.")
+    let edits: Vec<Change> = []
+    if !resume {
+        let updated = package_edit(manifest, current, next) ?? ""
+        let dated = changelog(history, next, Release.date())
+        if updated == "" || dated == "" { return problem("Check package.json and the Unreleased heading.") }
+        edits = [
+            Change { path: "package.json", before: manifest, after: updated },
+            Change { path: "native/versioning/version.blood", before: native, after: version_source(next) },
+            Change { path: "CHANGELOG.md", before: history, after: dated },
+        ]
     }
-    push_release("v$next")
+    prepare(next, edits)
 }

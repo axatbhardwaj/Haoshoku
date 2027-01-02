@@ -3,20 +3,10 @@ namespace haoshoku_versioning
 pub struct Outcome {
     code: u8,
     message: str,
-    retry: Option<Receipt> = .None,
 }
 
-/// Retain this receipt across retries, including a lost promotion response.
-pub struct Receipt {
-    // A zero id means only the original annotated tag is known.
-    draft: Draft,
-    push_uncertain: bool = false,
-    x64: str = "",
-    arm64: str = "",
-}
-
-/// Return patch, minor, major or custom for BumpType. Re-prompt on an
-/// invalid x.y.z for Version. Confirm defaults to yes and returns "yes"
+/// Return patch, minor, major or custom for BumpType. Return x.y.z for Version.
+/// Confirm defaults to yes and returns "yes"
 /// only on acceptance. Cancellation at any prompt returns None.
 pub enum Prompt { BumpType, Version, Confirm(str) }
 
@@ -24,75 +14,19 @@ pub struct Change { path: str, before: str, after: str }
 
 pub struct ProcessResult { code: i64, output: str = "" }
 
-@derive(Eq)
-pub struct Tag { name: str, object: str, commit: str }
-
-@derive(Eq)
-pub struct Draft { id: u64, tag: Tag }
-
-@derive(Copy)
-pub enum Progress { Pending, Failed, Interrupted, Complete }
-
-/// Build metadata comes from the trusted build for this exact draft.
-/// Download metadata comes from inspecting the uploaded archive separately.
-pub struct Archive {
-    name: str,
-    build: Draft,
-    built: Progress,
-    uploaded: Progress,
-    expected_sha256: str,
-    downloaded_sha256: str,
-    architecture: str,
-    version: str,
-    resources_verified: bool,
-}
-
-pub struct Snapshot {
-    draft: Draft,
-    archives: Vec<Archive>,
-    published: bool,
-    latest: bool,
-}
-
-/// Only authoritative absence is Missing. An inaccessible or ambiguous
-/// result (including multiple drafts or a lightweight tag) is Unknown.
-@derive(Copy)
-pub enum Lookup<T> { Missing, Unknown, Found(T) }
-
 pub service Release {
     fn tty() -> bool;
     fn prompt(question: Prompt) -> Option<str>;
     fn date() -> str;
     fn read(path: str) -> str;
-    // Compare all originals and replace the three files together.
+    // Compare all originals before replacing each file atomically.
     fn apply(changes: Vec<Change>) -> bool;
     fn git(args: Vec<str>) -> ProcessResult;
-    // Atomically push only the original commit and annotated tag to the
-    // configured upstream, without force. Refuse changed local refs.
-    fn push(tag: Tag) -> bool;
-    // Read the remote annotated object and its peeled commit.
-    fn remote(name: str) -> Lookup<Tag>;
-    // Include published releases. Never treat a tag conflict as absence.
-    fn lookup(name: str) -> Lookup<Draft>;
-    // Atomically ensure a single unpublished, non-latest draft with
-    // generated notes for this exact tag. Reuse an identical concurrent
-    // creation. Return zero on conflict, failure or lost response.
-    fn create(tag: Tag) -> u64;
-    fn inspect(id: u64) -> Option<Snapshot>;
-    // Idempotently ensure this draft's builds are running or complete.
-    fn dispatch(draft: Draft) -> bool;
-    // Conditionally promote only this unchanged snapshot and remote tag.
-    // Even a lost response must return control for authoritative readback.
-    fn promote(verified: Snapshot);
+    fn gh(args: Vec<str>) -> ProcessResult;
 }
 
 priv fn problem(message: str) -> Outcome {
     Outcome { code: 1, message: message.clone() }
-}
-
-priv fn blocked(receipt: Receipt, reason: str) -> Outcome {
-    let message = "$reason Keep the receipt and resume after checking state. Do not bump again."
-    Outcome { code: 1, message, retry: .Some(receipt.clone()) }
 }
 
 priv fn hex_id(s: str, length: u64) -> bool {
@@ -103,125 +37,113 @@ priv fn hex_id(s: str, length: u64) -> bool {
     s != "0".repeat(length)
 }
 
-priv fn matches_remote(tag: Tag) -> bool needs { Release } {
-    if Release.remote(tag.name) is .Found(actual) { return actual == tag }
-    false
-}
+priv fn inspect_build(tag: str, commit: str, assets: Vec<str>, again: str) -> Outcome needs { Release } {
+    let run = Release.gh(["run", "list", "--workflow", "release-binary.yml", "--event", "workflow_dispatch",
+        "--commit", commit.clone(), "--limit", "1", "--json", "headBranch,status,conclusion",
+        "--jq", ".[] | [.headBranch, .status, .conclusion] | @tsv"])
+    let retry = "Check Actions first. If no build is active, run gh workflow run release-binary.yml --ref $tag\n$again"
+    if run.code != 0 { return problem("Cannot read the build for draft $tag. $again") }
+    let state = run.output.trim()
+    if state == "" || (state.starts_with("$tag\tcompleted\t") && state != "$tag\tcompleted\tsuccess") {
+        return problem("Draft $tag has no successful build. $retry")
+    }
+    if state != "$tag\tcompleted\tsuccess" { return problem("Draft $tag build pending or unmatched. $again") }
 
-priv fn verified(snapshot: Snapshot) -> bool {
-    if snapshot.archives.len() != 2 { return false }
-    let x64 = false
-    let arm64 = false
-    for asset in snapshot.archives {
-        if !(asset.built is .Complete) || !(asset.uploaded is .Complete) ||
-            asset.build != snapshot.draft || !asset.resources_verified ||
-            !hex_id(asset.expected_sha256, 64) ||
-            asset.expected_sha256 != asset.downloaded_sha256 ||
-            "v${asset.version}" != snapshot.draft.tag.name ||
-            asset.name != "haoshoku-linux-${asset.architecture}.tar.gz" {
-            return false
-        }
-        if asset.architecture == "x64" { x64 = true }
-        if asset.architecture == "arm64" { arm64 = true }
-    }
-    x64 && arm64
-}
-
-priv fn pin(snapshot: Snapshot) -> Receipt {
-    let receipt = Receipt { draft: snapshot.draft.clone() }
-    for asset in snapshot.archives {
-        if asset.architecture == "x64" { receipt.x64 = asset.expected_sha256.clone() }
-        if asset.architecture == "arm64" { receipt.arm64 = asset.expected_sha256.clone() }
-    }
-    receipt
-}
-
-priv fn same_pair(receipt: Receipt, observed: Receipt) -> bool {
-    (receipt.x64 == "" && receipt.arm64 == "") ||
-        (receipt.x64 == observed.x64 && receipt.arm64 == observed.arm64)
-}
-
-priv fn published(snapshot: Snapshot, receipt: Receipt) -> Outcome needs { Release } {
-    let draft = receipt.draft
-    if snapshot.draft != draft || !snapshot.published || !snapshot.latest ||
-        !verified(snapshot) || !same_pair(receipt, pin(snapshot)) || !matches_remote(draft.tag) {
-        return blocked(receipt, "Cannot verify published downloads. Check the draft before retrying.")
-    }
-    Outcome { code: 0, message: "Release ${draft.tag.name} completed successfully!" }
-}
-
-priv fn push_tag(tag: Tag) -> Outcome needs { Release } {
-    let draft = Draft { id: 0, tag: tag.clone() }
-    if !Release.push(tag) {
-        return blocked(Receipt { draft, push_uncertain: true }, "Push failed or response lost.")
-    }
-    resume(Receipt { draft })
-}
-
-priv fn recover_draft(tag: Tag) -> Outcome needs { Release } {
-    let pending = Receipt { draft: Draft { id: 0, tag: tag.clone() } }
-    let id = match Release.lookup(tag.name) {
-        .Unknown => return blocked(pending, "Cannot identify a unique draft."),
-        .Found(existing) => {
-            if existing.tag != tag { return blocked(pending, "Draft belongs to another tag.") }
-            existing.id
-        },
-        .Missing => Release.create(tag),
-    }
-    if id == 0 { return blocked(pending, "Cannot confirm draft creation.") }
-    resume(Receipt { draft: Draft { id, tag: tag.clone() } })
-}
-
-/// Supply the latest trusted receipt. Never infer absence from a failed
-/// lookup or recreate a previously identified draft.
-pub fn resume(receipt: Receipt) -> Outcome needs { Release } {
-    let draft = receipt.draft
-    let tag = draft.tag
-    if !valid_version(tag.name.strip_prefix("v") ?? "") || tag.object == tag.commit ||
-        !hex_id(tag.object, 40) || !hex_id(tag.commit, 40) {
-        return blocked(receipt, "Invalid annotated tag identity.")
-    }
-    match Release.remote(tag.name) {
-        .Missing if draft.id == 0 && receipt.push_uncertain => return push_tag(tag),
-        .Found(actual) if actual == tag => {},
-        _ => return blocked(receipt, "Cannot verify pushed annotated tag."),
-    }
-    if draft.id == 0 { return recover_draft(tag) }
-    let .Some(state) = Release.inspect(draft.id) else {
-        return blocked(receipt, "Cannot inspect draft.")
-    }
-    if state.draft != draft { return blocked(receipt, "Draft identity changed.") }
-    if state.published { return published(state, receipt) }
-    if state.latest { return blocked(receipt, "Inconsistent draft state.") }
-    if verified(state) { return promote(state, receipt) }
-    if receipt.x64 != "" || receipt.arm64 != "" {
-        return blocked(receipt, "Previously verified downloads are no longer available.")
-    }
-    if !Release.dispatch(draft) { return blocked(receipt, "Build dispatch failed.") }
-    let .Some(candidate) = Release.inspect(draft.id) else {
-        return blocked(receipt, "Cannot verify release state.")
-    }
-    if candidate.draft != draft { return blocked(receipt, "Draft identity changed.") }
-    if candidate.published { return published(candidate, receipt) }
-    if candidate.latest { return blocked(receipt, "Inconsistent draft state.") }
-    if candidate.archives.len() == 0 { return blocked(receipt, "Build or upload pending.") }
-    for asset in candidate.archives {
-        if asset.built is .Pending || asset.uploaded is .Pending {
-            return blocked(receipt, "Build or upload pending.")
+    let x64 = "haoshoku-linux-x64.tar.gz"
+    let arm64 = "haoshoku-linux-arm64.tar.gz"
+    let sums = ""
+    let expected: Vec<str> = []
+    // Each uploaded, nonempty asset contributes its name, id and GitHub digest.
+    if assets.len() != 10 { return problem("Draft $tag needs both archives and SHA256SUMS. $retry") }
+    for i in [1u64, 4u64, 7u64] {
+        let name = assets[i]
+        if name == "SHA256SUMS" { sums = assets[i + 1].clone() }
+        else if name == x64 || name == arm64 {
+            let hash = assets[i + 2].strip_prefix("sha256:") ?? ""
+            if !hex_id(hash, 64) { return problem("Missing SHA-256 for $name on draft $tag. $retry") }
+            expected.push("$hash  $name")
         }
     }
-    if !verified(candidate) { return blocked(receipt, "Linux archives failed verification.") }
-    promote(candidate, receipt)
+    if !decimal(sums) || expected.len() != 2 || expected[0].ends_with(x64) == expected[1].ends_with(x64) {
+        return problem("Unexpected assets on draft $tag. $retry")
+    }
+    let file = Release.gh(["api", "repos/{owner}/{repo}/releases/assets/$sums", "-H", "Accept: application/octet-stream"])
+    if file.code != 0 { return problem("Cannot download SHA256SUMS for draft $tag. $again") }
+    let lines = file.output.trim().split("\n")
+    lines.sort()
+    expected.sort()
+    if lines != expected { return problem("SHA256SUMS does not match draft $tag. $retry") }
+    let summary = "Version $tag at $commit\n${lines[0]}\n${lines[1]}"
+    Outcome { code: 0, message: "$summary\nDrafts can change. Recheck before publishing manually.\ngh release edit $tag --draft=false" }
 }
 
-// Both paths check the same pins immediately before conditional promotion.
-priv fn promote(candidate: Snapshot, receipt: Receipt) -> Outcome needs { Release } {
-    let pinned = pin(candidate)
-    if !same_pair(receipt, pinned) {
-        return blocked(receipt, "Downloads changed since the previous promotion attempt.")
+priv fn commit_edits(tag: str, edits: Vec<Change>, again: str) -> Option<Outcome> needs { Release } {
+    let paths = "package.json native/versioning/version.blood CHANGELOG.md"
+    let commit = "git commit -m 'chore: release $tag' -- $paths"
+    for change in edits {
+        let saved = Release.git(["show", "HEAD:${change.path}"])
+        if saved.code != 0 || saved.output != change.before {
+            return .Some(problem("Expected ${change.path} to match HEAD. Run git status"))
+        }
     }
-    if !matches_remote(candidate.draft.tag) { return blocked(receipt, "Remote tag changed.") }
-    Release.promote(candidate)
-    if Release.inspect(candidate.draft.id) is .Some(actual) { return published(actual, pinned) }
-    blocked(pinned, "Cannot verify promotion.")
+    if !Release.apply(edits) {
+        return .Some(problem("Edits incomplete. Run git diff HEAD -- $paths\nFinish the $tag edits, then $commit\n$again"))
+    }
+    if Release.git(["commit", "-m", "chore: release $tag", "--", "package.json",
+        "native/versioning/version.blood", "CHANGELOG.md"]).code != 0 {
+        return .Some(problem("Edited $paths. Check git status and if uncommitted run $commit\n$again"))
+    }
+    .None
+}
+
+priv fn prepare(version: str, edits: Vec<Change>) -> Outcome needs { Release } {
+    let resume = edits.is_empty()
+    let tag = "v$version"
+    let again = "Run haoshoku-cutover --version=$version --yes"
+    let ref = "refs/tags/$tag"
+    // A paginated list includes drafts. A failed request never means absence.
+    let uploaded = r#".assets[] | select(.state == "uploaded" and .size > 0) | .name, .id, (.digest // "-")"#
+    let filter = ".[] | select(.tag_name == \"$tag\") | [.draft, ($uploaded)] | @tsv"
+    let releases = Release.gh(["api", "--paginate", "repos/{owner}/{repo}/releases?per_page=100", "--jq", filter])
+    if releases.code != 0 { return problem("Release lookup failed. $again") }
+    let listing = releases.output.trim()
+    let assets = listing.split("\t")
+    if listing != "" && (!resume || listing.contains("\n") || assets[0] != "true") {
+        return problem("Existing or published release for $tag. Inspect with gh release view $tag")
+    }
+    let local = Release.git(["tag", "--list", tag.clone()])
+    let remote = Release.git(["ls-remote", "--tags", "origin", ref.clone(), "$ref^{}"])
+    if local.code != 0 || remote.code != 0 { return problem("Cannot check tags. $again") }
+    let tagged = local.output.trim() != ""
+    let pushed = remote.output.trim() != ""
+    if (!resume && (tagged || pushed)) || (pushed && !tagged) || (!pushed && listing != "") {
+        return problem("Conflicting tag or draft. Inspect with git ls-remote --tags origin $ref")
+    }
+    if !resume {
+        if commit_edits(tag, edits, again) is .Some(error) { return error }
+    }
+    let head = Release.git(["rev-parse", "HEAD"])
+    let commit = head.output.trim()
+    if head.code != 0 || !hex_id(commit, 40) { return problem("Cannot read $tag release commit. $again") }
+    if !tagged && Release.git(["tag", "-a", tag.clone(), "-m", "Release $tag", commit.clone()]).code != 0 {
+        return problem("Committed $tag but tagging failed. $again")
+    }
+    let object = Release.git(["rev-parse", "--verify", "$ref^{tag}"])
+    let target = Release.git(["rev-parse", "--verify", "$ref^{commit}"])
+    let id = object.output.trim()
+    if object.code != 0 || !hex_id(id, 40) || id == commit || target.code != 0 || target.output.trim() != commit ||
+        (pushed && remote.output.trim() != "$id\t$ref\n$commit\t$ref^{}") {
+        return problem("Cannot verify annotated tag $tag at HEAD. Inspect with git show $ref")
+    }
+    if listing != "" { return inspect_build(tag, commit, assets, again) }
+    if !pushed && Release.git(["push", "--atomic", "--no-follow-tags", "origin", "HEAD", ref.clone()]).code != 0 {
+        return problem("Committed and tagged $tag. Push failed. $again")
+    }
+    if Release.gh(["release", "create", tag.clone(), "--draft", "--verify-tag", "--generate-notes"]).code != 0 {
+        return problem("Pushed $tag. Draft creation failed. $again")
+    }
+    if Release.gh(["workflow", "run", "release-binary.yml", "--ref", tag.clone()]).code != 0 {
+        return problem("Created draft $tag. Dispatch failed. $again")
+    }
+    Outcome { code: 0, message: "Draft $tag build started. $again" }
 }

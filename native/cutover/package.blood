@@ -1,0 +1,6 @@
+Package {
+    name: "haoshoku_cutover"
+    entry: "haoshoku_cutover.main"
+    caps: [.Process, .Clock, .Stdio, .Env, .Fs]
+    deps: [Dep { name: "haoshoku_versioning", caps: [] }]
+}
