@@ -20,7 +20,7 @@ priv const DICTATION_MAIN: str = ".config/hypr/hyprland.lua"
 
 priv struct DictationFixture {
     host: str = "io",
-    device: Option<str> = .Some("pc"),
+    device: str = "pc",
     session: str = "fixture",
     hasSystemctl: bool = true,
     hasOmarchy: bool = true,
