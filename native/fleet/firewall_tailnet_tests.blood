@@ -1,0 +1,41 @@
+namespace haoshoku_fleet
+
+priv const TAILNET_STATUS: str = r#"{"BackendState":"Running","TUN":true,"Self":{"Online":true,"TailscaleIPs":["100.64.0.1","fd7a:115c:a1e0::1"]},"CurrentTailnet":{"Name":"example"}}"#
+priv const TAILNET_LINK: str = r#"[{"ifindex":4,"ifname":"tailscale0","flags":["POINTOPOINT","UP"],"addr_info":[{"family":"inet","local":"100.64.0.1"},{"family":"inet6","local":"fd7a:115c:a1e0::1"}]}]"#
+
+/// The validated addresses, or the refusal. An empty report stands for a command that failed.
+priv fn tailnetAnswer(status: str, link: str) -> str {
+    let found = checkDebianTailnet({ argv, options =>
+        assert options.ignoreInput
+        let report = match std.text.join(argv, " ") {
+            "env LC_ALL=C tailscale status --json" => status.clone(),
+            "env LC_ALL=C ip -j address show dev tailscale0" => link.clone(),
+            _ => "",
+        }
+        haoshoku_runtime.Outcome { code: if report.is_empty() { 127 } else { 0 }, stdout: report }
+    }) catch { FirewallProblem { message } => return message }
+    std.text.join(found, " ")
+}
+
+test "tailnet is ready when every address is on tailscale0" {
+    assert tailnetAnswer(TAILNET_STATUS, TAILNET_LINK) == "100.64.0.1 fd7a:115c:a1e0::1"
+    // One address family is enough. An IPv4 address comes first when there is one.
+    assert tailnetAnswer(TAILNET_STATUS.replace(",\"fd7a:115c:a1e0::1\"", ""), TAILNET_LINK) == "100.64.0.1"
+    assert tailnetAnswer(TAILNET_STATUS.replace("\"100.64.0.1\",", ""), TAILNET_LINK) == "fd7a:115c:a1e0::1"
+    assert tailnetAnswer(TAILNET_STATUS.replace("\"100.64.0.1\",\"fd7a:115c:a1e0::1\"", "\"fd7a:115c:a1e0::1\",\"100.64.0.1\""), TAILNET_LINK) == "100.64.0.1 fd7a:115c:a1e0::1"
+}
+
+test "tailnet stops when Tailscale is missing, stopped or reports something else" {
+    for (old, new) in [(TAILNET_STATUS, ""), (TAILNET_STATUS, "not json"), ("Running", "NeedsLogin"), ("\"TUN\":true", "\"TUN\":false"), ("\"Online\":true", "\"Online\":false"),
+        ("\"Name\":\"example\"", "\"Name\":\" \""), ("\"100.64.0.1\",\"fd7a:115c:a1e0::1\"", ""), ("100.64.0.1", "100.128.0.1"), ("100.64.0.1", "203.0.113.5"),
+        ("fd7a:115c:a1e0::1", "2001:db8::1"), ("fd7a:115c:a1e0::1", "100.64.0.1"), ("\"100.64.0.1\"", "7"), ("100.64.0.1", "100.64.0.1;id")] {
+        assert tailnetAnswer(TAILNET_STATUS.replace(old, new), TAILNET_LINK).starts_with("Tailscale is not installed or not ready")
+    }
+}
+
+test "tailnet stops when tailscale0 is down or lacks an address" {
+    for (old, new) in [(TAILNET_LINK, ""), (TAILNET_LINK, "[]"), (TAILNET_LINK, "{}"), ("\"UP\"", "\"DOWN\""), ("\"ifindex\":4", "\"ifindex\":0"), ("tailscale0", "eth0"),
+        ("\"local\":\"100.64.0.1\"", "\"local\":\"100.64.0.2\""), ("\"inet6\"", "\"inet\""), ("\"local\":\"fd7a:115c:a1e0::1\"", "\"local\":\"100.64.0.1\"")] {
+        assert tailnetAnswer(TAILNET_STATUS, TAILNET_LINK.replace(old, new)).starts_with("The network interface tailscale0 is not ready")
+    }
+}
