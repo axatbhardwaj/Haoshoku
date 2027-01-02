@@ -8,14 +8,14 @@ pub struct T3TailscaleConfig { port: u16, savedPort: bool, content: str }
 pub enum T3TailscaleCheck { Ok(T3TailscaleConfig), Held(str) }
 pub enum T3ServePortStatus { Available, Occupied(str), NotConfirmed(str) }
 
-priv enum T3ServeFile { Read(Option<Vec<u8>>), Held(str) }
+priv enum T3ServeFile { Read(Option<Vec<u8>>, Option<u32>), Held(str) }
 
 priv fn readT3ServeDropIn(home: str) -> T3ServeFile needs { std.sys.Fs } {
     let dir = "${debianServiceUnit(home)}.d"
     let path = "$dir/$T3_SERVE_DROP_IN"
     let action = "read"
     try {
-        let bytes: Option<Vec<u8>> = try {
+        let opened: Option<(Vec<u8>, u32)> = try {
             let fd = std.sys.Fs.open(path, .ReadNonBlock)?
             defer std.sys.Fs.close(move fd)?
             let stat = std.sys.Fs.stat_fd(fd)?
@@ -23,14 +23,15 @@ priv fn readT3ServeDropIn(home: str) -> T3ServeFile needs { std.sys.Fs } {
                 return .Held("Cannot read T3 drop-in $T3_SERVE_DROP_IN: a folder occupies the name. Check the service directory before retrying.")
             }
             if !(stat.kind is .File) { fail std.sys.io(.Invalid, "") }
-            .Some(std.sys.Fs.read_regular_bounded_fd(fd, std.u64.MAX)?.into_vec())
+            let bytes = std.sys.Fs.read_regular_bounded_fd(fd, std.u64.MAX)?.into_vec()
+            .Some((bytes, std.sys.Fs.stat_fd(fd)?.mode.to_u32() & 0o777))
         } catch {
             std.sys.IoError { kind, .. } => {
                 if !(kind is .NotFound) { fail std.sys.io(kind, "") }
                 .None
             },
         }
-        if bytes.is_some() { return .Read(bytes) }
+        if opened is .Some((bytes, mode)) { return .Read(.Some(bytes.clone()), .Some(mode)) }
         if cliEntry(path)? is .Some(entry) {
             if !(entry.kind is .Symlink) { fail std.sys.io(.Invalid, "") }
             action = "resolve the link for"
@@ -40,7 +41,7 @@ priv fn readT3ServeDropIn(home: str) -> T3ServeFile needs { std.sys.Fs } {
                 return .Held("Cannot resolve the link for T3 drop-in $T3_SERVE_DROP_IN: broken link chain. Check the service directory before retrying.")
             }
         }
-        .Read(.None)
+        .Read(.None, .None)
     } catch {
         std.sys.IoError { kind, .. } => {
             let reason = if kind is .Other(code) && code == std.os.ELOOP { "symbolic link loop" } else { kind.message() }
@@ -57,7 +58,7 @@ pub fn resolveT3ServeConfig(home: str) -> T3TailscaleCheck needs { std.sys.Fs } 
 
 priv fn resolveT3ServeSnapshot(home: str) -> (T3TailscaleCheck, Option<Vec<u8>>) needs { std.sys.Fs } {
     match readT3ServeDropIn(home) {
-        .Read(bytes) => (parseT3ServeConfig(bytes.clone()), bytes.clone()),
+        .Read(bytes, _) => (parseT3ServeConfig(bytes), bytes.clone()),
         .Held(reason) => (.Held(reason.clone()), .None),
     }
 }
