@@ -1,0 +1,91 @@
+namespace haoshoku_cli
+
+// Check availability before starting a log, reading device settings or prompting.
+fn unavailable(mode: haoshoku_arguments.Mode, args: Vec<str>) -> bool {
+    if args.is_empty() { return true }
+    match mode {
+        .Help | .Version | .OmarchyDoctor | .Vicinae | .GhStack | .DeviceType | .Scripts |
+        .WorktreeCleanup | .WorktreeCleanupBackup | .KdeConnectCommands | .OmarchyBar |
+        .OmarchyAppearance | .IconTheme => false,
+        // The parser can reject a standalone switch on host or operand checks first.
+        .Refused => {
+            if args.len() == 1 {
+                return match args[0] {
+                    "--ardia" | "--fleet-ssh" | "--tailscale-t3" | "--darkline" |
+                    "--server-t3-code" | "--server-hermes-relay" |
+                    "--gaming-steam-autostart" | "--gaming-omakade-autostart" => true,
+                    _ => false,
+                }
+            }
+            args == ["--ardia", "--allow-db-refresh"] || args == ["--allow-db-refresh", "--ardia"]
+        },
+        _ => true,
+    }
+}
+
+fn action(ctx: Context, decision: haoshoku_arguments.Decision,
+    runner: (Vec<str>, haoshoku_runtime.Options) -> haoshoku_runtime.Outcome) -> u8
+    needs { std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Net,
+        std.sys.Poll, std.sys.Signals, std.os.Libc, Journal }
+    fails { std.sys.IoError, std.Malformed, haoshoku_shared.FleetError, haoshoku_desktop.VicinaeError,
+        haoshoku_desktop.KdeConnectError } {
+    let home = ctx.home
+    let root = ctx.root
+    match decision.mode {
+        .Vicinae => {
+            let fleet = haoshoku_shared.loadFleet(.Root(root.clone()))?
+            haoshoku_desktop.configureVicinae(home, root, ctx.hostname, fleet,
+                { name => std.sys.which(name, .AllowScripts) }, info, warn)?
+        },
+        .GhStack => {
+            let result = haoshoku_tooling.installGhStack(haoshoku_runtime.Options {}, haoshoku_runtime.commandExists,
+                { argv, options => .Completed(runner(argv, options)) },
+                { level, message => match level {
+                    .Info => info(message), .Success => success(message), .Warning => warn(message),
+                } }, { step, message => Journal.nextStep(step, message) })
+            return result.standaloneExitCode()
+        },
+        .WorktreeCleanup => {
+            let _ = haoshoku_scripts.syncWorktreeCleanup(home, root, { argv =>
+                let out = runner(argv, haoshoku_runtime.Options {})
+                haoshoku_scripts.CleanupOutcome { code: out.code, signal: out.signal, timedOut: out.timedOut }
+            }, info, warn, success)?
+        },
+        .WorktreeCleanupBackup => { let _ = haoshoku_scripts.backupWorktreeCleanup(home, root, info, warn, success)? },
+        .DeviceType => {
+            let input = haoshoku_shared.DeviceInputs {
+                home: home.clone(), hostname: ctx.hostname.clone(), forced: decision.value.clone(),
+                source: .Root(root.clone()), isTTY: ctx.tty,
+            }
+            let _ = haoshoku_shared.promptDeviceType(input, { => .Failed(.DetectorUnavailable) },
+                { _ => .Unavailable(.TerminalUnavailable) }, info, warn)?
+        },
+        .Scripts => { let _ = haoshoku_scripts.installUserScripts(home, root, info, warn, success)? },
+        .KdeConnectCommands => {
+            let result = haoshoku_desktop.configureKdeConnectCommands(home, root, ctx.env, runner, success, warn)?
+            if !result.failed.is_empty() { return 1 }
+        },
+        .OmarchyBar => {
+            let options = haoshoku_omarchy.BarDeployOptions {
+                repoRoot: root.clone(), liveShellPath: std.path.join(home, ".config/omarchy/shell.json"),
+                env: ctx.env.clone(),
+            }
+            let result = haoshoku_omarchy.configureOmarchyBar(options, haoshoku_shared.omarchyWhich, runner,
+                { ms => std.sys.Clock.sleep(std.time.millis(ms.to_i64())) }, warn, success)
+            if result.status is .Refused { return 1 }
+        },
+        .OmarchyAppearance => {
+            let request = haoshoku_omarchy.AppearanceRequest {
+                home: home.clone(), env: ctx.env.clone(), assets: .Root(root.clone()),
+            }
+            let result = haoshoku_omarchy.configureOmarchyAppearance(request, runner,
+                haoshoku_shared.omarchyWhich, success, warn)
+            if !(result.status is .Configured) { return 1 }
+        },
+        .IconTheme => {
+            if !haoshoku_omarchy.configureGtkIconTheme(decision.value, ctx.env, runner, success, warn) { return 1 }
+        },
+        _ => return 1,
+    }
+    0
+}
