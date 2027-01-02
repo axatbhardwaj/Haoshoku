@@ -18,9 +18,20 @@ priv fn seedScript(root: str, name: str, contents: str) needs { std.sys.Fs } fai
     std.sys.write_text("$source/$name", contents)?
 }
 
-priv fn runScripts(root: str, info: str -> (), warn: str -> ())
-    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
-    installUserScripts("$root/home", "$root/project", info, warn, { _ => () })?
+priv struct ScriptRun {
+    complete: bool,
+    info: Vec<str>,
+    warnings: Vec<str>,
+    success: Vec<str>,
+}
+
+priv fn runScripts(root: str) -> ScriptRun needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let info: Vec<str> = []
+    let warnings: Vec<str> = []
+    let success: Vec<str> = []
+    let complete = installUserScripts("$root/home", "$root/project", { text => info.push(text.clone()) },
+        { text => warnings.push(text.clone()) }, { text => success.push(text.clone()) })?
+    ScriptRun { complete: complete, info: info, warnings: warnings, success: success }
 }
 
 priv fn assertScript(path: str, bytes: str, mode: u32) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
@@ -52,13 +63,15 @@ test "installs only deployable scripts and prunes every retired entry before an 
         std.sys.Fs.make_dir_all(bin)?
         for name in retired { std.sys.write_text("$bin/$name", "retired")? }
 
-        let events: Vec<str> = []
-        runScripts(root, { message => events.push(message.clone()) }, { _ => () })?
+        let first = runScripts(root)?
+        assert first.complete && first.success == ["User scripts installed."]
         assertScript("$bin/tool", "shipped script", 0o755)?
-        assert events[events.len() - 2] == "  bytes"
-        assert events[events.len() - 1] == "  tool"
+        assert first.info[first.info.len() - 2] == "  bytes"
+        assert first.info[first.info.len() - 1] == "  tool"
         let before = std.sys.Fs.lstat("$bin/tool")?
-        runScripts(root, { _ => () }, { _ => () })?
+        let rerun = runScripts(root)?
+        assert rerun.complete && rerun.info.contains("tool unchanged — skipping")
+        assert rerun.info.contains("bytes unchanged — skipping")
         assert std.sys.Fs.lstat("$bin/tool")?.modified == before.modified
         assert std.sys.Fs.read("$bin/bytes")? == raw
         assert scriptMode("$bin/bytes")? == 0o755
@@ -83,19 +96,16 @@ test "preserves private first captures and backups and reports the reserved coll
             chmodFixture(dest, mode)?
             std.sys.write_text(slot, "occupied")?
 
-            let events: Vec<str> = []
-            runScripts(root, { message => events.push(message.clone()) }, { _ => () })?
+            let first = runScripts(root)?
             assertScript(dest, "new", 0o755)?
-            assert events.contains("Backed up existing tool to ${slot}.1")
-            let count = events.len()
-            runScripts(root, { message => events.push(message.clone()) }, { _ => () })?
-            assert events.len() == count + 2 && std.sys.Fs.list(bin)?.len() == 5
+            assert first.complete && first.info.contains("Backed up existing tool to ${slot}.1")
+            let rerun = runScripts(root)?
+            assert rerun.complete && std.sys.Fs.list(bin)?.len() == 5
 
             std.sys.write_text(dest, "external edit")?
             chmodFixture(dest, mode)?
-            events.clear()
-            runScripts(root, { message => events.push(message.clone()) }, { _ => () })?
-            assert events.contains("Backed up existing tool to ${slot}.2")
+            let changed = runScripts(root)?
+            assert changed.complete && changed.info.contains("Backed up existing tool to ${slot}.2")
             assertScript(dest, "new", 0o755)?
             assertScript("${slot}.2", "external edit", mode)?
             for backup in ["${dest}.haoshoku-first-capture", "${dest}.bak", "${slot}.1"] {
@@ -106,12 +116,12 @@ test "preserves private first captures and backups and reports the reserved coll
     }
 }
 
-test "missing and empty sources skip creation but still prune retired entries" {
+test "missing, empty and inaccessible sources skip creation but still prune retired entries" {
     provide { std.sys.Host } {
         let temp = std.r#test.TempDir.new()?
         defer temp.close()?
         let root = temp.path()
-        for phase in ["missing", "empty"] {
+        for phase in ["missing", "empty", "inaccessible"] {
             let clean = "$root/$phase-clean"
             let stale = "$root/$phase-stale"
             let bin = scriptsBin(stale)
@@ -119,17 +129,26 @@ test "missing and empty sources skip creation but still prune retired entries" {
                 seedScript(clean, ".gitkeep", "")?
                 std.sys.Fs.make_dir_all(scriptsSource(stale))?
             }
+            if phase == "inaccessible" {
+                for home in [clean.clone(), stale.clone()] { seedScript(home, "tool", "hidden")? }
+            }
             std.sys.Fs.make_dir_all(bin)?
             std.sys.write_text("$bin/primevideo-setup", "retired")?
-            let message = if phase == "missing" {
-                "No configs/scripts/ directory; skipping user-script install."
-            } else { "configs/scripts/ is empty; skipping user-script install." }
+            let message = if phase == "empty" { "configs/scripts/ is empty; skipping user-script install." }
+                else { "No configs/scripts/ directory; skipping user-script install." }
             for _run in 0..2 {
-                let info: Vec<str> = []
-                runScripts(clean, { text => info.push(text.clone()) }, { _ => () })?
-                assert info == [message.clone()]
+                if phase == "inaccessible" {
+                    for home in [clean.clone(), stale.clone()] { chmodFixture("$home/project/configs", 0o400)? }
+                }
+                let cleanRun = try runScripts(clean)
+                let staleRun = try runScripts(stale)
+                if phase == "inaccessible" {
+                    for home in [clean.clone(), stale.clone()] { chmodFixture("$home/project/configs", 0o700)? }
+                }
+                let skipped = cleanRun?
+                assert skipped.complete && skipped.info == [message.clone()]
+                assert (staleRun?).complete
                 assert !std.sys.Fs.exists(scriptsBin(clean))?
-                runScripts(stale, { _ => () }, { _ => () })?
                 assert std.sys.Fs.list(bin)?.is_empty()
             }
         }
@@ -140,39 +159,45 @@ test "keeps working and dangling install links and reports the link and target o
     provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed } {
         let temp = std.r#test.TempDir.new()?
         defer temp.close()?
-        let root = temp.path()
-        let bin = scriptsBin(root)
-        let target = "$root/personal"
-        let linked = "$bin/linked"
-        let dangling = "$bin/dangling"
-        let slot = "${linked}.bak.${std.sys.Clock.wall().ns / 1000000}"
-        seedScript(root, "linked", "new")?
-        seedScript(root, "dangling", "fresh")?
-        std.sys.Fs.make_dir_all(bin)?
-        std.sys.write_text(target, "personal content")?
-        chmodFixture(target, 0o640)?
-        std.sys.Fs.symlink(target, "$root/bridge")?
-        std.sys.Fs.symlink("$root/bridge", linked)?
-        std.sys.Fs.symlink("$root/new-target", dangling)?
+        let modes: Vec<u32> = [0o555, 0o444]
+        for mode in modes {
+            let root = "${temp.path()}/$mode"
+            let bin = scriptsBin(root)
+            let target = "$root/personal"
+            let linked = "$bin/linked"
+            let dangling = "$bin/dangling"
+            let slot = "${linked}.bak.${std.sys.Clock.wall().ns / 1000000}"
+            for name in ["linked", "dangling"] {
+                seedScript(root, name, "shipped")?
+                chmodFixture("${scriptsSource(root)}/$name", mode)?
+            }
+            std.sys.Fs.make_dir_all(bin)?
+            std.sys.write_text(target, "personal content")?
+            chmodFixture(target, 0o640)?
+            std.sys.Fs.symlink(target, "$root/bridge")?
+            std.sys.Fs.symlink("$root/bridge", linked)?
+            std.sys.Fs.symlink("$root/new-target", dangling)?
 
-        let events: Vec<str> = []
-        for run in 0..2 {
-            events.clear()
-            runScripts(root, { message => events.push(message.clone()) }, { _ => () })?
-            let notice = "Backed up existing $linked (linked to $target) to $slot"
-            assert events.contains(notice) == (run == 0)
-            assertScript(target, "new", 0o755)?
-            assertScript("$root/new-target", "fresh", 0o755)?
-            assertScript(slot, "personal content", 0o640)?
-            assert std.sys.Fs.read_link(linked)? == "$root/bridge"
-            assert std.sys.Fs.read_link("$root/bridge")? == target
-            assert std.sys.Fs.read_link(dangling)? == "$root/new-target"
-            assert std.sys.Fs.list(bin)?.len() == 5
+            for run in 0..2 {
+                let result = runScripts(root)?
+                assert result.complete
+                assert result.info.contains("Backed up existing $linked (linked to $target) to $slot") == (run == 0)
+                for name in ["linked", "dangling"] {
+                    assert result.info.contains("$name unchanged — skipping") == (run == 1)
+                }
+                assertScript(target, "shipped", 0o755)?
+                assertScript("$root/new-target", "shipped", 0o755)?
+                assertScript(slot, "personal content", 0o640)?
+                assert std.sys.Fs.read_link(linked)? == "$root/bridge"
+                assert std.sys.Fs.read_link("$root/bridge")? == target
+                assert std.sys.Fs.read_link(dangling)? == "$root/new-target"
+                assert std.sys.Fs.list(bin)?.len() == 5
+            }
         }
     }
 }
 
-test "leaves retired directories and dangling links but unlinks working retired links" {
+test "keeps retired directories and unresolved links but unlinks working retired links" {
     provide { std.sys.Host } {
         let temp = std.r#test.TempDir.new()?
         defer temp.close()?
@@ -184,13 +209,23 @@ test "leaves retired directories and dangling links but unlinks working retired 
         std.sys.write_text("$root/target", "keep")?
         std.sys.Fs.symlink("$root/target", "$bin/primevideo-setup")?
         std.sys.Fs.symlink("$root/missing", "$bin/primevideo-hd")?
+        std.sys.Fs.symlink("zee5-hd", "$bin/zee5-hd")?
+        std.sys.Fs.make_dir_all("$root/private")?
+        std.sys.write_text("$root/private/keep", "keep")?
+        std.sys.Fs.symlink("$root/private/keep", "$bin/crunchyroll-hd")?
 
         for _run in 0..2 {
-            let warnings: Vec<str> = []
-            runScripts(root, { _ => () }, { message => warnings.push(message.clone()) })?
-            assert warnings == ["Skipped retired local-bin entry whatsapp-web because it is a directory."]
+            chmodFixture("$root/private", 0o400)?
+            let attempt = try runScripts(root)
+            chmodFixture("$root/private", 0o700)?
+            let result = attempt?
+            assert result.complete
+            assert result.warnings == ["Skipped retired local-bin entry whatsapp-web because it is a directory."]
             assert !std.sys.Fs.exists("$bin/primevideo-setup")?
             assert std.sys.Fs.read_link("$bin/primevideo-hd")? == "$root/missing"
+            assert std.sys.Fs.read_link("$bin/zee5-hd")? == "zee5-hd"
+            assert std.sys.Fs.read_link("$bin/crunchyroll-hd")? == "$root/private/keep"
+            assert std.sys.Fs.read_text("$root/private/keep")? == "keep"
             assert std.sys.Fs.read_text("$root/target")? == "keep"
             assert std.sys.Fs.read_text("$bin/whatsapp-web/personal")? == "keep"
             assertScript("$bin/tool", "new", 0o755)?
@@ -198,64 +233,90 @@ test "leaves retired directories and dangling links but unlinks working retired 
     }
 }
 
-test "normalizes identical direct scripts and leaves differing read-only scripts and linked personal files alone" {
+test "normalizes an identical read-only script and backs up a differing one before refusal" {
     provide { std.sys.Host } {
         let temp = std.r#test.TempDir.new()?
         defer temp.close()?
-        for shape in ["identical", "differing", "linked"] {
-            let root = "${temp.path()}/$shape"
+        for prior in ["new", "old"] {
+            let root = "${temp.path()}/$prior"
             let bin = scriptsBin(root)
-            let dest = "$bin/tool"
-            let live = if shape == "linked" { "$root/personal" } else { dest.clone() }
-            let prior = if shape == "differing" { "old" } else { "new" }
-            seedScript(root, "tool", "new")?
+            let dest = "$bin/a-tool"
+            seedScript(root, "a-tool", "new")?
+            seedScript(root, "b-tool", "other")?
             std.sys.Fs.make_dir_all(bin)?
-            std.sys.write_text(live, prior)?
-            chmodFixture(live, 0o444)?
-            if shape == "linked" { std.sys.Fs.symlink(live, dest)? }
-            for _run in 0..2 {
-                let result = try runScripts(root, { _ => () }, { _ => () })
-                if shape == "identical" {
-                    assert result.is_ok()
-                    assertScript(live, prior, 0o755)?
-                    assert !std.sys.Fs.exists("${dest}.bak")?
-                } else {
-                    assert result is .Err(std.sys.IoError { kind: .Denied, .. })
-                    assertScript(live, prior, 0o444)?
-                    if shape == "linked" { assert std.sys.Fs.read_link(dest)? == live }
-                    else { assertScript("${dest}.bak", prior, 0o444)? }
-                }
+            std.sys.write_text(dest, prior)?
+            chmodFixture(dest, 0o444)?
+            let result = runScripts(root)?
+            assertScript("$bin/b-tool", "other", 0o755)?
+            if prior == "new" {
+                assert result.complete && result.info.contains("a-tool unchanged — skipping")
+                assertScript(dest, prior, 0o755)?
+                assert std.sys.Fs.list(bin)?.len() == 2
+            } else {
+                assert !result.complete && result.success.is_empty() && !result.info.contains("  a-tool")
+                assert std.text.join(result.warnings, "\n").contains("Failed to install user script a-tool (")
+                assertScript(dest, prior, 0o444)?
+                assertScript("${dest}.bak", prior, 0o444)?
             }
         }
     }
 }
 
-test "closed install directories and looping links fail twice without replacing anything" {
+test "skips read-only linked files with matching or differing bytes while installing other scripts" {
     provide { std.sys.Host } {
         let temp = std.r#test.TempDir.new()?
         defer temp.close()?
-        for closed in [true, false] {
-            let root = "${temp.path()}/$closed"
-            let bin = scriptsBin(root)
-            let dest = "$bin/tool"
-            seedScript(root, "tool", "new")?
-            std.sys.Fs.make_dir_all(bin)?
-            if closed { chmodFixture(bin, 0o500)? }
-            else { std.sys.Fs.symlink("tool", dest)? }
-            let first = try runScripts(root, { _ => () }, { _ => () })
-            let second = try runScripts(root, { _ => () }, { _ => () })
-            if closed { chmodFixture(bin, 0o700)? }
-            assert first.is_err() && second.is_err()
-            if closed { assert std.sys.Fs.list(bin)?.is_empty() }
-            else {
-                assert std.sys.Fs.read_link(dest)? == "tool"
-                assert std.sys.Fs.list(bin)?.len() == 1
+        let root = temp.path()
+        let bin = scriptsBin(root)
+        let cases: Vec<(str, u32, str)> = [("a-matching", 0o444, "new"), ("b-differing", 0o444, "old"),
+            ("c-matching", 0o464, "new"), ("d-differing", 0o464, "old")]
+        std.sys.Fs.make_dir_all(bin)?
+        for (name, mode, prior) in cases {
+            seedScript(root, name, "new")?
+            let target = "$root/$name"
+            std.sys.write_text(target, prior)?
+            chmodFixture(target, mode)?
+            std.sys.Fs.symlink(target, "$bin/$name")?
+        }
+        seedScript(root, "e-tool", "other")?
+
+        for _run in 0..2 {
+            let result = runScripts(root)?
+            assert !result.complete && result.success.is_empty()
+            for (name, mode, prior) in cases {
+                let target = "$root/$name"
+                assert result.warnings.contains("Skipped linked script $bin/$name (linked to $target) because it is read-only.")
+                assert !result.info.contains("  $name")
+                assert std.sys.Fs.read_link("$bin/$name")? == target
+                assertScript(target, prior, mode)?
             }
+            assertScript("$bin/e-tool", "other", 0o755)?
+            assert std.sys.Fs.list(bin)?.len() == 5
         }
     }
 }
 
-test "continues after a halfway failure and updates a hard link in place" {
+test "a closed install directory returns incomplete twice and leaves existing files alone" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close()?
+        let root = temp.path()
+        let bin = scriptsBin(root)
+        seedScript(root, "tool", "new")?
+        std.sys.Fs.make_dir_all(bin)?
+        std.sys.write_text("$bin/tool", "personal")?
+        chmodFixture("$bin/tool", 0o600)?
+        chmodFixture(bin, 0o500)?
+        let first = try runScripts(root)
+        let second = try runScripts(root)
+        chmodFixture(bin, 0o700)?
+        assert !(first?).complete && !(second?).complete
+        assertScript("$bin/tool", "personal", 0o600)?
+        assert std.sys.Fs.list(bin)?.len() == 1
+    }
+}
+
+test "continues after a failed script, updates a hard link in place and completes on retry" {
     provide { std.sys.Host } {
         let temp = std.r#test.TempDir.new()?
         defer temp.close()?
@@ -266,21 +327,28 @@ test "continues after a halfway failure and updates a hard link in place" {
         let alias = "$root/alias"
         seedScript(root, "b-tool", "second")?
         seedScript(root, "a-tool", "first")?
-        std.sys.Fs.make_dir_all(second)?
-        std.sys.write_text(first, "old")?
-        std.sys.Fs.link_os(std.path.OsPath.from_str(first), std.path.OsPath.from_str(alias))?
-        let before = std.sys.Fs.lstat(first)?
+        std.sys.Fs.make_dir_all(bin)?
+        std.sys.Fs.symlink("a-tool", first)?
+        std.sys.write_text(second, "old")?
+        std.sys.Fs.link_os(std.path.OsPath.from_str(second), std.path.OsPath.from_str(alias))?
+        let before = std.sys.Fs.lstat(second)?
 
-        let failed = try runScripts(root, { _ => () }, { _ => () })
-        assert failed.is_err()
-        assertScript(alias, "first", 0o755)?
-        let copied = std.sys.Fs.lstat(first)?
+        let failed = runScripts(root)?
+        assert !failed.complete && failed.success.is_empty()
+        assert std.text.join(failed.warnings, "\n").contains("Failed to install user script a-tool (")
+        assert failed.warnings.contains("User script install incomplete; one or more scripts were not installed.")
+        assert !failed.info.contains("  a-tool") && failed.info.contains("  b-tool")
+        assertScript(alias, "second", 0o755)?
+        let copied = std.sys.Fs.lstat(second)?
         assert copied.file_id() == before.file_id() && copied.nlink == 2
-        assert std.sys.Fs.lstat(second)?.kind is .Dir
-        std.sys.Fs.remove(second)?
-        runScripts(root, { _ => () }, { _ => () })?
-        assertScript(second, "second", 0o755)?
-        assert std.sys.Fs.lstat(first)?.modified == copied.modified
-        assertScript("${first}.bak", "old", before.mode.to_u32() & 0o666)?
+        assert std.sys.Fs.read_link(first)? == "a-tool"
+
+        std.sys.Fs.remove(first)?
+        let repaired = runScripts(root)?
+        assert repaired.complete && repaired.success == ["User scripts installed."]
+        assert repaired.info.contains("b-tool unchanged — skipping")
+        assertScript(first, "first", 0o755)?
+        assert std.sys.Fs.lstat(second)?.modified == copied.modified
+        assertScript("${second}.bak", "old", before.mode.to_u32() & 0o666)?
     }
 }
