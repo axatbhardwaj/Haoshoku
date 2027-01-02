@@ -21,6 +21,25 @@ test "bar reader separates missing shell, absent bar and empty bar with no write
     }
 }
 
+test "bar reader checks existence through shell symlinks" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let root = tmp.path()
+        let shell = r#"{"bar":{}}"#
+        std.sys.write_text("$root/shell.json", shell)?
+        std.sys.Fs.create_dir_mode("$root/closed", 0o600)?
+        for (target, link) in [("loop", "loop"), ("missing", "broken"), ("shell.json", "linked")] {
+            std.sys.Fs.symlink(target, "$root/$link")?
+        }
+        for name in ["shell.json/child", "loop", "broken", "closed/shell.json"] {
+            assert readLiveBar("$root/$name") is .MissingShell
+        }
+        assert readLiveBar("$root/linked") is .Present(_)
+        assert std.sys.Fs.read_text("$root/shell.json")? == shell
+    }
+}
+
 test "bar reader separates broken shell, unsupported version and read errors" {
     provide { std.sys.Host } {
         let tmp = std.r#test.TempDir.new()?
