@@ -498,67 +498,132 @@ test "worktree cleanup backup writes raw live data atomically and refuses same-i
     }
 }
 
-test "worktree cleanup backup checks linked targets before writing and keeps the links" {
+priv fn assertCheckoutLinkSkipped(root: str, dest: str, target: str)
+    needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let regular = "${cleanupRepoFixture(root)}/cleanup-temp.sh"
+    let locked = "${cleanupRepoFixture(root)}/caches.sh"
+    seedCleanup(regular, "old regular", 0o600)?
+    seedCleanup(locked, "old locked", 0o444)?
+    seedCleanup("${cleanupScriptsFixture(root)}/cleanup-temp.sh", "new regular", 0o640)?
+    seedCleanup("${cleanupScriptsFixture(root)}/caches.sh", "new locked", 0o640)?
+    seedCleanup("${cleanupUnitsFixture(root)}/disk-cleanup.timer", "new unit", 0o640)?
+    std.sys.Fs.symlink(target, dest)?
+    let linkBefore = std.sys.Fs.lstat(dest)?
+    for run in 0..2 {
+        let regularBefore = std.sys.Fs.lstat(regular)?
+        let warnings: Vec<str> = []
+        let notes: Vec<str> = []
+        let successes: Vec<str> = []
+        let checkedBeforeWriting = false
+        let complete = backupWorktreeCleanup("$root/home", "$root/project", { msg => notes.push(msg.clone()) },
+            { msg =>
+                warnings.push(msg.clone())
+                if msg.contains(dest) && msg.contains(target) {
+                    checkedBeforeWriting = (try std.sys.Fs.lstat(regular)).ok() is .Some(file) &&
+                        file.file_id() == regularBefore.file_id()
+                }
+            }, { msg => successes.push(msg.clone()) })?
+        assert !complete && successes.is_empty()
+        assert checkedBeforeWriting && warnings.len() == 3
+        assert warnings[0].contains(locked) && warnings[0].contains("read-only")
+        assert warnings[1].contains(dest) && warnings[1].contains(target)
+        assert warnings[2].contains("backup is incomplete")
+        assert std.sys.Fs.read_link(dest)? == target
+        let linkAfter = std.sys.Fs.lstat(dest)?
+        assert linkAfter.file_id() == linkBefore.file_id() && linkAfter.changed == linkBefore.changed
+        assert std.sys.Fs.read_text(regular)? == "new regular" && cleanupFixtureMode(regular)? == 0o640
+        assert std.sys.Fs.read_text(locked)? == "old locked" && cleanupFixtureMode(locked)? == 0o444
+        if run == 0 { assert notes == ["Backed up $regular"] } else { assert notes.is_empty() }
+    }
+}
+
+test "worktree cleanup backup skips differing checkout links before writing" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close()?
+        let root = temp.path()
+        let target = "$root/writable"
+        seedCleanup(target, "old unit", 0o600)?
+        let before = std.sys.Fs.lstat(target)?
+        assertCheckoutLinkSkipped(root, "${cleanupRepoFixture(root)}/disk-cleanup.timer", target)?
+        let after = std.sys.Fs.lstat(target)?
+        assert after.file_id() == before.file_id() && after.changed == before.changed
+        assert std.sys.Fs.read_text(target)? == "old unit" && cleanupFixtureMode(target)? == 0o600
+    }
+}
+
+test "worktree cleanup backup skips broken, non-regular and looping checkout links" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close()?
+        for kind in ["broken", "directory", "loop"] {
+            let root = "${temp.path()}/$kind"
+            let target = "${temp.path()}/$kind-target"
+            if kind == "directory" { std.sys.Fs.make_dir_all(target)? }
+            if kind == "loop" { std.sys.Fs.symlink(target, target)? }
+            assertCheckoutLinkSkipped(root, "${cleanupRepoFixture(root)}/disk-cleanup.timer", target)?
+            if kind == "broken" { assert haoshoku_files.settingEntry(target)?.is_none() }
+            if kind == "directory" { assert std.sys.Fs.list(target)?.is_empty() }
+            if kind == "loop" { assert std.sys.Fs.read_link(target)? == target }
+        }
+    }
+}
+
+test "worktree cleanup backup follows a linked checkout folder and quietly keeps matching file links" {
     provide { std.sys.Host } {
         let temp = std.r#test.TempDir.new()?
         defer temp.close()?
         let root = temp.path()
         let repo = cleanupRepoFixture(root)
-        let scripts = cleanupScriptsFixture(root)
-        let writable = "$root/writable"
-        let locked = "$root/locked"
-        let matching = "$root/matching"
-        let dangling = "$root/dangling"
-        let regular = "$repo/caches.sh"
-        seedCleanup(writable, "old writable", 0o600)?
-        seedCleanup(locked, "old locked", 0o444)?
-        seedCleanup(matching, "matching", 0o444)?
-        seedCleanup(regular, "old regular", 0o600)?
-        let links = [("cleanup-worktrees.sh", writable.clone()), ("prune.sh", locked.clone()),
-            ("report.sh", matching.clone()), ("discovery.sh", dangling.clone())]
-        for (name, target) in links { std.sys.Fs.symlink(target, "$repo/$name")? }
-        for (name, bytes) in [("cleanup-worktrees.sh", "new writable"), ("prune.sh", "new locked"),
-            ("report.sh", "matching"), ("discovery.sh", "new target"), ("caches.sh", "new regular")] {
-            seedCleanup("$scripts/$name", bytes, 0o640)?
-        }
-        let lockedBefore = std.sys.Fs.lstat(locked)?
-        let matchingBefore = std.sys.Fs.lstat(matching)?
+        let folder = "$root/external"
+        let target = "$root/matching"
+        seedCleanup(target, "matching", 0o444)?
+        std.sys.Fs.make_dir_all(folder)?
+        std.sys.Fs.make_dir_all(haoshoku_files.settingParent(repo)?)?
+        std.sys.Fs.symlink(folder, repo)?
+        std.sys.Fs.symlink(target, "$folder/report.sh")?
+        seedCleanup("${cleanupScriptsFixture(root)}/report.sh", "matching", 0o640)?
+        seedCleanup("${cleanupScriptsFixture(root)}/caches.sh", "live", 0o640)?
+        let before = std.sys.Fs.lstat(target)?
         for run in 0..2 {
-            let writableBefore = std.sys.Fs.lstat(writable)?
-            let regularBefore = std.sys.Fs.lstat(regular)?
             let warnings: Vec<str> = []
             let notes: Vec<str> = []
             let successes: Vec<str> = []
-            let checkedBeforeWriting = false
-            let complete = backupWorktreeCleanup("$root/home", "$root/project", { msg => notes.push(msg.clone()) },
-                { msg =>
-                    warnings.push(msg.clone())
-                    if msg.contains(locked) {
-                        checkedBeforeWriting = (try std.sys.Fs.lstat(writable)).ok() is .Some(target) &&
-                            (try std.sys.Fs.lstat(regular)).ok() is .Some(file) &&
-                            target.file_id() == writableBefore.file_id() && file.file_id() == regularBefore.file_id()
-                    }
-                }, { msg => successes.push(msg.clone()) })?
-            for (name, target) in links {
-                let path = "$repo/$name"
-                assert std.sys.Fs.lstat(path)?.kind is .Symlink
-                assert std.sys.Fs.read_link(path)? == target
+            assert backupWorktreeCleanup("$root/home", "$root/project", { msg => notes.push(msg.clone()) },
+                { msg => warnings.push(msg.clone()) }, { msg => successes.push(msg.clone()) })?
+            assert warnings.is_empty() && successes.len() == 1
+            if run == 0 { assert notes == ["Backed up $repo/caches.sh"] } else { assert notes.is_empty() }
+            assert std.sys.Fs.read_link(repo)? == folder && std.sys.Fs.read_link("$folder/report.sh")? == target
+            assert std.sys.Fs.read_text("$folder/caches.sh")? == "live" && cleanupFixtureMode("$folder/caches.sh")? == 0o640
+            let after = std.sys.Fs.lstat(target)?
+            assert after.file_id() == before.file_id() && after.changed == before.changed
+            assert std.sys.Fs.read_text(target)? == "matching" && cleanupFixtureMode(target)? == 0o444
+        }
+    }
+}
+
+test "worktree cleanup backup keeps checkout copies of read-only live files writable" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close()?
+        let root = temp.path()
+        let files: [(str, u32, u32); 2] = [("report.sh", 0o444, 0o644), ("cleanup-temp.sh", 0o555, 0o755)]
+        for bytes in ["first", "second"] {
+            for (name, liveMode, _) in files {
+                let live = "${cleanupScriptsFixture(root)}/$name"
+                if bytes == "second" { std.sys.Fs.remove(live)? }
+                seedCleanup(live, bytes, liveMode)?
             }
-            assert checkedBeforeWriting && !complete && successes.is_empty()
-            assert warnings.len() == 2 && warnings[0].contains("$repo/prune.sh") && warnings[0].contains(locked)
-            assert warnings[1].contains("backup is incomplete")
-            assert std.sys.Fs.read_text(locked)? == "old locked" && cleanupFixtureMode(locked)? == 0o444
-            assert std.sys.Fs.read_text(matching)? == "matching" && cleanupFixtureMode(matching)? == 0o444
-            let lockedAfter = std.sys.Fs.lstat(locked)?
-            let matchingAfter = std.sys.Fs.lstat(matching)?
-            assert lockedAfter.file_id() == lockedBefore.file_id() && lockedAfter.changed == lockedBefore.changed
-            assert matchingAfter.file_id() == matchingBefore.file_id() && matchingAfter.changed == matchingBefore.changed
-            assert std.sys.Fs.read_text(writable)? == "new writable" && cleanupFixtureMode(writable)? == 0o640
-            assert std.sys.Fs.read_text(dangling)? == "new target" && cleanupFixtureMode(dangling)? == 0o640
-            assert std.sys.Fs.read_text(regular)? == "new regular" && cleanupFixtureMode(regular)? == 0o640
-            assert (std.sys.Fs.lstat(writable)?.file_id() == writableBefore.file_id()) == (run == 1)
-            if run == 0 { assert notes[0].contains("$repo/cleanup-worktrees.sh") && notes[0].contains(writable) }
-            else { assert notes.is_empty() }
+            let notes: Vec<str> = []
+            let warnings: Vec<str> = []
+            assert backupCleanupFixture(root, mut notes, mut warnings)?
+            assert warnings.is_empty() && notes.len() == 2
+            for (name, liveMode, checkoutMode) in files {
+                let live = "${cleanupScriptsFixture(root)}/$name"
+                let checkout = "${cleanupRepoFixture(root)}/$name"
+                assert std.sys.Fs.read_text(live)? == bytes && cleanupFixtureMode(live)? == liveMode
+                assert std.sys.Fs.read_text(checkout)? == bytes && cleanupFixtureMode(checkout)? == checkoutMode
+            }
         }
     }
 }
