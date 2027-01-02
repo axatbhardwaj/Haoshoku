@@ -1,0 +1,373 @@
+namespace haoshoku_tooling
+
+const SPLIT_FIXTURE_TARGET: str = "/etc/sudoers.d/haoshoku-split-lock"
+const SPLIT_FIXTURE_NEW: str = "/etc/sudoers.d/.haoshoku-split-lock.new"
+const SPLIT_FIXTURE_BACKUPS: str = "/var/backups/haoshoku"
+const SPLIT_FIXTURE_STAGE: str = "<stage>"
+
+priv fn splitFixtureRule(username: str) -> str {
+    "# Managed by Haoshoku: lets haoshoku-gaming-workspace lift the split-lock\n# penalty while a game runs and restore it afterwards.\n$username ALL=(root) NOPASSWD: /usr/bin/sysctl -q -w kernel.split_lock_mitigate=0, /usr/bin/sysctl -q -w kernel.split_lock_mitigate=1\n"
+}
+
+priv struct SplitFixtureCommand {
+    args: Vec<str>,
+    output: haoshoku_runtime.OutputMode,
+    code: u8,
+}
+
+priv fn splitProbe(args: Vec<str>, code: u8) -> SplitFixtureCommand {
+    SplitFixtureCommand { args: args.clone(), output: .Quiet, code }
+}
+
+priv fn splitWrite(args: Vec<str>) -> SplitFixtureCommand {
+    SplitFixtureCommand { args: args.clone(), output: .Forward, code: 0 }
+}
+
+priv fn splitFixtureOutput(actual: haoshoku_runtime.OutputMode, expected: haoshoku_runtime.OutputMode) -> bool {
+    match expected {
+        .Quiet => actual is .Quiet,
+        .Forward => actual is .Forward,
+        .Capture => actual is .Capture,
+    }
+}
+
+priv fn splitInspect(directory: u8, link: u8) -> Vec<SplitFixtureCommand> {
+    let steps = [splitWrite(["visudo", "-cf", SPLIT_FIXTURE_STAGE]),
+        splitProbe(["test", "-d", SPLIT_FIXTURE_TARGET], directory)]
+    if directory == 1 { steps.push(splitProbe(["test", "-L", SPLIT_FIXTURE_TARGET], link)) }
+    steps
+}
+
+priv fn splitCompare(code: u8) -> SplitFixtureCommand {
+    splitProbe(["cmp", "-s", SPLIT_FIXTURE_STAGE, SPLIT_FIXTURE_TARGET], code)
+}
+
+priv fn splitTargetMissing(code: u8) -> SplitFixtureCommand {
+    splitProbe(["test", "!", "-e", SPLIT_FIXTURE_TARGET], code)
+}
+
+priv fn splitAbsent() -> Vec<SplitFixtureCommand> {
+    let steps = splitInspect(1, 1)
+    steps.push(splitCompare(2))
+    steps.push(splitTargetMissing(0))
+    steps
+}
+
+priv fn splitAtomic(mut steps: Vec<SplitFixtureCommand>) {
+    steps.push(splitWrite(["install", "-o", "root", "-g", "root", "-m", "0440",
+        SPLIT_FIXTURE_STAGE, SPLIT_FIXTURE_NEW]))
+    steps.push(splitWrite(["visudo", "-cf", SPLIT_FIXTURE_NEW]))
+    steps.push(splitWrite(["mv", "-fT", SPLIT_FIXTURE_NEW, SPLIT_FIXTURE_TARGET]))
+}
+
+priv fn splitBackupStem() -> str needs { std.sys.Clock } {
+    let ms = std.sys.Clock.wall().ns / 1000000
+    "$SPLIT_FIXTURE_BACKUPS/haoshoku-split-lock.bak.$ms"
+}
+
+priv fn splitBackup(mut steps: Vec<SplitFixtureCommand>, collision: bool) -> str needs { std.sys.Clock } {
+    steps.push(splitProbe(["install", "-d", "-o", "root", "-g", "root", "-m", "0700",
+        SPLIT_FIXTURE_BACKUPS], 0))
+    let stem = splitBackupStem()
+    if collision { steps.push(splitProbe(["test", "!", "-e", stem.clone()], 1)) }
+    let path = if collision { "$stem.1" } else { stem }
+    steps.push(splitProbe(["test", "!", "-e", path.clone()], 0))
+    steps.push(splitProbe(["install", "-o", "root", "-g", "root", "-m", "0400",
+        SPLIT_FIXTURE_TARGET, path.clone()], 0))
+    path
+}
+
+priv fn splitCheckStage(root: str, stage: str, username: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let entries = std.sys.Fs.list(root)?
+    assert entries.len() == 1 && entries[0].name.starts_with("haoshoku-sudoers-")
+    let directory = "$root/${entries[0].name}"
+    assert stage == "$directory/haoshoku-split-lock"
+    assert std.sys.Fs.stat(directory)?.mode.to_u32() & 0o7777 == 0o700
+    assert std.sys.Fs.stat(stage)?.mode.to_u32() & 0o7777 == 0o600
+    let rule = std.sys.Fs.read_text(stage)? catch {
+        std.Malformed { .. } => fail std.sys.io(.Invalid, stage),
+        _ => ?,
+    }
+    assert rule == splitFixtureRule(username)
+}
+
+priv struct SplitFixtureFault {
+    step: u64,
+    outcome: haoshoku_runtime.Outcome,
+    cleanup: Option<haoshoku_runtime.Outcome> = .None,
+}
+
+priv struct SplitFixtureInput {
+    username: str = "xzat",
+    nonInteractive: bool = false,
+    fault: Option<SplitFixtureFault> = .None,
+    tamper: str = "",
+}
+
+priv struct SplitFixtureResult {
+    ok: bool,
+    infos: Vec<str>,
+    warnings: Vec<str>,
+}
+
+priv fn splitTamper(stage: str, tamper: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if tamper == "mode" {
+        let fd = std.sys.Fs.open(stage, .ReadNonBlockNoFollow)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.set_file_mode(fd, 0o640)?
+    } else if tamper == "link" {
+        std.sys.Fs.rename(stage, "$stage.old")?
+        std.sys.Fs.symlink("$stage.old", stage)?
+    } else {
+        let contents = std.sys.Fs.read_text(stage)? catch {
+            std.Malformed { .. } => fail std.sys.io(.Invalid, stage),
+            _ => ?,
+        }
+        if tamper == "inode" {
+            std.sys.Fs.rename(stage, "$stage.old")?
+            let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(stage), .CreateNew, 0o600)?
+            defer std.sys.Fs.close_quiet(move fd)
+            std.sys.Fs.write_all(fd, contents)?
+        } else {
+            std.sys.write_text(stage, contents.replace("mitigate=0", "mitigate=9"))?
+        }
+    }
+}
+
+priv fn runSplitFixture(tmpDir: str, root: str, steps: Vec<SplitFixtureCommand>,
+    input: SplitFixtureInput) -> SplitFixtureResult needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let probes: Vec<str> = []
+    let calls: Vec<Vec<str>> = []
+    let infos: Vec<str> = []
+    let warnings: Vec<str> = []
+    let stage = ""
+    let ok = configureSplitLockSudoers(input.username, tmpDir, input.nonInteractive, { name =>
+        let entries: Vec<std.sys.DirEntry> = std.sys.Fs.list(root) catch {
+            std.sys.IoError { .. } => { assert false; [] }
+        }
+        assert entries.is_empty()
+        probes.push(name.clone())
+        true
+    }, { argv, options =>
+        let i = calls.len()
+        calls.push(argv.clone())
+        let prefix: Vec<str> = if input.nonInteractive { ["sudo", "-n"] } else { ["sudo"] }
+        let expected = prefix.clone()
+        let cleanup = if input.fault is .Some(fault) { i == fault.step + 1 } else { false }
+        assert cleanup || i < steps.len()
+        if cleanup {
+            expected.push("rm")
+            expected.push("-f")
+            expected.push(SPLIT_FIXTURE_NEW.clone())
+            assert argv == expected && options.stdout is .Quiet && options.stderr is .Quiet
+            let .Some(fault) = input.fault else { assert false; return haoshoku_runtime.Outcome { code: 127 } }
+            let .Some(outcome) = fault.cleanup else { assert false; return haoshoku_runtime.Outcome { code: 127 } }
+            outcome.clone()
+        } else {
+            let command = steps[i]
+            if i == 0 {
+                assert argv.len() == prefix.len() + 3
+                stage = argv[prefix.len() + 2].clone()
+                splitCheckStage(root, stage, input.username) catch { std.sys.IoError { .. } => assert false }
+            }
+            for arg in command.args {
+                expected.push(if arg == SPLIT_FIXTURE_STAGE { stage.clone() } else { arg.clone() })
+            }
+            assert argv == expected && splitFixtureOutput(options.stdout, command.output) && splitFixtureOutput(options.stderr, command.output)
+            if !input.tamper.is_empty() && i + 1 == steps.len() {
+                splitTamper(stage, input.tamper) catch { std.sys.IoError { .. } => assert false }
+            }
+            if input.fault is .Some(fault) && i == fault.step {
+                fault.outcome.clone()
+            } else {
+                haoshoku_runtime.Outcome { code: command.code }
+            }
+        }
+    }, { message => infos.push(message.clone()) }, { message => warnings.push(message.clone()) })
+    let count = if input.fault is .Some(fault) {
+        fault.step + (if fault.cleanup.is_some() { 2 } else { 1 })
+    } else { steps.len() }
+    assert probes == ["cmp", "sudo"] && calls.len() == count
+    assert std.sys.Fs.list(root)?.is_empty()
+    SplitFixtureResult { ok, infos, warnings }
+}
+
+test "split-lock rejects invalid usernames and missing tools before staging" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        for username in ["ALL", "xzat, root", "UPPER", "1user", "", "xz\x00at", "xzat\n", "xé", "-svc"] {
+            let warnings: Vec<str> = []
+            assert !configureSplitLockSudoers(username, tmp.path(), true,
+                { _ => assert false; false }, { _, _ => assert false; haoshoku_runtime.Outcome { code: 127 } },
+                { _ => assert false }, { msg => warnings.push(msg.clone()) })
+            assert warnings == ["Refusing unexpected username"] && std.sys.Fs.list(tmp.path())?.is_empty()
+        }
+        for missing in ["cmp", "sudo"] {
+            let lookedUp: Vec<str> = []
+            let warnings: Vec<str> = []
+            assert !configureSplitLockSudoers("xzat", tmp.path(), false, { name =>
+                lookedUp.push(name.clone())
+                name != missing
+            }, { _, _ => assert false; haoshoku_runtime.Outcome { code: 127 } }, { _ => assert false },
+                { msg => warnings.push(msg.clone()) })
+            assert lookedUp == (if missing == "cmp" { ["cmp"] } else { ["cmp", "sudo"] })
+            assert warnings.len() == 1 && warnings[0].starts_with("$missing is required")
+            assert std.sys.Fs.list(tmp.path())?.is_empty()
+        }
+    }
+}
+
+test "split-lock stages exact rule and installs atomically with both sudo modes" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let root = tmp.join("a'b")?
+        std.sys.Fs.create_dir_mode(root, 0o700)?
+        let link = tmp.join("linked")?
+        std.sys.Fs.symlink(root, link)?
+        for (requested, user, nonInteractive) in [(root.clone(), "xzat", false), (link, "_svc-1", true)] {
+            let steps = splitAbsent()
+            splitAtomic(mut steps)
+            let result = runSplitFixture(requested, root, steps,
+                SplitFixtureInput { username: user.clone(), nonInteractive })?
+            assert result.ok && result.warnings.is_empty()
+            assert result.infos == ["Games launched through haoshoku-gaming-workspace now run without the split-lock penalty."]
+        }
+    }
+}
+
+test "split-lock refuses closed and dangling temporary roots" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let closed = tmp.join("closed")?
+        std.sys.Fs.create_dir_mode(closed, 0o500)?
+        let link = tmp.join("dangling")?
+        std.sys.Fs.symlink("missing", link)?
+        for root in [closed, link] {
+            let warnings: Vec<str> = []
+            assert !configureSplitLockSudoers("xzat", root, false, { _ => true },
+                { _, _ => assert false; haoshoku_runtime.Outcome { code: 127 } }, { _ => assert false }, { msg => warnings.push(msg.clone()) })
+            assert warnings.len() == 1 && warnings[0].contains("stage")
+        }
+    }
+}
+
+test "split-lock identical installs are no-ops on repeat and directories are refused" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        for _ in 0..2 {
+            let steps = splitInspect(1, 1)
+            steps.push(splitCompare(0))
+            let result = runSplitFixture(tmp.path(), tmp.path(), steps, SplitFixtureInput {})?
+            assert result.ok && result.warnings.is_empty()
+            assert result.infos == ["Split-lock sudoers rule is already configured."]
+        }
+        let denied = runSplitFixture(tmp.path(), tmp.path(), splitInspect(0, 0), SplitFixtureInput {})?
+        assert !denied.ok && denied.infos.is_empty()
+        assert denied.warnings == ["Refusing to replace directory $SPLIT_FIXTURE_TARGET."]
+    }
+}
+
+test "split-lock differs, collides, and preserves a working link's content before replacement" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        for link in [false, true] {
+            let steps = splitInspect(1, if link { 0 } else { 1 })
+            steps.push(if link { splitProbe(["test", "-f", SPLIT_FIXTURE_TARGET], 0) } else { splitCompare(1) })
+            let backup = splitBackup(mut steps, !link)
+            splitAtomic(mut steps)
+            let result = runSplitFixture(tmp.path(), tmp.path(), steps, SplitFixtureInput {})?
+            assert result.ok && result.warnings.is_empty() && result.infos.len() == 2
+            assert result.infos[0] == "Backed up existing $SPLIT_FIXTURE_TARGET to $backup."
+        }
+    }
+}
+
+test "split-lock replaces a dangling link and refuses a link to a special file" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        for missing in [true, false] {
+            let steps = splitInspect(1, 0)
+            steps.push(splitProbe(["test", "-f", SPLIT_FIXTURE_TARGET], 1))
+            steps.push(splitTargetMissing(if missing { 0 } else { 1 }))
+            if missing { splitAtomic(mut steps) }
+            let result = runSplitFixture(tmp.path(), tmp.path(), steps, SplitFixtureInput {})?
+            assert result.ok == missing && result.warnings.is_empty() == missing
+        }
+    }
+}
+
+test "split-lock fails closed after every probe and backup command" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let backup = splitInspect(1, 1)
+        backup.push(splitCompare(1))
+        let _ = splitBackup(mut backup, true)
+        let link = splitInspect(1, 0)
+        link.push(splitProbe(["test", "-f", SPLIT_FIXTURE_TARGET], 1))
+        link.push(splitTargetMissing(0))
+        for steps in [splitAbsent(), backup, link] {
+            for step in 0..steps.len() {
+                for outcome in [haoshoku_runtime.Outcome { code: 127 },
+                    haoshoku_runtime.Outcome { code: 0, signal: 15 },
+                    haoshoku_runtime.Outcome { code: 0, timedOut: true }] {
+                    let result = runSplitFixture(tmp.path(), tmp.path(), steps, SplitFixtureInput {
+                        fault: .Some(SplitFixtureFault { step, outcome: outcome.clone() }),
+                    })?
+                    assert !result.ok && result.warnings.len() == 1 && result.infos.is_empty()
+                }
+            }
+        }
+        let steps = splitAbsent()
+        let failures: Vec<(u64, u8)> = [(0, 1), (1, 2), (2, 2), (4, 1), (4, 2)]
+        for (step, code) in failures {
+            let result = runSplitFixture(tmp.path(), tmp.path(), steps, SplitFixtureInput {
+                fault: .Some(SplitFixtureFault { step, outcome: haoshoku_runtime.Outcome { code } }),
+            })?
+            assert !result.ok && result.warnings.len() == 1
+        }
+    }
+}
+
+test "split-lock refuses changed stage bytes, inode, mode or symlink" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        for tamper in ["bytes", "inode", "mode", "link"] {
+            let result = runSplitFixture(tmp.path(), tmp.path(), splitAbsent(), SplitFixtureInput { tamper: tamper.clone() })?
+            assert !result.ok && result.warnings.len() == 1 && result.warnings[0].contains("stage")
+        }
+    }
+}
+
+test "split-lock cleans only temporary sudoers after every atomic failure and can retry" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let steps = splitAbsent()
+        let first = steps.len()
+        splitAtomic(mut steps)
+        for step in first..steps.len() {
+            for cleanup in [haoshoku_runtime.Outcome { code: 0 }, haoshoku_runtime.Outcome { code: 1 },
+                haoshoku_runtime.Outcome { code: 0, signal: 15 },
+                haoshoku_runtime.Outcome { code: 0, timedOut: true }] {
+                let result = runSplitFixture(tmp.path(), tmp.path(), steps, SplitFixtureInput {
+                    fault: .Some(SplitFixtureFault { step,
+                        outcome: haoshoku_runtime.Outcome { code: 1 }, cleanup: .Some(cleanup.clone()) }),
+                })?
+                assert !result.ok && result.infos.is_empty() && result.warnings.len() == 1
+                assert result.warnings[0].contains("live rule was left as it was")
+                if cleanup.code != 0 || cleanup.signal != 0 || cleanup.timedOut {
+                    assert result.warnings[0].contains(SPLIT_FIXTURE_NEW)
+                }
+            }
+        }
+        assert runSplitFixture(tmp.path(), tmp.path(), steps, SplitFixtureInput {})?.ok
+    }
+}
