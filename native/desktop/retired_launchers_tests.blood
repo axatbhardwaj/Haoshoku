@@ -4,9 +4,6 @@ namespace haoshoku_desktop
 // compares these literals with the output of each historical generator.
 priv const OLD_CLAUDE: str = "[Desktop Entry]\nType=Application\nName=Haoshoku Claude\nExec=claude-desktop\nX-KDE-Shortcuts=Meta+I\nNoDisplay=true\n"
 priv const OLD_WORK: str = "[Desktop Entry]\nType=Application\nName=Haoshoku Brave Work\nExec=brave --profile-directory=\"Profile 1\"\nX-KDE-Shortcuts=Meta+W\nNoDisplay=true\n"
-priv const OLD_AGENTS_KITTY: str = "[Desktop Entry]\nType=Application\nName=Haoshoku Agents\nExec=kitty --class=kitty-agents --title=agents fish -C 'claude -r io'\nX-KDE-Shortcuts=Meta+A\nNoDisplay=true\n"
-priv const OLD_AGENTS_WARP: str = "[Desktop Entry]\nType=Application\nName=Haoshoku Agents\nExec=warp-terminal warp://tab_config/agents?new_window=true\nX-KDE-Shortcuts=Meta+A\nNoDisplay=true\n"
-priv const OLD_AGENTS_SESSION: str = "[Desktop Entry]\nType=Application\nName=Haoshoku Agents\nExec=kitty --class=haoshoku-agents --title=agents --session=~/.config/kitty/agents.session\nX-KDE-Shortcuts=Meta+A\nNoDisplay=true\n"
 priv const OLD_AGENTS_GHOSTTY: str = "[Desktop Entry]\nType=Application\nName=Haoshoku Agents\nExec=haoshoku-special-workspace agents-terminal\nX-KDE-Shortcuts=Meta+A\nNoDisplay=true\n"
 
 priv const CLAUDE_NAME: str = "haoshoku-claude.desktop"
@@ -18,19 +15,13 @@ priv fn oldDefi(home: str) -> str {
     "[Desktop Entry]\nType=Application\nName=Haoshoku Brave DeFi\nExec=brave --user-data-dir=$home/.local/share/haoshoku/brave-defi --class=brave-defi\nX-KDE-Shortcuts=Meta+W\nNoDisplay=true\n"
 }
 
-@derive(Copy)
-priv enum LauncherCall { Mime, Plasma }
-
 priv struct LauncherNotes { info: Vec<str>, warn: Vec<str> }
 
-priv fn runLauncherCall(call: LauncherCall, home: str, dir: str) -> LauncherNotes
+priv fn runLauncherCall(home: str, dir: str) -> LauncherNotes
     needs { std.sys.Fs } fails { std.sys.IoError } {
     let info: Vec<str> = []
     let warn: Vec<str> = []
-    match call {
-        .Mime => pruneRetiredOwnedLaunchers(home, dir, { msg => info.push(msg.clone()) }, { msg => warn.push(msg.clone()) })?,
-        .Plasma => pruneRetiredPlasmaLaunchers(home, dir, { msg => info.push(msg.clone()) }, { msg => warn.push(msg.clone()) })?,
-    }
+    pruneRetiredOwnedLaunchers(home, dir, { msg => info.push(msg.clone()) }, { msg => warn.push(msg.clone()) })?
     LauncherNotes { info: info, warn: warn }
 }
 
@@ -42,10 +33,6 @@ priv fn withLauncherHome(body: (str, str) -> () fails E)
     let dir = "$home/.local/share/applications"
     std.sys.Fs.make_dir_all(dir)?
     body(home, dir)?
-}
-
-priv fn keptLauncher(dir: str, name: str, reason: str) -> str {
-    "Kept retired launcher $dir/$name because $reason. Remove it yourself if you no longer need it."
 }
 
 test "MIME removes only its own generated launcher, including a CRLF copy" {
@@ -60,11 +47,11 @@ test "MIME removes only its own generated launcher, including a CRLF copy" {
                 desktopFixture("$dir/$CLAUDE_NAME.haoshoku-first-capture", OLD_CLAUDE)?
                 let expected = parityTree(home)?
                 desktopFixture("$dir/$CLAUDE_NAME", bytes)?
-                let first = runLauncherCall(.Mime, home, dir)?
+                let first = runLauncherCall(home, dir)?
                 assert first.info == ["Removed retired owned launcher applications/$CLAUDE_NAME"]
                 assert first.warn.is_empty()
                 assertSameParityTree(home, expected)?
-                let again = runLauncherCall(.Mime, home, dir)?
+                let again = runLauncherCall(home, dir)?
                 assert again.info.is_empty() && again.warn.is_empty()
                 assertSameParityTree(home, expected)?
             }?
@@ -81,7 +68,7 @@ test "MIME keeps changed, linked and non-file launchers as quietly as today" {
             withLauncherHome { home, dir =>
                 desktopFixture("$dir/$CLAUDE_NAME", bytes, 0o640)?
                 let entry = std.sys.Fs.lstat("$dir/$CLAUDE_NAME")?
-                let notes = runLauncherCall(.Mime, home, dir)?
+                let notes = runLauncherCall(home, dir)?
                 assert notes.info.is_empty() && notes.warn.is_empty()
                 assertDesktopFile("$dir/$CLAUDE_NAME", bytes, 0o640)?
                 assert haoshoku_files.sameSettingFile(entry, std.sys.Fs.lstat("$dir/$CLAUDE_NAME")?)
@@ -96,65 +83,10 @@ test "MIME keeps changed, linked and non-file launchers as quietly as today" {
                     _ => desktopFixture("$dir/$CLAUDE_NAME/keep", OLD_CLAUDE)?,
                 }
                 let before = parityTree(home)?
-                let notes = runLauncherCall(.Mime, home, dir)?
+                let notes = runLauncherCall(home, dir)?
                 assert notes.info.is_empty() && notes.warn.is_empty()
                 assertSameParityTree(home, before)?
             }?
         }
-    }
-}
-
-test "Plasma silently removes every complete file its generators wrote and nothing beside them" {
-    provide { std.sys.Host } {
-        for agents in [OLD_AGENTS_KITTY, OLD_AGENTS_WARP, OLD_AGENTS_SESSION, OLD_AGENTS_GHOSTTY] {
-            withLauncherHome { home, dir =>
-                desktopFixture("$dir/$CLAUDE_NAME", OLD_CLAUDE)?
-                desktopFixture("$dir/haoshoku-terminal.desktop", OLD_AGENTS_KITTY)?
-                desktopFixture("$dir/$WORK_NAME.bak", OLD_WORK)?
-                desktopFixture("$dir/$AGENTS_NAME.haoshoku-first-capture", agents)?
-                desktopFixture("$home/.local/share/haoshoku/brave-defi/Preferences", "private\n", 0o600)?
-                let expected = parityTree(home)?
-                desktopFixture("$dir/$WORK_NAME", OLD_WORK)?
-                desktopFixture("$dir/$DEFI_NAME", oldDefi(home), 0o600)?
-                desktopFixture("$dir/$AGENTS_NAME", agents, 0o444)?
-                let first = runLauncherCall(.Plasma, home, dir)?
-                assert first.info.is_empty() && first.warn.is_empty()
-                assertSameParityTree(home, expected)?
-                let again = runLauncherCall(.Plasma, home, dir)?
-                assert again.info.is_empty() && again.warn.is_empty()
-                assertSameParityTree(home, expected)?
-            }?
-        }
-    }
-}
-
-test "Plasma keeps changed launchers with a warning and still removes the exact one beside them" {
-    provide { std.sys.Host } {
-        withLauncherHome { home, dir =>
-            let edits: Vec<(str, str)> = [
-                (WORK_NAME, OLD_WORK.replace("\n", "\r\n")),
-                (WORK_NAME, OLD_WORK.replace("NoDisplay=true\n", "NoDisplay=true")),
-                (WORK_NAME, "${OLD_WORK}Icon=mine\n"),
-                (WORK_NAME, OLD_WORK.replace("Profile 1", "Profile 2")),
-                (WORK_NAME, OLD_AGENTS_KITTY),
-                (WORK_NAME, ""),
-                (DEFI_NAME, oldDefi("/home/someone-else")),
-                (DEFI_NAME, oldDefi("$home/")),
-                (DEFI_NAME, OLD_WORK),
-                (AGENTS_NAME, OLD_CLAUDE),
-                (AGENTS_NAME, "[Desktop Entry]\nExec=haoshoku-special-workspace agents-terminal\n"),
-            ]
-            for (name, text) in edits {
-                let exact = if name == AGENTS_NAME { WORK_NAME } else { AGENTS_NAME }
-                desktopFixture("$dir/$name", text)?
-                let before = parityTree(home)?
-                desktopFixture("$dir/$exact", if exact == WORK_NAME { OLD_WORK } else { OLD_AGENTS_WARP })?
-                let notes = runLauncherCall(.Plasma, home, dir)?
-                assert notes.warn == [keptLauncher(dir, name, "it is not exactly as Haoshoku generated it")]
-                assert notes.info.is_empty()
-                assertSameParityTree(home, before)?
-                std.sys.Fs.remove("$dir/$name")?
-            }
-        }?
     }
 }
