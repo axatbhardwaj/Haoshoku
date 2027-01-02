@@ -113,9 +113,9 @@ priv fn fleetSshWritable(path: str) -> bool needs { std.sys.Fs } fails { std.sys
 
 /// What the user has to do about a config that setup may not write. Names the file behind a link.
 priv fn readOnlyFleetSshConfig(file: FleetSshFile, held: Option<str>) -> str {
-    let advice = "Make Include $FLEET_SSH_FRAGMENT its first line by hand and keep no other copy of that line"
     let skipped = "Skipped ${file.path}: it is read-only for this user, so it was left alone"
-    let note = held.clone() ?? "$skipped. $advice, then retry haoshoku --fleet-ssh."
+    let line = "By hand, add the line Include $FLEET_SSH_FRAGMENT. It must come first in the file and appear only once, in this spelling"
+    let note = held.clone() ?? "$skipped. $line. Then retry haoshoku --fleet-ssh."
     if file.target != file.path { note.push(" The file behind it is ${file.target}.") }
     "$note Fleet SSH is not finished and the generated files are not in use until then."
 }

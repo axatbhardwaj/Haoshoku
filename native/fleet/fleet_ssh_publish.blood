@@ -74,12 +74,14 @@ priv fn planFleetSsh(ssh: str, fleet: haoshoku_shared.Fleet, own: str, report: s
     }
 }
 
+priv const FLEET_SSH_LEFT_OFF: str = "Tailscale SSH was not turned on"
+
 /// Check everything against the newest report, prepare the folders, check again and write one file after
 /// the other. A failure stops there, names what was written and leaves the rest to the next run.
-/// Held is the warning for a config found read-only earlier. It is then left alone in any case, because
-/// Tailscale SSH was not turned on. The one warning for such a config ends with the state of Tailscale SSH.
+/// State says what this run did about Tailscale SSH. It ends the one warning for a read-only config. If that
+/// config can be written by now, it gets the Include, but without Tailscale SSH setup is not finished.
 priv fn publishFleetSsh(home: str, fleet: haoshoku_shared.Fleet, own: str, report: str, warn: str -> (),
-    held: str = "", state: str = "Tailscale SSH was already on and stays on")
+    state: str)
     needs { std.sys.Fs, std.sys.Process } fails { FleetSshFailed } {
     let written: Vec<str> = []
     let step = FLEET_SSH_CONFIG_STEP.clone()
@@ -94,10 +96,11 @@ priv fn publishFleetSsh(home: str, fleet: haoshoku_shared.Fleet, own: str, repor
         }
         let plan = planFleetSsh(ssh, fleet, own, report)?
         for warning in plan.warnings { warn(warning) }
-        let readOnly = if held.is_empty() { plan.readOnly } else { held }
-        if !readOnly.is_empty() { warn("$readOnly $state.") }
+        if !plan.readOnly.is_empty() { warn("${plan.readOnly} $state.") }
+        else if state == FLEET_SSH_LEFT_OFF {
+            warn("$state, because $ssh/config was read-only when this run started. Fleet SSH is not finished. Retry haoshoku --fleet-ssh.")
+        }
         for file in plan.files {
-            if file.userOwned && !readOnly.is_empty() { continue }
             step = file.step.clone()
             if (fleetSshBytes(file) ?? []) != file.bytes || file.original.is_none() {
                 let split = writeFleetSshFile(file) catch {
