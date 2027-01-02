@@ -8,11 +8,6 @@ pub fn projectRoot() -> str needs { std.sys.Process } fails { std.sys.IoError } 
     }
 }
 
-pub fn portabilizeHome(content: str, home: str) -> str {
-    let prefix = if home.ends_with("/") { home.clone() } else { "$home/" }
-    content.replace(prefix, "~/")
-}
-
 /// Inspect the directory entry, including dangling links.
 priv fn entryId(path: str) -> Option<std.sys.FileId>
     needs { std.sys.Fs } fails { std.sys.IoError } {
@@ -23,11 +18,6 @@ priv fn entryId(path: str) -> Option<std.sys.FileId>
         }
     }
     .Some(identity(stat))
-}
-
-priv fn targetId(path: str) -> std.sys.FileId needs { std.sys.Fs } fails { std.sys.IoError } {
-    let stat = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?
-    identity(stat)
 }
 
 priv fn identity(stat: std.sys.Stat) -> std.sys.FileId {

@@ -155,11 +155,6 @@ priv fn captureTerminalPreference(path: haoshoku_files.SettingPath, before: [u8]
     capture
 }
 
-priv fn configureXdgTerminalPreference(preferencePath: str, desktopEntry: str) -> bool
-    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
-    configureXdgTerminalPreferenceWithInfo(preferencePath, desktopEntry, { _ => () })? is .Some(true)
-}
-
 priv fn configureXdgTerminalPreferenceWithInfo(preferencePath: str, desktopEntry: str, info: str -> ()) -> Option<bool>
     needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
     std.sys.Fs.make_dir_all(haoshoku_files.settingParent(preferencePath)?)?
