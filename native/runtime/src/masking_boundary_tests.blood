@@ -121,3 +121,26 @@ test "a list pair with differing quotes withholds in either order" {
         check_mask("[$flag--token$flag, ${flag}SYNTH_VAL$flag]\nReady", "[$flag--token$flag, [REDACTED]\nReady", ["SYN", "VAL"])
     }
 }
+
+test "a serialized JSON key hides its value at any escape depth" {
+    for slash in ["\\", "\\\\\\"] {
+        for quote in ["\"", "'"] {
+            let q = "$slash$quote"
+            for key in ["token", "password", "DB_PASSWORD"] {
+                for gap in ["", " "] {
+                    check_mask("{$q$key$q:$gap${q}SYNTH_VAL$q}\nReady", "{$q$key$q:$gap[REDACTED]\nReady", ["SYN", "VAL"])
+                    check_mask("{$q$key$q:$gap${q}first\nSYNTH_VAL$q}", "{$q$key$q:$gap[REDACTED]$MASK_NOTICE", ["fir", "SYN", "VAL"])
+                }
+            }
+            // Escaped quotes around a pair do not show which one ends it.
+            check_mask("[$q--token$q,${q}SYNTH_VAL$q]\nReady", "[$q--token$q,[REDACTED]$MASK_NOTICE", ["SYN", "VAL"])
+        }
+    }
+    check_mask("{\\\"token\\\":12345,\\\"ok\\\":1}\nReady", "{\\\"token\\\":[REDACTED]\nReady", ["123", "345"])
+}
+
+test "serialized JSON without a private key stays readable" {
+    for line in ["{\\\"name\\\":\\\"a b\\\",\\\"ok\\\":1}", "{\\\"tokenizer\\\":\\\"a\\\"}", "the \\\"token\\\" field", "C:\\token\\file"] {
+        check_mask("$line\nReady", "$line\nReady", [])
+    }
+}
