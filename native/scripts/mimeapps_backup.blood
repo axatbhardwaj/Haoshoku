@@ -1,0 +1,91 @@
+namespace haoshoku_scripts
+
+priv fn mimeBackupWarning(warn: str -> (), message: str) -> bool {
+    warn(message)
+    false
+}
+
+priv fn refuseMimeCheckoutLink(path: str, target: str, warn: str -> ()) -> bool {
+    mimeBackupWarning(warn, "Leaving linked checkout file $path and its target $target untouched.")
+}
+
+priv fn captureMimeappsBackup(liveFile: str, repoFile: str, isOmarchy: bool,
+    warn: str -> (), success: str -> ()) -> bool
+    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let .Some(live) = haoshoku_files.inspectPresentSettingPath(liveFile)? else {
+        warn("No live mimeapps.list found at $liveFile — skipping")
+        return true
+    }
+    let .Live(liveStat) = live.state else {
+        return mimeBackupWarning(warn, "Could not read live mimeapps.list at $liveFile (link target ${live.target} is missing).")
+    }
+    let entry = haoshoku_files.settingEntry(repoFile)?
+    let linked = entry is .Some(stat) && stat.kind is .Symlink
+    // Checkout links are resolved only for comparison, including links to existing backups.
+    let target = if linked {
+        std.sys.Fs.resolve(repoFile) catch {
+            std.sys.IoError { .. } => return refuseMimeCheckoutLink(repoFile, std.sys.Fs.read_link(repoFile)?, warn),
+        }
+    } else { repoFile.clone() }
+    let repoStat: Option<std.sys.Stat> = if linked { .Some(haoshoku_files.followSettingPath(target)?) } else { entry }
+    let before = if repoStat is .Some(stat) {
+        if haoshoku_files.sameSettingEntry(liveStat, stat) {
+            return mimeBackupWarning(warn, "Refusing to back up mimeapps.list because $liveFile and $repoFile resolve to the same file")
+        }
+        if !(stat.kind is .File) {
+            if linked { return refuseMimeCheckoutLink(repoFile, target, warn) }
+            fail std.sys.io(.Invalid, repoFile)
+        }
+        haoshoku_files.readSettingFile(target, stat)?
+    } else { [] }
+
+    let liveBytes = haoshoku_files.settingBytes(live)?
+    let cleaned = withoutRetiredDesktopAppHandlers(liveBytes)
+    let desired = if isOmarchy { cleaned }
+        else { withDefaultHandler(cleaned, b"inode/directory", defaultHandler(before, b"inode/directory")) }
+
+    if linked {
+        if before == desired { return true }
+        return refuseMimeCheckoutLink(repoFile, target, warn)
+    }
+    if repoStat is .Some(stat) {
+        if (haoshoku_files.settingMode(stat) & 0o222) == 0 && before != desired {
+            return mimeBackupWarning(warn, "Could not back up to $repoFile: checkout file is read-only.")
+        }
+    } else {
+        std.sys.Fs.make_dir_all(haoshoku_files.settingParent(repoFile)?)?
+    }
+
+    let options = haoshoku_files.SettingOptions {
+        publication: .SwapOrInPlaceForLink,
+        backup: .None,
+        freshMode: (haoshoku_files.settingMode(liveStat) & 0o666) | 0o200,
+    }
+    let outcome = haoshoku_files.updateSetting(repoFile, options) { input =>
+        if input.location.kind is .Live && input.before == desired { .None } else { .Some(desired.clone()) }
+    }?
+    match outcome {
+        .Unchanged => true,
+        .Written { splitHardLinks, .. } => {
+            if splitHardLinks {
+                warn("Replaced $repoFile. The other name still holds the old content and is no longer linked to this file.")
+            }
+            success("mimeapps.list backed up to configs/mimeapps/")
+            true
+        },
+        .Denied { .. } => mimeBackupWarning(warn, "Could not back up to $repoFile: checkout file is read-only."),
+        .Refused(refusal) => mimeBackupWarning(warn, "Could not back up to $repoFile (refused path ${refusal.path})."),
+        .ChangedSinceRead { .. } => mimeBackupWarning(warn, "Could not back up to $repoFile because it changed during backup."),
+        .WriteFailed { kind, .. } => mimeBackupWarning(warn, "Could not write $repoFile (${kind.message()})."),
+    }
+}
+
+pub fn backupMimeappsConfig(home: str, projectRoot: str, isOmarchy: bool,
+    _info: str -> (), warn: str -> (), success: str -> ()) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let live = std.path.join(home, ".config/mimeapps.list")
+    let repo = std.path.join(projectRoot, "configs/mimeapps/mimeapps.list")
+    captureMimeappsBackup(live, repo, isOmarchy, warn, success) catch {
+        std.sys.IoError { path, kind } =>
+            mimeBackupWarning(warn, "Could not back up $live to $repo ($path: ${kind.message()})."),
+    }
+}
