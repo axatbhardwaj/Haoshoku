@@ -26,16 +26,37 @@ pub fn configureGhosttyWithInfo(home: str, projectRoot: str, xdgConfigHome: str,
     let config = std.path.join(paths.configDir, "config")
     let preference = paths.xdgTerminalPreference
     let capture = "${preference}.haoshoku-first-capture"
+    let desktop = "com.mitchellh.ghostty.desktop"
+    let refusal = desktopSettingRefusal(config)?
+    let preferenceRefusal = desktopSettingRefusal(preference)?
+    // The preference still replaces a single dangling link into a missing folder.
+    let skipPreference = if preferenceRefusal is .Some(reason) {
+        reason.reason is .InaccessibleFolder ||
+            (reason.reason is .BrokenChain && presentDesktopCompanion(preference, true)?.is_none())
+    } else { false }
+    if skipPreference && preferenceRefusal is .Some(reason) {
+        info("${desktopSettingNotice(preference, .Refused(reason.clone()))} Ghostty was not selected as the XDG terminal default.")
+        if refusal.is_none() && wouldActivateChain(reason, config)? { return }
+    }
+    if refusal is .Some(reason) && reason.reason is .InaccessibleFolder {
+        let notice = "Ghostty config $config was not installed. An inaccessible folder blocked access to ${reason.path}."
+        errdefer info(notice)
+        if skipPreference { info(notice); return }
+        checkDesktopCompanion(preference, capture)?
+        let selection = configureXdgTerminalPreferenceWithInfo(preference, desktop, info)?
+        info(if selection.is_some() { "$notice Ghostty is selected as the XDG terminal default." } else { notice })
+        return
+    }
     checkDesktopCompanion(config, preference, true)?
     checkDesktopCompanion(config, capture, true)?
-    checkDesktopCompanion(preference, capture)?
-    let copied = if desktopSettingRefusal(config)? is .Some(refusal) {
+    checkDesktopCompanion(preference, capture, skipPreference)?
+    let copied = if refusal is .Some(refusal) {
         let blocked = wouldActivateChain(refusal, preference)? || wouldActivateChain(refusal, capture)?
         info(desktopSettingNotice(config, .Refused(refusal)))
         if blocked { return }
         DesktopAssetCopy.ReadOnly
     } else { copyDesktopAssetWithInfo(source, config, info)? }
-    if configureXdgTerminalPreferenceWithInfo(preference, "com.mitchellh.ghostty.desktop", info)? {
+    if !skipPreference && configureXdgTerminalPreferenceWithInfo(preference, desktop, info)? is .Some(true) {
         info("Set Ghostty as the XDG terminal default.")
     }
     if !(copied is .ReadOnly) { info("Configured Ghostty.") }
