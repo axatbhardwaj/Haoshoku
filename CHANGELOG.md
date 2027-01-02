@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+Includes security and privacy fixes, please update.
+
+- Fix gaming workspace Steam shutdown signal handling during launch.
+- Accept T3 Code service protocol v4 and preserve custom Tailscale Serve ports.
+- Pin Bun 1.5.0 across CI and release workflows.
+
 ## 13.5.0 - 2026-12-20
 
 - Update Brave Origin streaming overlays to four active apps: add `FanCode` on
