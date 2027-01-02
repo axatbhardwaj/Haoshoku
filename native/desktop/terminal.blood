@@ -90,7 +90,12 @@ priv fn copyDesktopAsset(source: str, dest: str) -> (DesktopAssetCopy, Vec<str>)
             return (.ReadOnly, [desktopSettingNotice(dest, .ChangedSinceRead { target: path.target.clone(), backup: .None })])
         }
         let publication: haoshoku_files.SettingDestination = if path.state is .BrokenLink(_) { .CreateLinkedTarget } else { .Target }
-        haoshoku_files.publishSettingBytes(path, b"", bytes, .Some(haoshoku_files.settingMode(shipped)), publication)?
+        haoshoku_files.publishSettingBytes(path, b"", bytes, .Some(haoshoku_files.settingMode(shipped)), publication) catch {
+            std.sys.IoError { kind, path: failed } => {
+                if !(kind is .Exists || kind is .WouldBlock) { fail std.sys.io(kind, failed) }
+                return (.ReadOnly, [desktopSettingNotice(dest, .ChangedSinceRead { target: path.target.clone(), backup: .None })])
+            },
+        }
         return (.Changed, [])
     }
     match outcome {
@@ -152,27 +157,27 @@ priv fn captureTerminalPreference(path: haoshoku_files.SettingPath, before: [u8]
 
 priv fn configureXdgTerminalPreference(preferencePath: str, desktopEntry: str) -> bool
     needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
-    configureXdgTerminalPreferenceWithInfo(preferencePath, desktopEntry, { _ => () })?
+    configureXdgTerminalPreferenceWithInfo(preferencePath, desktopEntry, { _ => () })? is .Some(true)
 }
 
-priv fn configureXdgTerminalPreferenceWithInfo(preferencePath: str, desktopEntry: str, info: str -> ()) -> bool
+priv fn configureXdgTerminalPreferenceWithInfo(preferencePath: str, desktopEntry: str, info: str -> ()) -> Option<bool>
     needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
     std.sys.Fs.make_dir_all(haoshoku_files.settingParent(preferencePath)?)?
     let path = haoshoku_files.inspectSettingPath(preferencePath)?
     let linked = if path.entry is .Some(entry) { entry.kind is .Symlink } else { false }
     let .Some(before) = haoshoku_files.readSetting(path)? else {
         info(desktopReadOnlyMessage(preferencePath))
-        return false
+        return .None
     }
     let selected = "# Terminal emulator preference order for xdg-terminal-exec\n"
     selected.push("# The first found and valid terminal will be used\n$desktopEntry\n")
     let needsChange = std.bytes.cmp(before, selected) != .Equal
     if !haoshoku_files.settingWritable(path)? {
         if needsChange { info(desktopReadOnlyMessage(preferencePath)) }
-        return false
+        return if needsChange { .None } else { .Some(false) }
     }
     let capture = captureTerminalPreference(path, before)?
-    if !needsChange { return false }
+    if !needsChange { return .Some(false) }
     let mode: Option<u32> = if path.state is .Live(existing) {
         if capture.state is .Live(_) && haoshoku_files.settingBytes(capture)? != before {
             let stamp = std.sys.Clock.wall().ns / 1000000
@@ -184,5 +189,5 @@ priv fn configureXdgTerminalPreferenceWithInfo(preferencePath: str, desktopEntry
     let publication: haoshoku_files.SettingDestination = if linked { .ReplaceLink } else { .Target }
     haoshoku_files.publishSettingBytes(path, before, selected, mode, publication)?
     if !linked && haoshoku_files.settingHasHardLinks(path) { info(desktopHardLinkWarning(preferencePath)) }
-    true
+    .Some(true)
 }
