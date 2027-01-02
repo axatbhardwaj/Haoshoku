@@ -37,7 +37,7 @@ test "pinned bootstrap verifies curl flags, private 0600 file, bash timeout 0, c
                 }
                 if argv[1] == "--version" { return haoshoku_runtime.Outcome { code: 0 } }
                 probeOut(argv[3], ProbeReplies {})
-            }, { msg => errors.push(msg.clone()) }, { msg => successes.push(msg.clone()) })
+            }, { _ => () }, { msg => errors.push(msg.clone()) }, { msg => successes.push(msg.clone()) })
         assert errors.is_empty() && successes.len() == 1 && !installerPath.is_empty()
         assert (try std.sys.Fs.lstat(std.path.parent(installerPath) ?? "")) is .Err(_)
         assertClean(calls, errors, successes)
@@ -45,7 +45,7 @@ test "pinned bootstrap verifies curl flags, private 0600 file, bash timeout 0, c
         let rerunCalls: Vec<RecordedCall> = []
         assert configureHermesRelay(inputs, whichNone,
             { argv, opts => handleReadOnly(argv, opts, fx.python, ProbeReplies {}, mut rerunCalls) },
-            { _ => assert false }, { _ => () })
+            { _ => assert false }, { _ => assert false }, { _ => () })
         assert rerunCalls.len() == 4
     }
 }
@@ -62,7 +62,7 @@ test "missing curl or bash fails with install guidance before creating cache dir
                 configureHermesRelay(baseInputs(fx),
                     { cmd => if cmd == missing { .None } else { whichTools(cmd) } },
                     { argv, opts => calls.push(RecordedCall { argv: argv.clone(), options: opts.clone() }); haoshoku_runtime.Outcome { code: 0 } },
-                    { msg => errors.push(msg.clone()) }, { _ => assert false })
+                    { _ => assert false }, { msg => errors.push(msg.clone()) }, { _ => assert false })
             }
             assert !ok && calls.is_empty() && errors.len() == 1
             assert (try std.sys.Fs.lstat(std.path.join(fx.hermesHome, ".cache"))) is .Err(_)
@@ -101,7 +101,7 @@ test "partial download, symlink, curl timeout/failure, bash failure, and missing
                     }
                     if argv[0] == "/mock/bash" { bashCalled = true; return noisyOut(if mode == "bash-fail" { 1 } else { 0 }) }
                     haoshoku_runtime.Outcome { code: 0 }
-                }, { msg => errors.push(msg.clone()) }, { _ => assert false })
+                }, { _ => () }, { msg => errors.push(msg.clone()) }, { _ => assert false })
             assert errors.len() == 1 && !stageDir.is_empty() && (try std.sys.Fs.lstat(stageDir)) is .Err(_)
             if mode == "empty" || mode == "symlink" || mode == "timeout" || mode == "curl-exit-28" || mode == "curl-fail" { assert !bashCalled }
             if mode == "timeout" || mode == "curl-exit-28" {
@@ -116,7 +116,7 @@ test "partial download, symlink, curl timeout/failure, bash failure, and missing
                     if argv[0] == "/mock/bash" { writeFileMode(hermesBin, "#!/bin/sh\n", 0o755) catch { _ => assert false }; return haoshoku_runtime.Outcome { code: 0 } }
                     if argv[1] == "--version" { return haoshoku_runtime.Outcome { code: 0 } }
                     probeOut(argv[3], ProbeReplies {})
-                }, { _ => assert false }, { _ => () })
+                }, { _ => () }, { _ => assert false }, { _ => () })
         }
     }
 }
@@ -144,7 +144,7 @@ test "invalid runtime lock, invalid UTF-8, lone surrogate, unreadable 0000 lock,
             let errors: Vec<str> = []
             assert !configureHermesRelay(baseInputs(fx), whichTools,
                 { argv, opts => calls.push(RecordedCall { argv: argv.clone(), options: opts.clone() }); haoshoku_runtime.Outcome { code: 0 } },
-                { msg => errors.push(msg.clone()) }, { _ => assert false })
+                { _ => assert false }, { msg => errors.push(msg.clone()) }, { _ => assert false })
             assert calls.is_empty() && errors.len() == 1 && errors[0].contains(lockPath)
             assert std.sys.Fs.read(lockPath)? == raw
             assert (try std.sys.Fs.lstat(std.path.join(fx.hermesHome, ".cache"))) is .Err(_)
@@ -224,7 +224,7 @@ test "absent HERMES_HOME creates missing parent and stage directories with 0700"
                         return haoshoku_runtime.Outcome { code: 0 }
                     }
                     noisyOut(1)
-                }, { msg => errors.push(msg.clone()) }, { _ => assert false })
+                }, { _ => () }, { msg => errors.push(msg.clone()) }, { _ => assert false })
         }
         assert !ok && errors.len() == 1 && stageDir.starts_with("$cacheDir/hermes-install-")
         assert (try std.sys.Fs.lstat(stageDir)) is .Err(_)
