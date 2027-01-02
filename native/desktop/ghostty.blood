@@ -28,13 +28,9 @@ pub fn configureGhosttyWithInfo(home: str, projectRoot: str, xdgConfigHome: str,
     let capture = "${preference}.haoshoku-first-capture"
     let desktop = "com.mitchellh.ghostty.desktop"
     let refusal = desktopSettingRefusal(config)?
-    let preferenceRefusal = desktopSettingRefusal(preference)?
-    // The preference still replaces a single dangling link into a missing folder.
-    let skipPreference = if preferenceRefusal is .Some(reason) {
-        reason.reason is .InaccessibleFolder ||
-            (reason.reason is .BrokenChain && presentDesktopCompanion(preference, true)?.is_none())
-    } else { false }
-    if skipPreference && preferenceRefusal is .Some(reason) {
+    let preferenceRefusal = terminalPreferenceRefusal(preference)?
+    let skipPreference = preferenceRefusal.is_some()
+    if preferenceRefusal is .Some(reason) {
         info("${desktopSettingNotice(preference, .Refused(reason.clone()))} Ghostty was not selected as the XDG terminal default.")
         if refusal.is_none() && wouldActivateChain(reason, config)? { return }
     }
