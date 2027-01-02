@@ -1,0 +1,334 @@
+namespace haoshoku_omarchy
+
+@derive(Copy)
+pub struct GamingPolicy { pub steamAutostart: bool = true, pub omakadeAutostart: bool = false }
+@derive(Copy)
+pub enum GamingUpdate { Steam(bool), Omakade(bool) }
+@derive(Copy)
+pub struct GamingSyncResult { pub changed: bool, pub skipped: bool, pub ok: bool }
+
+/// The adapter owns filesystem publication and backups. It may permit
+/// read-only replacement only when the edit accepts the observed bytes.
+pub struct GamingFileRequest {
+    pub path: str,
+    pub replaceLink: bool,
+    pub allowReadOnlyOwned: bool,
+    pub backup: haoshoku_files.SettingBackup,
+    pub freshMode: u32,
+    pub modeCeiling: Option<u32>,
+}
+
+priv const LEGACY_OMAKADE_AUTOSTART_LINE: str = r#"o.exec_on_start("haoshoku-special-workspace numbered-login 2 omakade")"#
+priv const STEAM_ANCHOR: str = "-- Steam lives in special:steam"
+priv const KDECONNECT_AUTOSTART: str = r#"o.exec_on_start("/usr/bin/kdeconnectd")"#
+
+priv fn gamingConfigPath(home: str) -> str { std.path.join(home, ".config/haoshoku/gaming.json") }
+
+@derive(Copy)
+priv struct GamingField { start: u64, end: u64, value: Option<bool> }
+
+priv struct GamingConfigFields {
+    steam: Option<GamingField> = .None,
+    omakade: Option<GamingField> = .None,
+    insert: u64,
+    nonempty: bool = false,
+}
+
+priv fn gamingConfigFields(text: str) -> Option<GamingConfigFields> fails { std.json.Bad } {
+    let document = std.json.Cursor.new(text)
+    let .Some(fields) = document.next_doc()? else { return .None }
+    if !document.at_end() || fields.kind()? != .Object { return .None }
+
+    let start = std.json.skip_ws(text, 0)
+    let found = GamingConfigFields { insert: start + 1 }
+    while fields.next_field()? is .Some(field) {
+        let end = start + fields.offset()
+        found.insert = end
+        found.nonempty = true
+        let isSteam = field.key_eq("steamAutostart")
+        if isSteam || field.key_eq("omakadeAutostart") {
+            let value = try field.value.as_bool()
+            let entry = GamingField { start: end - field.value.raw()?.len(), end, value: value.ok() }
+            if isSteam { found.steam = .Some(entry) } else { found.omakade = .Some(entry) }
+        }
+    }
+    // Only the effective occurrence determines the type, as in JSON.parse.
+    for field in [found.steam, found.omakade] {
+        if field is .Some(entry) && entry.value.is_none() { return .None }
+    }
+    .Some(found)
+}
+
+priv fn gamingPolicy(update: Option<GamingUpdate>, steam: Option<GamingField> = .None,
+    omakade: Option<GamingField> = .None) -> GamingPolicy {
+    let policy = GamingPolicy {}
+    if steam is .Some(field) { policy.steamAutostart = field.value ?? policy.steamAutostart }
+    if omakade is .Some(field) { policy.omakadeAutostart = field.value ?? policy.omakadeAutostart }
+    match update {
+        .Some(.Steam(enabled)) => policy.steamAutostart = enabled,
+        .Some(.Omakade(enabled)) => policy.omakadeAutostart = enabled,
+        .None => (),
+    }
+    policy
+}
+
+priv fn newGamingConfig(policy: GamingPolicy) -> str {
+    let steam = policy.steamAutostart
+    let omakade = policy.omakadeAutostart
+    "{\n  \"steamAutostart\": $steam,\n  \"omakadeAutostart\": $omakade\n}\n"
+}
+
+priv fn patchGamingConfig(text: str, fields: GamingConfigFields, update: Option<GamingUpdate>) -> str {
+    let policy = gamingPolicy(update, fields.steam, fields.omakade)
+    let missing: Vec<str> = []
+    if fields.steam.is_none() { missing.push("\"steamAutostart\":${policy.steamAutostart}") }
+    if fields.omakade.is_none() { missing.push("\"omakadeAutostart\":${policy.omakadeAutostart}") }
+    let patched = text.clone()
+    if !missing.is_empty() {
+        let at = fields.insert
+        let comma = if fields.nonempty { "," } else { "" }
+        patched = "${text[..at]}$comma${std.text.join(missing, ",")}${text[at..]}"
+    }
+    // Insertion follows every existing value, so its original span still works.
+    let replace = match update {
+        .Some(.Steam(enabled)) => (fields.steam, enabled),
+        .Some(.Omakade(enabled)) => (fields.omakade, enabled),
+        .None => return patched,
+    }
+    let .Some(field) = replace.0 else { return patched }
+    let enabled = replace.1
+    if field.value == .Some(enabled) { return patched }
+    "${patched[..field.start]}$enabled${patched[field.end..]}"
+}
+
+priv enum GamingEdit { Unchanged, Missing, Invalid, Write(Vec<u8>) }
+
+priv fn planGamingConfig(input: haoshoku_files.SettingInput, update: Option<GamingUpdate>) -> GamingEdit {
+    if input.location.kind != .Live {
+        return .Write(std.bytes.of_str(newGamingConfig(gamingPolicy(update))))
+    }
+    let text = std.text.from_utf8(input.before) catch { std.Malformed { .. } => return .Invalid }
+    let .Some(fields) = (gamingConfigFields(text) ?? .None) else { return .Invalid }
+    let patched = patchGamingConfig(text, fields, update)
+    let mode = input.location.mode ?? 0o600
+    if patched == text && (mode & 0o600) == mode { return .Unchanged }
+    .Write(std.bytes.of_str(patched))
+}
+
+fn readGamingConfig(home: str, log: str -> ()) -> Option<GamingPolicy> needs { std.sys.Fs } {
+    let path = gamingConfigPath(home)
+    let policy = try {
+        let .Some(setting) = haoshoku_files.inspectPresentSettingPath(path)? else { return .Some(GamingPolicy {}) }
+        let .Live(stat) = setting.state else { return .Some(GamingPolicy {}) }
+        if (haoshoku_files.settingMode(stat) & 0o444) == 0 { fail std.sys.io(.Denied, setting.target) }
+        let text = std.text.from_utf8(haoshoku_files.settingBytes(setting)?)?
+        if gamingConfigFields(text)? is .Some(fields) {
+            Option<GamingPolicy>.Some(gamingPolicy(.None, fields.steam, fields.omakade))
+        } else { .None }
+    } catch {
+        std.sys.IoError { path: failed, kind } => {
+            log("Could not read $path ($failed: ${kind.message()}).")
+            return .None
+        },
+        std.Malformed { .. } | std.json.Bad { .. } => .None,
+    }
+    if policy.is_none() { log("Invalid $path. Expected a UTF-8 JSON object with boolean autostart settings.") }
+    policy
+}
+
+fn isOwnWorkspacesLua(before: [u8]) -> bool {
+    std.bytes.starts_with(before, b"-- Haoshoku workspace")
+}
+
+fn applyGamingAutostartToText(before: [u8], policy: GamingPolicy) -> Vec<u8> {
+    let size = before.len()
+    let newline: [u8] = if std.bytes.find(before, 0, size, b"\r\n") < size { b"\r\n" } else { b"\n" }
+    let lines: Vec<(u64, u64)> = []
+    let steamAnchor: Option<u64> = .None
+    let kdeAnchor: Option<u64> = .None
+    let start: u64 = 0
+    let trailing = false
+    while start < size {
+        let end = start
+        while end < size && before[end] != 10 && before[end] != 13 { end += 1 }
+        let line = before[start..end]
+        // Decode only for matching. All kept lines are copied from the original bytes.
+        let trimmed = if (try std.text.from_utf8(line.to_vec())).ok() is .Some(text) { doctorTrimOutput(text) } else { "" }
+        if trimmed != haoshoku_shared.STEAM_AUTOSTART_LINE &&
+            trimmed != haoshoku_shared.OMAKADE_AUTOSTART_LINE && trimmed != LEGACY_OMAKADE_AUTOSTART_LINE {
+            lines.push((start, end))
+            if steamAnchor.is_none() && std.bytes.starts_with(line, STEAM_ANCHOR) { steamAnchor = .Some(lines.len()) }
+            if kdeAnchor.is_none() && trimmed == KDECONNECT_AUTOSTART { kdeAnchor = .Some(lines.len()) }
+        }
+        trailing = end < size
+        start = if end + 1 < size && before[end] == 13 && before[end + 1] == 10 { end + 2 } else { end + 1 }
+    }
+
+    let after: Vec<u8> = []
+    let anchor = steamAnchor ?? (kdeAnchor ?? lines.len())
+    let first = true
+    for index in 0..=lines.len() {
+        if index == anchor {
+            if policy.steamAutostart {
+                appendGamingLine(mut after, haoshoku_shared.STEAM_AUTOSTART_LINE, newline, mut first)
+            }
+            if policy.omakadeAutostart {
+                appendGamingLine(mut after, haoshoku_shared.OMAKADE_AUTOSTART_LINE, newline, mut first)
+            }
+        }
+        if index < lines.len() {
+            let (left, right) = lines[index]
+            appendGamingLine(mut after, before[left..right], newline, mut first)
+        }
+    }
+    if trailing { for byte in newline { after.push(byte) } }
+    after
+}
+
+priv fn appendGamingLine(mut after: Vec<u8>, line: [u8], newline: [u8], mut first: bool) {
+    if !first { for byte in newline { after.push(byte) } }
+    for byte in line { after.push(byte) }
+    first = false
+}
+
+priv fn gamingLinkedLabel(path: str, target: str) -> str {
+    if path == target { path.clone() } else { "$path (link to $target)" }
+}
+
+priv fn gamingStop(ok: bool) -> GamingSyncResult {
+    GamingSyncResult { changed: false, skipped: true, ok }
+}
+
+priv fn runGamingEdit(request: GamingFileRequest, folder: str, folderMode: u32, skipBrokenChain: bool,
+    plan: haoshoku_files.SettingInput -> GamingEdit,
+    updateFile: (GamingFileRequest, haoshoku_files.SettingInput -> Option<Vec<u8>>) -> haoshoku_files.SettingResult,
+    log: str -> ()) -> GamingSyncResult {
+    let path = request.path
+    let label = path.clone()
+    let sawInput = false
+    let isLink = false
+    let skipped = false
+    let failure = ""
+    let write = updateFile(request, { input =>
+        sawInput = true
+        isLink = input.location.isLink
+        if isLink { label = gamingLinkedLabel(path, input.location.target) }
+        let mode = input.location.mode ?? 0o600
+        if input.location.kind is .Live && (mode & 0o444) == 0 {
+            failure = "Could not read $label. Check file permissions."
+            return .None
+        }
+        match plan(input) {
+            .Unchanged => .None,
+            .Missing => { skipped = true; .None },
+            .Invalid => { failure = "Invalid $label. Expected a UTF-8 JSON object with boolean autostart settings."; .None },
+            .Write(after) => {
+                if (mode & 0o222) == 0 && !(request.allowReadOnlyOwned && isOwnWorkspacesLua(input.before)) {
+                    failure = "Skipped $label because it is read-only."
+                    return .None
+                }
+                if (folderMode & 0o222) == 0 {
+                    failure = "Skipped $label because its folder $folder is read-only."
+                    return .None
+                }
+                .Some(after)
+            },
+        }
+    })
+
+    match write {
+        .Unchanged => {
+            if !failure.is_empty() { log(failure); return gamingStop(false) }
+            GamingSyncResult { changed: false, skipped, ok: true }
+        },
+        .Denied { target } => {
+            if !sawInput && target is .Some(name) { label = gamingLinkedLabel(path, name) }
+            log("Could not access $label. Check file and folder permissions.")
+            gamingStop(false)
+        },
+        .Refused(refused) => {
+            if skipBrokenChain && refused.reason is .BrokenChain { return gamingStop(true) }
+            let reason = match refused.reason {
+                .BrokenChain => "link chain ends at a missing file",
+                .Loop => "symbolic link loop",
+                .InaccessibleFolder => "folder cannot be accessed",
+                .NotRegularFile => "expected a regular file",
+                .BackupAlias => "path leads to a backup",
+            }
+            log("Skipped $path ($reason: ${refused.path}).")
+            gamingStop(false)
+        },
+        .ChangedSinceRead { target, backup } => {
+            if !sawInput { label = gamingLinkedLabel(path, target) }
+            if backup is .Some(saved) { log("Backed up $label to $saved.") }
+            log("Skipped $label because it changed during setup.")
+            gamingStop(false)
+        },
+        .WriteFailed { target, backup, kind } => {
+            if backup is .Some(saved) { log("Backed up $label to $saved.") }
+            log("Could not update $label ($target: ${kind.message()}).")
+            gamingStop(false)
+        },
+        .Written { backup, splitHardLinks, .. } => {
+            if backup is .Some(saved) { log("Backed up $label to $saved.") }
+            log("Updated $label.")
+            if splitHardLinks && !(isLink && request.replaceLink) {
+                log("Other hard links to $label still hold the old content and are no longer linked to this file.")
+            }
+            GamingSyncResult { changed: true, skipped: false, ok: true }
+        },
+    }
+}
+
+priv fn updateGamingConfig(home: str, update: Option<GamingUpdate>,
+    updateFile: (GamingFileRequest, haoshoku_files.SettingInput -> Option<Vec<u8>>) -> haoshoku_files.SettingResult,
+    log: str -> ()) -> bool needs { std.sys.Fs } {
+    let path = gamingConfigPath(home)
+    let folder = std.path.join(home, ".config/haoshoku")
+    let mode = try {
+        std.sys.Fs.make_dir_all(folder)?
+        haoshoku_files.settingMode(haoshoku_files.followSettingPath(folder)?)
+    } catch {
+        std.sys.IoError { path: failed, kind } => {
+            log("Could not update $path ($failed: ${kind.message()}).")
+            return false
+        },
+    }
+    let request = GamingFileRequest { path, replaceLink: true, allowReadOnlyOwned: false,
+        backup: .None, freshMode: 0o600, modeCeiling: .Some(0o600) }
+    runGamingEdit(request, folder, mode, false, { input => planGamingConfig(input, update) }, updateFile, log).ok
+}
+
+pub fn ensureGamingConfig(home: str,
+    updateFile: (GamingFileRequest, haoshoku_files.SettingInput -> Option<Vec<u8>>) -> haoshoku_files.SettingResult,
+    log: str -> ()) -> bool needs { std.sys.Fs } {
+    updateGamingConfig(home, .None, updateFile, log)
+}
+
+pub fn setGamingConfig(home: str, update: GamingUpdate,
+    updateFile: (GamingFileRequest, haoshoku_files.SettingInput -> Option<Vec<u8>>) -> haoshoku_files.SettingResult,
+    log: str -> ()) -> bool needs { std.sys.Fs } {
+    updateGamingConfig(home, .Some(update), updateFile, log)
+}
+
+pub fn syncDeployedGamingAutostart(home: str,
+    updateFile: (GamingFileRequest, haoshoku_files.SettingInput -> Option<Vec<u8>>) -> haoshoku_files.SettingResult,
+    log: str -> ()) -> GamingSyncResult needs { std.sys.Fs } {
+    let .Some(policy) = readGamingConfig(home, log) else { return gamingStop(false) }
+    let folder = std.path.join(home, ".config/hypr/haoshoku")
+    let path = std.path.join(folder, "workspaces.lua")
+    let mode = haoshoku_files.followSettingPath(folder) catch {
+        std.sys.IoError { kind, path: failed } => {
+            if kind is .NotFound { return gamingStop(true) }
+            log("Could not access $path ($failed: ${kind.message()}).")
+            return gamingStop(false)
+        },
+    }
+    let request = GamingFileRequest { path, replaceLink: true, allowReadOnlyOwned: true,
+        backup: .Versioned, freshMode: 0o666, modeCeiling: .None }
+    runGamingEdit(request, folder, haoshoku_files.settingMode(mode), true, { input =>
+        if input.location.kind != .Live { return .Missing }
+        let after = applyGamingAutostartToText(input.before, policy)
+        if after == input.before { .Unchanged } else { .Write(after) }
+    }, updateFile, log)
+}
