@@ -587,6 +587,23 @@ test "browser steps need hard links only to create a file" {
     }
 }
 
+test "browser profiles keep the permissions of an ordinary file" {
+    provide { std.sys.Host } {
+        for mode in [0o600u32, 0o640] {
+            let tmp = std.r#test.TempDir.new()?
+            defer tmp.close()?
+            let home = tmp.path().clone()
+            let path = "$home/.haoshoku.json"
+            browserFixture(path, "{\"deviceType\":\"pc\"}\n", mode)?
+            let step = configureChromiumProfiles(home, captureBrowserOriginal(home))
+            assert step.status is .Written && step.backup.is_none() && said(step) == SEEDED
+            assert std.sys.Fs.read_text(path)? == "{\"deviceType\":\"pc\",\"chromiumProfiles\":[$FLUX_JSON]}\n"
+            assert std.sys.Fs.lstat(path)?.kind is .File && std.sys.Fs.list(home)?.len() == 1
+            assert browserMode(path)? == mode
+        }
+    }
+}
+
 test "browser steps give new files the usual permissions" {
     provide { std.sys.Host } {
         let tmp = std.r#test.TempDir.new()?
