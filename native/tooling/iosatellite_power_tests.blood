@@ -121,7 +121,7 @@ priv fn powerTestRunWithLog(tmp: str, mut files: PowerTestFiles, input: PowerTes
     let busCalls = 0u64
     let ok = configureIosatellitePower(input.profile, tmp, { tool => tools.push(tool.clone()); tool != input.missingTool }, { argv, options, mode =>
         let command = argv[0]
-        if command != "sudo" || argv[2] == "systemd-analyze" {
+        if command != "sudo" || argv[2] == "timeout" {
             assert options.stdout is .Capture && options.stderr is .Quiet && mode is .OmitCapturedOutput
         }
         let step = calls.len()
@@ -130,8 +130,9 @@ priv fn powerTestRunWithLog(tmp: str, mut files: PowerTestFiles, input: PowerTes
             match command {
                 "sudo" => {
                     assert argv[0..2].to_vec() == ["sudo", "-n"]
-                    if argv[2] == "systemd-analyze" {
-                        assert argv[3..].to_vec() == ["cat-config", "systemd/logind.conf"] && files.live == .Some(POWER_TEST_CONTENT)
+                    if argv[2] == "timeout" {
+                        assert argv[2..].to_vec() == ["timeout", "--kill-after=5", "60", "systemd-analyze", "--no-pager", "cat-config", "systemd/logind.conf"]
+                        assert files.live == .Some(POWER_TEST_CONTENT)
                         input.cat.clone()
                     } else { powerTestRoot(mut files, argv[2..].to_vec(), tmp) }
                 },
@@ -197,10 +198,10 @@ test "iosatellite power installs the exact drop-in then verifies an unchanged re
         let tmp = std.r#test.TempDir.new()?
         defer tmp.close()?
         let files = PowerTestFiles { parent: false }
-        let probes = ["sudo systemd-analyze", "busctl", "busctl", "busctl", "systemd-inhibit"]
+        let probes = ["sudo timeout", "busctl", "busctl", "busctl", "systemd-inhibit"]
         let first = powerTestRun(tmp.path(), mut files)
         assert first.ok && files.parent && files.live == .Some(POWER_TEST_CONTENT) && files.pending.is_none()
-        assert first.tools == ["systemd-analyze", "busctl", "systemd-inhibit", "cmp", "stat", "head", "sudo", "chmod", "systemd-analyze"]
+        assert first.tools == ["systemd-analyze", "busctl", "systemd-inhibit", "cmp", "stat", "head", "sudo", "chmod", "timeout", "systemd-analyze"]
         assert first.calls[0..11].to_vec() == ["sudo test", "sudo test", "sudo test", "sudo test", "sudo test",
             "sudo install", "sudo test", "sudo test", "sudo install", "sudo head", "sudo chmod"]
         assert first.calls[11] == "sudo mv" && first.calls[12..].to_vec() == probes
@@ -298,6 +299,7 @@ test "iosatellite power accepts a valid inactive reply and refuses malformed or 
             haoshoku_runtime.Outcome { code: 0, stdout: "s \"ignor�\"" },
             haoshoku_runtime.Outcome { code: 0, stdout: "s \"ignore\" " },
             haoshoku_runtime.Outcome { code: 0, stdout: "s \"ignore\"", stdoutCapped: true },
+            haoshoku_runtime.Outcome { code: 0, stdout: "s \"ignore\"", stderrCapped: true },
             haoshoku_runtime.Outcome { code: 1, stdout: "s \"ignore\"" },
             haoshoku_runtime.Outcome { code: 0, signal: 15 },
             haoshoku_runtime.Outcome { code: 0, timedOut: true },
@@ -322,11 +324,32 @@ test "iosatellite power checks inhibitor word boundaries and rejects incomplete 
             if owns { assert result.warnings[0].contains("owns handle-lid-switch") && result.warnings[0].ends_with(POWER_TEST_REVERT) }
         }
         for out in [haoshoku_runtime.Outcome { code: 0, stdout: "handle-lid-switch", stdoutCapped: true },
+            haoshoku_runtime.Outcome { code: 0, stderrCapped: true },
             haoshoku_runtime.Outcome { code: 1 }, haoshoku_runtime.Outcome { code: 0, signal: 15 },
             haoshoku_runtime.Outcome { code: 0, timedOut: true }] {
             let refused = powerTestRun(tmp.path(), mut files, PowerTestInput { inhibitors: out.clone() })
             assert !refused.ok && refused.warnings.len() == 1 && refused.warnings[0].ends_with(POWER_TEST_REVERT)
         }
+    }
+}
+
+test "iosatellite power gives each live lid probe thirty seconds" {
+    for command in ["busctl", "systemd-inhibit"] {
+        let reply = captureLidProbe([command.clone()], { argv, options, mode =>
+            assert argv == [command.clone()] && options.timeoutMs == 30_000
+            assert options.stdout is .Capture && options.stderr is .Quiet && mode is .OmitCapturedOutput
+            haoshoku_runtime.Outcome { code: 0, stdout: "complete output" }
+        })
+        assert reply == .Some("complete output")
+    }
+}
+
+test "iosatellite power rejects capped stderr from either live lid probe" {
+    for command in ["busctl", "systemd-inhibit"] {
+        let reply = captureLidProbe([command.clone()], { _, _, _ =>
+            haoshoku_runtime.Outcome { code: 0, stdout: "complete output", stderrCapped: true }
+        })
+        assert reply.is_none()
     }
 }
 
