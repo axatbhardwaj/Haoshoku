@@ -17,6 +17,20 @@ namespace haoshoku_runtime
 pub fn main() -> u8 {
     provide { std.sys.SystemStdio, std.sys.SystemProcess, std.sys.Net.Live, std.sys.Clock.Live, std.sys.SystemEnv,
         std.sys.SystemFs, std.os.Libc, std.sys.Tty.Live, std.sys.Poll.Live, std.sys.Signals.Live } {
+        if std.os.args()[0] == "select" {
+            return match promptSelect("OS", ["Arch / Omarchy", "Debian Server"], 1) {
+                .Chosen(index) => if index == 0 { 0 } else { 1 },
+                .Cancelled => 130,
+                .Unavailable => 2,
+            }
+        }
+        if std.os.args()[0] == "text" {
+            return match promptText("Name", "Sam") {
+                .Value(value) => if value == "Sam" { 0 } else if value == "René" { 1 } else { 2 },
+                .Cancelled => 130,
+                .Unavailable => 3,
+            }
+        }
         if std.os.args()[0] != "log" {
             let code: u8 = match promptUser("Continue?", true) {
                 .Accepted => 0,
@@ -121,6 +135,31 @@ class Records(unittest.TestCase):
                         self.assertTrue(select.select([master], [], [], 2)[0])
                         self.assertIn(b"Continue?", os.read(master, 512))
                         os.write(master, answer)
+                        self.assertEqual(child.wait(timeout=2), expected)
+                        self.assertEqual(termios.tcgetattr(slave), before)
+                    finally:
+                        if child.poll() is None:
+                            child.kill()
+
+    def test_line_prompts_restore_keyboard(self):
+        for mode, answers, expected in [
+            ("select", [b"0\r", b"1\r"], 0), ("select", [b"\r"], 1),
+            ("text", [b"\r"], 0), ("text", [" Renéx\x7f \r".encode()], 1),
+            ("select", [b"\x03"], 130), ("text", [b"\x04"], 130),
+        ]:
+            with self.subTest(mode=mode, answers=answers):
+                master, slave = self.terminal()
+                before = termios.tcgetattr(slave)
+                with sp.Popen([fixture, mode], cwd=work, stdin=slave, stderr=slave,
+                              start_new_session=True) as child:
+                    try:
+                        hint = b"2. Debian Server (default)" if mode == "select" else b"Name [Sam]"
+                        for answer in answers:
+                            output = b""
+                            while hint not in output:
+                                self.assertTrue(select.select([master], [], [], 2)[0])
+                                output += os.read(master, 512)
+                            os.write(master, answer)
                         self.assertEqual(child.wait(timeout=2), expected)
                         self.assertEqual(termios.tcgetattr(slave), before)
                     finally:
