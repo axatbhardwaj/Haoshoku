@@ -59,7 +59,7 @@ test "firewall works out its answers from the two lists and never mixes them" {
         (ufwStatusText("22 on tailscale0   ALLOW   Anywhere\n22   DENY   Anywhere"), "ufw deny 22\n$allow", "allow ipv4 tailscale0, deny ipv4 all", "deny unstated all, allow unstated tailscale0", false),
         ("Status: inactive\n", "$allow\nufw deny 22", "", "allow unstated tailscale0, deny unstated all", false),
         ("Status: inactive\n", "ufw deny 22\nufw limit 22", "", "deny unstated all, limit unstated all", true),
-        (ufwStatusText("22   REJECT   Anywhere\n22   LIMIT   Anywhere"), "(None)", "reject ipv4 all, limit ipv4 all", "", true),
+        (ufwStatusText("22   REJECT   Anywhere\n22 on tailscale01   LIMIT   Anywhere"), "(None)", "reject ipv4 all, limit ipv4 tailscale01", "", true),
         (ufwStatusText("22 on tailscale0   DENY   Anywhere\n22   REJECT   Anywhere"), "ufw deny 22", "deny ipv4 tailscale0, reject ipv4 all", "deny unstated all", false)] {
         let view = readFirewall(status, ufwAddedText(added), mut FirewallProfiles.new(), noUfwProfile)?
         assert std.text.join(ufwOrder(view.activeRules), ", ") == active && std.text.join(ufwOrder(view.savedRules), ", ") == saved
