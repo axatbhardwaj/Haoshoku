@@ -1,0 +1,199 @@
+namespace haoshoku_server
+
+test "executor digest validation, compose parity, fresh create, and managed read" {
+    provide { std.sys.Host } {
+        assert EXECUTOR_IMAGE == "ghcr.io/usefulsoftwareco/executor-selfhost:latest"
+        assert isValidExecutorDigest(TEST_EXEC_DIGEST)
+        assert !isValidExecutorDigest(EXECUTOR_IMAGE)
+        assert !isValidExecutorDigest("ghcr.io/usefulsoftwareco/executor-selfhost@sha256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA")
+        assert !isValidExecutorDigest("ghcr.io/usefulsoftwareco/executor-selfhost@sha256:aaaa")
+        assert !isValidExecutorDigest("ghcr.io/other/executor-selfhost@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+        let expectedCompose = "# Managed by Haoshoku; conflicting deployments are never adopted.\nservices:\n  executor:\n    image: $TEST_EXEC_DIGEST\n    container_name: executor-selfhost\n    restart: unless-stopped\n    ports:\n      - \"127.0.0.1:4788:4788\"\n    environment:\n      EXECUTOR_WEB_BASE_URL: \"$TEST_EXEC_ORIGIN\"\n    volumes:\n      - ./data:/data\n"
+        assert executorCompose(TEST_EXEC_ORIGIN, TEST_EXEC_DIGEST) == expectedCompose
+
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let dir = tmp.join("executor")?
+        assert readExecutorDeployment(dir, TEST_EXEC_ORIGIN, execDefaultOwner) is .Absent
+
+        let chownCalls: Vec<(str, u32, u32)> = []
+        let created = createExecutorDeployment(dir, TEST_EXEC_ORIGIN, TEST_EXEC_DIGEST, { p, u, g =>
+            chownCalls.push((p.clone(), u, g)); true
+        })
+        assert created is .Created
+        let dataDir = std.path.join(dir, "data")
+        assert chownCalls == [(dataDir.clone(), 65532u32, 65532u32)]
+        assert (std.sys.Fs.lstat(dir)?.mode.to_u32() & 0o777) == 0o755
+        assert (std.sys.Fs.lstat(dataDir)?.mode.to_u32() & 0o777) == 0o700
+        assert (std.sys.Fs.lstat(std.path.join(dir, "docker-compose.yml"))?.mode.to_u32() & 0o777) == 0o600
+        assert (std.sys.Fs.lstat(std.path.join(dir, "haoshoku-executor.json"))?.mode.to_u32() & 0o777) == 0o600
+        assert std.sys.Fs.read_text(std.path.join(dir, "docker-compose.yml"))? == expectedCompose
+        assert std.sys.Fs.read_text(std.path.join(dir, "haoshoku-executor.json"))? == "{\"version\":1,\"digest\":\"$TEST_EXEC_DIGEST\"}\n"
+
+        assert readExecutorDeployment(dir, TEST_EXEC_ORIGIN, execDefaultOwner) is .Conflict(_)
+        execPopulateData(dir)?
+        std.sys.write_text(std.path.join(dataDir, "data.db-wal"), "wal")?
+        std.sys.write_text(std.path.join(dataDir, "data.db-shm"), "shm")?
+        let state = readExecutorDeployment(dir, TEST_EXEC_ORIGIN, execDefaultOwner)
+        assert state is .Managed(d) && d == TEST_EXEC_DIGEST
+    }
+}
+
+test "read-only 0400 rerun never mutates or reads data and create catches mid-prep race" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let dir = tmp.join("ro-exec")?
+        execMakeManaged(dir)?
+        let dataDir = std.path.join(dir, "data")
+        let composePath = std.path.join(dir, "docker-compose.yml")
+        let recordPath = std.path.join(dir, "haoshoku-executor.json")
+        let secretPath = std.path.join(dataDir, "secret.key")
+        let cFd = std.sys.Fs.open(composePath, .ReadNonBlockNoFollow)?
+        defer std.sys.Fs.close(move cFd)?
+        let rFd = std.sys.Fs.open(recordPath, .ReadNonBlockNoFollow)?
+        defer std.sys.Fs.close(move rFd)?
+        let sFd = std.sys.Fs.open(secretPath, .ReadNonBlockNoFollow)?
+        defer std.sys.Fs.close(move sFd)?
+        std.sys.set_file_mode(cFd, 0o400)?
+        defer { std.sys.set_file_mode(cFd, 0o600) ?? () }
+        std.sys.set_file_mode(rFd, 0o400)?
+        defer { std.sys.set_file_mode(rFd, 0o600) ?? () }
+        std.sys.set_file_mode(sFd, 0o400)?
+        defer { std.sys.set_file_mode(sFd, 0o600) ?? () }
+
+        let before = execSnapshotTree(dir)?
+        let state = provide { NoDataReadFs(dataDir) } {
+            readExecutorDeployment(dir, TEST_EXEC_ORIGIN, execDefaultOwner)
+        }
+        assert state is .Managed(d) && d == TEST_EXEC_DIGEST
+        assert execSnapshotTree(dir)? == before
+
+        assert createExecutorDeployment(dir, TEST_EXEC_ORIGIN, TEST_EXEC_DIGEST, execChownOk) is .Failed(_)
+        let raceDir = tmp.join("race-exec")?
+        let raceData = std.path.join(raceDir, "data")
+        let chownCalled = false
+        let raceRes = provide { RaceDataFs(raceData) } {
+            createExecutorDeployment(raceDir, TEST_EXEC_ORIGIN, TEST_EXEC_DIGEST, { _, _, _ =>
+                chownCalled = true; true
+            })
+        }
+        assert raceRes is .Failed(_) && !chownCalled
+        assert std.sys.Fs.read_text(std.path.join(raceData, "secret.key"))? == "preserve-new-secret"
+        let chownFailDir = tmp.join("chown-fail")?
+        assert createExecutorDeployment(chownFailDir, TEST_EXEC_ORIGIN, TEST_EXEC_DIGEST, { _, _, _ => false }) is .Failed(_)
+    }
+}
+
+test "all 13 filesystem conflicts plus mode and utf8 errors preserve state untouched" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let kinds = [
+            "unmanaged", "empty", "partial", "compose", "marker", "unknown",
+            "data-symlink", "compose-symlink", "root-symlink", "ancestor-symlink",
+            "data-uid", "data-gid", "unknown-data", "data-mode", "owner-none", "compose-utf8",
+        ]
+        for kind in kinds {
+            let home = tmp.join(kind)?
+            std.sys.Fs.make_dir_all(home)?
+            let dir = std.path.join(home, "executor")
+            if kind == "empty" || kind == "unmanaged" {
+                std.sys.Fs.create_dir_mode(dir, 0o755)?
+                if kind == "unmanaged" {
+                    std.sys.write_text(std.path.join(dir, "docker-compose.yml"), "private-secret")?
+                }
+            } else {
+                execMakeManaged(dir)?
+                if kind == "root-symlink" {
+                    let real = std.path.join(home, "preserved")
+                    std.sys.Fs.rename(dir, real)?
+                    std.sys.Fs.symlink(real, dir)?
+                } else if kind == "ancestor-symlink" {
+                    let alias = std.path.join(home, "alias")
+                    std.sys.Fs.symlink(home, alias)?
+                    dir = std.path.join(alias, "executor")
+                } else if kind == "partial" {
+                    std.sys.Fs.rename(std.path.join(dir, "data"), std.path.join(home, "moved-data"))?
+                } else if kind == "compose" {
+                    let p = std.path.join(dir, "docker-compose.yml")
+                    std.sys.write_text(p, "${std.sys.Fs.read_text(p)?}\n# private-secret")?
+                } else if kind == "compose-utf8" {
+                    std.sys.Fs.write(std.path.join(dir, "docker-compose.yml"), [123u8, 255u8])?
+                } else if kind == "marker" {
+                    std.sys.write_text(std.path.join(dir, "haoshoku-executor.json"), "{bad")?
+                } else if kind == "unknown" {
+                    std.sys.write_text(std.path.join(dir, ".env"), "private-secret")?
+                } else if kind == "unknown-data" {
+                    std.sys.write_text(std.path.join(dir, "data/unexpected"), "private-secret")?
+                } else if kind == "data-symlink" {
+                    let p = std.path.join(dir, "data/data.db")
+                    let moved = std.path.join(home, "moved-db")
+                    std.sys.Fs.rename(p, moved)?
+                    std.sys.Fs.symlink(moved, p)?
+                } else if kind == "compose-symlink" {
+                    let p = std.path.join(dir, "docker-compose.yml")
+                    let moved = std.path.join(home, "moved-compose")
+                    std.sys.Fs.rename(p, moved)?
+                    std.sys.Fs.symlink(moved, p)?
+                } else if kind == "data-mode" {
+                    setMode(std.path.join(dir, "data"), 0o755)?
+                }
+            }
+            let before = execSnapshotTree(dir)?
+            let res = provide { NoDataReadFs(std.path.join(dir, "data")) } {
+                readExecutorDeployment(dir, TEST_EXEC_ORIGIN, { _ =>
+                    if kind == "data-uid" { .Some((1000u32, EXECUTOR_GID)) }
+                    else if kind == "data-gid" { .Some((EXECUTOR_UID, 1000u32)) }
+                    else if kind == "owner-none" { .None }
+                    else { .Some((EXECUTOR_UID, EXECUTOR_GID)) }
+                })
+            }
+            if kind == "marker" { assert res is .InvalidRecord(p) && p.ends_with("haoshoku-executor.json") }
+            else { assert res is .Conflict(msg) && !msg.contains("private-secret") }
+            assert execSnapshotTree(dir)? == before
+        }
+    }
+}
+
+test "invalid haoshoku-executor.json records including utf8, surrogates, and 0000 stay untouched" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let cases: Vec<(str, Vec<u8>)> = [
+            ("bad-utf8", [123u8, 34u8, 255u8, 34u8, 125u8]),
+            ("lone-surrogate", std.bytes.of_str("{\"version\":1,\"digest\":\"$TEST_EXEC_DIGEST\",\"note\":\"\\uD800\"}")),
+            ("dup-key", std.bytes.of_str("{\"version\":1,\"version\":1,\"digest\":\"$TEST_EXEC_DIGEST\"}")),
+            ("bad-version", std.bytes.of_str("{\"version\":2,\"digest\":\"$TEST_EXEC_DIGEST\"}")),
+            ("str-version", std.bytes.of_str("{\"version\":\"1\",\"digest\":\"$TEST_EXEC_DIGEST\"}")),
+            ("bad-digest", std.bytes.of_str("{\"version\":1,\"digest\":\"$EXECUTOR_IMAGE\"}")),
+            ("non-object", std.bytes.of_str("[]")),
+            ("trailing", std.bytes.of_str("{\"version\":1,\"digest\":\"$TEST_EXEC_DIGEST\"}{}")),
+        ]
+        for (label, raw) in cases {
+            let dir = tmp.join(label)?
+            execMakeManaged(dir)?
+            let recordPath = std.path.join(dir, "haoshoku-executor.json")
+            std.sys.Fs.write(recordPath, raw)?
+            let res = readExecutorDeployment(dir, TEST_EXEC_ORIGIN, execDefaultOwner)
+            assert res is .InvalidRecord(p) && p == recordPath
+            assert std.sys.Fs.read(recordPath)? == raw
+        }
+
+        let dir0 = tmp.join("unreadable-record")?
+        execMakeManaged(dir0)?
+        let rec0 = std.path.join(dir0, "haoshoku-executor.json")
+        let fd = std.sys.Fs.open(rec0, .ReadNonBlockNoFollow)?
+        defer std.sys.Fs.close(move fd)?
+        std.sys.set_file_mode(fd, 0o000)?
+        defer { std.sys.set_file_mode(fd, 0o600) ?? () }
+        let rootCanRead = (try std.sys.Fs.read(rec0)) is .Ok(_)
+        let res0 = if rootCanRead {
+            provide { DenyOpenFs(rec0) } { readExecutorDeployment(dir0, TEST_EXEC_ORIGIN, execDefaultOwner) }
+        } else {
+            readExecutorDeployment(dir0, TEST_EXEC_ORIGIN, execDefaultOwner)
+        }
+        assert res0 is .InvalidRecord(p) && p == rec0
+        assert (std.sys.Fs.lstat(rec0)?.mode.to_u32() & 0o777) == 0o000
+    }
+}
