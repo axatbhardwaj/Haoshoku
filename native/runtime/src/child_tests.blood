@@ -1,0 +1,144 @@
+namespace haoshoku_runtime
+
+// Made-up values only. Every three-character piece has to be gone, so a
+// partly masked value fails too.
+priv const ALPHA: str = "SYNTH_ALPHA_9X"
+priv const BETA: str = "SYNTH_BETA_7Q"
+
+priv fn checkHidden(text: str) {
+    for value in [ALPHA, BETA] {
+        for i in 0..value.len() - 2 { assert !text.contains(value[i..i + 3]) }
+    }
+}
+
+// Two writes with a pause usually reach the reader as two chunks.
+priv const WRITE: str = r#"printf %s "$FIRST"; sleep 0.02; printf %s "$SECOND""#
+
+// A real shell emits on one stream and reports on the other. Check both
+// returned streams, the whole saved record and everything printed later.
+priv fn checkChild(emit: str, first: str, second: str, masked: str, capped: bool = false)
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Stdio.CaptureControl, std.sys.Env, std.sys.Process,
+        std.sys.Clock, std.sys.Poll, std.sys.Signals, std.sys.Net }
+    fails { std.sys.IoError, std.Malformed } {
+    for stderr in [false, true] {
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close_quiet()
+        let run = startRunLog(temp.join("logs")?, std.time.Timestamp { ns: 0 }, Header {})
+        let before = std.sys.Fs.read_text(run.path)?
+        let route = if stderr { "emit >&2; echo Other ready" } else { "emit; echo Other ready >&2" }
+        let argv: Vec<str> = ["/bin/sh", "-c", "emit() { $emit; }; $route; exit 7"]
+        let result = run.command(argv, Options { ignoreInput: true, stdout: .Quiet, stderr: .Quiet,
+            env: .Some(["PATH=/usr/bin:/bin", "FIRST=$first", "SECOND=$second"]) })
+        let subject = if stderr { result.stderr.clone() } else { result.stdout.clone() }
+        let other = if stderr { result.stdout.clone() } else { result.stderr.clone() }
+        assert result.code == 7 && other == "Other ready\n"
+        assert result.stdoutCapped == (capped && !stderr) && result.stderrCapped == (capped && stderr)
+        let mark = if capped { "[output capped]\n" } else { "" }
+        // Short output reaches the caller unchanged, so this also
+        // proves that the child really emitted the private value.
+        if capped { assert subject == "$mark$masked" }
+        else { assert subject.contains(ALPHA) && redactLog(subject) == masked }
+
+        let command = "Command: ${std.json.encode(argv)}\nExit: 7\nDuration: ${result.elapsedMs} ms\n"
+        let streams = if stderr { "Stdout (last 50 lines):\nOther ready\nStderr:\n$mark$masked\n" }
+            else { "${mark}Stdout (last 50 lines):\n${std.text.trim_end(masked)}\nStderr:\nOther ready\n\n" }
+        assert std.sys.Fs.read_text(run.path)? == "$before$command$streams"
+
+        run.recordOutput("error", subject)
+        run.recordNextStep("repair", subject)
+        withProgress(subject, { => () })
+        run.finish(7)
+        let printed = std.sys.Stdio.Capture.stdout_text()?
+        assert printed.contains("2 failed commands/steps: [\"/bin/sh\"") && printed.contains("Next steps:\n  - ")
+        for text in [std.sys.Fs.read_text(run.path)?, printed, std.sys.Stdio.Capture.stderr_text()?] {
+            checkHidden(text.replace(run.path, ""))
+            assert text.contains("Earlier ready") && text.contains("[REDACTED]")
+        }
+    }
+}
+
+// Cut the first write inside the private value.
+priv fn checkLine(line: str, masked: str, stops: bool = false)
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Stdio.CaptureControl, std.sys.Env, std.sys.Process,
+        std.sys.Clock, std.sys.Poll, std.sys.Signals, std.sys.Net }
+    fails { std.sys.IoError, std.Malformed } {
+    let text = "Earlier ready\n$line\nLater ready\n"
+    let cut = (text.find(ALPHA) ?? 0) + 5
+    checkChild(WRITE, text[0..cut].clone(), text[cut..text.len()].clone(),
+        "Earlier ready\n$masked${if stops { MASK_NOTICE } else { "\nLater ready\n" }}")?
+}
+
+test "a real child's plain and JSON values stay private on either stream" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Capture,
+        std.sys.SystemProcess, std.sys.Net.Live, std.sys.Clock.Live,
+        std.sys.Poll.Live, std.sys.Signals.Live } {
+        checkLine("token=$ALPHA&$BETA;$ALPHA keep", "token=[REDACTED] keep")?
+        checkLine("{\"token\":\"$ALPHA\",\"user\":\"$BETA\"}", "{\"token\":[REDACTED]")?
+    }
+}
+
+test "a real child's NUL framed environment hides only its private fields" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Capture,
+        std.sys.SystemProcess, std.sys.Net.Live, std.sys.Clock.Live,
+        std.sys.Poll.Live, std.sys.Signals.Live } {
+        checkChild(r#"/usr/bin/env -i "STATE=Earlier ready" "$FIRST" "$SECOND" MODE=ready /usr/bin/env -0"#,
+            "API_TOKEN=$ALPHA $BETA", "DB_PASSWORD=$BETA",
+            "STATE=Earlier ready API_TOKEN=[REDACTED] DB_PASSWORD=[REDACTED] MODE=ready ")?
+    }
+}
+
+test "a real child's open quotes withhold the rest of that stream once" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Capture,
+        std.sys.SystemProcess, std.sys.Net.Live, std.sys.Clock.Live,
+        std.sys.Poll.Live, std.sys.Signals.Live } {
+        for value in ["\"$ALPHA\n$BETA", "\"$ALPHA\n$BETA\" keep", "'$ALPHA\n$BETA' keep", "\\\x1b[2K\"$ALPHA\n$BETA\\\" keep"] {
+            checkLine("password=$value", "password=[REDACTED]", true)?
+        }
+    }
+}
+
+test "a real child's interrupted terminal codes cannot uncover a value" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Capture,
+        std.sys.SystemProcess, std.sys.Net.Live, std.sys.Clock.Live,
+        std.sys.Poll.Live, std.sys.Signals.Live } {
+        for code in ["\x1b[31", "\x1b"] {
+            checkLine("Bearer$code $ALPHA keep", "Bearer[REDACTED] keep")?
+            checkLine("--token$code $ALPHA keep", "--token[REDACTED] keep")?
+        }
+    }
+}
+
+test "a real child's URL password stays private through an embedded at sign" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Capture,
+        std.sys.SystemProcess, std.sys.Net.Live, std.sys.Clock.Live,
+        std.sys.Poll.Live, std.sys.Signals.Live } {
+        checkLine("https://user:$ALPHA@$BETA@host.example/x keep", "https://[REDACTED]@host.example/x keep")?
+    }
+}
+
+test "a real child's private arguments vanish from saved and printed records" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Capture,
+        std.sys.SystemProcess, std.sys.Net.Live, std.sys.Clock.Live,
+        std.sys.Poll.Live, std.sys.Signals.Live } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close_quiet()
+        let flags: Vec<str> = ["--token", ALPHA, "--password=$ALPHA $BETA",
+            "--env=API_TOKEN=$ALPHA $BETA", "--independent"]
+        let run = startRunLog(temp.join("logs")?, std.time.Timestamp { ns: 0 }, Header { argv: flags.clone() })
+        let argv: Vec<str> = ["/bin/sh", "-c", r#"echo "$1 ${#2} ${#3} ${#4} $5"; exit 7"#, "child"]
+        for flag in flags { argv.push(flag.clone()) }
+        let result = execute(argv, Options { ignoreInput: true })
+        // The lengths prove that the child received the full values.
+        assert result.code == 7 && result.stdout == "--token 14 39 44 --independent\n"
+        run.recordCommand(argv, result)
+        run.finish(7)
+        let safe = r#""--token","[REDACTED]","--password=[REDACTED]","--env=API_TOKEN=[REDACTED]","--independent"]"#
+        let saved = std.sys.Fs.read_text(run.path)?
+        assert saved.contains("Argv: [$safe\n") && saved.contains("\"child\",$safe\nExit: 7\n")
+        let printed = std.sys.Stdio.Capture.stdout_text()?
+        assert printed.contains("\"child\",$safe. Log: ")
+        for text in [saved, printed] { checkHidden(text.replace(run.path, "")) }
+    }
+}
