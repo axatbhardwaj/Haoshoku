@@ -54,7 +54,6 @@ priv fn desktopHardLinkWarning(dest: str) -> str {
 }
 
 priv fn desktopReadOnlyMessage(path: str) -> str { "Skipped read-only $path; left it unchanged." }
-
 priv fn desktopChangedMessage(path: str) -> str { "Skipped $path because it changed during setup." }
 
 @derive(Copy)
@@ -62,13 +61,12 @@ priv enum DesktopAssetCopy { Changed, Unchanged, ReadOnly }
 
 priv fn copyDesktopAssetWithInfo(source: str, dest: str, info: str -> ()) -> DesktopAssetCopy
     needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
-    let notice = ""
-    let result = copyDesktopAsset(source, dest, info, { message => notice = message.clone() })?
+    let (result, notice) = copyDesktopAsset(source, dest, info)?
     if !notice.is_empty() { info(notice) }
     result
 }
 
-priv fn copyDesktopAsset(source: str, dest: str, info: str -> (), skipped: str -> ()) -> DesktopAssetCopy
+priv fn copyDesktopAsset(source: str, dest: str, info: str -> ()) -> (DesktopAssetCopy, str)
     needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
     let shipped = haoshoku_files.followSettingPath(source)?
     if !(shipped.kind is .File) { fail std.sys.io(.Invalid, source) }
@@ -90,12 +88,11 @@ priv fn copyDesktopAsset(source: str, dest: str, info: str -> (), skipped: str -
             .Live(_) => .Live,
         }
         if kind != location.kind || path.target != location.target {
-            skipped(desktopChangedMessage(dest))
-            return .ReadOnly
+            return (.ReadOnly, desktopChangedMessage(dest))
         }
         let publication: haoshoku_files.SettingDestination = if path.state is .BrokenLink(_) { .CreateLinkedTarget } else { .Target }
         haoshoku_files.publishSettingBytes(path, b"", bytes, .Some(haoshoku_files.settingMode(shipped)), publication)?
-        return .Changed
+        return (.Changed, "")
     }
     match outcome {
         .Written { target, backup, splitHardLinks } => {
@@ -105,13 +102,13 @@ priv fn copyDesktopAsset(source: str, dest: str, info: str -> (), skipped: str -
                 else { info("$message. Updated linked setting $dest at $target.") }
             }
             if splitHardLinks { info(desktopHardLinkWarning(dest)) }
-            .Changed
+            (DesktopAssetCopy.Changed, "")
         },
         .Unchanged => {
             info("${std.path.file_name(dest) ?? dest.clone()} unchanged — skipping")
-            .Unchanged
+            (DesktopAssetCopy.Unchanged, "")
         },
-        _ => { skipped(desktopSettingNotice(dest, outcome)); .ReadOnly },
+        _ => (DesktopAssetCopy.ReadOnly, desktopSettingNotice(dest, outcome)),
     }
 }
 
