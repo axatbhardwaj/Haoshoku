@@ -26,9 +26,7 @@ priv fn execQuiet(argv: Vec<str>, env: Option<Vec<str>>,
     runner(argv, execOpts(env, .Quiet))
 }
 
-priv fn execOk(out: haoshoku_runtime.Outcome) -> bool {
-    !out.timedOut && out.code == 0 && out.signal == 0
-}
+priv fn execOk(out: haoshoku_runtime.Outcome) -> bool { !out.timedOut && out.code == 0 && out.signal == 0 }
 
 priv fn runPreflight(dir: str, digest: Option<str>, env: Option<Vec<str>>,
     runner: (Vec<str>, haoshoku_runtime.Options) -> haoshoku_runtime.Outcome) -> ExecutorPreflightResult {
@@ -97,12 +95,14 @@ priv fn pullAndVerifyImage(env: Option<Vec<str>>,
 }
 
 priv fn stopFreshContainer(composeFile: str, post: ExecutorPreflightResult, env: Option<Vec<str>>,
-    runner: (Vec<str>, haoshoku_runtime.Options) -> haoshoku_runtime.Outcome, error: str -> ()) {
+    runner: (Vec<str>, haoshoku_runtime.Options) -> haoshoku_runtime.Outcome,
+    error: str -> (), upCmd: Option<str> = .None) {
     let stopCmd = "docker compose -p haoshoku-executor -f $composeFile stop"
     let stopOut = execQuiet(["docker", "compose", "-p", "haoshoku-executor", "-f", composeFile.clone(), "stop"], env, runner)
     if !execOk(stopOut) {
         let how = if stopOut.timedOut { "timed out" } else { failureStatus(stopOut) }
-        error("Stopping the freshly started Executor container failed ($how); the service may still be open from outside 127.0.0.1. Run: $stopCmd. Deployment files were kept; Executor setup is incomplete at container startup.")
+        let tail = if upCmd is .Some(cmd) { " After stopping, inspect startup with: $cmd" } else { "" }
+        error("Stopping the freshly started Executor container failed ($how); the service may still be open from outside 127.0.0.1. Run: $stopCmd — deployment files were kept; Executor setup is incomplete at container startup.$tail")
         return
     }
     let problem = match post {
@@ -111,7 +111,13 @@ priv fn stopFreshContainer(composeFile: str, post: ExecutorPreflightResult, env:
         .Conflict(reason) => reason.clone(),
         .Ok => "",
     }
-    error("Executor setup incomplete at container startup: $problem. Stopped the freshly started container ($stopCmd) and kept all deployment files.")
+    let extra = if upCmd is .Some(cmd) { " Run by hand to inspect: $cmd" } else { "" }
+    error("Executor setup incomplete at container startup: $problem. Stopped the freshly started container ($stopCmd) and kept all deployment files.$extra")
+}
+
+priv fn reportPreflightFailure(deployErr: Option<str>, msg: str, error: str -> ()) {
+    if deployErr is .Some(err) { error("Executor setup incomplete at preservation preflight: $err $msg") }
+    else { error("Executor setup incomplete at preservation preflight: $msg") }
 }
 
 priv fn provisionFreshExecutor(dir: str, origin: str, env: Option<Vec<str>>,
@@ -132,7 +138,10 @@ priv fn provisionFreshExecutor(dir: str, origin: str, env: Option<Vec<str>>,
     let composeFile = std.path.join(dir, "docker-compose.yml")
     let upCmd = "docker compose -p haoshoku-executor -f $composeFile up -d --pull never"
     if !execOk(execQuiet(["docker", "compose", "-p", "haoshoku-executor", "-f", composeFile.clone(), "up", "-d", "--pull", "never"], env, runner)) {
-        error(incompleteWithCmd("container startup", upCmd)); return false
+        let partial = runPreflight(dir, .None, env, runner)
+        if !(partial is .Ok) { stopFreshContainer(composeFile, partial, env, runner, error, .Some(upCmd)) }
+        else { error(incompleteWithCmd("container startup", upCmd)) }
+        return false
     }
     let post = runPreflight(dir, .Some(pinned), env, runner)
     if !(post is .Ok) { stopFreshContainer(composeFile, post, env, runner, error); return false }
@@ -149,8 +158,7 @@ pub fn configureExecutorServer(inputs: ExecutorInputs, which: str -> Option<str>
     }
     if inputs.uid != 0 { error(incompleteAt("prerequisites")); return false }
     let .Some(curlPath) = findExecutable("curl", ["/usr/bin/curl"], which) else {
-        error("Executor setup incomplete at prerequisites: curl is required. Install it with: sudo apt-get install -y curl, then retry.")
-        return false
+        error("Executor setup incomplete at prerequisites: curl is required. Install it with: sudo apt-get install -y curl, then retry."); return false
     }
     let .Some(infoOut) = execCapture(["docker", "info", "--format", "{{json .ServerVersion}}"], inputs.env, runner) else {
         error(incompleteWithCmd("prerequisites", EXECUTOR_INFO_CMD)); return false
@@ -174,20 +182,13 @@ pub fn configureExecutorServer(inputs: ExecutorInputs, which: str -> Option<str>
         .Conflict(reason) => { deployErr = .Some(reason) },
     }
     match runPreflight(dir, digest, inputs.env, runner) {
-        .Exposed(msg) => {
-            if deployErr is .Some(err) { error("Executor setup incomplete at preservation preflight: $err $msg") }
-            else { error("Executor setup incomplete at preservation preflight: $msg") }
-            return false
-        },
-        .Conflict(msg) => { error("Executor setup incomplete at preservation preflight: ${deployErr ?? msg}"); return false },
-        .TimedOut(msg) => { error("Executor setup incomplete at preservation preflight: ${deployErr ?? msg}"); return false },
+        .Exposed(msg) => { reportPreflightFailure(deployErr, msg, error); return false },
+        .Conflict(msg) => { reportPreflightFailure(deployErr, msg, error); return false },
+        .TimedOut(msg) => { reportPreflightFailure(deployErr, msg, error); return false },
         .Ok => { if deployErr is .Some(err) { error("Executor setup incomplete at preservation preflight: $err"); return false } },
     }
 
-    if digest.is_none() && !provisionFreshExecutor(dir, origin, inputs.env, runner, info, error) {
-        return false
-    }
-
+    if digest.is_none() && !provisionFreshExecutor(dir, origin, inputs.env, runner, info, error) { return false }
     if !verifyExecutorReady(origin, curlPath, inputs.env, runner, sleep) {
         error(incompleteWithCmd("application and public-origin verification", EXECUTOR_READY_CMDS)); return false
     }
