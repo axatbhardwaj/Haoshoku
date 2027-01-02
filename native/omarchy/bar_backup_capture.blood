@@ -1,0 +1,88 @@
+namespace haoshoku_omarchy
+
+priv fn portableBarId(id: str, catalogIds: Vec<str>, inventory: PluginInventory) -> Option<str> {
+    if !catalogIds.contains(id) && inventory.activeClones.lookup(id) is .Some(source) {
+        return source.clone()
+    }
+    .Some(id.clone())
+}
+
+priv fn backupLiveValue(entry: LiveBarEntry, key: str) -> std.json.Value {
+    if key == "id" { return .Str { value: entry.id.clone() } }
+    let .Some(values) = entry.settings else { return .Null }
+    for setting in values {
+        if setting.key == key { return setting.value.clone() }
+    }
+    .Null
+}
+
+priv fn backupBarSettings(declared: BarManifest, live: LiveBar, kept: Set<str>,
+    firstEntry: Map<str, u64>, warn: str -> ()) -> Vec<BarWidgetSettings> {
+    let groups: Vec<BarWidgetSettings> = []
+    for i in barPropertyOrder([group.id.clone() for group in declared.settings]) {
+        let group = declared.settings[i]
+        if !kept.contains(group.id) { continue }
+        let .Some(first) = firstEntry.lookup(group.id) else { continue }
+        let values: Vec<BarSetting> = []
+        for j in barPropertyOrder([setting.key.clone() for setting in group.values]) {
+            let setting = group.values[j]
+            let value = backupLiveValue(live.entries[first], setting.key)
+            // The shared decoder also uses U+FFFD for damaged character data.
+            let broken = !(value is .Null) && std.json.encode(value).contains("�")
+            if broken {
+                warn("Kept Omarchy bar setting ${group.id}.${setting.key}: the live value contains a broken character.")
+            }
+            values.push(BarSetting {
+                key: setting.key.clone(),
+                value: if broken || value is .Null { setting.value.clone() } else { value },
+            })
+        }
+        groups.push(BarWidgetSettings { id: group.id.clone(), values })
+    }
+    groups
+}
+
+priv fn captureBarBackup(declared: BarManifest, live: LiveBar, catalogIds: Vec<str>,
+    inventory: PluginInventory, position: str, background: str, warn: str -> ()) -> (BarManifest, Vec<str>) {
+    let declaredIds: Set<str> = Set.new()
+    for section in BAR_SECTIONS {
+        for id in declared.widgets.get(section) ?? [] { declaredIds.insert(id.clone()) }
+    }
+    let portableIds: Vec<Option<str>> = []
+    let firstEntry: Map<str, u64> = Map.new()
+    // Settings lookup visits all live arrays in their original property order.
+    for i in 0..live.entries.len() {
+        let id = portableBarId(live.entries[i].id, catalogIds, inventory)
+        if id is .Some(name) && firstEntry.lookup(name).is_none() {
+            firstEntry.insert(name.clone(), i)
+        }
+        portableIds.push(id)
+    }
+    let widgets: Map<str, Vec<str>> = Map.new()
+    let kept: Set<str> = Set.new()
+    let liveOnly: Vec<str> = []
+    for section in BAR_SECTIONS {
+        let ids: Vec<str> = []
+        for i in 0..live.entries.len() {
+            let entry = live.entries[i]
+            if entry.section != section { continue }
+            if portableIds[i] is .Some(id) && declaredIds.contains(id) {
+                if kept.insert(id.clone()) { ids.push(id.clone()) }
+            } else {
+                liveOnly.push(entry.id.clone())
+            }
+        }
+        widgets.insert(section.clone(), ids)
+    }
+    let settings = backupBarSettings(declared, live, kept, firstEntry, warn)
+    let warned: Set<str> = Set.new()
+    let extras: Vec<str> = []
+    for id in liveOnly {
+        if warned.insert(id.clone()) { extras.push(id.clone()) }
+    }
+    if !extras.is_empty() {
+        let names = std.text.join(extras, ", ")
+        warn("Live-only Omarchy bar widgets not captured: $names. Declare them in configs/omarchy/bar.json to manage them.")
+    }
+    (BarManifest { position: position.clone(), background: background.clone(), widgets, settings }, liveOnly)
+}

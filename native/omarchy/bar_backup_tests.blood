@@ -1,0 +1,145 @@
+namespace haoshoku_omarchy
+
+priv const EXPORT_BAR: str = r#"{"schemaVersion":2,"position":"top","background":"glassy","widgets":{"left":["omarchy.clock",""]},"settings":{"omarchy.clock":{"format":"old","count":1}}}"#
+priv const EXPORT_CATALOG: str = r#"[{"id":"local.declared","repo":"https://github.com/example/declared"}]"#
+priv const EXPORT_PLUGINS: str = r#"[null,false,{},{"id":2},{"id":"omarchy.clock"},{"id":"local.clone","enabled":true,"clonedFrom":"omarchy.clock"},{"id":"local.declared","enabled":true,"clonedFrom":"omarchy.clock"},{"id":"invalid.clone","enabled":true,"clonedFrom":12}]"#
+
+priv struct BarBackupFixture {
+    request: BarBackupRequest,
+    dest: str,
+    shell: str,
+}
+
+priv fn backupFixtureFile(path: str, content: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let dir = haoshoku_files.settingParent(path)?
+    std.sys.Fs.make_dir_all(dir)?
+    std.sys.Fs.write(path, std.bytes.of_str(content))?
+}
+
+priv fn backupFixture(root: str, shell: str, manifest: str = EXPORT_BAR) -> BarBackupFixture
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let home = "$root/fixture home"
+    let repo = "$root/explicit repo"
+    let dest = "$repo/configs/omarchy/bar.json"
+    let live = "$home/.config/omarchy/shell.json"
+    backupFixtureFile(dest, manifest)?
+    backupFixtureFile("$repo/common/omarchy-plugins.json", EXPORT_CATALOG)?
+    backupFixtureFile(live, shell)?
+    BarBackupFixture { dest, shell: live, request: BarBackupRequest {
+        home, repoRoot: repo.clone(), cwd: repo, env: ["X=fixture", "OMARCHY_PATH=/discarded"],
+    } }
+}
+
+priv fn backupFixtureInventory(argv: Vec<str>, opts: haoshoku_runtime.Options) -> haoshoku_runtime.Outcome {
+    assert argv == ["omarchy", "plugin", "list", "--json"]
+    assert opts.cwd.ends_with("/explicit repo") && opts.ignoreInput
+    assert opts.env == .Some(["X=fixture", "OMARCHY_PATH=/usr/share/omarchy"])
+    haoshoku_runtime.Outcome { code: 0, stdout: EXPORT_PLUGINS }
+}
+
+test "bar backup captures portable placements and the first matching setting bytes" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close()?
+        let manifest = r#"{"schemaVersion":2,"position":"top","background":"glassy","widgets":{"left":["omarchy.clock","","missing","local.declared"]},"settings":{"omarchy.clock":{"id":"old","10":"ten","2":"two","format":"old","count":1,"nested":null},"missing":{"absent":true},"local.declared":{"retained":true}}}"#
+        let shell = r#"{"version":1,"bar":{"transparent":false,"layout":{"private":[{"id":"ignored","id":"local.clone","format":"first","count":null,"nested":{"10":[-0,1.0,1e-7,1e21,1e400],"2":"quoted \"x\""},"ignored":true}],"tray":["local.declared"],"right":["invalid.clone","extra","extra"],"left":[null,22,{},{"id":null},{"id":17},"","local.clone",{"id":"omarchy.clock","format":"later"}],"center":false}}}"#
+        let fixture = backupFixture(temp.path(), shell, manifest)?
+        let notices: Vec<str> = []
+        let infos: Vec<str> = []
+        let result = backupOmarchyBar(fixture.request, backupFixtureInventory,
+            { message => infos.push(message.clone()) }, { message => notices.push(message.clone()) })
+        let .BackedUp { path, liveOnly } = result else { assert false; return }
+        assert path == fixture.dest && liveOnly == ["invalid.clone", "extra", "extra"]
+        assert infos.len() == 1 && infos[0].contains(fixture.dest)
+        assert notices.len() == 1 && notices[0].contains("not captured: invalid.clone, extra.")
+        assert std.sys.Fs.read_text(fixture.shell)? == shell
+        let expected = r#"{
+	"schemaVersion": 2,
+	"position": "top",
+	"background": "opaque",
+	"widgets": {
+		"left": [
+			"",
+			"omarchy.clock"
+		],
+		"centerBegin": [],
+		"center": [],
+		"centerEnd": [],
+		"right": [],
+		"tray": [
+			"local.declared"
+		]
+	},
+	"settings": {
+		"omarchy.clock": {
+			"2": "two",
+			"10": "ten",
+			"id": "local.clone",
+			"format": "first",
+			"count": 1,
+			"nested": {
+				"2": "quoted \"x\"",
+				"10": [
+					0,
+					1,
+					1e-7,
+					1e+21,
+					null
+				]
+			}
+		},
+		"local.declared": {
+			"retained": true
+		}
+	}
+}
+"#
+        assert std.sys.Fs.read_text(fixture.dest)? == expected
+        let .Ready(inventory) = parsePluginSnapshot(EXPORT_PLUGINS) else { assert false; return }
+        let other = backupFixture("${temp.path()}/second", r#"{"bar":{"position":"top","background":"none","layout":{"left":[""],"center":["omarchy.clock"]}}}"#, expected)?
+        let .Present(live) = readLiveBar(other.shell) else { assert false; return }
+        let plan = planBar(parseBarManifest(std.sys.Fs.read_text(other.dest)?)?, live, inventory)
+        assert plan.commands.contains(["omarchy", "bar", "background", "opaque"])
+        assert plan.commands.contains(["omarchy", "bar", "put", "local.declared", "--section", "tray"])
+    }
+}
+
+test "bar backup preserves own JSON keys and falls back for missing properties" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close()?
+        let manifest = r#"{"schemaVersion":2,"position":"top","background":"none","widgets":{"left":["omarchy.clock","__proto__","2","1"]},"settings":{"omarchy.clock":{"id":"old","constructor":false,"toString":"default","__proto__":9},"__proto__":{"custom":1},"2":{"id":null},"1":{"id":null}}}"#
+        let shell = r#"{"bar":{"layout":{"left":["1","2",{"id":"__proto__","custom":3},{"id":"omarchy.clock","constructor":true,"__proto__":10}]}}}"#
+        let fixture = backupFixture(temp.path(), shell, manifest)?
+        let result = backupOmarchyBar(fixture.request, backupFixtureInventory, { _ => () }, { _ => assert false })
+        assert result is .BackedUp { .. }
+        let bar = parseBarManifest(std.sys.Fs.read_text(fixture.dest)?)?
+        assert [settings.id.clone() for settings in bar.settings] == ["1","2","omarchy.clock","__proto__"]
+        let clock = bar.settings[2].values
+        assert clock[0].value.as_str() == .Some("omarchy.clock") && clock[1].value == std.json.Value.parse("true")?
+        assert clock[2].value.as_str() == .Some("default") && clock[3].value.as_f64() == .Some(10.0)
+        assert bar.settings[3].values[0].value.as_f64() == .Some(3.0)
+    }
+}
+
+test "bar backup leaves only broken live settings alone and still exports healthy values" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close()?
+        let manifest = EXPORT_BAR.replace("\"count\":1", r#""count":1,"nested":{"old":[]},"valid":"old","genuine":"old""#)
+        let shell = r#"{"bar":{"layout":{"left":[{"id":"omarchy.clock","format":"\uD800","nested":{"\uDC00":1},"count":17,"valid":"\ud83d\ude03","genuine":"�"}]}}}"#
+        let fixture = backupFixture(temp.path(), shell, manifest)?
+        let notices: Vec<str> = []
+        let result = backupOmarchyBar(fixture.request, backupFixtureInventory, { _ => () },
+            { message => notices.push(message.clone()) })
+        assert result is .BackedUp { .. }
+        assert notices.len() == 3 && notices[0].contains("format") && notices[1].contains("nested")
+        assert notices[2].contains("genuine")
+        let bar = parseBarManifest(std.sys.Fs.read_text(fixture.dest)?)?
+        let values = bar.settings[0].values
+        assert values[0].value.as_str() == .Some("old") && values[1].value.as_f64() == .Some(17.0)
+        assert values[2].value == std.json.Value.parse(r#"{"old":[]}"#)?
+        assert values[3].value.as_str() == .Some("😃") && values[4].value.as_str() == .Some("old")
+        assert std.sys.Fs.read_text(fixture.shell)? == shell
+    }
+}

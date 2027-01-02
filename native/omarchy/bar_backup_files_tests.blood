@@ -1,0 +1,146 @@
+namespace haoshoku_omarchy
+
+priv const EXPORT_CHANGED_SHELL: str = r#"{"bar":{"position":"bottom","transparent":false,"layout":{"left":[{"id":"omarchy.clock","format":"new"}]}}}"#
+
+priv fn backupFixtureMode(path: str, mode: u32) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close(move fd)?
+    std.sys.set_file_mode(fd, mode)?
+}
+
+test "bar backup preserves permissions and splits a hard link only on a real write" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close()?
+        let fixture = backupFixture(temp.path(), EXPORT_CHANGED_SHELL)?
+        backupFixtureMode(fixture.dest, 0o600)?
+        let alias = "${temp.path()}/second name"
+        std.sys.Fs.link_os(std.path.OsPath.from_str(fixture.dest), std.path.OsPath.from_str(alias))?
+        let old = std.sys.Fs.lstat(fixture.dest)?
+        let warnings: Vec<str> = []
+        let result = backupOmarchyBar(fixture.request, backupFixtureInventory, { _ => () },
+            { message => warnings.push(message.clone()) })
+        assert result is .BackedUp { .. }
+        let current = std.sys.Fs.lstat(fixture.dest)?
+        assert current.inode != old.inode && (current.mode.to_u32() & 0o777) == 0o600
+        assert std.sys.Fs.lstat(alias)?.inode == old.inode
+        assert std.sys.Fs.read_text(alias)? == EXPORT_BAR
+        assert std.sys.Fs.list(haoshoku_files.settingParent(fixture.dest)?)?.len() == 1
+        assert warnings.len() == 1 && warnings[0].contains("still holds the old content and is no longer linked")
+        assert backupOmarchyBar(fixture.request, backupFixtureInventory, { _ => assert false },
+            { _ => assert false }) is .Unchanged
+        assert std.sys.Fs.lstat(fixture.dest)?.inode == current.inode
+        assert std.sys.Fs.read_text(fixture.shell)? == EXPORT_CHANGED_SHELL
+    }
+}
+
+test "bar backup writes through a symbolic link and reports the resolved destination" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close()?
+        let fixture = backupFixture(temp.path(), EXPORT_CHANGED_SHELL)?
+        let target = "${temp.path()}/target"
+        std.sys.Fs.rename(fixture.dest, target)?
+        std.sys.Fs.symlink(target, fixture.dest)?
+        backupFixtureMode(target, 0o600)?
+        let infos: Vec<str> = []
+        let result = backupOmarchyBar(fixture.request, backupFixtureInventory,
+            { message => infos.push(message.clone()) }, { _ => assert false })
+        let .BackedUp { path, .. } = result else { assert false; return }
+        assert path == target && infos[0].contains(fixture.dest) && infos[0].contains(target)
+        assert std.sys.Fs.read_link(fixture.dest)? == target
+        assert (std.sys.Fs.lstat(target)?.mode.to_u32() & 0o777) == 0o600
+        assert parseBarManifest(std.sys.Fs.read_text(target)?)?.position == "bottom"
+        assert std.sys.Fs.list(haoshoku_files.settingParent(fixture.dest)?)?.len() == 1
+    }
+}
+
+test "bar backup keeps ordinary and linked read-only settings with a named notice" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close()?
+        for linked in [false, true] {
+            let suffix = if linked { "linked" } else { "plain" }
+            let fixture = backupFixture("${temp.path()}/$suffix", EXPORT_CHANGED_SHELL)?
+            let target = if linked { "${temp.path()}/read-only target" } else { fixture.dest.clone() }
+            if linked {
+                std.sys.Fs.rename(fixture.dest, target)?
+                std.sys.Fs.symlink(target, fixture.dest)?
+            }
+            backupFixtureMode(target, 0o400)?
+            let writable = try {
+                let fd = std.sys.Fs.open(target, .ReadWriteNoFollow)?
+                std.sys.Fs.close(move fd)?
+            }
+            if writable is .Ok(_) { continue }
+            let before = std.sys.Fs.lstat(target)?
+            let notices: Vec<str> = []
+            let result = backupOmarchyBar(fixture.request, backupFixtureInventory, { _ => assert false },
+                { message => notices.push(message.clone()) })
+            assert result is .Skipped && notices.len() == 1
+            assert notices[0].contains(fixture.dest) && notices[0].contains(target) && notices[0].contains("read-only")
+            assert std.sys.Fs.lstat(target)?.inode == before.inode
+            assert std.sys.Fs.read_text(target)? == EXPORT_BAR
+            if linked { assert std.sys.Fs.read_link(fixture.dest)? == target }
+            assert std.sys.Fs.list(haoshoku_files.settingParent(fixture.dest)?)?.len() == 1
+        }
+    }
+}
+
+test "bar backup preserves an ordinary file in a closed-for-writing folder and updates a linked target there" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close()?
+        for linked in [false, true] {
+            let suffix = if linked { "linked" } else { "plain" }
+            let fixture = backupFixture("${temp.path()}/$suffix", EXPORT_CHANGED_SHELL)?
+            let folder = haoshoku_files.settingParent(fixture.dest)?
+            let target = if linked { "$folder/linked bar" } else { fixture.dest.clone() }
+            if linked {
+                std.sys.Fs.rename(fixture.dest, target)?
+                std.sys.Fs.symlink(target, fixture.dest)?
+            }
+            let canDeny = std.sys.Fs.open(folder, .Read)?
+            defer std.sys.Fs.close(move canDeny)?
+            std.sys.set_file_mode(canDeny, 0o500)?
+            let probe = try std.sys.Fs.write("$folder/probe", b"")
+            if probe is .Ok(_) {
+                std.sys.set_file_mode(canDeny, 0o700)?
+                std.sys.Fs.remove("$folder/probe")?
+                continue
+            }
+            let inode = std.sys.Fs.lstat(target)?.inode
+            let warnings: Vec<str> = []
+            let result = backupOmarchyBar(fixture.request, backupFixtureInventory, { _ => () },
+                { message => warnings.push(message.clone()) })
+            std.sys.set_file_mode(canDeny, 0o700)?
+            assert std.sys.Fs.lstat(target)?.inode == inode
+            if linked {
+                assert result is .BackedUp { .. } && warnings.is_empty()
+                assert std.sys.Fs.read_link(fixture.dest)? == target
+                assert parseBarManifest(std.sys.Fs.read_text(target)?)?.position == "bottom"
+            } else {
+                assert result is .Skipped && warnings.len() == 1 && warnings[0].contains(folder)
+                assert std.sys.Fs.read_text(target)? == EXPORT_BAR
+            }
+        }
+    }
+}
+
+test "bar backup keeps another writer's bar.json edit during plugin discovery" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close()?
+        let fixture = backupFixture(temp.path(), EXPORT_CHANGED_SHELL)?
+        let replacement = EXPORT_BAR.replace("\"glassy\"", "\"opaque\"")
+        let warnings: Vec<str> = []
+        let result = backupOmarchyBar(fixture.request, { argv, opts =>
+            std.sys.Fs.write(fixture.dest, std.bytes.of_str(replacement)) catch { _ => assert false }
+            backupFixtureInventory(argv, opts)
+        }, { _ => assert false }, { message => warnings.push(message.clone()) })
+        assert result is .Skipped
+        assert std.sys.Fs.read_text(fixture.dest)? == replacement
+        assert warnings.len() == 1 && warnings[0].contains(fixture.dest) && warnings[0].contains("Run")
+        assert std.sys.Fs.list(haoshoku_files.settingParent(fixture.dest)?)?.len() == 1
+    }
+}

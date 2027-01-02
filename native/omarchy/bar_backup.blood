@@ -1,0 +1,136 @@
+namespace haoshoku_omarchy
+
+pub struct BarBackupRequest {
+    home: str,
+    repoRoot: str,
+    env: Vec<str> = [],
+    cwd: str = "",
+}
+
+pub enum BarBackupResult {
+    Skipped,
+    Unchanged,
+    BackedUp { path: str, liveOnly: Vec<str> },
+}
+
+priv fn skipBarBackup(warn: str -> (), reason: str) -> BarBackupResult {
+    warn(reason)
+    .Skipped
+}
+
+priv fn barBackupPath(path: str, target: str) -> str {
+    if path == target { path.clone() } else { "$path (target $target)" }
+}
+
+priv fn barBackupChanged(path: str, target: str, warn: str -> ()) -> BarBackupResult {
+    let output = barBackupPath(path, target)
+    skipBarBackup(warn, "Omarchy bar backup skipped: $output changed during export. Run the backup again.")
+}
+
+priv fn publishBarBackup(original: haoshoku_files.SettingPath, before: Vec<u8>, captured: BarManifest,
+    move liveOnly: Vec<str>, success: str -> (), warn: str -> ()) -> BarBackupResult
+    needs { std.sys.Fs, std.sys.Clock } {
+    let path = original.requested
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_str(serializeBarBackup(captured))
+    let after = bytes.into_vec()
+    let moved = false
+    let options = haoshoku_files.SettingOptions { publication: .SwapOrInPlaceForLink, backup: .None }
+    let outcome = haoshoku_files.updateSetting(path, options) { input =>
+        moved = std.bytes.cmp(input.before, before) != .Equal
+        if moved { .None } else { .Some(after.clone()) }
+    } catch {
+        std.sys.IoError { path: failed, .. } => {
+            let folder = haoshoku_files.settingParent(original.target) ?? original.target.clone()
+            let output = barBackupPath(path, original.target)
+            return skipBarBackup(warn, "Could not write Omarchy bar to $output in $folder ($failed).")
+        },
+    }
+    match outcome {
+        .Unchanged => if moved { barBackupChanged(path, original.target, warn) } else { .Unchanged },
+        .ChangedSinceRead { target, .. } => barBackupChanged(path, target, warn),
+        .Denied { target } => {
+            let output = barBackupPath(path, target ?? original.target.clone())
+            skipBarBackup(warn, "Omarchy bar backup skipped: $output is read-only.")
+        },
+        .Refused(refusal) => {
+            let reason = match refusal.reason {
+                .BrokenChain => "its link chain has no target",
+                .Loop => "its link chain loops",
+                .InaccessibleFolder => "its folder cannot be opened",
+                .NotRegularFile => "its target is not a regular file",
+                .BackupAlias => "it aliases a backup",
+            }
+            let output = barBackupPath(path, original.target)
+            skipBarBackup(warn, "Omarchy bar backup skipped: $output ($reason at ${refusal.path}).")
+        },
+        .WriteFailed { target, .. } => {
+            let output = barBackupPath(path, target)
+            skipBarBackup(warn, "Could not finish writing Omarchy bar to $output.")
+        },
+        .Written { target, splitHardLinks, .. } => {
+            let output = barBackupPath(path, target)
+            if splitHardLinks {
+                warn("Replaced $output. The other name still holds the old content and is no longer linked to this file.")
+            }
+            success("Omarchy bar backed up to $output.")
+            .BackedUp { path: target.clone(), liveOnly }
+        },
+    }
+}
+
+priv fn barBackupInventoryReason(issue: SnapshotIssue) -> str {
+    match issue {
+        .CommandFailed(code) => "plugin list exited $code",
+        .InvalidJson => "plugin list returned invalid JSON",
+        .NotArray => "plugin list is not a JSON array",
+        .NoFirstParty => "plugin list has no first-party plugin ids",
+        _ => pluginSnapshotFailure(issue),
+    }
+}
+
+/// Export the live bar into the caller's repository. Shell and inventory are read-only.
+pub fn backupOmarchyBar(request: BarBackupRequest,
+    runner: (Vec<str>, haoshoku_runtime.Options) -> haoshoku_runtime.Outcome,
+    success: str -> (), warn: str -> ()) -> BarBackupResult
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let shell = std.path.join(request.home, ".config/omarchy/shell.json")
+    let live = match readLiveBar(shell) {
+        .MissingShell => return skipBarBackup(warn, "No live Omarchy shell.json found at $shell — skipping"),
+        .AbsentBar | .Unusable(_) => return skipBarBackup(warn, "No usable bar object found in $shell — skipping"),
+        .Present(data) => data,
+    }
+    let dest = std.path.join(request.repoRoot, "configs/omarchy/bar.json")
+    let original = haoshoku_files.inspectSettingPath(dest) catch {
+        std.sys.IoError { path: failed, .. } =>
+            return skipBarBackup(warn, "Could not read the declared bar $dest ($failed) — skipping"),
+    }
+    let before = haoshoku_files.settingBytes(original) catch {
+        std.sys.IoError { .. } => {
+            let output = barBackupPath(dest, original.target)
+            return skipBarBackup(warn, "Could not read the declared bar $output — skipping")
+        },
+    }
+    let declared = parseBarManifest(std.text.from_utf8_lossy(before.view_of())) catch {
+        BarManifestError { message } =>
+            return skipBarBackup(warn, "Could not read the declared bar $dest ($message) — skipping"),
+    }
+    let catalog = loadPluginCatalogIds(.Root(request.repoRoot.clone())) catch {
+        PluginCatalogError { message } =>
+            return skipBarBackup(warn, "Could not read the declared plugin catalog ($message) — skipping"),
+    }
+    let inventory = match readPluginSnapshot(request.env, request.cwd, runner) {
+        .Ready(state) => state,
+        .Unavailable(issue) => return skipBarBackup(warn, "Skipping Omarchy bar backup: ${barBackupInventoryReason(issue)}."),
+    }
+    let position = live.position.as_str() ?? ""
+    if position != "top" && position != "bottom" && position != "left" && position != "right" {
+        return skipBarBackup(warn, "Omarchy bar backup skipped: invalid live position in $shell.")
+    }
+    let background = live.background.as_str() ?? ""
+    if background != "opaque" && background != "glassy" && background != "none" {
+        return skipBarBackup(warn, "Omarchy bar backup skipped: invalid live background in $shell.")
+    }
+    let (captured, liveOnly) = captureBarBackup(declared, live, catalog, inventory, position, background, warn)
+    publishBarBackup(original, before, captured, move liveOnly, success, warn)
+}
