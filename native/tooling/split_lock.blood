@@ -6,17 +6,17 @@ priv const SPLIT_LOCK_BACKUPS: str = "/var/backups/haoshoku"
 priv const SPLIT_LOCK_BACKUP_LIMIT: u64 = 100
 
 @derive(Copy, Eq)
-pub enum SplitLockLogMode { LogFailureOutput, OmitCapturedOutput }
+pub enum SplitLockLogMode { LogFailureOutput, Probe, OmitCapturedOutput }
 
 pub fn recordSplitLockCommand(mut run: haoshoku_runtime.RunLog, argv: Vec<str>,
     out: haoshoku_runtime.Outcome, logMode: SplitLockLogMode) needs { std.sys.Fs, std.sys.Stdio } {
     let recorded = match logMode {
-        .LogFailureOutput => out.clone(),
+        .LogFailureOutput | .Probe => out.clone(),
         .OmitCapturedOutput => haoshoku_runtime.Outcome {
             code: out.code, signal: out.signal, timedOut: out.timedOut, elapsedMs: out.elapsedMs,
         },
     }
-    run.recordCommand(argv, recorded)
+    run.recordCommand(argv, recorded, logMode is .Probe)
 }
 
 priv fn validSplitLockUser(username: str) -> bool {
@@ -192,8 +192,8 @@ priv fn publishSplitLockRule(stage: str, rule: str,
 priv fn installSplitLockRule(stage: str, rule: str, initial: std.sys.Stat,
     run: (Vec<str>, haoshoku_runtime.OutputMode) -> haoshoku_runtime.Outcome, info: str -> (), warn: str -> ()) -> bool
     needs { std.sys.Fs, std.sys.Clock } {
-    if !archCommandSucceeded(run(["visudo", "-cf", stage.clone()], .Forward)) {
-        warn("visudo is missing or rejected the split-lock sudoers rule; not installed.")
+    if !archCommandSucceeded(run(["visudo", "-cf", stage.clone()], .Capture)) {
+        warn("visudo is missing or rejected the split-lock sudoers rule. No sudoers files were changed. Run 'sudo visudo -c' to check your sudoers configuration.")
         return false
     }
     match splitLockExit(run(["test", "-d", SPLIT_LOCK_RULE], .Quiet)) {
@@ -246,7 +246,11 @@ pub fn configureSplitLockSudoers(username: str, tmpDir: str, nonInteractiveSudo:
             let argv: Vec<str> = if nonInteractiveSudo { ["sudo", "-n"] } else { ["sudo"] }
             for arg in args { argv.push(arg.clone()) }
             let stderr: haoshoku_runtime.OutputMode = if output is .Capture { .Quiet } else { output }
-            let logMode: SplitLockLogMode = if output is .Capture { .OmitCapturedOutput } else { .LogFailureOutput }
+            let logMode: SplitLockLogMode = if output is .Capture {
+                .OmitCapturedOutput
+            } else if output is .Quiet && (args[0] == "test" || args[0] == "cmp") {
+                .Probe
+            } else { .LogFailureOutput }
             runner(argv, haoshoku_runtime.Options { stdout: output, stderr }, logMode)
         }, info, warn)
     } catch {
