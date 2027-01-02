@@ -1,0 +1,137 @@
+namespace haoshoku_omarchy
+
+test "dictation retires old backends on every Omarchy role and matches only intended desktop pairs" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        dictationTestHome(tmp.path())?
+        for (host, device, desktop) in [
+            ("io", "pc", true), ("io.lan", "pc", true), ("io.", "pc", true),
+            ("iobook.more.labels", "laptop", true), ("iobook", "pc", false), ("io", "laptop", false),
+            ("io", "iobox", false), ("iobox", "iobox", false), ("iosatellite", "iosatellite", false),
+            ("axat-vps", "pc", false), ("io-extra", "pc", false), ("IO", "pc", false), (".io", "pc", false),
+        ] {
+            let trace = dictationTestFixture(tmp.path(), DictationFixture { host: host.clone(), device: device.clone() })
+            let stop: u64 = if desktop { 11 } else { 4 }
+            assert trace.calls == DICTATION_TEST_COMMANDS.slice(0, stop)
+            assert trace.result.ok && trace.result.desktop == .Some(desktop) && trace.warnings.is_empty()
+        }
+        let noOmarchy = dictationTestFixture(tmp.path(), DictationFixture { hasOmarchy: false })
+        assert noOmarchy.result.ok && noOmarchy.result.desktop == .Some(false)
+        assert noOmarchy.calls == DICTATION_TEST_COMMANDS.slice(0, 2)
+        assert noOmarchy.lookups == ["systemctl", "omarchy"] && noOmarchy.warnings.is_empty()
+    }
+}
+
+test "dictation uses the explicit device when the home records a different device" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let home = tmp.path()
+        dictationTestHome(home)?
+        std.sys.write_text("$home/.haoshoku.json", r#"{"deviceType":"laptop"}"#)?
+        assert dictationTestFixture(home, DictationFixture { device: "pc" }).result.desktop == .Some(true)
+    }
+}
+
+test "dictation interprets complete service state independently of ordinary nonzero status" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        dictationTestHome(tmp.path())?
+        for (state, disable) in [(" \tloaded\r\n", true), ("\u{feff}loaded\u{a0}", true),
+            ("masked", false), ("not-found", false)] {
+            let trace = dictationTestFixture(tmp.path(), DictationFixture {
+                service: haoshoku_runtime.Outcome { code: 1, stdout: state.clone() },
+            })
+            assert trace.result.ok && trace.warnings.is_empty()
+            if disable { assert trace.calls == DICTATION_TEST_COMMANDS }
+            else {
+                assert trace.calls[0] == DICTATION_TEST_COMMANDS[0]
+                assert trace.calls.slice(1, trace.calls.len()) == DICTATION_TEST_COMMANDS.slice(2, 11)
+            }
+        }
+        let noSystemctl = dictationTestFixture(tmp.path(), DictationFixture { hasSystemctl: false })
+        assert noSystemctl.result.ok && noSystemctl.calls == DICTATION_TEST_COMMANDS.slice(2, 11)
+    }
+}
+
+test "dictation rejects unknown and incomplete service answers before any retirement" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        for (service, message) in [
+            (haoshoku_runtime.Outcome { code: 0, stdout: "" }, "Could not determine voxtype.service state"),
+            (haoshoku_runtime.Outcome { code: 1, stdout: "PRIVATE_FIXTURE" }, "Could not determine voxtype.service state"),
+            (haoshoku_runtime.Outcome { code: 0, stdout: "loaded", signal: 15 }, "interrupted"),
+            (haoshoku_runtime.Outcome { code: 0, stdout: "not-found", timedOut: true }, "interrupted"),
+            (haoshoku_runtime.Outcome { code: 0, stdout: "masked", stdoutCapped: true }, "output was too long"),
+        ] {
+            let trace = dictationTestFixture(tmp.path(), DictationFixture { service: service.clone() })
+            assertDictationFailure(trace, message, 1)
+            assert trace.lookups == ["systemctl"]
+        }
+    }
+}
+
+test "dictation skips malformed inventory rows and disables a truthy duplicate orb only once" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let badRows = "null,{\"id\":7},{\"enabled\":true},{\"id\":\"omarchy.\"}"
+        for (enabled, disable) in [("false", false), ("null", false), ("0", false),
+            (r#""""#, false), (r#""false""#, true), ("[]", true)] {
+            let orb = "{\"id\":\"io.github.nodrej.speech-orb\",\"enabled\":$enabled}"
+            let snapshot = "[$badRows,{\"id\":\"io.github.nodrej.speech-orb\",\"enabled\":false},$orb,$orb]"
+            let trace = dictationTestFixture(tmp.path(), DictationFixture {
+                host: "iobox", plugins: haoshoku_runtime.Outcome { code: 0, stdout: snapshot },
+            })
+            assert trace.result.ok && trace.result.desktop == .Some(false) && trace.warnings.is_empty()
+            assert trace.calls == DICTATION_TEST_COMMANDS.slice(0, if disable { 4 } else { 3 })
+        }
+    }
+}
+
+test "dictation refuses incomplete or unusable plugin inventories even on workers" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let nested = "${"[".repeat(300)}null${"]".repeat(300)}"
+        for (plugins, message) in [
+            (haoshoku_runtime.Outcome { code: 7, stdout: DICTATION_TEST_PLUGINS }, "exited with code 7"),
+            (haoshoku_runtime.Outcome { code: 0, stdout: DICTATION_TEST_PLUGINS, signal: 15 }, "interrupted"),
+            (haoshoku_runtime.Outcome { code: 0, stdout: DICTATION_TEST_PLUGINS, timedOut: true }, "interrupted"),
+            (haoshoku_runtime.Outcome { code: 0, stdout: DICTATION_TEST_PLUGINS, stdoutCapped: true }, "output was too long"),
+            (haoshoku_runtime.Outcome { code: 0, stdout: "{PRIVATE_FIXTURE" }, "invalid JSON"),
+            (haoshoku_runtime.Outcome { code: 0, stdout: "{}" }, "did not return a JSON array"),
+            (haoshoku_runtime.Outcome { code: 0, stdout: r#"[{"id":"local.only"}]"# }, "no first-party"),
+            (haoshoku_runtime.Outcome { code: 0, stdout: "[{\"id\":\"omarchy.clock\"},$nested]" }, "invalid JSON"),
+        ] {
+            let trace = dictationTestFixture(tmp.path(), DictationFixture { host: "iobox", plugins: plugins.clone() })
+            assertDictationFailure(trace, message, 3)
+        }
+    }
+}
+
+test "dictation checks Omarchy v4 only after retirement and warns once on refusal" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        for version in [haoshoku_runtime.Outcome { code: 0, stdout: "3.9.9" },
+            haoshoku_runtime.Outcome { code: 1, stdout: "4.6" }] {
+            let trace = dictationTestFixture(tmp.path(), DictationFixture { version: version.clone() })
+            assert !trace.result.ok && trace.result.desktop == .Some(false)
+            assert trace.calls == DICTATION_TEST_COMMANDS.slice(0, 5)
+            assert trace.warnings == [haoshoku_shared.OMARCHY_V4_REFUSAL]
+            assert trace.result.message == .Some(haoshoku_shared.OMARCHY_V4_REFUSAL)
+        }
+
+        let clipped = dictationTestFixture(tmp.path(), DictationFixture {
+            version: haoshoku_runtime.Outcome { code: 0, stdout: "4.6.1", stdoutCapped: true },
+        })
+        assert !clipped.result.ok && clipped.result.desktop == .Some(false)
+        assert clipped.calls == DICTATION_TEST_COMMANDS.slice(0, 5)
+        let .Some(message) = clipped.result.message else { assert false; return }
+        assert message.contains("output was too long") && clipped.warnings == [message.clone()]
+    }
+}

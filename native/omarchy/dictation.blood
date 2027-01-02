@@ -1,0 +1,131 @@
+namespace haoshoku_omarchy
+
+pub struct DictationRequest {
+    home: str,
+    hostname: str,
+    deviceType: str,
+    env: Vec<str> = [],
+}
+
+/// The caller supplies any Lua retirement and a safe message if it fails.
+pub enum DictationRetirement { Unchanged, Changed, Failed(str) }
+
+pub struct DictationResult {
+    ok: bool,
+    desktop: Option<bool>,
+    message: Option<str>,
+}
+
+priv const SPEECH_ORB: str = "io.github.nodrej.speech-orb"
+
+priv fn dictationFailed(message: str, warn: str -> ()) -> DictationResult {
+    warn(message)
+    DictationResult { ok: false, desktop: .None, message: .Some(message.clone()) }
+}
+
+priv fn runDictationCommand(argv: Vec<str>, env: Vec<str>, output: haoshoku_runtime.OutputMode,
+    runner: (Vec<str>, haoshoku_runtime.Options) -> haoshoku_runtime.Outcome) -> haoshoku_runtime.Outcome {
+    let commandEnv = if argv[0].starts_with("omarchy") { haoshoku_shared.omarchyEnv(env) } else { env.clone() }
+    runner(argv, haoshoku_runtime.Options { env: .Some(commandEnv), stdout: output, stderr: output })
+}
+
+priv fn dictationEffectFailure(argv: Vec<str>, env: Vec<str>,
+    runner: (Vec<str>, haoshoku_runtime.Options) -> haoshoku_runtime.Outcome) -> Option<str> {
+    let result = runDictationCommand(argv, env, .Forward, runner)
+    if appearanceCommandOk(result) { return .None }
+    .Some("Dictation setup failed: ${std.text.join(argv, " ")}")
+}
+
+priv fn retireVoxtype(env: Vec<str>,
+    runner: (Vec<str>, haoshoku_runtime.Options) -> haoshoku_runtime.Outcome) -> Option<str> {
+    let service = runDictationCommand(
+        ["systemctl", "--user", "show", "voxtype.service", "--property=LoadState", "--value"], env, .Quiet, runner)
+    if service.stdoutCapped { return .Some("Voxtype service query output was too long; retirement deferred.") }
+    if service.signal != 0 || service.timedOut {
+        return .Some("Voxtype service query was interrupted; retirement deferred.")
+    }
+    // A completed systemctl query can report a usable LoadState with a nonzero exit.
+    match doctorTrimOutput(service.stdout) {
+        "loaded" => dictationEffectFailure(["systemctl", "--user", "disable", "--now", "voxtype.service"], env, runner),
+        "not-found" | "masked" => .None,
+        _ => .Some("Could not determine voxtype.service state; retirement deferred."),
+    }
+}
+
+priv fn retireSpeechOrb(env: Vec<str>,
+    runner: (Vec<str>, haoshoku_runtime.Options) -> haoshoku_runtime.Outcome) -> Option<str> {
+    let snapshot = readPluginSnapshot(env, "", { argv, options =>
+        // Quiet reads retain the complete output below the runtime cap and flag any cut-off answer.
+        let bounded = options.clone()
+        bounded.stdout = .Quiet
+        bounded.stderr = .Quiet
+        runner(argv, bounded)
+    })
+    match snapshot {
+        .Unavailable(issue) => .Some("${pluginSnapshotFailure(issue)}; retirement deferred."),
+        .Ready(inventory) => {
+            for plugin in inventory.entries {
+                if plugin.id == SPEECH_ORB && plugin.enabled == .Some(true) {
+                    return dictationEffectFailure(["omarchy", "plugin", "disable", SPEECH_ORB], env, runner)
+                }
+            }
+            .None
+        },
+    }
+}
+
+/// Retire the legacy service and plugin before selecting desktops. The runner
+/// owns execution and the Lua callback receives the original home directory.
+pub fn configureOmarchyDictation(request: DictationRequest,
+    runner: (Vec<str>, haoshoku_runtime.Options) -> haoshoku_runtime.Outcome,
+    which: (str, str) -> bool, retireLua: str -> DictationRetirement, warn: str -> ()) -> DictationResult
+    needs { std.sys.Fs } {
+    let home = request.home
+    let device = request.deviceType
+    let env = request.env
+    let path = appearanceEnvValue(env, "PATH")
+    if which("systemctl", path) && retireVoxtype(env, runner) is .Some(message) {
+        return dictationFailed(message, warn)
+    }
+    if !which("omarchy", path) { return DictationResult { ok: true, desktop: .Some(false), message: .None } }
+    if retireSpeechOrb(env, runner) is .Some(message) { return dictationFailed(message, warn) }
+
+    let labelEnd = request.hostname.find(".") ?? request.hostname.len()
+    let host = request.hostname[0..labelEnd]
+    let desktop = (host == "io" && device == "pc") || (host == "iobook" && device == "laptop")
+    if !desktop { return DictationResult { ok: true, desktop: .Some(false), message: .None } }
+    let version = runDictationCommand(["omarchy", "version"], env, .Quiet, runner)
+    if version.stdoutCapped {
+        let message = "Omarchy version output was too long."
+        warn(message)
+        return DictationResult { ok: false, desktop: .Some(false), message: .Some(message) }
+    }
+    if haoshoku_shared.checkOmarchyV4(.Supplied(.Some(version)), env, runner, warn) is .Refused(message) {
+        return DictationResult { ok: false, desktop: .Some(false), message: .Some(message.clone()) }
+    }
+
+    let main = std.path.join(home, ".config/hypr/hyprland.lua")
+    let _ = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(main)) catch {
+        std.sys.IoError { .. } => return dictationFailed("Omarchy Lua config missing: $main", warn),
+    }
+    // The installer can reset user preferences. Call it for new backends only.
+    if !which("superwhisper", path) &&
+        dictationEffectFailure(["omarchy-install-dictation-superwhisper", "--background"], env, runner) is .Some(message) {
+        return dictationFailed(message, warn)
+    }
+    let commands: Vec<Vec<str>> = [
+        ["systemctl", "--user", "enable", "--now", "superwhisper.service"],
+        ["superwhisper", "shortcuts", "set", "hold", "none"],
+        ["omarchy-dictation-use", "superwhisper"],
+    ]
+    for argv in commands {
+        if dictationEffectFailure(argv, env, runner) is .Some(message) { return dictationFailed(message, warn) }
+    }
+    let retirement = retireLua(home)
+    if retirement is .Failed(message) { return dictationFailed(message, warn) }
+    if retirement is .Changed && !appearanceEnvValue(env, "HYPRLAND_INSTANCE_SIGNATURE").is_empty() &&
+        dictationEffectFailure(["hyprctl", "reload"], env, runner) is .Some(message) {
+        return dictationFailed(message, warn)
+    }
+    DictationResult { ok: true, desktop: .Some(true), message: .None }
+}
