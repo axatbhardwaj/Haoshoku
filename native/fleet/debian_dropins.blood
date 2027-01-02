@@ -46,6 +46,7 @@ priv fn configureDebianDropIns(home: str, uid: u64, tailscaleContent: str, expec
             ("browser-sandbox.conf", if uid == 0 { "[Service]\nEnvironment=T3CODE_SERVER_BROWSER_SANDBOX=0\n" } else { "" }),
         ]
         let edits: Vec<DebianDropIn> = []
+        let tailscaleMode: Option<u32> = .None
         for (name, content) in files {
             let path = "$dir/$name"
             action = "inspect T3 drop-in $name"
@@ -56,7 +57,7 @@ priv fn configureDebianDropIns(home: str, uid: u64, tailscaleContent: str, expec
             action = "read T3 drop-in $name"
             let before = if name == T3_SERVE_DROP_IN {
                 match readT3ServeDropIn(home) {
-                    .Read(bytes) => {
+                    .Read(bytes, _) => {
                         if bytes != expectedTailscale { return .Some(serveChanged.clone()) }
                         bytes.clone()
                     },
@@ -82,7 +83,10 @@ priv fn configureDebianDropIns(home: str, uid: u64, tailscaleContent: str, expec
             edits.push(DebianDropIn { name: name.clone(), bytes, before, entry })
         }
         match readT3ServeDropIn(home) {
-            .Read(bytes) => if bytes != expectedTailscale { return .Some(serveChanged.clone()) },
+            .Read(bytes, mode) => {
+                if bytes != expectedTailscale { return .Some(serveChanged.clone()) }
+                tailscaleMode = mode
+            },
             .Held(reason) => return .Some(reason.clone()),
         }
         for edit in edits {
@@ -111,7 +115,9 @@ priv fn configureDebianDropIns(home: str, uid: u64, tailscaleContent: str, expec
             if edit.bytes is .Some(bytes) {
                 action = "write T3 drop-in ${edit.name}"
                 let regular: Option<std.sys.Stat> = if edit.entry is .Some(entry) && entry.kind is .File { .Some(entry) } else { .None }
-                let mode: Option<u32> = if regular is .Some(entry) { .Some(entry.mode.to_u32() & 0o777) } else { .None }
+                // Kept comments from a linked Serve file retain the source permissions.
+                let mode: Option<u32> = if edit.name == T3_SERVE_DROP_IN { tailscaleMode }
+                    else if regular is .Some(entry) { .Some(entry.mode.to_u32() & 0o777) } else { .None }
                 publishDebianDropIn(path, bytes, mode)?
                 changed.push(edit.name.clone())
                 if regular is .Some(entry) && entry.nlink > 1 {
