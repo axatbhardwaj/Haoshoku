@@ -3,16 +3,38 @@ namespace haoshoku_server
 pub struct HermesInputs {
     pub home: str,
     pub projectRoot: str,
-    pub env: Vec<str> = [],
+    pub env: Vec<str>,
     pub hermesCandidates: Option<Vec<str>> = .None,
     pub pythonCandidates: Option<Vec<str>> = .None,
+}
+
+priv fn ensureDirMode(path: str, mode: u32) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if path.is_empty() || path == "/" { return }
+    match try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) {
+        .Ok(stat) => {
+            if !(stat.kind is .Dir) { fail std.sys.io(.NotDir, path) }
+            return
+        },
+        .Err(std.sys.IoError { kind, .. }) => {
+            if !(kind is .NotFound) { fail std.sys.io(kind, path) }
+        },
+    }
+    let parent = std.path.parent(path) ?? ""
+    if !parent.is_empty() && parent != path { ensureDirMode(parent, mode)? }
+    std.sys.Fs.create_dir_mode(path, mode) catch {
+        std.sys.IoError { kind, .. } => {
+            if !(kind is .Exists) { fail std.sys.io(kind, path) }
+            let stat = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?
+            if !(stat.kind is .Dir) { fail std.sys.io(.NotDir, path) }
+        },
+    }
 }
 
 priv fn prepareInstallerStage(hermesHome: str) -> (str, str)
     needs { std.sys.Fs } fails { std.sys.IoError } {
     let cacheParent = std.path.join(hermesHome, ".cache")
     let cache = std.path.join(cacheParent, "haoshoku")
-    std.sys.Fs.make_dir_all(cacheParent)?
+    ensureDirMode(cacheParent, 0o700)?
     match try std.sys.Fs.lstat(cache) {
         .Ok(stat) => { if !(stat.kind is .Dir) { fail std.sys.io(.NotDir, cache) } },
         .Err(std.sys.IoError { kind, .. }) => {
@@ -56,7 +78,7 @@ priv fn bootstrapHermes(inputs: HermesInputs, hermesHome: str, which: str -> Opt
         ["--proto", "=https", "--proto-redir", "=https", "--max-time", "60", "-fsSL", "-o",
             installer.clone(), lock.installer.clone()],
         quietOpts(inputs.env, CHECK_TIMEOUT_MS), runner)
-    if fetched.timedOut {
+    if fetched.timedOut || (fetched.signal == 0 && fetched.code == 28) {
         error("Hermes installer download timed out after 60 seconds; status is not confirmed and installer was not run.")
         return false
     }
