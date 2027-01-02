@@ -1,0 +1,100 @@
+namespace haoshoku_desktop
+
+pub struct KdeCommand { name: str, command: str }
+
+pub const SCREENS_OFF_COMMAND: KdeCommand = KdeCommand {
+    name: "Screens Off",
+    command: "/usr/bin/hyprctl dispatch 'hl.dsp.dpms({ action = \"disable\" })'",
+}
+
+pub struct KdeConnectError { message: str }
+
+priv fn kdeSection(line: str) -> Option<str> {
+    if !line.starts_with("[") || !line.ends_with("]") || line.len() < 3 { return .None }
+    let name = line[1..line.len() - 1]
+    if name.contains("]") { return .None }
+    .Some(name.clone())
+}
+
+priv fn kdeJson(text: str) -> std.json.Value fails { KdeConnectError } {
+    std.json.Value.parse(text) catch {
+        std.json.Bad { .. } => fail KdeConnectError { message: "commands contains invalid JSON" },
+    }
+}
+
+priv fn decodeKdeCommands(value: str) -> std.json.Value fails { KdeConnectError } {
+    let trimmed = std.text.trim(value)
+    let quoted = trimmed.starts_with("\"") && trimmed.ends_with("\"")
+    let decoded = if quoted {
+        let outer = kdeJson(trimmed)?
+        let .Some(inner) = outer.as_str() else {
+            fail KdeConnectError { message: "commands is not a KDE byte-array value" }
+        }
+        inner.clone()
+    } else { trimmed.clone() }
+    let prefix = "@ByteArray("
+    if !decoded.starts_with(prefix) || !decoded.ends_with(")") {
+        fail KdeConnectError { message: "commands is not a KDE byte-array value" }
+    }
+    let packed = decoded[prefix.len()..decoded.len() - 1].clone()
+    // Unquoted KConfig byte arrays double JSON backslashes without quoting the wrapper.
+    let commands = kdeJson(if quoted { packed } else { packed.replace("\\\\", "\\") })?
+    if !(commands is .Object { .. }) {
+        fail KdeConnectError { message: "commands is not a JSON object" }
+    }
+    commands
+}
+
+/// Read KDE's [General] commands key, preserving unrelated JSON entries for callers.
+pub fn parseCommandsConfig(content: str) -> std.json.Value fails { KdeConnectError } {
+    let inGeneral = false
+    let value: Option<str> = .None
+    for line in content.replace("\r\n", "\n").split("\n") {
+        let leadingTrimmed = std.text.trim_start(line)
+        if line.is_empty() || leadingTrimmed.starts_with("#") || leadingTrimmed.starts_with(";") { continue }
+        if kdeSection(line) is .Some(section) {
+            inGeneral = section == "General"
+            continue
+        }
+        if !line.contains("=") {
+            fail KdeConnectError { message: "commands config contains a malformed INI line" }
+        }
+        let key = "commands="
+        if inGeneral && line.starts_with(key) {
+            if value.is_some() {
+                fail KdeConnectError { message: "duplicate commands keys in [General]" }
+            }
+            value = .Some(line[key.len()..line.len()].clone())
+        }
+    }
+    if value is .Some(raw) { return decodeKdeCommands(raw)? }
+    std.json.object().finish()
+}
+
+priv fn kdeTrustedIds(content: str) -> Vec<str> {
+    let ids: Vec<str> = []
+    for line in content.replace("\r\n", "\n").split("\n") {
+        if kdeSection(line) is .Some(id) {
+            let end = std.text.skip_bytes(id, 0, { b => std.text.is_ascii_alnum(b) || b == 45 || b == 95 })
+            if end == id.len() { ids.push(id.clone()) }
+        }
+    }
+    ids
+}
+
+@derive(Copy)
+priv enum KdeTarget { Missing, Stale, Current, Duplicate }
+
+priv fn kdeScreensOffState(commands: std.json.Value) -> KdeTarget {
+    let .Object { values, .. } = commands else { return .Missing }
+    let found = KdeTarget.Missing
+    for i in 0..values.len() {
+        let entry = values[i]
+        let .Some(name) = entry.get_view("name") else { continue }
+        if name.as_str() != .Some(SCREENS_OFF_COMMAND.name) { continue }
+        if !(found is .Missing) { return .Duplicate }
+        found = if entry.get_view("command") is .Some(command) &&
+            command.as_str() == .Some(SCREENS_OFF_COMMAND.command) { .Current } else { .Stale }
+    }
+    found
+}

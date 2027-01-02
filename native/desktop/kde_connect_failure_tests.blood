@@ -1,0 +1,205 @@
+namespace haoshoku_desktop
+
+test "KDE Connect separates untouched, partial and plugin failures per device" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close()?
+        let home = temp.path()
+        let base = "$home/.config/kdeconnect"
+        let ready = kdeTestIni(kdeTestJson("{model-id}"), false)
+        let broken = "broken_personal_phone_abcdefghijklmnopqrstuvwxyz_abcdefghijklmnopqrstuvwxyz"
+        let malformed = "[General]\ncommands=synthetic-secret\n"
+        let invalidUtf8: Vec<u8> = [255]
+        let duplicate = kdeTestIni("{\"first\":$KDE_TEST_OLD,\"second\":$KDE_TEST_OLD}", true)
+        let early = "[$broken]\n[duplicate]\n[invalid-utf8]\n[exit_error]\n[missing_effect]\n"
+        let late = "[changed_but_unverified]\n[set_failed]\n[status_timed_out]\n[status_capped]\n[ready]\n[raced_ready]\n"
+        kdeTestFixture("$base/trusted_devices", "${early}$late")?
+        kdeTestFixture(kdeTestCommands(home, broken), malformed)?
+        kdeTestFixture(kdeTestCommands(home, "duplicate"), duplicate)?
+        kdeTestFixture(kdeTestCommands(home, "invalid-utf8"), invalidUtf8)?
+        kdeTestFixture(kdeTestCommands(home, "set_failed"), ready)?
+        kdeTestFixture(kdeTestCommands(home, "status_timed_out"), ready)?
+        kdeTestFixture(kdeTestCommands(home, "status_capped"), ready)?
+        kdeTestFixture(kdeTestCommands(home, "ready"), ready)?
+        let calls: Vec<Vec<str>> = []
+        let warnings: Vec<str> = []
+        let result = configureKdeConnectCommands(home, "/fixture", [], { argv, _ =>
+            calls.push(argv.clone())
+            if argv[0] == "qml6" {
+                let id = argv[3].clone()
+                if id == "exit_error" {
+                    return haoshoku_runtime.Outcome { code: 65,
+                        stdout: "Loading \x1b[31mQt\x1b[0m module", stderr: "Module missing token=synthetic-secret" }
+                }
+                if id == "missing_effect" { return haoshoku_runtime.Outcome { code: 0 } }
+                assert id == "raced_ready" || id == "changed_but_unverified"
+                kdeTestFixture(kdeTestCommands(home, id), ready) catch { _ => assert false }
+                return haoshoku_runtime.Outcome { code: if id == "raced_ready" { 10 } else { 0 } }
+            }
+            if argv[6].ends_with("/set_failed") {
+                return haoshoku_runtime.Outcome { code: 1, stderr: "synthetic-secret" }
+            }
+            if argv[8].ends_with(".isPluginEnabled") {
+                if argv[6].ends_with("/changed_but_unverified") {
+                    return haoshoku_runtime.Outcome { code: 0, stdout: "(false,) not_true é\n", stderr: "synthetic-secret" }
+                }
+                if argv[6].ends_with("/status_timed_out") {
+                    return haoshoku_runtime.Outcome { code: 0, stdout: "(true,)\n", timedOut: true }
+                }
+                if argv[6].ends_with("/status_capped") {
+                    return haoshoku_runtime.Outcome { code: 0, stdout: "(true,)\n", stdoutCapped: true }
+                }
+                return haoshoku_runtime.Outcome { code: 0, stdout: "(true,)\n" }
+            }
+            haoshoku_runtime.Outcome { code: 0 }
+        }, { _ => () }, { msg => warnings.push(msg.clone()) })?
+
+        assert result.configured.is_empty()
+        assert result.unchanged == ["ready", "raced_ready"]
+        assert result.failed == [broken.clone(), "duplicate", "invalid-utf8", "exit_error", "missing_effect",
+            "changed_but_unverified", "set_failed", "status_timed_out", "status_capped"]
+        assert calls == [kdeTestQml("/fixture", "exit_error"), kdeTestQml("/fixture", "missing_effect"),
+            kdeTestQml("/fixture", "changed_but_unverified"), kdeTestDbus("changed_but_unverified", true),
+            kdeTestDbus("changed_but_unverified", false), kdeTestDbus("set_failed", true),
+            kdeTestDbus("status_timed_out", true), kdeTestDbus("status_timed_out", false),
+            kdeTestDbus("status_capped", true), kdeTestDbus("status_capped", false),
+            kdeTestDbus("ready", true), kdeTestDbus("ready", false), kdeTestQml("/fixture", "raced_ready"),
+            kdeTestDbus("raced_ready", true), kdeTestDbus("raced_ready", false)]
+        assert warnings.len() == 9
+        for i in 0..warnings.len() {
+            assert !warnings[i].contains("synthetic-secret") && !warnings[i].contains(home)
+            let recovery = if i < 3 { "Existing command config was left untouched." }
+                else if i < 5 { "The command update may be partial; inspect the KDE Connect command list." }
+                else { "Screens Off is stored, but plugin enablement is not confirmed." }
+            assert warnings[i].ends_with(recovery)
+        }
+        assert warnings[0].contains("failed for $broken (KDE Connect commands config:")
+        assert warnings[1].contains("multiple commands are named Screens Off")
+        assert warnings[3].contains("KDE CommandsModel writer exited 65: Loading Qt module\nModule missing token=[REDACTED]")
+        assert !warnings[3].contains("\x1b")
+        assert warnings[8].contains("gdbus reply was too long to read fully")
+        assert warnings[4].contains("KDE CommandsModel did not persist Screens Off")
+        assert std.sys.Fs.read_text(kdeTestCommands(home, broken))? == malformed
+        assert std.sys.Fs.read_text(kdeTestCommands(home, "duplicate"))? == duplicate
+        assert std.sys.Fs.read(kdeTestCommands(home, "invalid-utf8"))? == invalidUtf8
+        assert !std.sys.Fs.exists(kdeTestCommands(home, "missing_effect"))?
+        assert std.sys.Fs.read_text(kdeTestCommands(home, "changed_but_unverified"))? == ready
+        assert std.sys.Fs.read_text(kdeTestCommands(home, "raced_ready"))? == ready
+    }
+}
+
+test "KDE Connect refuses linked or wrong-type configuration paths" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close()?
+        let home = temp.path()
+        let base = "$home/.config/kdeconnect"
+        let outside = "$home/outside"
+        let configLink = kdeTestCommands(home, "linked_file")
+        let wrongType = kdeTestCommands(home, "wrong_type")
+        kdeTestFixture("$outside/kdeconnect_runcommand/config", "[General]\n")?
+        kdeTestFixture("$base/trusted_devices", "[linked_device]\n[linked_plugin]\n[linked_file]\n[wrong_type]\n")?
+        std.sys.Fs.symlink(outside, "$base/linked_device")?
+        std.sys.Fs.make_dir_all("$base/linked_plugin")?
+        std.sys.Fs.symlink("$outside/kdeconnect_runcommand", "$base/linked_plugin/kdeconnect_runcommand")?
+        std.sys.Fs.make_dir_all("$base/linked_file/kdeconnect_runcommand")?
+        std.sys.Fs.symlink("$outside/kdeconnect_runcommand/config", configLink)?
+        std.sys.Fs.make_dir_all(wrongType)?
+        let result = configureKdeConnectCommands(home, "/fixture", [], { _, _ =>
+            assert false
+            haoshoku_runtime.Outcome { code: 1 }
+        }, { _ => assert false }, { warning => assert warning.ends_with("Existing command config was left untouched.") })?
+        assert result.failed == ["linked_device", "linked_plugin", "linked_file", "wrong_type"]
+        assert std.sys.Fs.read_text("$outside/kdeconnect_runcommand/config")? == "[General]\n"
+
+        let trusted = "$base/trusted_devices"
+        std.sys.Fs.remove(trusted)?
+        let otherTrusted = "$outside/trusted_devices"
+        kdeTestFixture(otherTrusted, "[safe]\n")?
+        std.sys.Fs.symlink(otherTrusted, trusted)?
+        let reason = try {
+            let _ = configureKdeConnectCommands(home, "/fixture", [], { _, _ =>
+                assert false
+                haoshoku_runtime.Outcome { code: 1 }
+            }, { _ => assert false }, { _ => assert false })?
+            "accepted"
+        } catch { KdeConnectError { message } => message }
+        assert reason == "KDE Connect trusted devices is a symbolic link"
+        assert std.sys.Fs.read_text(otherTrusted)? == "[safe]\n"
+    }
+}
+
+test "KDE Connect verifies the exact persisted command even when QML exits 10" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close()?
+        let home = temp.path()
+        let config = kdeTestCommands(home, "phone")
+        let outdated = kdeTestIni("{\"{id}\":$KDE_TEST_OLD}", false)
+        kdeTestFixture("$home/.config/kdeconnect/trusted_devices", "[phone]\n")?
+        let result = configureKdeConnectCommands(home, "/fixture", [], { argv, _ =>
+            assert argv == kdeTestQml("/fixture", "phone")
+            kdeTestFixture(config, outdated) catch { _ => assert false }
+            haoshoku_runtime.Outcome { code: 10 }
+        }, { _ => assert false }, { warn => assert warn.contains("may be partial") })?
+        assert result.failed == ["phone"]
+        assert std.sys.Fs.read_text(config)? == outdated
+    }
+}
+
+test "KDE Connect shows full device IDs and takes a UTF-8 tail after masking QML output" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close()?
+        let home = temp.path()
+        let id = "abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyz"
+        kdeTestFixture("$home/.config/kdeconnect/trusted_devices", "[$id]\n")?
+        let warnings: Vec<str> = []
+        let messages: Vec<str> = []
+        let filler = "é".repeat(270)
+        let secret = "synthetic-secret ".repeat(80)
+        let expected = "é".repeat(243)
+        let ready = kdeTestIni(kdeTestJson("{id}"), true)
+        for succeeds in [false, true] {
+            let result = configureKdeConnectCommands(home, "/fixture", [], { argv, opts =>
+                assert opts.stdout is .Quiet && opts.stderr is .Quiet
+                if argv == kdeTestQml("/fixture", id) {
+                    if !succeeds {
+                        return haoshoku_runtime.Outcome { code: 127,
+                            stdout: "discard this prefix", stderr: "$filler token=\"$secret\" finale!" }
+                    }
+                    kdeTestFixture(kdeTestCommands(home, id), ready) catch { _ => assert false }
+                } else {
+                    assert succeeds && (argv == kdeTestDbus(id, true) || argv == kdeTestDbus(id, false))
+                }
+                haoshoku_runtime.Outcome { code: 0, stdout: "(true,)\n" }
+            }, { msg => messages.push(msg.clone()) }, { warn => warnings.push(warn.clone()) })?
+            if succeeds { assert result.configured == [id.clone()] }
+            else { assert result.failed == [id.clone()] }
+        }
+        assert messages == ["Configured KDE Connect Screens Off for $id."]
+        assert warnings.len() == 1 && warnings[0].contains("for $id (")
+        assert warnings[0].contains("writer exited 127: …$expected token=[REDACTED] finale!)")
+        assert !warnings[0].contains("discard this prefix") && !warnings[0].contains("synthetic-secret")
+    }
+}
+
+test "KDE Connect omits both QML streams when either stream was cut off" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close()?
+        let home = temp.path()
+        kdeTestFixture("$home/.config/kdeconnect/trusted_devices", "[phone]\n")?
+        for stdoutCapped in [false, true] {
+            let warnings: Vec<str> = []
+            let result = configureKdeConnectCommands(home, "/fixture", [], { argv, _ =>
+                assert argv == kdeTestQml("/fixture", "phone")
+                haoshoku_runtime.Outcome { code: 65, stdout: "stdout fragment", stderr: "stderr fragment",
+                    stdoutCapped: stdoutCapped, stderrCapped: !stdoutCapped }
+            }, { _ => assert false }, { warn => warnings.push(warn.clone()) })?
+            assert result.failed == ["phone"] && warnings.len() == 1
+            assert warnings[0].contains("writer exited 65: output was too long to read fully")
+            assert !warnings[0].contains("fragment")
+        }
+    }
+}
