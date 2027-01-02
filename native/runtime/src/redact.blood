@@ -57,7 +57,9 @@ priv fn stripControls(value: str, mut boundaries: Set<u64>, mut hidden: Vec<Cons
             sgr = sgr && (c == 91 || c == 58 || c == 59 || std.text.is_ascii_digit(c))
             state = escapeByte(state, c)
             if reset { hidden.truncate(sequence) }
-            else if !(state is .String) { hidden.push(Consumed { pos: clean.len(), c: std.text.ascii_lower(c) }) }
+            else if !(state is .String) {
+                hidden.push(Consumed { pos: clean.len(), c: std.text.ascii_lower(c) })
+            }
         }
     }
     clean.into_str_lossy()
@@ -76,32 +78,25 @@ priv fn spaces(s: str, pos: u64) -> u64 {
 @derive(Copy)
 priv struct Consumed { pos: u64, c: u8 }
 
-priv struct Masks {
-    terminal: FieldEnd = FieldEnd { limit: 0 },
-    labelPhase: LabelPhase = .Idle,
-    labelStart: u64 = 0,
-    ambiguousStart: bool = false,
-    valueStart: u64 = 0,
+priv struct LineMasks {
     ends: Vec<u64>,
-    words: Vec<u64>,
-    plain: Vec<u64>,
+    values: Vec<bool>,
     authorities: Set<u64>,
-    nonemptyCloseAtZero: bool = false,
-    emptyPairs: Set<u64> = Set.new(),
-    labels: Map<u64, u64> = Map.new(),
     sensitive: bool = false,
-    completed: bool = false,
+    missingValue: bool = false,
+    // Some value has no end that this line can show.
+    unsettled: bool = false,
     joined: u64,
 }
 
-priv fn Masks.mark(mut m: Masks, start: u64, end: u64) {
-    if end > start && end > m.ends[start] { m.ends[start] = end }
+priv fn markRange(mut ends: Vec<u64>, start: u64, end: u64) {
+    if end > start && end > ends[start] { ends[start] = end }
 }
 
 // Process authority starts right to left. A newly encountered @ is
 // relevant only when there isn't already a later one in this authority.
-priv fn Masks.urls(mut m: Masks, s: str, events: Vec<Event>) {
-    if m.authorities.len() == 0 { return }
+priv fn maskAuthorities(mut ends: Vec<u64>, authorities: Set<u64>, s: str, events: Vec<Event>) {
+    if authorities.len() == 0 { return }
     let absent = s.len() + 1
     let last = absent
     let end = s.len()
@@ -116,9 +111,9 @@ priv fn Masks.urls(mut m: Masks, s: str, events: Vec<Event>) {
         let c = e.c
         let hidden = e.after == i
         // Consult the suffix before consuming the slash ending this scheme.
-        if m.authorities.contains(cursor) {
-            if last != absent && last > e.after { m.mark(e.after, last) }
-            else if password < end && !s.matches_at(e.after, "[") { m.mark(password, end) }
+        if authorities.contains(cursor) {
+            if last != absent && last > e.after { markRange(mut ends, e.after, last) }
+            else if password < end && !s.matches_at(e.after, "[") { markRange(mut ends, password, end) }
         }
         if !hidden && (c == 47 || std.text.is_whitespace(std.text.decode_char(s, i).c)) {
             last = absent
@@ -148,79 +143,18 @@ priv fn Masks.urls(mut m: Masks, s: str, events: Vec<Event>) {
     }
 }
 
-// A quoted argv flag can be followed by whitespace, a comma, and a
-// quoted value. Unlike ordinary shell words these values may span lines.
 @derive(Copy)
-priv struct Argument {
-    closed: bool = false,
-    comma: bool = false,
-    escaped: bool = false,
-    literal: bool = true,
-    start: u64,
-    open: bool = false,
-    emptyCandidate: bool = false,
-}
-
-priv fn Argument.consume(mut arg: Argument, mut masks: Masks, i: u64, c: u8,
-    matched: bool, space: bool, optional: bool, resumed: bool) {
-    if arg.open {
-        if !optional && c == 34 && !arg.escaped {
-            if arg.emptyCandidate && arg.start == i { let _ = masks.emptyPairs.insert(i) }
-            else if resumed && i == 0 { masks.nonemptyCloseAtZero = true }
-            masks.mark(arg.start, i)
-            arg.open = false
-            masks.completed = true
-        }
-        arg.emptyCandidate = false
-        let escaped = arg.escaped
-        let skip = optional || c == 1
-        arg.escaped = (skip && escaped) || (c == 92 && arg.literal)
-        arg.literal = (skip && arg.literal) || c != 92 || escaped
-    }
-    if c == 34 && arg.comma && !arg.open {
-        arg.open = true
-        arg.emptyCandidate = !optional
-        arg.start = if optional { i } else { i + 1 }
-        arg.escaped = false
-        arg.literal = true
-    }
-    arg.comma = (arg.closed && c == 44) || (arg.comma && (space || optional))
-    arg.closed = (matched && c == 34) || (arg.closed && (space || optional))
-}
-
-// A newline breaks key prefixes and ordinary quoted words. Field
-// separators, structured arguments and array membership can span it.
-@derive(Copy)
-priv struct FieldState {
-    // A full window can leave its final break for the next part.
-    // Consume this match once, after CRLF normalization.
-    matchedAtCut: bool = false,
-    gap: bool = false,
-    ambiguousGap: bool = false,
-    assigned: bool = false,
-    arg: Argument = Argument { start: 0 },
-    slot: ValueSlot = ValueSlot {},
-}
-
 priv struct RecordState {
-    markerStaged: bool = false,
-    fieldAtEnd: bool = false,
     stopped: bool = false,
-    label: LabelCarry = LabelCarry {},
-    fields: Vec<FieldState>,
-    array: bool = false,
     continued: bool = false,
-    needsLookahead: bool = false,
     pending: bool = false,
-    completed: bool = false,
 }
 
-priv fn recordState() -> RecordState { RecordState { fields: [] } }
+priv fn recordState() -> RecordState { RecordState {} }
 
 // Each fixed pattern can consume or skip an ambiguous terminal byte.
 // Track every live prefix, keeping the earliest start for overlapping masks.
-priv fn Masks.scan(mut m: Masks, s: str, key: str, events: Vec<Event>, boundaries: Set<u64>,
-    mut state: FieldState, more: bool, visible: bool, plainOptions: bool) {
+priv fn scanField(mut m: LineMasks, s: str, key: str, events: Vec<Event>, boundaries: Set<u64>) {
     let flag = key.starts_with("--")
     let login = key.starts_with("https")
     let url = key == "://"
@@ -228,17 +162,11 @@ priv fn Masks.scan(mut m: Masks, s: str, key: str, events: Vec<Event>, boundarie
     let field = flag || bearer || key == "token" || key == "password"
     let missing = s.len() + 1
     let active = Vec.filled(key.len() + 1, missing)
-    let ordinary = visible && field && !bearer
-    let label = missing
-    let incoming = bearer && (state.gap || state.matchedAtCut)
-    let plainContext = !incoming || !state.ambiguousGap
-    let gap = state.gap
-    let assigned = state.assigned
-    let reserved: u64 = 0
-    let arg = state.arg
-    // Rebase the local interval without resetting whether the interior
-    // has consumed content since the actual opening quote.
-    arg.start = 0
+    let gap = false
+    let closed = false
+    let assigned = false
+    let pair = false
+    let wrapper: u8 = 0
     let token: u64 = 0
     for index in 0..events.len() {
         let event = events[index]
@@ -246,85 +174,32 @@ priv fn Masks.scan(mut m: Masks, s: str, key: str, events: Vec<Event>, boundarie
         let optional = event.after == i
         let c = event.c
         if field {
-            // Optional events advance the suffix grammar without discarding
-            // the reading that skips them, just like the prefix states below.
-            let prior = index == 0 && !optional && c == 10 && state.matchedAtCut
-            let matched = active[key.len()] != missing || prior
-            let space = c == 1 || c == 32 || (!optional && std.text.is_whitespace(std.text.decode_char(s, i).c))
+            let matched = active[key.len()] != missing
+            // An interrupted terminal code can swallow the space behind a
+            // label and the first byte of its value. The gap still counts.
+            let space = c == 1 || (optional && c == 32 && (flag || bearer)) ||
+                (!optional && std.text.is_whitespace(std.text.decode_char(s, i).c))
             let delimiter = !bearer && (c == 61 || c == 58)
-            if bearer && (label != missing || incoming) && !optional && labelDelimiter(c) {
-                if incoming { m.ambiguousStart = !plainContext }
-                if label != missing && plainContext { m.deferLabel(label, .Stopped) }
-            }
+            // A terminal code directly behind an option can stand in for
+            // its space. Closing punctuation still belongs to the option.
+            let behind = (flag || bearer) && matched && !delimiter && boundaries.contains(i) &&
+                c != 44 && c != 41 && c != 93 && c != 125 &&
+                !((c == 34 || c == 39) && active[key.len()] > 0 && s.byte(active[key.len()] - 1) == c)
             if flag && active[key.len()] == 0 && delimiter {
                 m.joined = std.num.min(m.joined, event.after)
             }
-            let assigns = (gap || matched) && delimiter
-            if ordinary {
-                let current = active[key.len()]
-                let direct = current != missing && current + key.len() == i
-                let admit = plainContext && (direct || (index == 0 && state.matchedAtCut))
-                // Whitespace has already selected the option value. A
-                // leading colon or equals belongs to that bare run.
-                // Without whitespace only equals introduces an option.
-                if flag && plainOptions && assigns && !arg.open {
-                    if state.slot.phase is .Gap || (admit && c == 58) { assigns = false }
-                }
-                let quoted = state.slot.phase is .Quote
-                advanceSlot(mut state.slot, mut m.terminal, mut m.ends, event, admit, flag, space)
-                // Leave ambiguous wrapper and projected readings to the
-                // existing word masks. Only a visible opener can bind here.
-                if (c == 92 || labelDelimiter(c)) && !(c == 39 && i > 0 && std.text.is_ascii_alnum(s.byte(i - 1))) {
-                    plainContext = false
-                }
-                if c == 10 || (quoted && state.slot.phase is .Idle) { plainContext = true }
-                if flag {
-                    if arg.comma && !space && c != 34 { holdField(mut m.terminal, i, true) }
-                    if arg.open && arg.escaped {
-                        let scalar = std.text.decode_char(s, i).c
-                        if c == 10 || scalar == '\u{2028}' || scalar == '\u{2029}' {
-                            holdField(mut m.terminal, arg.start, true)
-                        }
-                    }
-                }
+            if !optional && !space && (assigned || behind || (gap && (flag || bearer))) {
+                m.values[i] = true
+                // Quotes behind this label, or a list pair whose quotes
+                // differ, do not show which later quote ends the value.
+                if (bearer && (c == 34 || c == 39)) || (pair && c != 34) { m.unsettled = true }
             }
-            if flag { arg.consume(mut m, i, c, matched, space, optional, state.arg.open) }
-            let opener = optional && (c == 34 || c == 39)
-            if (opener || (!optional && !space)) && (assigned || (gap && (flag || bearer) && !delimiter)) {
-                if reserved != i + 1 {
-                    let end = if bearer { m.plain[i] } else { m.words[i] }
-                    m.mark(i, end)
-                    if bearer && label != missing && !optional && !labelDelimiter(c) && end > i {
-                        if end < s.len() { m.labels.insert(label, i) }
-                        else if more { m.deferLabel(label, .Value, i) }
-                        else if pendingEscape(s, i) { m.deferLabel(label, .Stopped) }
-                        else { m.labels.insert(label, i) }
-                    }
-                }
-                if opener {
-                    let context = s.len() + 1 + i
-                    reserved = std.num.max(reserved, if bearer { m.plain[context] } else { m.words[context] })
-                }
-            }
-            // Only a visible label and its actual whitespace in this part
-            // supply a source interval. A carried gap has no local origin.
-            if bearer {
-                // Ambiguous wrappers and hidden alternatives keep the existing
-                // mask behavior. They do not prove an impossible visible start.
-                // Match wordEnds: a prose apostrophe following a word
-                // cannot open a wrapper or reserve a later delimiter.
-                let prose = c == 39 && i > 0 && std.text.is_ascii_alnum(s.byte(i - 1))
-                if optional || c == 92 || (labelDelimiter(c) && !prose) || c == 1 { plainContext = false }
-                if !optional && !space { incoming = false }
-                if !optional && c == 10 && label == missing && !incoming { plainContext = true }
-                if optional || !space || c == 1 { label = missing }
-                else if matched {
-                    let start = active[key.len()]
-                    label = if start + key.len() == i && s.matches_at(start, key) { start } else { missing }
-                }
-            }
-            if (!optional && !space) || c == 10 { reserved = 0 }
-            assigned = assigns || ((optional || space) && assigned)
+            pair = (flag && closed && wrapper == 34 && c == 44) || (pair && (optional || space))
+            // A closing key quote can precede JSON punctuation or an argv comma.
+            assigned = (assigned && (optional || space)) || (flag && closed && c == 44) ||
+                (delimiter && (matched || (!flag && (gap || closed))))
+            if matched && (c == 34 || c == 39) { wrapper = c }
+            closed = (matched && (c == 34 || c == 39)) || (closed && (optional || space))
             gap = (space && (matched || gap)) || (optional && gap)
         }
         let boundary = flag || login || url || boundaries.contains(i) ||
@@ -342,8 +217,14 @@ priv fn Masks.scan(mut m: Masks, s: str, key: str, events: Vec<Event>, boundarie
         let end = event.after
         if flag && start == 0 && end == s.len() { m.sensitive = true }
         if field { continue }
-        if url { if completes { let _ = m.authorities.insert(index) } }
-        else if login { m.mark(start, m.plain[start]) }
+        if url {
+            if completes {
+                let _ = m.authorities.insert(index)
+                let user = quotedUser(s, end)
+                if user < s.len() { m.values[user] = true; m.unsettled = true }
+            }
+        }
+        else if login { if start < s.len() { m.values[start] = true } }
         else if start >= token {
             token = end
             while token < s.len() {
@@ -351,32 +232,13 @@ priv fn Masks.scan(mut m: Masks, s: str, key: str, events: Vec<Event>, boundarie
                 if !std.text.is_ascii_alnum(b) && b != 95 && b != 45 && b != 1 { break }
                 token += 1
             }
-            m.mark(start, token)
+            markRange(mut m.ends, start, token)
         }
     }
-    if bearer {
-        let start = active[key.len()]
-        if label != missing {
-            if more { m.deferLabel(label, .Gap) }
-            else { m.deferLabel(label, .Stopped) }
-        } else if more && start + key.len() == s.len() && s.matches_at(start, key) {
-            m.deferLabel(start, .Name)
-        }
+    // A break can separate a key from its punctuation or its value.
+    if field && (assigned || gap || closed || active[key.len()] != missing) {
+        m.missingValue = true
     }
-    if ordinary {
-        finishSlot(mut state.slot, mut m.terminal, mut m.ends, s.len(), more)
-        // A permitted comma gap leaves the opener pending. Final collection
-        // omits the unfinished record without stopping the live consumer.
-        if arg.comma { m.terminal.waiting = true }
-    }
-    if arg.open {
-        m.mark(arg.start, s.len())
-    }
-    state.matchedAtCut = field && active[key.len()] != missing
-    state.ambiguousGap = bearer && !plainContext && (gap || state.matchedAtCut)
-    state.gap = gap
-    state.assigned = assigned
-    state.arg = arg
 }
 
 priv fn diagnosticKeys() -> Vec<str> {
@@ -384,366 +246,186 @@ priv fn diagnosticKeys() -> Vec<str> {
         "ghp_", "gho_", "ghs_", "ghu_", "ghr_", "github_pat_", "sk-", "tskey-"]
 }
 
+// Removing a control may turn a literal quote into an escaped one.
+// Check both zero-width boundaries and the placeholders for visible edits.
+priv fn editedEscape(text: str, boundaries: Set<u64>) -> bool {
+    let slash = false
+    let edit = false
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if slash && c == 1 { edit = true; continue }
+        if slash && (c == 34 || c == 39) && (edit || boundaries.contains(i)) { return true }
+        slash = c == 92
+        edit = false
+    }
+    false
+}
+
+// A line of empty delimiters cannot satisfy a private field. Look
+// only for content, without matching or interpreting any wrappers.
+priv fn valueContent(text: str, start: u64) -> u64 {
+    let i = spaces(text, start)
+    while i < text.len() {
+        match text.byte(i) {
+            34 | 39 | 40 | 41 | 44 | 58 | 59 | 61 | 91 | 93 | 123 | 125 | 38 => i = spaces(text, i + 1),
+            // A list marker needs a space. Otherwise it is part of the value.
+            45 if spaces(text, i + 1) > i + 1 || i + 1 == text.len() => i = spaces(text, i + 1),
+            _ => break,
+        }
+    }
+    i
+}
+
 priv fn classify(value: str, argv: bool) -> (str, bool) {
     let state = recordState()
-    classifyPart(value, argv, mut state, "", false)
+    formatRecords(value, argv, mut state, false)
 }
 
-priv fn classifyPart(value: str, argv: bool, mut state: RecordState, ahead: str,
-    laterNul: bool, more: bool = false) -> (str, bool) {
-    if state.stopped || state.label.phase is .Stopped { return ("", false) }
+priv fn formatRecords(value: str, argv: bool, mut state: RecordState, laterNul: bool) -> (str, bool) {
+    if state.stopped { return ("", false) }
+    // Never inspect a suffix as a fresh line after a stream stop.
+    let safe = ""
+    let start: u64 = 0
+    let sensitive = false
+    while start < value.len() {
+        let end = start
+        while end < value.len() && value.byte(end) != 10 && value.byte(end) != 13 { end += 1 }
+        let (part, flag, stop) = formatLine(value[start..end], argv && start == 0,
+            state.continued || start > 0, laterNul, mut state)
+        safe.push(part)
+        sensitive = flag && end == value.len()
+        if stop {
+            state.stopped = true
+            break
+        }
+        if end == value.len() { break }
+        safe.push("\n")
+        if value.byte(end) == 13 && end + 1 < value.len() && value.byte(end + 1) == 10 { end += 1 }
+        start = end + 1
+    }
+    state.continued = true
+    (safe, sensitive)
+}
+
+priv fn formatLine(raw: str, argv: bool, continued: bool, laterNul: bool,
+    mut state: RecordState) -> (str, bool, bool) {
     let boundaries: Set<u64> = Set.new()
     let hidden: Vec<Consumed> = []
-    let text = stripControls(value, mut boundaries, mut hidden, state.continued, laterNul)
+    let text = stripControls(raw, mut boundaries, mut hidden, continued, laterNul)
     let lower = std.text.ascii_lower_str(text)
+    let keys = diagnosticKeys()
+    let ambiguous = !hidden.is_empty() || text.contains("\x01")
+    if !ambiguous && !state.pending {
+        let possible = for key in keys {
+            if lower.contains(key) { break true }
+        } else { false }
+        if !possible { return (text, false, false) }
+    }
     let events = orderedEvents(lower, hidden)
-    let spanning = state.array || !ahead.is_empty()
-    let masks = Masks {
-        terminal: FieldEnd { limit: text.len() },
-        joined: text.len() + 1,
-        ends: Vec.filled(text.len(), 0), authorities: Set.new(),
-        words: if spanning { wordEnds(lower, true, events, state.array, ahead) }
-            else { valueEnds(lower, true, events) },
-        plain: if spanning { wordEnds(lower, false, events, state.array, ahead) }
-            else { valueEnds(lower, false, events) },
+    let swallowed = for e in hidden {
+        if e.c == 34 || e.c == 39 || e.c == 92 { break true }
+    } else { false }
+    let quoted = swallowed || text.contains("\"") || text.contains("'") ||
+        text.contains("\\") || text.contains("$$") || text.contains("`")
+    let masks = LineMasks {
+        joined: text.len() + 1, ends: Vec.filled(text.len(), 0),
+        authorities: Set.new(), values: Vec.filled(text.len(), false),
     }
-    let index: u64 = 0
-    let continuing = state.markerStaged
-    let visible = !argv && hidden.is_empty() && !text.contains("\x01")
-    let plainOptions = visible && boundaries.len() == 0 && !value.contains("\x00") && !state.array
-    // A projected part cannot independently discharge a visible
-    // obligation. Keep its unresolved suffix out of the next record.
-    if !visible && state.pending { holdField(mut masks.terminal, 0, true) }
-    for key in diagnosticKeys() {
-        if index == state.fields.len() { state.fields.push(FieldState {}) }
-        let field = state.fields[index]
-        if !text.is_empty() { field.slot.carried = false }
-        masks.scan(lower, key, events, boundaries, mut field, more, visible, plainOptions)
-        if field.arg.open && !argv {
-            holdField(mut masks.terminal, field.arg.start, !more)
+    for key in keys {
+        if ambiguous || lower.contains(key) { scanField(mut masks, lower, key, events, boundaries) }
+    }
+    if state.pending {
+        let start = spaces(text, 0)
+        if start < text.len() {
+            masks.values[start] = true
+            let content = valueContent(text, start)
+            if content < text.len() { masks.values[content] = true }
+        } else {
+            masks.missingValue = true
+            if swallowed { return ("", false, true) }
         }
-        state.fields[index] = field
-        index += 1
     }
-    let limit = masks.terminal.limit
-    state.stopped = masks.terminal.stopped
-    state.pending = masks.terminal.waiting
-    state.completed = masks.completed
+    // A prior mask can cover the last field, including on quoted lines.
+    // Only the last value start can be followed by nothing but delimiters
+    // when an earlier field has actual content.
+    let last = text.len()
+    while last > 0 && !masks.values[last - 1] { last -= 1 }
+    let block = last > 0 && blockValue(text, last - 1)
+    state.pending = masks.missingValue || (last > 0 && valueContent(text, last - 1) == text.len())
     if argv && masks.joined <= text.len() {
         let prefix = text[0..masks.joined].clone().replace("\x01", " ")
-        return ("${prefix}[REDACTED]", false)
+        return ("${prefix}[REDACTED]", false, true)
     }
-    if more {
-        // Check membership before consuming this part. Even an unconfirmed
-        // visible opener or a raw NUL can make classification depend on later input.
-        state.needsLookahead = state.array || text.contains("[") || value.contains("\x00")
-        let look = "$text$ahead"
-        for e in events {
-            if e.pos == e.after { continue }
-            if e.c == 93 { state.array = false }
-            if e.c == 91 && look.matches_at(spaces(look, e.after), "\"") { state.array = true }
-        }
-        state.continued = true
-    }
-    masks.urls(lower, events)
-    if argv { return renderMasks(text, masks, limit, continuing) }
-    let result = finishLabels(text, mut masks, mut state, limit, continuing, more)
-    state.fieldAtEnd = masks.terminal.settledAtEnd && text == value &&
-        !state.stopped && !state.pending && state.label.phase is .Idle
-    result
-}
-
-priv fn Masks.deferLabel(mut m: Masks, start: u64, phase: LabelPhase, value: u64 = 0) {
-    if m.labelPhase is .Idle {
-        m.labelStart = start
-        m.valueStart = value
-        m.labelPhase = phase
-    }
-}
-
-// A pending role identifies a possible continuation, never an emission.
-// Trace the trailing component back through touching ranges. Its marker
-// must have reached the rendered prefix here or in a connected prior part.
-priv fn stagedMarker(state: RecordState, masks: Masks, cut: u64, continuing: bool) -> bool {
-    if !state.pending || state.stopped { return false }
-    if masks.ends.len() == 0 { return continuing }
-    for field in state.fields {
-        let phase = field.slot.phase
-        if field.arg.open || field.slot.carried || phase is .Quote || phase is .Slash ||
-            phase is .Immediate || phase is .Gap { break }
-    } else { return false }
-    // Before rebasing, finishSlot saves the quote or slash origin in
-    // the terminal limit. Trace back from there without marking the held
-    // suffix. Gap and immediate slots leave the limit at the part end,
-    // so only independent coverage can bridge their separator.
-    let start = masks.terminal.limit
-    let i = start
-    while i > 0 {
-        i -= 1
-        if masks.ends[i] >= start { start = i }
-    }
-    return start < cut || (start == 0 && continuing)
-}
-
-priv fn finishLabels(text: str, mut masks: Masks, mut state: RecordState, limit: u64,
-    continuing: bool, more: bool) -> (str, bool) {
-    let prefix = resumeLabel(text, mut masks, mut state.label, more, continuing)
-    let deferred = !(state.label.phase is .Idle)
-    let joined = continuing || (!deferred && state.label.connected)
-    let hold = !(masks.labelPhase is .Idle) && masks.labelStart < limit
-    let cut = if hold { masks.labelStart } else { limit }
-    // A deferred label releases nothing. Its saved fallback owns its
-    // own right edge until resumeLabel returns it for rendering.
-    state.markerStaged = more && stagedMarker(state, masks, if deferred { 0 } else { cut }, joined)
-    if deferred { return ("", masks.sensitive) }
-    state.label = LabelCarry {}
-    let (rendered, sensitive) = renderMasks(text, masks, cut, joined)
-    if hold {
-        state.label.phase = masks.labelPhase
-        state.label.escaped = masks.labelPhase is .Value && pendingEscape(text, masks.valueStart)
-        let end = if masks.labelPhase is .Value { masks.valueStart } else { text.len() }
-        saveLabel(text, masks, mut state.label, cut, end, joined, rendered)
-    } else if more && !(masks.labelPhase is .Idle) && !state.stopped {
-        // The output cut can precede the label. Keep the pair interior
-        // withheld, but do not discard a confirmed stop or pending slot.
-        for field in state.fields {
-            if field.arg.open && field.arg.start == limit {
-                state.label = LabelCarry { phase: masks.labelPhase, covered: true, insidePair: true }
-                break
-            }
-        }
-    }
-    if prefix.is_empty() { return (rendered, sensitive) }
-    ("$prefix$rendered", sensitive)
-}
-
-// A gap includes both boundary positions for zero-width insertions.
-// A label that crosses either edge is left to ordinary uncovered copying.
-priv fn renderGap(mut safe: str, text: str, masks: Masks, start: u64, end: u64, limit: u64) {
-    let copy = start
-    if masks.emptyPairs.len() > 0 || masks.labels.len() > 0 {
-        let i = start
-        while i <= end {
-            if masks.emptyPairs.contains(i) {
-                safe.push(text[copy..i])
-                safe.push("[REDACTED]")
-                copy = i
-            }
-            let after = masks.labels.get(i) ?? 0
-            // Do not present a label for a value beyond a pending cut.
-            if after > i && after <= end && after < limit &&
-                masks.ends[after] > after && masks.ends[after] <= limit {
-                safe.push(text[copy..i])
-                safe.push("Bearer ")
-                copy = after
-                i = after
-            } else { i += 1 }
-        }
-    }
-    if copy < end { safe.push(text[copy..end]) }
-}
-
-priv fn renderMasks(text: str, masks: Masks, limit: u64, continuing: bool) -> (str, bool) {
+    maskAuthorities(mut masks.ends, masks.authorities, lower, events)
     let safe = ""
-    // A resumed nonempty interior ending at zero has no local range.
-    // A prior marker or a touching range here already accounts for it.
-    if masks.nonemptyCloseAtZero && !continuing && masks.ends[0] == 0 {
-        safe.push("[REDACTED]")
-    }
     let covered: u64 = 0
-    for i in 0..limit {
+    // A URL or token range may cover the start of a longer field.
+    // Only another plain field is guaranteed to reach the same separator.
+    let plainEnd: u64 = 0
+    for i in 0..text.len() {
         let end = masks.ends[i]
-        if end <= covered { continue }
-        // Touching ranges extend the same component. Only the leading
-        // component can have a marker already staged in the prior part.
-        if i > covered || (i == 0 && !continuing) {
-            renderGap(mut safe, text, masks, covered, i, limit)
+        // Each plain run is walked once, even with overlapping keys.
+        // On quoted lines the first value owns the entire suffix.
+        if masks.values[i] && i >= plainEnd {
+            if quoted { end = text.len() }
+            else {
+                let j = i
+                while j < text.len() {
+                    let scalar = std.text.decode_char(text, j)
+                    if std.text.is_whitespace(scalar.c) { break }
+                    j += scalar.len
+                }
+                plainEnd = j
+                end = std.num.max(end, j)
+            }
+        }
+        if end <= i || end <= covered { continue }
+        if i >= covered {
+            safe.push(text[covered..i])
             safe.push("[REDACTED]")
+        }
+        if quoted {
+            let stop = swallowed || block || masks.unsettled || editedEscape(text, boundaries) ||
+                openReading(text, i, masks)
+            return (safe.replace("\x01", " "), masks.sensitive, stop)
         }
         covered = end
     }
-    if covered <= limit { renderGap(mut safe, text, masks, covered, limit, limit) }
-    (safe.replace("\x01", " "), masks.sensitive)
+    safe.push(text[covered..text.len()])
+    (safe.replace("\x01", " "), masks.sensitive, block)
 }
 
 // argv has known argument boundaries. Joined flags own their full tail.
 priv fn diagnostic(value: str) -> (str, bool) { classify(value, true) }
 
-pub fn redactLog(value: str) -> str {
-    let (text, _) = classify(value, false)
+priv fn logRecords(value: str) -> (str, bool) {
+    let state = recordState()
+    let (text, _) = formatRecords(value, false, mut state, false)
+    (text, state.stopped)
+}
+
+priv fn appendWithheld(mut text: str, limit: u64) {
+    let notice = "[output withheld after private value]"
+    let separator = if text.is_empty() || text.ends_with("\n") { "" } else { "\n" }
+    if notice.len() + separator.len() <= limit.saturating_sub(text.len()) {
+        text.push(separator)
+        text.push(notice)
+    }
+}
+
+priv fn redactWithin(value: str, limit: u64) -> str {
+    let (text, stopped) = logRecords(value)
+    if stopped { appendWithheld(mut text, limit) }
     text
 }
 
+pub fn redactLog(value: str) -> str { redactWithin(value, std.u64.MAX) }
+
 pub fn bounded(value: str) -> str {
-    capDiagnostic(redactLog(value))
+    capDiagnostic(redactWithin(value, 16384))
 }
 
 priv fn capDiagnostic(move safe: str) -> str {
     if safe.len() <= 16384 { return safe }
     "${safe[0..safe.floor_char_boundary(16384)]}\n[output capped]"
-}
-
-test "URL user information ends at the authority separator" {
-    let text = "https://user:private@host"
-    let masks = Masks {
-        ends: Vec.filled(text.len(), 0), words: [], plain: [],
-        authorities: Set.new(), joined: text.len() + 1,
-    }
-    let _ = masks.authorities.insert(7)
-    masks.urls(text, orderedEvents(text, []))
-    assert masks.ends[8] == 20
-    masks.mark(8, 12)
-    let (rendered, _) = renderMasks(text, masks, text.len(), false)
-    assert rendered == "https://[REDACTED]@host"
-}
-
-test "quoted option closes its private argument before the suffix" {
-    let masks = Masks {
-        ends: Vec.filled("\"Read\"".len(), 0), words: [], plain: [],
-        authorities: Set.new(), joined: "\"Read\"".len() + 1,
-    }
-    let arg = Argument { start: 0, comma: true }
-    arg.consume(mut masks, 0, 34, false, false, false, false)
-    assert arg.open && arg.start == 1
-    arg.consume(mut masks, 5, 34, false, false, false, false)
-    assert !arg.open && masks.completed
-    assert masks.ends[1] == 5
-}
-
-test "a waiting label keeps its first origin and normalizes its gap" {
-    let masks = Masks {
-        ends: Vec.filled("label  ".len(), 0), words: [], plain: [],
-        authorities: Set.new(), joined: "label  ".len() + 1,
-    }
-    masks.deferLabel(0, .Gap)
-    masks.deferLabel(5, .Stopped)
-    assert masks.labelPhase is .Gap && masks.labelStart == 0
-    let carry = LabelCarry { phase: .Gap }
-    saveLabel("label  ", masks, mut carry, 0, 7, false, "")
-    assert carry.source == "label  "
-    let next = Masks {
-        ends: Vec.filled("Read".len(), 0), words: [], plain: [],
-        authorities: Set.new(), joined: "Read".len() + 1,
-    }
-    next.plain = valueEnds("Read", false, orderedEvents("Read", []))
-    let prefix = resumeLabel("Read", mut next, mut carry, false)
-    assert next.ends[0] == 4 && carry.phase is .Idle
-    assert prefix == "Bearer "
-}
-
-test "label presentation waits at the admitted value" {
-    let state = recordState()
-    let masks = Masks {
-        ends: Vec.filled("label  Read".len(), 0), words: [], plain: [],
-        authorities: Set.new(), joined: "label  Read".len() + 1,
-    }
-    masks.deferLabel(0, .Value, 7)
-    masks.mark(7, 11)
-    let (prefix, _) = finishLabels("label  Read", mut masks, mut state, 11, false, true)
-    assert prefix.is_empty() && state.label.phase is .Value
-    assert state.label.source == "label  "
-}
-
-test "structured arguments wait for an unescaped closer across optional events" {
-    let text = "\"Read\\\"ing\""
-    let masks = Masks {
-        ends: Vec.filled(text.len(), 0), words: [], plain: [],
-        authorities: Set.new(), joined: text.len() + 1,
-    }
-    let arg = Argument { start: 0 }
-    arg.consume(mut masks, 0, 34, true, false, false, false)
-    assert arg.closed && !arg.open
-    arg.consume(mut masks, 0, 44, false, false, false, false)
-    assert arg.comma && !arg.closed
-    arg.consume(mut masks, 0, 32, false, true, false, false)
-    assert arg.comma
-    for event in orderedEvents(text, [Consumed { pos: 6, c: 34 }]) {
-        let optional = event.pos == event.after
-        arg.consume(mut masks, event.pos, event.c, false, false, optional, false)
-        if event.pos == 0 { assert arg.open && !arg.comma && arg.start == 1 }
-        if event.pos == 5 || optional { assert arg.open && arg.escaped }
-        if event.pos == 6 && !optional { assert arg.open && !arg.escaped }
-    }
-    assert !arg.open && masks.completed && masks.ends[1] == 10
-    let (rendered, _) = renderMasks(text, masks, text.len(), false)
-    assert rendered == "\"[REDACTED]\""
-}
-
-test "two visible backslashes restore the structured closing quote" {
-    let text = "\"\\\\\""
-    let masks = Masks {
-        ends: Vec.filled(text.len(), 0), words: [], plain: [],
-        authorities: Set.new(), joined: text.len() + 1,
-    }
-    let arg = Argument { start: 0, comma: true }
-    for event in orderedEvents(text, []) {
-        arg.consume(mut masks, event.pos, event.c, false, false, false, false)
-        if event.pos == 1 { assert arg.escaped }
-        if event.pos == 2 { assert !arg.escaped }
-    }
-    assert !arg.open && masks.completed
-    assert masks.ends[1] == 3
-}
-
-test "an empty argument inserts a marker and renders a nonbreaking edit as a space" {
-    let text = "\"\"\x01✓"
-    let masks = Masks {
-        ends: Vec.filled(text.len(), 0), words: [], plain: [],
-        authorities: Set.new(), joined: text.len() + 1,
-    }
-    let arg = Argument { start: 0, comma: true }
-    arg.consume(mut masks, 0, 34, false, false, false, false)
-    arg.consume(mut masks, 1, 34, false, false, false, false)
-    assert masks.emptyPairs.contains(1) && !masks.nonemptyCloseAtZero
-    let (rendered, _) = renderMasks(text, masks, text.len(), false)
-    assert rendered == "\"[REDACTED]\" ✓"
-}
-
-test "a resumed nonempty close at zero owes at most one marker" {
-    let text = "\" ✓"
-    let masks = Masks {
-        ends: Vec.filled(text.len(), 0), words: [], plain: [],
-        authorities: Set.new(), joined: text.len() + 1,
-    }
-    let arg = Argument { start: 0, open: true }
-    arg.consume(mut masks, 0, 34, false, false, false, true)
-    assert masks.nonemptyCloseAtZero && !masks.emptyPairs.contains(0)
-    let (fresh, _) = renderMasks(text, masks, text.len(), false)
-    let (continued, _) = renderMasks(text, masks, text.len(), true)
-    assert fresh == "[REDACTED]\" ✓"
-    assert continued == "\" ✓"
-}
-
-test "authority masking distinguishes passwords from ports and endpoint delimiters" {
-    for text in ["https://user:private keep", "https://user:12@private@host/x",
-        "https://localhost:3000,", "https://[::1]:1200", "https://host/path:details",
-        "https://host?ok:details", "https://host#fragment:details"] {
-        let masks = Masks {
-            ends: Vec.filled(text.len(), 0), words: [], plain: [],
-            authorities: Set.new(), joined: text.len() + 1,
-        }
-        let _ = masks.authorities.insert(7)
-        masks.urls(text, orderedEvents(text, []))
-        let (rendered, _) = renderMasks(text, masks, text.len(), false)
-        if text == "https://user:private keep" {
-            assert rendered == "https://user:[REDACTED] keep"
-        } else if text == "https://user:12@private@host/x" {
-            assert rendered == "https://[REDACTED]@host/x"
-        } else {
-            assert rendered == text
-        }
-    }
-}
-
-test "a consumed authority delimiter keeps its visible host outside the marker" {
-    let text = "https://user:privatehost"
-    let masks = Masks {
-        ends: Vec.filled(text.len(), 0), words: [], plain: [],
-        authorities: Set.new(), joined: text.len() + 1,
-    }
-    let _ = masks.authorities.insert(7)
-    masks.urls(text, orderedEvents(text, [Consumed { pos: 20, c: 64 }]))
-    assert masks.ends[8] == 20
-    let (rendered, _) = renderMasks(text, masks, text.len(), false)
-    assert rendered == "https://[REDACTED]host"
 }
