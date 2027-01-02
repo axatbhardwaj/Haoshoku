@@ -23,7 +23,11 @@ jobs:
       - name: Build native toolchain image
         shell: bash
         run: |
-          git archive HEAD native package.json scripts/native-ci common configs |
+          git archive HEAD native package.json scripts/native-ci common configs \
+            tests/shell/haoshoku-gaming-workspace.test.sh \
+            tests/shell/fixtures/activeworkspace-{2,3,empty}.json \
+            tests/shell/fixtures/clients-{empty,malformed,one-already-placed,two-same-pid,two}.json \
+            tests/report_glass/{chrome.test,chrome,png}.js |
             docker build --file scripts/native-ci/Dockerfile --tag haoshoku-native-ci -
       - name: Run native suite in isolation
         run: python3 .github/ci/run.py haoshoku-native-ci

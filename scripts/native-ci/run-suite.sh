@@ -69,6 +69,9 @@ PY
 
 cd /tmp/repo
 cp -R /opt/haoshoku/native /opt/haoshoku/package.json /opt/haoshoku/scripts .
-cp -R /opt/haoshoku/common /opt/haoshoku/configs .
+cp -R /opt/haoshoku/common /opt/haoshoku/configs /opt/haoshoku/tests .
+jq --version
+node --version
+python3 -B scripts/native-ci/retained.py
 bash scripts/native-ci/regressions.sh
 exec bash scripts/native-ci/test.sh
