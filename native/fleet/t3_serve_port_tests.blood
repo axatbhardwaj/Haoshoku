@@ -1,0 +1,426 @@
+namespace haoshoku_fleet
+
+priv const TEST_SAVED_SERVE: str = "# Keep T3 on its configured tailnet port. Port 443 belongs to another app.\r\n[Service]\r\nEnvironment=\"T3CODE_TAILSCALE_SERVE=true\"\r\nEnvironment=\"T3CODE_TAILSCALE_SERVE_PORT=8443\"\r\n"
+priv const TEST_OTHER_SERVE: str = r#"{"TCP":{"443":{"HTTPS":true}},"Web":{"node-a.example.ts.net:443":{"Handlers":{"/":{"Proxy":"http://127.0.0.1:4788"}}}}}"#
+priv const TEST_SPLIT_SERVE: str = r#"{"TCP":{"443":{"HTTPS":true},"8443":{"HTTPS":true}},"Web":{"node-a.example.ts.net:443":{"Handlers":{"/":{"Proxy":"http://127.0.0.1:4788"}}},"node-a.example.ts.net:8443":{"Handlers":{"/":{"Proxy":"http://127.0.0.1:3773"}}}}}"#
+priv const TEST_DEFAULT_T3: str = r#"{"TCP":{"443":{"HTTPS":true}},"Web":{"Node-A.example.TS.NET:443":{"Handlers":{"/":{"Proxy":"http://127.0.0.1:3773"}}}}}"#
+
+priv fn serveFixture(home: str, config: str, status: str, existing: bool = false)
+    -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    parityHome(home)?
+    let unit = debianServiceUnit(home)
+    std.sys.Fs.make_dir_all("$unit.d")?
+    let path = "$unit.d/axstack-tailscale.conf"
+    if !config.is_empty() { std.sys.write_text(path, config)? }
+    std.sys.write_text("$home/serve-status", status)?
+    if existing {
+        std.sys.write_text(unit, "existing service")?
+        parityServiceRecord(home, r#"{"protocol":4,"activeVersion":"0.1.4"}"#)?
+    }
+    path
+}
+
+test "T3 Serve preserves the configured port beside another HTTPS service" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        for root in [false, true] {
+            for existing in [false, true] {
+                let home = tmp.join("case-$root-$existing")?
+                let original = if root { TEST_SAVED_SERVE.replace("\r\n", "\n") } else { TEST_SAVED_SERVE }
+                let path = serveFixture(home, original, TEST_SPLIT_SERVE, existing)?
+                let before = std.sys.Fs.lstat(path)?
+                let events: Vec<str> = []
+                let .Ready(first) = paritySetup(home, "normal", root, mut events, 8443) else { assert false; return }
+                assert std.sys.Fs.read_text(path)? == original
+                assert std.sys.Fs.lstat(path)?.file_id() == before.file_id()
+                for event in events { assert !event.contains("axstack-tailscale.conf.bak") }
+                assert first.servePort == 8443 && first.dropIns.len() == if root { 4 } else { 2 }
+                assert t3ServeHttpsUrl(std.json.Value.parse(TEST_SPLIT_SERVE)?, first.servePort) ==
+                    .Some("https://node-a.example.ts.net:8443")
+                parityServiceRecord(home, r#"{"protocol":4,"activeVersion":"0.1.4"}"#)?
+                setCliMode(path, 0o444)?
+                let second: Vec<str> = []
+                let .Ready(again) = paritySetup(home, "normal", root, mut second, 8443) else { assert false; return }
+                let after = std.sys.Fs.lstat(path)?
+                assert after.file_id() == before.file_id() && after.mode.to_u32() & 0o777 == 0o444
+                assert std.sys.Fs.read_text(path)? == original
+                assert again.servePort == 8443 && again.dropIns.is_empty() && again.commands.is_empty()
+                for event in second { assert !event.starts_with("Backed up") }
+            }
+        }
+    }
+}
+
+priv fn assertHeldServeFile(home: str, bytes: Vec<u8>, problem: str, port: u16 = 443)
+    needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { std.sys.IoError } {
+    let path = serveFixture(home, "", "{}")?
+    std.sys.Fs.write(path, bytes)?
+    let events: Vec<str> = []
+    let .Held(report, reason) = paritySetup(home, "normal", false, mut events, port) else { assert false; return }
+    assert reason == "Cannot use T3 drop-in axstack-tailscale.conf: $problem. Check the file before retrying."
+    assert events == ["login"] && report.cli.is_none() && report.commands.is_empty() && report.dropIns.is_empty()
+    assert std.sys.Fs.read(path)? == bytes
+}
+
+test "T3 Serve holds unknown settings before changing setup state" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let cases: Vec<(str, u64)> = [
+            ("[Unit]\nDescription=SYNTHETIC_PRIVATE", 1),
+            ("[SYNTHETIC_PRIVATE=", 1),
+            ("[Service]\nExecStart=SYNTHETIC_PRIVATE", 2),
+            ("[Service]\nEnvironmentFile=SYNTHETIC_PRIVATE", 2),
+            ("[Service]\nEnvironment=CUSTOM_FLAG=SYNTHETIC_PRIVATE", 2),
+            ("[Service]\nEnvironment=\"T3CODE_HOST=SYNTHETIC_PRIVATE\"", 2),
+            ("[Service]\nEnvironment=\"unsafe name=SYNTHETIC_PRIVATE\"", 2),
+            ("[Service]\nEnvironment=T3CODE_TAILSCALE_SERVE=false", 2),
+            ("[Service]\nEnvironment=T3CODE_TAILSCALE_SERVE=true T3CODE_TAILSCALE_SERVE_PORT=8443", 2),
+            ("[Service]\nEnvironment=", 2),
+            ("[Service]\nEnvironment=\"T3CODE_TAILSCALE_SERVE=true", 2),
+            ("[Service]\nEnvironment=SYNTHETIC_PRIVATE", 2),
+            ("[Service]\nEnvironment=T3CODE_TAILSCALE_SERVE=true \\ \nSYNTHETIC_PRIVATE", 2),
+            ("Environment=T3CODE_TAILSCALE_SERVE=true", 1),
+            ("[Service]\nSYNTHETIC_PRIVATE", 2),
+        ]
+        let port = "T3CODE_TAILSCALE_SERVE_PORT"
+        for value in ["0", "65536", "abc", "08443", "+8443", "-8443", "8443 $port=443"] {
+            cases.push(("[Service]\nEnvironment=$port=$value", 2))
+        }
+        for i in 0..cases.len() {
+            let (body, line) = cases[i]
+            assertHeldServeFile(tmp.join("unknown-$i")?, std.bytes.of_str(body), "unsupported line $line")?
+        }
+        assertHeldServeFile(tmp.join("invalid-utf8")?, [255], "unreadable content")?
+        let nul = std.bytes.of_str("[Service]\n# SYNTHETIC_PRIVATE\u{0}\n")
+        assertHeldServeFile(tmp.join("nul")?, nul, "unreadable content")?
+    }
+}
+
+test "T3 Serve rejects continuations even in comments" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let port = "Environment=T3CODE_TAILSCALE_SERVE_PORT=8443"
+        let leading = std.bytes.of_str("# note \\\n[Service]\n$port")
+        let trailing = std.bytes.of_str("[Service]\n$port\n; note \\")
+        assertHeldServeFile(tmp.join("leading")?, leading, "unsupported line 1", 8443)?
+        assertHeldServeFile(tmp.join("trailing")?, trailing, "unsupported line 3", 8443)?
+    }
+}
+
+test "T3 Serve rejects bare carriage returns even in comments" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let body = "# note\rEnvironment=CUSTOM_FLAG=SYNTHETIC_PRIVATE\n"
+        assertHeldServeFile(tmp.join("embedded")?, std.bytes.of_str(body), "unsupported line 1")?
+        let final = std.bytes.of_str("[Service]\n# note\r")
+        assertHeldServeFile(tmp.join("final")?, final, "unsupported line 2")?
+    }
+}
+
+test "T3 Serve reports the later conflicting port line without its contents" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let setting = "Environment=T3CODE_TAILSCALE_SERVE_PORT"
+        let body = "[Service]\n# Kept port\n$setting=8443\n$setting=9443\n"
+        assertHeldServeFile(tmp.join("duplicate")?, std.bytes.of_str(body), "unsupported line 4")?
+    }
+}
+
+test "T3 Serve holds a conflicting default HTTPS port before changing setup state" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let home = tmp.join("conflict")?
+        let path = serveFixture(home, "", TEST_OTHER_SERVE)?
+        let events: Vec<str> = []
+        let result = paritySetup(home, "normal", false, mut events)
+        assert result is .Held
+        let .Held(report, reason) = result else { return }
+        assert reason.contains("443") && reason.contains("another service")
+        assert events == ["login", "serve-status"] && report.cli.is_none()
+        assert report.commands.is_empty() && report.dropIns.is_empty() && !std.sys.Fs.exists(path)?
+    }
+}
+
+test "T3 Serve readiness uses the selected HTTPS port and root proxy" {
+    let split = std.json.Value.parse(TEST_SPLIT_SERVE)?
+    assert t3ServeHttpsUrl(split, 8443) == .Some("https://node-a.example.ts.net:8443")
+    assert t3ServeHttpsUrl(split, 443).is_none()
+    let standard = std.json.Value.parse(TEST_DEFAULT_T3)?
+    assert t3ServeHttpsUrl(standard, 443) == .Some("https://Node-A.example.TS.NET")
+    assert t3ServeHttpsUrl(standard, 8443).is_none()
+    for body in [TEST_SPLIT_SERVE.replace("127.0.0.1:3773", "127.0.0.1:4788"),
+        TEST_SPLIT_SERVE.replace(".ts.net", ".example"),
+        TEST_SPLIT_SERVE.replace(r#""8443":{"HTTPS":true}"#, r#""8443":{"HTTPS":false}"#),
+        TEST_SPLIT_SERVE.replace(r#""8443":{"HTTPS":true}"#, r#""8443":{"HTTPS":true,"TCPForward":"127.0.0.1:3773"}"#)] {
+        assert t3ServeHttpsUrl(std.json.Value.parse(body)?, 8443).is_none()
+    }
+}
+
+test "T3 Serve readiness rejects port zero" {
+    let status = TEST_DEFAULT_T3.replace(":443", ":0").replace("\"443\"", "\"0\"")
+    assert t3ServeHttpsUrl(std.json.Value.parse(status)?, 0).is_none()
+}
+
+test "T3 Serve holds conflicting foreground owners before changing setup state" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let ports: Vec<u16> = [443, 8443]
+        for port in ports {
+            let home = tmp.join("foreground-$port")?
+            let saved = if port == 8443 { TEST_SAVED_SERVE } else { "" }
+            let other = TEST_OTHER_SERVE.replace(":443", ":$port").replace("\"443\"", "\"$port\"")
+            let status = "{\"Foreground\":{\"session\":$other}}"
+            let path = serveFixture(home, saved, status, true)?
+            assert checkT3ServePort(port, [], { _, _ => parityReply(0, status) }) is .Occupied
+            let events: Vec<str> = []
+            let .Held(report, reason) = paritySetup(home, "normal", false, mut events, port) else { assert false; return }
+            assert reason.contains("port $port already belongs to another service")
+            assert events == ["login", "serve-status"] && report.cli.is_none()
+            assert report.commands.is_empty() && report.dropIns.is_empty()
+            assert (std.sys.Fs.read_text(path) ?? "") == saved
+        }
+    }
+}
+
+test "T3 Serve allows its foreground owner on the configured port" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let home = tmp.join("foreground-owner")?
+        let t3 = TEST_DEFAULT_T3.replace(":443", ":8443").replace("\"443\"", "\"8443\"")
+        let status = "{\"Foreground\":{\"ours\":$t3,\"other\":$TEST_OTHER_SERVE}}"
+        let path = serveFixture(home, TEST_SAVED_SERVE, status)?
+        assert checkT3ServePort(8443, [], { _, _ => parityReply(0, status) }) is .Available
+        let events: Vec<str> = []
+        let .Ready(report) = paritySetup(home, "normal", false, mut events, 8443) else { assert false; return }
+        assert report.servePort == 8443 && std.sys.Fs.read_text(path)? == TEST_SAVED_SERVE
+    }
+}
+
+test "T3 Serve requires a matching web owner in the same foreground session" {
+    let tcp = r#"{"TCP":{"443":{"HTTPS":true}}}"#
+    let web = r#"{"Web":{"node-a.example.ts.net:443":{"Handlers":{"/":{"Proxy":"http://127.0.0.1:3773"}}}}}"#
+    let status = "{\"Foreground\":{\"listener\":$tcp,\"proxy\":$web}}"
+    assert checkT3ServePort(443, [], { _, _ => parityReply(0, status) }) is .Occupied
+}
+
+test "T3 Serve holds unreadable foreground entries before changing setup state" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let entries = [
+            "[]", r#"{"session":null}"#, r#"{"session":{"TCP":[]}}"#,
+            r#"{"session":{"Web":true}}"#,
+            r#"{"session":{"Web":{"node-a.example.ts.net:443":{"Handlers":false}}}}"#,
+            r#"{"session":{"Web":{"node-a.example.ts.net:443":{"Handlers":{"/":null}}}}}"#,
+        ]
+        for i in 0..entries.len() {
+            let home = tmp.join("unreadable-foreground-$i")?
+            let entry = entries[i]
+            let status = "{\"Foreground\":$entry}"
+            let path = serveFixture(home, "", status, true)?
+            let events: Vec<str> = []
+            let .Held(report, reason) = paritySetup(home, "normal", false, mut events) else { assert false; return }
+            assert reason.contains("not confirmed")
+            assert events == ["login", "serve-status"] && report.cli.is_none()
+            assert report.commands.is_empty() && report.dropIns.is_empty() && !std.sys.Fs.exists(path)?
+        }
+    }
+}
+
+test "T3 Serve preserves the existing file at each failed setup step" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let cases: Vec<(str, str, bool)> = [
+            ("node-install-fails", "node-install", false), ("download-failed", "download", false),
+            ("unlink-fails", "unlink", false), ("reload-fails", "daemon-reload", true),
+            ("masked-enable", "enable", true), ("restart-fails", "restart", true),
+            ("install-fails", "install", false), ("inactive", "is-active", false), ("https-fails", "https", true),
+        ]
+        for (mode, step, existing) in cases {
+            let home = tmp.join(mode)?
+            let path = serveFixture(home, TEST_SAVED_SERVE, TEST_SPLIT_SERVE, existing)?
+            if mode == "download-failed" {
+                std.sys.Fs.remove("$home/.local/bin/t3")?
+                cliNpmFixture("$home/.local", "0.0.99", "bin/t3.js", "old CLI")?
+            }
+            let before = std.sys.Fs.lstat(path)?
+            let events: Vec<str> = []
+            let .Held(report, _) = paritySetup(home, mode, true, mut events, 8443) else { assert false; return }
+            assert events[events.len() - 1] == step && report.servePort == 8443
+            assert std.sys.Fs.lstat(path)?.file_id() == before.file_id()
+            assert std.sys.Fs.read_text(path)? == TEST_SAVED_SERVE
+            for event in events { assert !event.contains("axstack-tailscale.conf.bak") }
+        }
+    }
+}
+
+test "T3 Serve classifies occupied and unreadable status before changes" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let other = TEST_OTHER_SERVE.replace(":443", ":8443").replace("\"443\"", "\"8443\"")
+        let conflicts = [
+            other, r#"{"TCP":{"443":{"TCPForward":"127.0.0.1:3773"}}}"#,
+            r#"{"TCP":{"443":{"HTTPS":true,"TerminateTLS":"node-a.example.ts.net"}}}"#,
+            r#"{"TCP":{"443":{"HTTP":true}}}"#, r#"{"TCP":{"443":{"HTTPS":true}}}"#,
+            TEST_DEFAULT_T3.replace("\"/\"", "\"/other\""),
+            TEST_DEFAULT_T3.replace(r#""Proxy":"http://127.0.0.1:3773""#, r#""Path":"/synthetic""#),
+            TEST_DEFAULT_T3.replace(r#""Proxy":"http://127.0.0.1:3773""#, r#""Proxy":"http://127.0.0.1:3773","Text":"other""#),
+            TEST_DEFAULT_T3.replace(r#""Handlers":{"/""#, r#""Handlers":{"/other":{"Text":"other"},"/""#),
+        ]
+        let cases: Vec<(str, str, str)> = []
+        for i in 0..conflicts.len() {
+            cases.push(("normal", conflicts[i].clone(), if i == 0 { "8443" } else { "443" }))
+        }
+        for mode in ["serve-exit", "serve-timeout", "serve-signal", "serve-capped"] {
+            cases.push((mode.clone(), "{}", "not confirmed"))
+        }
+        for bad in ["SYNTHETIC_PRIVATE", "[]", r#"{"TCP":[]}"#, r#"{"Web":true}"#,
+            r#"{"TCP":{"443":"SYNTHETIC_PRIVATE"}}"#, r#"{"Web":{"node-a.example.ts.net:443":{}}}"#,
+            r#"{"Web":{"node-a.example.ts.net:443":{"Handlers":{"/":null}}}}"#] {
+            cases.push(("normal", bad.clone(), "not confirmed"))
+        }
+        for i in 0..cases.len() {
+            let (mode, body, guidance) = cases[i]
+            let home = tmp.join("status-$i")?
+            let saved = if guidance == "8443" { TEST_SAVED_SERVE } else { "" }
+            let path = serveFixture(home, saved, body)?
+            let events: Vec<str> = []
+            let .Held(report, reason) = paritySetup(home, mode, false, mut events) else { assert false; return }
+            assert reason.contains(guidance) && !reason.contains("SYNTHETIC_PRIVATE")
+            assert events == ["login", "serve-status"] && report.commands.is_empty() && report.dropIns.is_empty()
+            assert report.cli.is_none() && (std.sys.Fs.read_text(path) ?? "") == saved
+        }
+    }
+}
+
+test "T3 Serve appends enablement to a port-only drop-in and backs up only the replacement" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let home = tmp.join("port-only")?
+        let original = "[Service]\n; keep this comment\nEnvironment=T3CODE_TAILSCALE_SERVE_PORT=8443"
+        let path = serveFixture(home, original, "{}", true)?
+        setCliMode(path, 0o640)?
+        let events: Vec<str> = []
+        assert paritySetup(home, "normal", false, mut events, 8443) is .Ready
+        assertServeBackup(path, original, .Some(0o640), events)?
+        assert std.sys.Fs.read_text(path)? == "$original\nEnvironment=T3CODE_TAILSCALE_SERVE=true\n"
+        assert std.sys.Fs.lstat(path)?.mode.to_u32() & 0o777 == 0o640
+        let second: Vec<str> = []
+        let .Ready(report) = paritySetup(home, "normal", false, mut second, 8443) else { assert false; return }
+        assert report.commands.is_empty() && report.dropIns.is_empty()
+        for event in second { assert !event.starts_with("Backed up") }
+    }
+}
+
+priv fn assertServeBackup(path: str, original: str, mode: Option<u32>, events: Vec<str>)
+    needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let prefix = "Backed up T3 service drop-in to $path.bak."
+    let printed = "Backed up T3 service drop-in to "
+    let seen = false
+    for event in events {
+        if !event.starts_with(prefix) { continue }
+        assert !seen
+        seen = true
+        for saved in [event[printed.len()..event.len()].clone(), "$path.bak", "$path.haoshoku-first-capture"] {
+            assert std.sys.Fs.read_text(saved)? == original
+            if mode is .Some(expected) { assert std.sys.Fs.lstat(saved)?.mode.to_u32() & 0o777 == expected }
+        }
+    }
+    assert seen
+}
+
+test "T3 Serve replaces a valid linked drop-in and holds an unknown linked setting" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        for valid in [true, false] {
+            let home = tmp.join("linked-$valid")?
+            let path = serveFixture(home, "", "{}", true)?
+            let target = "$home/target.conf"
+            let original = if valid { TEST_SAVED_SERVE } else { "[Service]\nUser=SYNTHETIC_PRIVATE" }
+            std.sys.write_text(target, original)?
+            setCliMode(target, 0o600)?
+            std.sys.Fs.symlink(target, path)?
+            let events: Vec<str> = []
+            let result = paritySetup(home, "normal", false, mut events, 8443)
+            assert std.sys.Fs.read_text(target)? == original
+            assert std.sys.Fs.lstat(target)?.mode.to_u32() & 0o777 == 0o600
+            if valid {
+                assert result is .Ready && std.sys.Fs.lstat(path)?.kind is .File
+                assertServeBackup(path, original, .Some(0o600), events)?
+                assert std.sys.Fs.read_text(path)? == original
+                assert std.sys.Fs.lstat(path)?.mode.to_u32() & 0o777 == 0o600
+            } else {
+                let .Held(_, reason) = result else { assert false; return }
+                assert reason.contains("unsupported line 2") && !reason.contains("SYNTHETIC_PRIVATE")
+                assert events == ["login"] && std.sys.Fs.read_link(path)? == target
+            }
+        }
+    }
+}
+
+test "T3 Serve applies the umask when replacing linked drop-ins" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let reference = tmp.join("mode-reference")?
+        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(reference), .CreateNew, 0o666)?
+        std.sys.Fs.close(move fd)?
+        let newMode = std.sys.Fs.lstat(reference)?.mode.to_u32() & 0o777
+        let mask = std.sys.Env.var("HAOSHOKU_DEBIAN_TEST_UMASK") ?? ""
+        if mask == "022" { assert newMode == 0o644 }
+        if mask == "027" { assert newMode == 0o640 }
+        if mask == "077" { assert newMode == 0o600 }
+        let cases: Vec<(bool, u32)> = [
+            (true, 0o666), (true, 0o600), (true, 0o640), (true, 0o644),
+            (true, 0o664), (true, 0o755), (false, 0o600), (false, 0o666),
+        ]
+        for (saved, sourceMode) in cases {
+            let home = tmp.join("link-$saved-$sourceMode")?
+            let path = serveFixture(home, "", "{}", true)?
+            let target = "$home/source.conf"
+            let defaultContent = "[Service]\nEnvironment=T3CODE_TAILSCALE_SERVE=true\n"
+            let original = if saved { TEST_SAVED_SERVE } else { "# Original comment\n[Service]\n" }
+            std.sys.write_text(target, original)?
+            setCliMode(target, sourceMode)?
+            std.sys.Fs.symlink(target, path)?
+            let events: Vec<str> = []
+            assert paritySetup(home, "normal", false, mut events, if saved { 8443 } else { 443 }) is .Ready
+            let published = std.sys.Fs.lstat(path)?
+            let wanted = if saved { sourceMode & 0o666 & newMode } else { newMode }
+            assert published.kind is .File && published.mode.to_u32() & 0o777 == wanted
+            assert std.sys.Fs.read_text(path)? == if saved { original } else { defaultContent }
+            assert std.sys.Fs.read_text(target)? == original
+            assert std.sys.Fs.lstat(target)?.mode.to_u32() & 0o777 == sourceMode
+            assertServeBackup(path, original, .None, events)?
+        }
+    }
+}
+
+test "T3 Serve holds a drop-in changed after the status check before making backups" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let home = tmp.join("competing-edit")?
+        let path = serveFixture(home, TEST_SAVED_SERVE, TEST_SPLIT_SERVE, true)?
+        let dir = "${debianServiceUnit(home)}.d"
+        std.sys.write_text("$dir/axstack-path.conf", "prior path")?
+        let events: Vec<str> = []
+        let .Held(report, reason) = paritySetup(home, "serve-race", false, mut events, 8443) else { assert false; return }
+        assert report.dropIns.is_empty() && reason.contains("changed before writing")
+        for event in events { assert !event.starts_with("Backed up") }
+        assert std.sys.Fs.read_text(path)? == "[Service]\nEnvironment=CUSTOM_FLAG=SYNTHETIC_PRIVATE\n"
+        assert std.sys.Fs.read_text("$dir/axstack-path.conf")? == "prior path"
+    }
+}

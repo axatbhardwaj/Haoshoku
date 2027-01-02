@@ -6,6 +6,7 @@ pub struct DebianT3Report {
     connectUnlinked: bool = false,
     dropIns: Vec<str> = [],
     commands: Vec<str> = [],
+    servePort: u16 = 443,
 }
 pub enum DebianT3Result { Ready(DebianT3Report), Held(DebianT3Report, str) }
 
@@ -17,12 +18,23 @@ pub fn configureDebianT3(inputs: DebianT3Inputs,
     runner: (Vec<str>, haoshoku_runtime.Options) -> haoshoku_runtime.Outcome,
     installer: (Vec<str>, haoshoku_runtime.Options) -> haoshoku_runtime.Outcome,
     desktop: PreparedT3Cli -> Option<DebianT3Desktop>, operator: PreparedT3Cli -> bool,
-    ready: (PreparedT3Cli, DebianT3Desktop) -> bool, info: str -> (), warn: str -> ())
+    ready: (PreparedT3Cli, DebianT3Desktop, u16) -> bool, info: str -> (), warn: str -> ())
     -> DebianT3Result needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
     let report = DebianT3Report {}
     let env = inputs.env
     if !debianCommand(["tailscale", "status"], env, runner, true) {
         return .Held(report, "Tailscale must be installed and logged in. Inspect with tailscale status and retry haoshoku --server-t3-code.")
+    }
+    let (serveConfig, serveBefore) = resolveT3ServeSnapshot(inputs.home)
+    let tailscale = match serveConfig {
+        .Ok(config) => config,
+        .Held(reason) => return .Held(report, reason.clone()),
+    }
+    report.servePort = tailscale.port
+    match checkT3ServePort(tailscale.port, env, runner) {
+        .Available => (),
+        .Occupied(reason) => return .Held(report, reason.clone()),
+        .NotConfirmed(reason) => return .Held(report, reason.clone()),
     }
     if !ensureT3NodeRuntime(.Some(env.clone()), runner, installer, info, warn) {
         return .Held(report, "A compatible Node.js runtime could not be prepared. Inspect with node --version.")
@@ -64,12 +76,13 @@ pub fn configureDebianT3(inputs: DebianT3Inputs,
     }
     if inputs.uid != 0 && !operator(cli) { warn("Could not verify the Tailscale operator. Check operator access before using Serve.") }
 
-    let backupHold = configureDebianDropIns(inputs.home, inputs.uid, info, warn, mut report.dropIns)
+    let backupHold = configureDebianDropIns(inputs.home, inputs.uid, tailscale.content, serveBefore,
+        tailscale.savedPort, info, warn, mut report.dropIns)
     if backupHold is .Some(reason) { return .Held(report, reason.clone()) }
     if debianManager(inputs.home, cli, desktopPlan, update, runner, mut report) is .Some(reason) {
         return .Held(report, reason.clone())
     }
-    if !ready(cli, desktopPlan) {
+    if !ready(cli, desktopPlan, tailscale.port) {
         return .Held(report, "T3 HTTPS readiness did not pass. Inspect with tailscale serve status --json.")
     }
     .Ready(report)

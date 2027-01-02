@@ -16,9 +16,9 @@ priv struct DebianDropIn {
     entry: Option<std.sys.Stat>,
 }
 
-priv fn publishDebianDropIn(path: str, bytes: Vec<u8>, mode: Option<u32>)
+priv fn publishDebianDropIn(path: str, bytes: Vec<u8>, mode: Option<u32>, createMode: u32)
     needs { std.sys.Fs } fails { std.sys.IoError } {
-    let stage = std.sys.AtomicFile.create(path, mode ?? 0o666)?
+    let stage = std.sys.AtomicFile.create(path, mode ?? createMode)?
     let (temp, fd) = stage.into_parts()
     errdefer { std.sys.Fs.remove_os(temp) ?? () }
     {
@@ -31,19 +31,22 @@ priv fn publishDebianDropIn(path: str, bytes: Vec<u8>, mode: Option<u32>)
     std.sys.Fs.rename(source, path)?
 }
 
-priv fn configureDebianDropIns(home: str, uid: u64, info: str -> (), warn: str -> (),
+priv fn configureDebianDropIns(home: str, uid: u64, tailscaleContent: str,
+    expectedTailscale: Option<Vec<u8>>, savedPort: bool, info: str -> (), warn: str -> (),
     mut changed: Vec<str>) -> Option<str> needs { std.sys.Fs, std.sys.Clock } {
     let action = "prepare T3 service drop-ins"
     try {
         let dir = "${debianServiceUnit(home)}.d"
+        let serveChanged = "T3 drop-in $T3_SERVE_DROP_IN changed before writing. Inspect the service directory before retrying."
         let files: Vec<(str, str)> = [
             ("axstack-path.conf", "[Service]\nEnvironment=\"PATH=%h/.local/bin:%h/.bun/bin:%h/.grok/bin:/usr/local/bin:/usr/bin:/bin\"\n"),
-            ("axstack-tailscale.conf", "[Service]\nEnvironment=T3CODE_TAILSCALE_SERVE=true\n"),
+            (T3_SERVE_DROP_IN, tailscaleContent.clone()),
             ("axstack-loopback.conf", "[Service]\nEnvironment=\"T3CODE_HOST=127.0.0.1\"\n"),
             ("axstack-sandbox.conf", if uid == 0 { "[Service]\nEnvironment=IS_SANDBOX=1\n" } else { "" }),
             ("browser-sandbox.conf", if uid == 0 { "[Service]\nEnvironment=T3CODE_SERVER_BROWSER_SANDBOX=0\n" } else { "" }),
         ]
         let edits: Vec<DebianDropIn> = []
+        let tailscaleMode: Option<u32> = .None
         for (name, content) in files {
             let path = "$dir/$name"
             action = "inspect T3 drop-in $name"
@@ -52,7 +55,15 @@ priv fn configureDebianDropIns(home: str, uid: u64, info: str -> (), warn: str -
                 return .Some("Cannot read T3 drop-in $name: a folder occupies the name. Check the service directory before retrying.")
             }
             action = "read T3 drop-in $name"
-            let before = readDebianFile(path)?
+            let before = if name == T3_SERVE_DROP_IN {
+                match readT3ServeDropIn(home) {
+                    .Read(bytes, _) => {
+                        if bytes != expectedTailscale { return .Some(serveChanged.clone()) }
+                        bytes.clone()
+                    },
+                    .Held(reason) => return .Some(reason.clone()),
+                }
+            } else { readDebianFile(path)? }
             let link = if entry is .Some(stat) { stat.kind is .Symlink } else { false }
             if link && before.is_none() {
                 action = "resolve the link for T3 drop-in $name"
@@ -70,6 +81,13 @@ priv fn configureDebianDropIns(home: str, uid: u64, info: str -> (), warn: str -
                 std.sys.Fs.close(move fd)?
             }
             edits.push(DebianDropIn { name: name.clone(), bytes, before, entry })
+        }
+        match readT3ServeDropIn(home) {
+            .Read(bytes, mode) => {
+                if bytes != expectedTailscale { return .Some(serveChanged.clone()) }
+                tailscaleMode = mode
+            },
+            .Held(reason) => return .Some(reason.clone()),
         }
         for edit in edits {
             if edit.before.is_none() { continue }
@@ -98,7 +116,12 @@ priv fn configureDebianDropIns(home: str, uid: u64, info: str -> (), warn: str -
                 action = "write T3 drop-in ${edit.name}"
                 let regular: Option<std.sys.Stat> = if edit.entry is .Some(entry) && entry.kind is .File { .Some(entry) } else { .None }
                 let mode: Option<u32> = if regular is .Some(entry) { .Some(entry.mode.to_u32() & 0o777) } else { .None }
-                publishDebianDropIn(path, bytes, mode)?
+                // Kept content from a link is restricted by source mode and umask.
+                let createMode = if edit.name == T3_SERVE_DROP_IN && savedPort &&
+                    edit.entry is .Some(entry) && entry.kind is .Symlink {
+                    (tailscaleMode ?? 0o666) & 0o666
+                } else { 0o666 }
+                publishDebianDropIn(path, bytes, mode, createMode)?
                 changed.push(edit.name.clone())
                 if regular is .Some(entry) && entry.nlink > 1 {
                     warn("Replaced ${edit.name}. Other names still hold the old content and no longer link to this file.")

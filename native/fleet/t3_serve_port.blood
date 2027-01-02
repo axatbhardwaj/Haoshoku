@@ -1,0 +1,201 @@
+namespace haoshoku_fleet
+
+priv const T3_SERVE_DROP_IN: str = "axstack-tailscale.conf"
+priv const T3_SERVE_FLAG: str = "Environment=T3CODE_TAILSCALE_SERVE=true\n"
+priv const T3_SERVE_PROXY: str = "http://127.0.0.1:3773"
+
+pub struct T3TailscaleConfig { port: u16, savedPort: bool, content: str }
+pub enum T3TailscaleCheck { Ok(T3TailscaleConfig), Held(str) }
+pub enum T3ServePortStatus { Available, Occupied(str), NotConfirmed(str) }
+
+priv enum T3ServeFile { Read(Option<Vec<u8>>, Option<u32>), Held(str) }
+
+priv fn readT3ServeDropIn(home: str) -> T3ServeFile needs { std.sys.Fs } {
+    let dir = "${debianServiceUnit(home)}.d"
+    let path = "$dir/$T3_SERVE_DROP_IN"
+    let action = "read"
+    try {
+        let opened: Option<(Vec<u8>, u32)> = try {
+            let fd = std.sys.Fs.open(path, .ReadNonBlock)?
+            defer std.sys.Fs.close(move fd)?
+            let stat = std.sys.Fs.stat_fd(fd)?
+            if stat.kind is .Dir {
+                return .Held("Cannot read T3 drop-in $T3_SERVE_DROP_IN: a folder occupies the name. Check the service directory before retrying.")
+            }
+            if !(stat.kind is .File) { fail std.sys.io(.Invalid, "") }
+            let bytes = std.sys.Fs.read_regular_bounded_fd(fd, std.u64.MAX)?.into_vec()
+            .Some((bytes, std.sys.Fs.stat_fd(fd)?.mode.to_u32() & 0o777))
+        } catch {
+            std.sys.IoError { kind, .. } => {
+                if !(kind is .NotFound) { fail std.sys.io(kind, "") }
+                .None
+            },
+        }
+        if opened is .Some((bytes, mode)) { return .Read(.Some(bytes.clone()), .Some(mode)) }
+        if cliEntry(path)? is .Some(entry) {
+            if !(entry.kind is .Symlink) { fail std.sys.io(.Invalid, "") }
+            action = "resolve the link for"
+            let target = std.sys.Fs.read_link(path)?
+            let next = if target.starts_with("/") { target.clone() } else { "$dir/$target" }
+            if cliEntry(next)?.is_some() {
+                return .Held("Cannot resolve the link for T3 drop-in $T3_SERVE_DROP_IN: broken link chain. Check the service directory before retrying.")
+            }
+        }
+        .Read(.None, .None)
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            let reason = if kind is .Other(code) && code == std.os.ELOOP { "symbolic link loop" } else { kind.message() }
+            .Held("Cannot $action T3 drop-in $T3_SERVE_DROP_IN: $reason. Check the service directory before retrying.")
+        },
+    }
+}
+
+/// Read the managed Serve settings without changing the file.
+pub fn resolveT3ServeConfig(home: str) -> T3TailscaleCheck needs { std.sys.Fs } {
+    let (config, _) = resolveT3ServeSnapshot(home)
+    config
+}
+
+priv fn resolveT3ServeSnapshot(home: str) -> (T3TailscaleCheck, Option<Vec<u8>>) needs { std.sys.Fs } {
+    match readT3ServeDropIn(home) {
+        .Read(bytes, _) => (readT3ServeLines(bytes), bytes.clone()),
+        .Held(reason) => (.Held(reason.clone()), .None),
+    }
+}
+
+priv fn t3ServeConfigHeld(reason: str) -> T3TailscaleCheck {
+    .Held("Cannot use T3 drop-in $T3_SERVE_DROP_IN: $reason. Check the file before retrying.")
+}
+
+priv fn serveSpace(byte: u8) -> bool { byte == ' ' || byte == '\t' }
+
+priv fn trimServeLine(text: str) -> str {
+    let start = std.text.skip_bytes(text, 0, serveSpace)
+    let end = text.len()
+    while end > start && serveSpace(text.byte(end - 1)) { end -= 1 }
+    text[start..end].clone()
+}
+
+priv fn readT3ServeLines(bytes: Option<Vec<u8>>) -> T3TailscaleCheck {
+    let content = std.text.from_utf8(bytes ?? []) ?? return t3ServeConfigHeld("unreadable content")
+    if content.contains("\u{0}") { return t3ServeConfigHeld("unreadable content") }
+    let service = false
+    let enabled = false
+    let port: Option<u16> = .None
+    let lines = content.split("\n")
+    for i in 0..lines.len() {
+        let raw = lines[i]
+        let line = trimServeLine(if i + 1 < lines.len() { raw.strip_suffix("\r") ?? raw } else { raw.clone() })
+        let lineNo = i + 1
+        let unsupported = t3ServeConfigHeld("unsupported line $lineNo")
+        if line.contains("\r") || line.ends_with("\\") { return unsupported }
+        if line.is_empty() || line.starts_with("#") || line.starts_with(";") { continue }
+        if line == "[Service]" { service = true; continue }
+        if !service { return unsupported }
+        let setting = line.strip_prefix("Environment=") ?? return unsupported
+        let value = if setting.starts_with("\"") {
+            setting[1..setting.len()].strip_suffix("\"") ?? return unsupported
+        } else { setting.clone() }
+        if value == "T3CODE_TAILSCALE_SERVE=true" { enabled = true; continue }
+        let digits = value.strip_prefix("T3CODE_TAILSCALE_SERVE_PORT=") ?? return unsupported
+        let number = digits.parse_u64() ?? return unsupported
+        if number == 0 || number > 65535 || digits != "$number" { return unsupported }
+        let selected = number.to_u16()
+        if port.is_some() && port != .Some(selected) { return unsupported }
+        port = .Some(selected)
+    }
+    let desired = if port.is_none() { "[Service]\n$T3_SERVE_FLAG" }
+        else if enabled { content.clone() }
+        else if content.ends_with("\n") { "$content$T3_SERVE_FLAG" }
+        else { "$content\n$T3_SERVE_FLAG" }
+    .Ok(T3TailscaleConfig { port: port ?? 443, savedPort: port.is_some(), content: desired })
+}
+
+priv fn t3ServeHttpsListener(listener: std.json.Value) -> bool {
+    listener is .Object { keys, .. } && keys.len() == 1 &&
+        (listener.get_view("HTTPS") ?? .Null).as_bool() == .Some(true)
+}
+
+priv fn t3ServeRootProxy(route: str, handler: std.json.Value) -> bool {
+    route == "/" && handler is .Object { keys, .. } && keys.len() == 1 &&
+        (handler.get_view("Proxy") ?? .Null).as_str() == .Some(T3_SERVE_PROXY)
+}
+
+/// Treat an unreadable status or an unrecognized owner on this port as a hold.
+pub fn checkT3ServePort(port: u16, env: Vec<str>,
+    runner: (Vec<str>, haoshoku_runtime.Options) -> haoshoku_runtime.Outcome) -> T3ServePortStatus {
+    let options = haoshoku_runtime.Options { env: .Some(env.clone()), ignoreInput: true, stdout: .Capture, stderr: .Quiet }
+    let status = runner(["tailscale", "serve", "status", "--json"], options)
+    let inspect = "Inspect with tailscale serve status --json and retry."
+    if !fleetProbeSucceeded(status) { return .NotConfirmed("Tailscale Serve status is not confirmed. $inspect") }
+    let unreadable = T3ServePortStatus.NotConfirmed("Tailscale Serve status is not confirmed (unreadable JSON). $inspect")
+    let doc = std.json.Value.parse(status.stdout) ?? return unreadable
+    let occupied = T3ServePortStatus.Occupied("Tailscale Serve port $port already belongs to another service. Inspect with tailscale serve status --json before retrying.")
+    let background = checkT3ServeScope(doc, port, occupied, unreadable)
+    if !(background is .Available) { return background }
+    let foreground = doc.get_view("Foreground") ?? .Null
+    if foreground is .Null { return .Available }
+    let .Object { values: sessions, .. } = foreground else { return unreadable }
+    for i in 0..sessions.len() {
+        let result = checkT3ServeScope(sessions[i], port, occupied, unreadable)
+        if !(result is .Available) { return result }
+    }
+    .Available
+}
+
+priv fn checkT3ServeScope(scope: std.json.Value, port: u16,
+    occupied: T3ServePortStatus, unreadable: T3ServePortStatus) -> T3ServePortStatus {
+    if !(scope is .Object { .. }) { return unreadable.clone() }
+    let tcp = scope.get_view("TCP") ?? .Null
+    let web = scope.get_view("Web") ?? .Null
+    if !(tcp is .Object { .. } || tcp is .Null) || !(web is .Object { .. } || web is .Null) { return unreadable.clone() }
+
+    let listener = tcp.get_view("$port") ?? .Null
+    if !(listener is .Null) {
+        if !(listener is .Object { .. }) { return unreadable.clone() }
+        if !t3ServeHttpsListener(listener) { return occupied.clone() }
+    }
+    let found = false
+    if web is .Object { keys: hosts, values: entries } {
+        for i in 0..hosts.len() {
+            if !hosts[i].ends_with(":$port") { continue }
+            let handlers = entries[i].get_view("Handlers") ?? .Null
+            let .Object { keys: routes, values: proxies } = handlers else { return unreadable.clone() }
+            for j in 0..routes.len() {
+                if !(proxies[j] is .Object { .. }) { return unreadable.clone() }
+                if !t3ServeRootProxy(routes[j], proxies[j]) { return occupied.clone() }
+                found = true
+            }
+        }
+    }
+    if !(listener is .Null) && !found { occupied.clone() } else { .Available }
+}
+
+priv fn serveDnsLabel(label: str) -> bool {
+    if label.is_empty() { return false }
+    for i in 0..label.len() {
+        let byte = label.byte(i)
+        if !std.text.is_ascii_alnum(byte) && byte != '-' { return false }
+    }
+    true
+}
+
+/// Derive a T3 HTTPS URL from the selected listener and its root proxy.
+pub fn t3ServeHttpsUrl(config: std.json.Value, port: u16) -> Option<str> {
+    if port == 0 { return .None }
+    let tcp = config.get_view("TCP") ?? .Null
+    if !t3ServeHttpsListener(tcp.get_view("$port") ?? .Null) { return .None }
+    let web = config.get_view("Web") ?? .Null
+    let .Object { keys: hosts, values: entries } = web else { return .None }
+    for i in 0..hosts.len() {
+        let host = hosts[i].strip_suffix(":$port") ?? continue
+        let labels = std.text.ascii_lower_str(host).split(".")
+        if labels.len() != 4 || labels[2] != "ts" || labels[3] != "net" ||
+            !serveDnsLabel(labels[0]) || !serveDnsLabel(labels[1]) { continue }
+        let handlers = entries[i].get_view("Handlers") ?? .Null
+        if t3ServeRootProxy("/", handlers.get_view("/") ?? .Null) {
+            return .Some(if port == 443 { "https://$host" } else { "https://$host:$port" })
+        }
+    }
+    .None
+}

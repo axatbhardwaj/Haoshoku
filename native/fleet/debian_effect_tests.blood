@@ -24,7 +24,7 @@ test "debianParity retains completed effects and names the exact failed service 
             }
             let events: Vec<str> = []
             let .Held(report, reason) = paritySetup(home, mode, true, mut events) else { assert false; return }
-            let expected: Vec<str> = ["login", "node", "stable", "desktop", "connect", "unlink", "connect"]
+            let expected: Vec<str> = ["login", "serve-status", "node", "stable", "desktop", "connect", "unlink", "connect"]
             for command in commands { expected.push(command.clone()) }
             assert events == expected
             assert reason.contains(guidance) && !reason.contains("SYNTHETIC_PRIVATE")
@@ -53,7 +53,7 @@ test "debianParity updates an already installed service with an older record" {
         std.sys.write_text("$home/connect-disabled", "synthetic")?
         let events: Vec<str> = []
         let .Ready(report) = paritySetup(home, "normal", true, mut events) else { assert false; return }
-        assert events == ["login", "node", "stable", "desktop", "connect", "install", "is-active", "https"]
+        assert events == ["login", "serve-status", "node", "stable", "desktop", "connect", "install", "is-active", "https"]
         assert report.commands == ["'$home/.local/bin/t3' service install --base-dir '$home/.t3'"]
         assert std.sys.Fs.read_text(unit)? == "generated service"
     }
@@ -133,7 +133,7 @@ test "debianDropIn replaces managed links and preserves the user's files and per
             let original = "$unit.d/$name"
             assert std.sys.Fs.read_text("$original.bak")? == bytes
             let prefix = "Backed up T3 service drop-in to "
-            let message = events[9 + i]
+            let message = events[10 + i]
             assert message.starts_with("$prefix$original.bak.")
             let saved = message[prefix.len()..message.len()].clone()
             for path in [saved, "$original.bak", "$original.haoshoku-first-capture"] {
@@ -141,7 +141,7 @@ test "debianDropIn replaces managed links and preserves the user's files and per
                 assert std.sys.Fs.lstat(path)?.mode.to_u32() & 0o777 == mode
             }
         }
-        assert events[12] == "hard-link-warning" && events[13] == "daemon-reload"
+        assert events[13] == "hard-link-warning" && events[14] == "daemon-reload"
         let backedUp = std.sys.Fs.list(actual)?
         assert backedUp.len() == 15
         assert std.sys.Fs.read_text(unit)? == "existing service"
@@ -154,7 +154,7 @@ test "debianDropIn replaces managed links and preserves the user's files and per
         let .Ready(again) = paritySetup(home, "normal", false, mut rerun) else { assert false; return }
         assert again.dropIns.is_empty() && again.commands.is_empty()
         assert std.sys.Fs.list(actual)?.len() == backedUp.len()
-        assert rerun == ["login", "node", "stable", "desktop", "connect", "operator", "operator-warning", "is-enabled", "is-active", "is-active", "https"]
+        assert rerun == ["login", "serve-status", "node", "stable", "desktop", "connect", "operator", "operator-warning", "is-enabled", "is-active", "is-active", "https"]
 
         let root = tmp.join("root")?
         parityHome(root)?
@@ -211,10 +211,10 @@ test "debianDropIn preserves every drop-in when any required backup fails" {
             if mode == "backup-later-fails" {
                 assert reason.contains("axstack-loopback.conf")
                 let prefix = "Backed up T3 service drop-in to "
-                assert events.len() == 10 && events[9].starts_with("$prefix$saved.")
-                assert std.sys.Fs.read_text(events[9][prefix.len()..events[9].len()].clone())? == "prior path"
+                assert events.len() == 11 && events[10].starts_with("$prefix$saved.")
+                assert std.sys.Fs.read_text(events[10][prefix.len()..events[10].len()].clone())? == "prior path"
             } else {
-                assert events.len() == 9
+                assert events.len() == 10
             }
         }
     }
