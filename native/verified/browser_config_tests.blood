@@ -28,11 +28,11 @@ test "browser depth preserves a deep current config during profile merge" {
 }
 
 test "browser depth blocks Brave flags with a distinct warning" {
-    let deep = planBraveOriginFlags(true, nestedBrowserConfig(256), .None, .None)
+    let deep = planBraveOriginFlags(nestedBrowserConfig(256), .None, .None)
     assertBrowserDepthSkip(deep)
     assert deep.warning.ends_with("leaving brave-origin-flags.conf unchanged.")
-    let boundary = planBraveOriginFlags(true, nestedBrowserConfig(255), .Some("--stock"), .None)
+    let boundary = planBraveOriginFlags(nestedBrowserConfig(255), .Some("--stock"), .None)
     assert boundary.bytes == .Some("--stock\n")
-    let malformed = planBraveOriginFlags(true, .Text("{"), .None, .None)
+    let malformed = planBraveOriginFlags(.Text("{"), .None, .None)
     assert malformed.warning == "Malformed ~/.haoshoku.json; leaving brave-origin-flags.conf unchanged."
 }
