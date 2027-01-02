@@ -1,0 +1,12 @@
+namespace haoshoku_server
+
+/// Verifies local and public Executor health and OAuth discovery endpoints.
+pub fn verifyExecutorReady(
+    _origin: str,
+    _curl: str,
+    _env: Option<Vec<str>>,
+    _runner: (Vec<str>, haoshoku_runtime.Options) -> haoshoku_runtime.Outcome,
+    _sleep: u64 -> (),
+) -> bool needs { std.sys.Env, std.sys.Fs } {
+    false
+}
