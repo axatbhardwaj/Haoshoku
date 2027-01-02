@@ -178,6 +178,73 @@ test "debianDropIn replaces managed links and preserves the user's files and per
     }
 }
 
+priv fn writeDropInFixture(path: str, text: str, mode: u32) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.write_text(path, text)?
+    setCliMode(path, mode)?
+}
+
+// Another program edits both files once setup has inspected the last drop-in,
+// then puts each one back before setup checks it again.
+priv layer EditAroundDropInBackup(dir: str): std.sys.Fs needs { std.sys.Fs } {
+    fn stat(path: str) -> std.sys.Stat fails { std.sys.IoError } {
+        if path == "$dir/browser-sandbox.conf" {
+            writeDropInFixture("$dir/axstack-path.conf", "edited meanwhile", 0o666)?
+            writeDropInFixture("$dir/loopback-target", "edited meanwhile", 0o666)?
+        }
+        std.sys.Fs.stat(path)?
+    }
+    fn open_mode_os(path: std.path.OsPath, how: std.sys.OpenHow, create: u32) -> std.os.Fd fails { std.sys.IoError } {
+        let name = path.to_str() ?? ""
+        for (dropIn, file, text, mode) in [("axstack-path.conf", "axstack-path.conf", "old path", 0o755u32),
+            ("axstack-loopback.conf", "loopback-target", "old bind", 0o600u32)] {
+            if name.starts_with("$dir/$dropIn.bak.") {
+                assert std.sys.Fs.read("$dir/$file")? == b"edited meanwhile"
+                writeDropInFixture("$dir/$file", text, mode)?
+            }
+        }
+        std.sys.Fs.open_mode_os(path, how, create)?
+    }
+    ..
+}
+
+test "debianDropIn backs up the checked bytes when a file changes and returns in between" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let home = tmp.join("user")?
+        parityHome(home)?
+        let unit = debianServiceUnit(home)
+        let dir = "$unit.d"
+        std.sys.Fs.make_dir_all(dir)?
+        std.sys.write_text(unit, "existing service")?
+        parityServiceRecord(home, r#"{"protocol":4,"activeVersion":"0.1.4"}"#)?
+        writeDropInFixture("$dir/axstack-path.conf", "old path", 0o755)?
+        writeDropInFixture("$dir/loopback-target", "old bind", 0o600)?
+        std.sys.Fs.symlink("loopback-target", "$dir/axstack-loopback.conf")?
+        let events: Vec<str> = []
+        provide { EditAroundDropInBackup(dir) } {
+            let .Ready(report) = paritySetup(home, "normal", false, mut events) else { assert false; return }
+            assert report.dropIns == ["axstack-path.conf", "axstack-tailscale.conf", "axstack-loopback.conf"]
+        }
+        let prefix = "Backed up T3 service drop-in to "
+        let messages = events.filter(|event| event.starts_with(prefix))
+        assert messages.len() == 2
+        let backups: Vec<(str, str, u32)> = [("axstack-path.conf", "old path", 0o644), ("axstack-loopback.conf", "old bind", 0o600)]
+        for i in 0..backups.len() {
+            let (name, text, mode) = backups[i]
+            let saved = messages[i][prefix.len()..messages[i].len()].clone()
+            assert saved.starts_with("$dir/$name.bak.")
+            for copy in [saved, "$dir/$name.bak", "$dir/$name.haoshoku-first-capture"] {
+                assert std.sys.Fs.read_text(copy)? == text
+                assert std.sys.Fs.lstat(copy)?.mode.to_u32() & 0o777 == mode
+            }
+        }
+        assert std.sys.Fs.lstat("$dir/axstack-path.conf")?.mode.to_u32() & 0o777 == 0o755
+        assert std.sys.Fs.read_text("$dir/loopback-target")? == "old bind"
+        assert std.sys.Fs.lstat("$dir/loopback-target")?.mode.to_u32() & 0o777 == 0o600
+    }
+}
+
 test "debianDropIn preserves every drop-in when any required backup fails" {
     provide { std.sys.Host } {
         let tmp = std.r#test.TempDir.new()?
