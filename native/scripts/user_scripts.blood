@@ -1,0 +1,99 @@
+namespace haoshoku_scripts
+
+priv const RETIRED_LOCAL_BIN_ENTRIES: [str; 16] = [
+    "primevideo-setup", "primevideo-hd", "zee5-hd", "crunchyroll-hd", "jiohotstar-hd",
+    "ai-webapps-toggle", "warp-workspace-7", "ghostty-workspace-7", "game-performance",
+    "caelestia-restart", "agents-toggle", "claude-desktop-toggle", "kitty-workspace-7",
+    "whatsapp-web", "CLAUDE.md", "CLAUDE.md.bak"
+]
+
+priv fn scriptStat(path: str, follow: bool) -> Option<std.sys.Stat>
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    try {
+        .Some(if follow { std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))? }
+            else { std.sys.Fs.lstat(path)? })
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is .NotFound { return .None }
+            fail std.sys.io(kind, path)
+        }
+    }
+}
+
+priv fn pruneRetiredScripts(bin: str, info: str -> (), warn: str -> ())
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    for name in RETIRED_LOCAL_BIN_ENTRIES {
+        let path = "$bin/$name"
+        if scriptStat(path, true)?.is_none() { continue }
+        let .Some(entry) = scriptStat(path, false)? else { continue }
+        if entry.kind is .Dir {
+            warn("Skipped retired local-bin entry $name because it is a directory.")
+            continue
+        }
+        std.sys.Fs.remove(path) catch {
+            std.sys.IoError { kind, .. } => {
+                if kind is .NotFound { continue }
+                fail std.sys.io(kind, path)
+            }
+        }
+        info("Removed retired local-bin entry $name")
+    }
+}
+
+priv fn scriptLinkTarget(dest: str) -> Option<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !(scriptStat(dest, false)? is .Some(std.sys.Stat { kind: .Symlink, .. })) { return .None }
+    let .Some(live) = scriptStat(dest, true)? else { return .None }
+    let target = std.sys.Fs.resolve(dest)?
+    // A linked file may be personal, even if its contents match the shipped script.
+    if live.mode.to_u32() & 0o222 == 0 { fail std.sys.io(.Denied, target) }
+    .Some(target)
+}
+
+priv fn deployScript(src: str, dest: str, name: str, info: str -> ())
+    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let target = scriptLinkTarget(dest)?
+    let options = haoshoku_files.CopyOptions { atomic: false, timestamp: .None }
+    let _ = haoshoku_files.safeCopyFileWithBackup(src, dest, options) { backup =>
+        if target is .Some(path) {
+            info("Backed up existing $dest (linked to $path) to $backup")
+        } else {
+            info("Backed up existing $name to $backup")
+        }
+    }?
+    let fd = std.sys.Fs.open(dest, .ReadNonBlock)?
+    defer std.sys.Fs.close(move fd)?
+    if !(std.sys.Fs.stat_fd(fd)?.kind is .File) { fail std.sys.io(.Invalid, dest) }
+    std.sys.set_file_mode(fd, 0o755)?
+}
+
+/// Install shipped scripts into the supplied home, preserving backups of changed files.
+pub fn installUserScripts(home: str, projectRoot: str, info: str -> (), warn: str -> (),
+    success: str -> ()) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let bin = std.path.join(home, ".local/bin")
+    let source = std.path.join(projectRoot, "configs/scripts")
+    pruneRetiredScripts(bin, info, warn)?
+    if scriptStat(source, true)?.is_none() {
+        info("No configs/scripts/ directory; skipping user-script install.")
+        return
+    }
+
+    let names: Vec<str> = []
+    for entry in std.sys.Fs.list(source)? {
+        let name = entry.name
+        if name.starts_with(".") || name.ends_with(".md") || name == "collector-model-select" { continue }
+        if std.sys.Fs.lstat("$source/$name")?.kind is .File { names.push(name.clone()) }
+    }
+    if names.is_empty() {
+        info("configs/scripts/ is empty; skipping user-script install.")
+        return
+    }
+
+    names.sort()
+    std.sys.Fs.make_dir_all(bin)?
+    info("Installing ${names.len()} user script(s) to $bin...")
+    for name in names {
+        deployScript("$source/$name", "$bin/$name", name, info)?
+        info("  $name")
+    }
+    success("User scripts installed.")
+}
