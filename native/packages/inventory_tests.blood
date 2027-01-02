@@ -1,0 +1,17 @@
+namespace haoshoku_packages
+
+test "keep hidden resources, bundled programs and the single QML helper" {
+    let files = [
+        "common/packages.txt", "configs/kde/.directory", "configs/kwin/contents/code/main.js",
+        "configs/omarchy/hooks/theme-set.d/theme", "configs/worktree-cleanup/tests/cache.sh",
+        "deskback/wallpaper.jpg", "icons/logo.png", "src/helpers/kde_connect_commands_writer.qml"
+    ]
+    assert packageResources(files.clone()) == files
+}
+
+test "exclude similar prefixes, build sources and test inputs outside resources" {
+    assert packageResources([
+        "configs.old/script", "icons.png", "src/helpers/kde_connect_commands_writer.qml.bak",
+        "tests/configs/script", "native/packages/haoshoku", "scripts/package-binary.sh"
+    ]).len() == 0
+}
