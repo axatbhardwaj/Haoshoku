@@ -11,6 +11,10 @@ priv struct QuoteReading {
     quote: u8 = 0,
     escaped: bool = false,
     escapedQuote: u8 = 0,
+    // The quote opened inside a word, like an inch mark.
+    loose: bool = false,
+    // A quote from before the value, which closes instead of opening.
+    outer: u8 = 0,
 }
 
 // A backslash is literal inside a shell single quote, but consumes the
@@ -27,10 +31,21 @@ priv fn QuoteReading.advance(mut r: QuoteReading, s: str, i: u64) {
     else if r.quote != 0 {
         if r.quote == c { r.quote = 0 }
     } else if c == 34 || c == 39 {
-        let prose = !r.word && c == 39 && i > 0 && i + 1 < s.len() &&
-            std.text.is_ascii_alnum(s.byte(i - 1)) && std.text.is_ascii_alpha(s.byte(i + 1))
-        if !prose { r.quote = c }
+        let inside = i > 0 && std.text.is_ascii_alnum(s.byte(i - 1))
+        let prose = !r.word && c == 39 && inside && i + 1 < s.len() &&
+            std.text.is_ascii_alpha(s.byte(i + 1)) && !stringPrefix(s, i)
+        if c == r.outer { r.outer = 0 }
+        else if !prose { r.quote = c; r.loose = inside }
     }
+}
+
+// Letters such as b or rb directly before a quote open a string literal.
+priv fn stringPrefix(s: str, quote: u64) -> bool {
+    let i = quote
+    while i > 0 && std.text.is_ascii_alnum(s.byte(i - 1)) { i -= 1 }
+    let word = std.text.ascii_lower_str(s[i..quote].clone())
+    for prefix in ["b", "f", "r", "u", "x", "br", "rb", "fr", "rf"] { if word == prefix { return true } }
+    false
 }
 
 // Whether more of the same word follows a quote. Edits and joining
@@ -90,15 +105,19 @@ priv fn openReading(s: str, first: u64, masks: LineMasks) -> bool {
     for i in 0..s.len() {
         let value = masks.values[i]
         if i == first || (i > first && (value || masks.ends[i] > i)) {
-            let fresh = i == first || for r in readings {
-                if r.admits(s, i, openers[i]) { break true }
+            let fresh = for r in readings {
+                if r.loose || r.admits(s, i, openers[i]) { break true }
             } else { false }
-            if fresh {
-                addReading(mut readings, QuoteReading {})
-                addReading(mut readings, QuoteReading { shell: false })
-                if value { addReading(mut readings, QuoteReading { word: true }) }
+            // Inside a whole quoted text, fresh readings still have to know
+            // which quote ends that text.
+            let known = if fresh || i == first { readings.clone() } else { [] }
+            for r in known {
+                let outer = if fresh { 0 } else { r.quote }
+                addReading(mut readings, QuoteReading { outer })
+                addReading(mut readings, QuoteReading { shell: false, outer })
+                if value { addReading(mut readings, QuoteReading { word: true, outer }) }
             }
-            if fresh && value && runsOn(s, i) { return true }
+            if !known.is_empty() && value && runsOn(s, i) { return true }
         }
         let next: Vec<QuoteReading> = []
         for r in readings {
@@ -112,6 +131,25 @@ priv fn openReading(s: str, first: u64, masks: LineMasks) -> bool {
         if r.quote != 0 || r.escaped || r.escapedQuote != 0 { return true }
     }
     false
+}
+
+// A command substitution in a value can hold spaces and go on past the
+// line. Quoted brackets inside it do not count.
+priv fn openSubstitution(s: str, first: u64) -> bool {
+    let depth: u64 = 0
+    let quote: u8 = 0
+    let ticks: u64 = 0
+    for i in first..s.len() {
+        let c = s.byte(i)
+        if i > 0 && s.byte(i - 1) == 92 { continue }
+        if c == 96 { ticks += 1 }
+        else if quote != 0 { if c == quote { quote = 0 } }
+        else if depth > 0 && (c == 34 || c == 39) { quote = c }
+        else if depth > 0 && (c == 41 || c == 125) { depth -= 1 }
+        else if (c == 40 || c == 123) && (depth > 0 || (i > first && s.byte(i - 1) == 36)) { depth += 1 }
+    }
+    // A backtick from before the value ends at the next one.
+    depth > 0 || (ticks % 2 == 1 && s[0..first].clone().split("`").len() % 2 == 1)
 }
 
 // An apostrophe inside a quoted value looks like its closing quote, but
@@ -141,17 +179,31 @@ priv fn runsOn(s: str, start: u64) -> bool {
 }
 
 // A YAML block indicator is not the value. Its indented lines follow.
+// A tag or an anchor behind a key also leaves the value's end unknown.
 priv fn blockValue(s: str, start: u64) -> bool {
-    let i = start
-    while i < s.len() && (s.byte(i) == 33 || s.byte(i) == 38) {
-        while i < s.len() && s.byte(i) != 32 && s.byte(i) != 9 { i += 1 }
-        i = spaces(s, i)
-    }
-    if i >= s.len() || (s.byte(i) != 124 && s.byte(i) != 62) { return false }
-    i += 1
+    let c = s.byte(start)
+    if c == 33 || c == 38 { return start > 1 && s.byte(start - 1) == 32 && s.byte(start - 2) == 58 }
+    if c != 124 && c != 62 { return false }
+    let i = start + 1
     while i < s.len() && (std.text.is_ascii_digit(s.byte(i)) || s.byte(i) == 43 || s.byte(i) == 45) { i += 1 }
     let rest = spaces(s, i)
     rest == s.len() || (rest > i && s.byte(rest) == 35)
+}
+
+// Whether this quote opened before the address, so that it also ends it.
+// Look back a limited way, so that many addresses on a line stay cheap.
+priv fn wrapsAddress(s: str, address: u64, quote: u8, escaped: bool) -> bool {
+    let open = false
+    let slash = false
+    for i in address.saturating_sub(4096)..address {
+        let c = s.byte(i)
+        if c == 92 { slash = !slash; continue }
+        if c == quote && slash == escaped {
+            open = !open && (i + 1 == address || i == 0 || !std.text.is_ascii_alnum(s.byte(i - 1)))
+        }
+        slash = false
+    }
+    open
 }
 
 // A quote inside user information can run past the line, before any @
@@ -159,7 +211,6 @@ priv fn blockValue(s: str, start: u64) -> bool {
 priv fn quotedUser(s: str, start: u64) -> u64 {
     let scheme = start.saturating_sub(3)
     while scheme > 0 && std.text.is_ascii_alnum(s.byte(scheme - 1)) { scheme -= 1 }
-    let wrapper: u8 = if scheme > 0 { s.byte(scheme - 1) } else { 0 }
     let from = start
     let colon = false
     let quoted = false
@@ -169,10 +220,14 @@ priv fn quotedUser(s: str, start: u64) -> u64 {
         let c = s.byte(i)
         if c == 64 { return s.len() }
         if c == 47 || c == 63 || c == 35 || c == 32 || c == 9 { break }
-        if c == 34 || c == 39 {
-            // A closing quote after a host or a port ends the address.
-            let joined = i + 1 < s.len() && wordPart(s, i + 1)
-            if !joined && (c == wrapper || (!colon && i > start) || (digits && i > from)) { break }
+        if c == 34 || c == 39 || c == 96 || c == 92 {
+            let escaped = c == 92 && i + 1 < s.len() && (s.byte(i + 1) == 34 || s.byte(i + 1) == 39)
+            let after = if escaped { i + 2 } else { i + 1 }
+            let joined = after < s.len() && wordPart(s, after)
+            // A serialized line break also ends a port.
+            if c == 92 && !escaped && joined && (!colon || (digits && i > from)) { break }
+            if !joined && ((!colon && i > start) ||
+                wrapsAddress(s, scheme, if escaped { s.byte(i + 1) } else { c }, escaped)) { break }
             quoted = true
         }
         if c == 58 && !colon {
