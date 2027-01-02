@@ -167,10 +167,7 @@ pub fn updateSetting(path: str, options: SettingOptions,
 priv fn backupSettingSnapshot(path: SettingPath, before: Vec<u8>, policy: SettingBackup) -> Option<str>
     needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
     let .Live(file) = path.state else { return .None }
-    if policy is .Versioned {
-        let name = backupFile(path.requested)? ?? fail std.sys.io(.WouldBlock, path.requested)
-        return .Some(name)
-    }
+    if policy is .Versioned { return .Some(backupFile(path.requested, before, settingMode(file))?) }
     if policy is .FirstCapture {
         let capture = "${path.requested}.haoshoku-first-capture"
         if reserve(capture, before, settingMode(file) & 0o666)? { return .Some(capture) }
