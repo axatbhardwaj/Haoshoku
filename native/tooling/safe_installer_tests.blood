@@ -1,0 +1,100 @@
+namespace haoshoku_tooling
+
+priv const FIXTURE_INSTALLER_URL: str = "https://example.test/installer.sh"
+
+test "installer preflight rejects missing curl and non HTTPS before staging" {
+    provide { std.sys.Host } {
+        let parent = std.r#test.TempDir.new()?
+        defer parent.close()?
+        let missing: Vec<Option<str>> = [.None, .Some("")]
+        for curl in missing {
+            let result = downloadAndRunInstaller(curl, FIXTURE_INSTALLER_URL,
+                { _ => assert false; [] }, .None,
+                { _, _ => assert false; haoshoku_runtime.Outcome { code: 1 } }, .Some(parent.path()))
+            let .MissingCurl(message) = result else { assert false; return }
+            assert message.contains("Install curl")
+            assert std.sys.Fs.list(parent.path())?.is_empty()
+        }
+        assert downloadAndRunInstaller(.Some("/fixture/curl"), "http://example.test/installer.sh",
+            { _ => assert false; [] }, .None,
+            { _, _ => assert false; haoshoku_runtime.Outcome { code: 1 } },
+            .Some(parent.path())) is .DownloadFailed(_)
+        assert std.sys.Fs.list(parent.path())?.is_empty()
+    }
+}
+
+test "installer only runs complete nonempty regular downloads and always cleans up" {
+    provide { std.sys.Host } {
+        let parent = std.r#test.TempDir.new()?
+        defer parent.close()?
+        let target = parent.join("fixture target")?
+        {
+            let file = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(target), .CreateNew, 0o600)?
+            defer std.sys.Fs.close(move file)?
+            std.sys.Fs.write_all(file, "fixture bytes")?
+        }
+        let env: Option<Vec<str>> = .Some(["HOME=/fixture"])
+        for scenario in ["bash", "sh", "partial", "signal", "timeout", "empty",
+            "absent", "link", "directory", "run exit", "run signal", "run timeout"] {
+            let ready = scenario == "bash" || scenario == "sh" || scenario.starts_with("run ")
+            let calls: Vec<Vec<str>> = []
+            let builtPaths: Vec<str> = []
+            let result = downloadAndRunInstaller(.Some("/fixture/curl"), FIXTURE_INSTALLER_URL,
+                { path =>
+                    builtPaths.push(path.clone())
+                    if scenario == "sh" { ["sh", path.clone(), "-y"] } else { ["bash", path.clone()] }
+                }, env, { argv, opts =>
+                    calls.push(argv.clone())
+                    assert opts.timeoutMs == 0 && opts.env == env
+                    if calls.len() == 1 {
+                        assert opts.ignoreInput
+                        let path = argv[10]
+                        assert argv == ["/fixture/curl", "-q", "--proto", "=https",
+                            "--proto-redir", "=https", "--connect-timeout", "30",
+                            "-fsSL", "-o", path.clone(), FIXTURE_INSTALLER_URL]
+                        assert path.starts_with("${parent.path()}/")
+                        let mode = (std.sys.Fs.stat(std.path.parent(path) ?? "") ?? assert false).mode
+                        assert (mode & 0o777) == 0o700
+                        assert ((std.sys.Fs.stat(path) ?? assert false).mode & 0o777) == 0o600
+                        match scenario {
+                            "empty" => std.sys.write_text(path, "") ?? assert false,
+                            "absent" => std.sys.Fs.remove(path) ?? assert false,
+                            "link" => {
+                                std.sys.Fs.remove(path) ?? assert false
+                                std.sys.Fs.symlink(target, path) ?? assert false
+                            },
+                            "directory" => {
+                                std.sys.Fs.remove(path) ?? assert false
+                                std.sys.Fs.create_dir_mode(path, 0o700) ?? assert false
+                            },
+                            _ => std.sys.write_text(path, "fixture script") ?? assert false,
+                        }
+                        haoshoku_runtime.Outcome {
+                            code: if scenario == "partial" { 1 } else { 0 },
+                            signal: if scenario == "signal" { 15 } else { 0 },
+                            timedOut: scenario == "timeout",
+                        }
+                    } else {
+                        assert ready
+                        let path = calls[0][10]
+                        let expected: Vec<str> =
+                            if scenario == "sh" { ["sh", path.clone(), "-y"] } else { ["bash", path.clone()] }
+                        assert argv == expected
+                        assert (std.sys.Fs.read_text(path) ?? "") == "fixture script"
+                        haoshoku_runtime.Outcome {
+                            code: if scenario == "run exit" { 1 } else { 0 },
+                            signal: if scenario == "run signal" { 15 } else { 0 },
+                            timedOut: scenario == "run timeout",
+                        }
+                    }
+                }, .Some(parent.path()))
+            assert calls.len() == (if ready { 2 } else { 1 })
+            assert builtPaths.len() == (if ready { 1 } else { 0 })
+            if !ready { assert result is .DownloadFailed(_) }
+            else if scenario.starts_with("run ") { assert result is .RunFailed(_) }
+            else { assert result is .Ok }
+            assert std.sys.Fs.list(parent.path())?.len() == 1
+            assert std.sys.Fs.read_text(target)? == "fixture bytes"
+        }
+    }
+}
