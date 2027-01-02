@@ -31,12 +31,17 @@ priv fn QuoteReading.advance(mut r: QuoteReading, s: str, i: u64) {
     else if r.quote != 0 {
         if r.quote == c { r.quote = 0 }
     } else if c == 34 || c == 39 {
-        let inside = i > 0 && std.text.is_ascii_alnum(s.byte(i - 1))
-        let prose = !r.word && c == 39 && inside && i + 1 < s.len() &&
-            std.text.is_ascii_alpha(s.byte(i + 1)) && !stringPrefix(s, i)
         if c == r.outer { r.outer = 0 }
-        else if !prose { r.quote = c; r.loose = inside }
+        else if r.word || !apostrophe(s, i) {
+            r.quote = c
+            r.loose = i > 0 && std.text.is_ascii_alnum(s.byte(i - 1))
+        }
     }
+}
+
+priv fn apostrophe(s: str, i: u64) -> bool {
+    s.byte(i) == 39 && i > 0 && i + 1 < s.len() && std.text.is_ascii_alnum(s.byte(i - 1)) &&
+        std.text.is_ascii_alpha(s.byte(i + 1)) && !stringPrefix(s, i)
 }
 
 // Letters such as b or rb directly before a quote open a string literal.
@@ -134,22 +139,35 @@ priv fn openReading(s: str, first: u64, masks: LineMasks) -> bool {
 }
 
 // A command substitution in a value can hold spaces and go on past the
-// line. Quoted brackets inside it do not count.
+// line. Escapes and quotes hide brackets and backticks in some readings
+// only, so follow each. A backtick left from before the value is not open.
 priv fn openSubstitution(s: str, first: u64) -> bool {
-    let depth: u64 = 0
-    let quote: u8 = 0
-    let ticks: u64 = 0
-    for i in first..s.len() {
-        let c = s.byte(i)
-        if i > 0 && s.byte(i - 1) == 92 { continue }
-        if c == 96 { ticks += 1 }
-        else if quote != 0 { if c == quote { quote = 0 } }
-        else if depth > 0 && (c == 34 || c == 39) { quote = c }
-        else if depth > 0 && (c == 41 || c == 125) { depth -= 1 }
-        else if (c == 40 || c == 123) && (depth > 0 || (i > first && s.byte(i - 1) == 36)) { depth += 1 }
+    for mode in 0u64..6 {
+        let (escapes, shell, quotes) = (mode % 3 > 0, mode % 3 == 2, mode > 2)
+        let closers: Vec<u8> = []
+        let quote: u8 = 0
+        let escaped = false
+        let tick = s.len()
+        let outside = tick
+        for i in 0..s.len() {
+            let c = s.byte(i)
+            let top = if closers.is_empty() { 0 } else { closers[closers.len() - 1] }
+            if escaped { escaped = false; continue }
+            if c == 92 { escaped = escapes && !(shell && quote == 39) }
+            else if c == 96 { tick = if tick == s.len() { i } else { s.len() } }
+            else if quotes && (c == 34 || c == 39) && (quote == c || (quote == 0 && !apostrophe(s, i))) {
+                if quote == 0 { outside = tick } else { tick = outside }
+                quote = if quote == 0 { c } else { 0 }
+            } else if i < first { continue }
+            else if quote == 0 && c == top { closers.truncate(closers.len() - 1) }
+            else if (c == 40 || c == 123) && ((quote == 0 && top != 0) || (i > first && s.byte(i - 1) == 36)) {
+                closers.push(if c == 40 { 41 } else { 125 })
+                quote = 0
+            }
+        }
+        if !closers.is_empty() || (tick >= first && tick < s.len()) { return true }
     }
-    // A backtick from before the value ends at the next one.
-    depth > 0 || (ticks % 2 == 1 && s[0..first].clone().split("`").len() % 2 == 1)
+    false
 }
 
 // An apostrophe inside a quoted value looks like its closing quote, but
@@ -179,10 +197,16 @@ priv fn runsOn(s: str, start: u64) -> bool {
 }
 
 // A YAML block indicator is not the value. Its indented lines follow.
-// A tag or an anchor behind a key also leaves the value's end unknown.
+// An anchor, or a tag behind a key, also leaves the value's end unknown.
 priv fn blockValue(s: str, start: u64) -> bool {
     let c = s.byte(start)
-    if c == 33 || c == 38 { return start > 1 && s.byte(start - 1) == 32 && s.byte(start - 2) == 58 }
+    if c == 38 || (start > 0 && s.byte(start - 1) == 38) { return true }
+    if c == 33 {
+        // Any gap can follow the key, or a line break and a list marker.
+        let j = start
+        while j > 0 && (s.byte(j - 1) == 32 || s.byte(j - 1) == 9 || s.byte(j - 1) == 1 || s.byte(j - 1) == 45) { j -= 1 }
+        return j < start && (j == 0 || s.byte(j - 1) == 58)
+    }
     if c != 124 && c != 62 { return false }
     let i = start + 1
     while i < s.len() && (std.text.is_ascii_digit(s.byte(i)) || s.byte(i) == 43 || s.byte(i) == 45) { i += 1 }
