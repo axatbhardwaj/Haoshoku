@@ -1,0 +1,86 @@
+namespace haoshoku_cli
+
+fn setupDecision(ctx: Context, initial: haoshoku_arguments.Decision,
+    select: (str, Vec<str>, u64) -> haoshoku_runtime.Selection,
+    confirm: (str, bool) -> haoshoku_runtime.Confirmation) -> haoshoku_arguments.Decision {
+    let host = haoshoku_arguments.Host { os: ctx.os, linux: ctx.linux, tty: ctx.tty }
+    if initial.mode is .SelectOS {
+        host.reply = match select(initial.message, ["Arch / Omarchy", "Debian Server"], 0) {
+            .Chosen(0) => .Selected(.Arch),
+            .Chosen(1) => .Selected(.Debian),
+            .Cancelled => return haoshoku_arguments.Decision {
+                mode: .Refused, code: 130, log: initial.log, message: "Cancelled — aborting.",
+            },
+            _ => .Declined,
+        }
+    } else if initial.mode is .ConfirmSetup {
+        host.reply = match confirm(initial.message, initial.default_yes) {
+            .Accepted => .Confirmed, .Declined => .Declined, .Cancelled => .Cancelled,
+        }
+    } else { return initial.clone() }
+    haoshoku_arguments.decide([], host)
+}
+
+fn askSetup(message: str, initial: bool) -> Option<bool>
+    needs { std.sys.Stdio, std.sys.Tty, std.sys.Poll, std.sys.Clock, std.os.Libc } {
+    match haoshoku_runtime.promptUser(message, initial) {
+        .Accepted => .Some(true), .Declined => .Some(false), .Cancelled => .None,
+    }
+}
+
+fn withSetupStatus(name: str, steps: Vec<str>, finished: str, action: () -> u8 fails E) -> u8
+    needs { std.sys.Stdio, std.sys.Env, Journal } fails E {
+    let missing = std.text.join(steps, ", ")
+    if !steps.is_empty() { warn("$name setup cannot complete. Steps not connected yet: $missing") }
+    defer {
+        if !steps.is_empty() {
+            log("error", "$name setup is incomplete because these steps are not connected yet: $missing")
+        }
+    }
+    let code = action()?
+    if code != 0 { return code }
+    if !steps.is_empty() { return 1 }
+    success(finished)
+    0
+}
+
+fn gitOptions(home: str, omarchy: bool, options: haoshoku_runtime.Options,
+    ask: (str, bool) -> Option<bool>,
+    runner: (Vec<str>, haoshoku_runtime.Options) -> haoshoku_runtime.Outcome) -> Option<haoshoku_runtime.Options>
+    needs { std.sys.Clock, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Tty, std.sys.Poll, std.os.Libc, Journal }
+    fails { std.sys.IoError } {
+    if omarchy { return .Some(options.clone()) }
+    let .Some(git) = ask("Configure git?", true) else { return .None }
+    if git {
+        let input = haoshoku_tooling.GitSetup { home: home.clone(), options: options.clone() }
+        let cancelled = false
+        let result = haoshoku_tooling.configureGit(input, haoshoku_runtime.promptUser, { message =>
+            if cancelled { return .None }
+            match haoshoku_runtime.promptText(message) {
+                .Value(value) => .Some(value.clone()),
+                .Unavailable => .None,
+                .Cancelled => { cancelled = true; .None },
+            }
+        }, runner, { level, message => match level {
+            .Info => info(message), .Warning => warn(message), .Error => log("error", message),
+        } })?
+        if cancelled { return .None }
+        let .Configured(agent) = result else { return .None }
+        return .Some(agent.commandOptions(options))
+    }
+    .Some(options.clone())
+}
+
+fn reportDeveloperClis(claude: haoshoku_tooling.AssistantInstallResult, codex: haoshoku_tooling.AssistantInstallResult)
+    needs { std.sys.Stdio, std.sys.Env, Journal } {
+    let failures: Vec<str> = []
+    for (name, result) in [("Claude", claude), ("Codex", codex)] {
+        match result {
+            .Installed | .AlreadyInstalled => (),
+            .NpmUnavailable => failures.push("$name (npm unavailable)"),
+            .NodeBootstrapFailed => failures.push("$name (Node installation failed)"),
+            .InstallFailed => failures.push("$name (installation failed)"),
+        }
+    }
+    if !failures.is_empty() { warn("Developer CLI warnings: ${std.text.join(failures, "; ")}.") }
+}
