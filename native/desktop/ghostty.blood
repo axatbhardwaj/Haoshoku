@@ -29,7 +29,12 @@ pub fn configureGhosttyWithInfo(home: str, projectRoot: str, xdgConfigHome: str,
     checkDesktopCompanion(config, preference, true)?
     checkDesktopCompanion(config, capture, true)?
     checkDesktopCompanion(preference, capture)?
-    let copied = copyDesktopAssetWithInfo(source, config, info)?
+    let copied = if desktopSettingRefusal(config)? is .Some(refusal) {
+        let blocked = wouldActivateChain(refusal, preference)? || wouldActivateChain(refusal, capture)?
+        info(desktopSettingNotice(config, .Refused(refusal)))
+        if blocked { return }
+        DesktopAssetCopy.ReadOnly
+    } else { copyDesktopAssetWithInfo(source, config, info)? }
     if configureXdgTerminalPreferenceWithInfo(preference, "com.mitchellh.ghostty.desktop", info)? {
         info("Set Ghostty as the XDG terminal default.")
     }
