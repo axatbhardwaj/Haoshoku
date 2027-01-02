@@ -91,7 +91,7 @@ priv fn inspectSettingLink(physical: str, allowMissingParent: bool) -> (str, Set
         let slash = raw.ends_with("/")
         let entry = if slash { settingEntry(target)? } else { settingEntry(raw)? }
         let .Some(stat) = entry else {
-            if !slash && depth == 1 {
+            if depth == 1 && (!slash || allowMissingParent) {
                 if !allowMissingParent {
                     let dir = followSettingPath(settingParent(raw)?) catch {
                         std.sys.IoError { kind, path } => {

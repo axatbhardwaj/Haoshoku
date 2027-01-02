@@ -322,26 +322,65 @@ test "Ghostty refuses a config link that aliases the user's terminal preference"
 
 test "Ghostty skips a config behind a closed folder and still selects the terminal" {
     provide { std.sys.Host } {
-        withDesktopFixture(.Ghostty) { fixture =>
-            let folder = "${fixture.home}/closed"
-            let target = "$folder/config"
-            let config = fixture.config
-            desktopFixture(target, "personal config", 0o640)?
-            std.sys.Fs.make_dir_all(haoshoku_files.settingParent(config)?)?
-            std.sys.Fs.symlink("../../closed/config", config)?
-            let original = std.sys.Fs.lstat(target)?
-            let fd = std.sys.Fs.open(folder, .Read)?
-            defer std.sys.Fs.close(move fd)?
-            let messages: Vec<str> = []
-            std.sys.set_file_mode(fd, 0)?
-            let result = try configureGhosttyWithInfo(fixture.home, fixture.root, "", { msg => messages.push(msg.clone()) })
-            std.sys.set_file_mode(fd, 0o700)?
-            assert result.is_ok()
-            assert messages.filter({ msg => msg.contains(config) && msg.contains("folder") }).len() == 1
-            assert std.sys.Fs.read_link(config)? == "../../closed/config"
-            assert std.sys.Fs.lstat(target)? == original && std.sys.Fs.read(target)? == b"personal config"
-            assert std.sys.Fs.list(haoshoku_files.settingParent(config)?)?.len() == 1
-            assert std.sys.Fs.read_text(fixture.preference)? == GHOSTTY_PREFERENCE
-        }?
+        for directoryLink in [false, true] {
+            withDesktopFixture(.Ghostty) { fixture =>
+                let folder = "${fixture.home}/closed"
+                let target = if directoryLink { "$folder/ghostty/config" } else { "$folder/config" }
+                let configDir = haoshoku_files.settingParent(fixture.config)?
+                let entry = if directoryLink { configDir.clone() } else { fixture.config.clone() }
+                let link = if directoryLink { "../closed/ghostty" } else { "../../closed/config" }
+                desktopFixture(target, "personal config", 0o640)?
+                desktopFixture(fixture.preference, "local.desktop\n", 0o640)?
+                std.sys.Fs.make_dir_all(haoshoku_files.settingParent(entry)?)?
+                std.sys.Fs.symlink(link, entry)?
+                let original = std.sys.Fs.lstat(target)?
+                let fd = std.sys.Fs.open(folder, .Read)?
+                defer std.sys.Fs.close(move fd)?
+                for _ in 0..2 {
+                    let messages: Vec<str> = []
+                    std.sys.set_file_mode(fd, 0)?
+                    let result = try configureGhosttyWithInfo(fixture.home, fixture.root, "", { msg => messages.push(msg.clone()) })
+                    std.sys.set_file_mode(fd, 0o700)?
+                    assert result.is_ok()
+                    assert messages.len() == 1 && messages[0].contains(fixture.config) && messages[0].contains("was not installed")
+                    assert messages[0].contains("An inaccessible folder blocked access to") && messages[0].contains("Ghostty is selected")
+                    assert std.sys.Fs.read_link(entry)? == link
+                    assert std.sys.Fs.lstat(target)? == original && std.sys.Fs.read(target)? == b"personal config"
+                    assert std.sys.Fs.list(configDir)?.len() == 1
+                    assertDesktopFile(fixture.preference, GHOSTTY_PREFERENCE, 0o640)?
+                }
+            }?
+        }
+    }
+}
+
+test "Ghostty refuses protected terminal links and installs only independent config" {
+    provide { std.sys.Host } {
+        for link in ["../closed/terminal", "hop", "self"] {
+            withDesktopFixture(.Ghostty) { fixture =>
+                let closed = "${fixture.home}/closed"
+                let xdg = haoshoku_files.settingParent(fixture.preference)?
+                desktopFixture("$closed/terminal", "personal terminal", 0o640)?
+                std.sys.Fs.make_dir_all(xdg)?
+                std.sys.Fs.symlink("../absent", "$xdg/hop")?
+                std.sys.Fs.symlink("ghostty/config", "$xdg/self")?
+                std.sys.Fs.symlink(link, fixture.preference)?
+                let fd = std.sys.Fs.open(closed, .Read)?
+                defer std.sys.Fs.close(move fd)?
+                for _ in 0..2 {
+                    let notices: Vec<str> = []
+                    std.sys.set_file_mode(fd, 0)?
+                    let result = try configureGhosttyWithInfo(fixture.home, fixture.root, "", { msg => notices.push(msg.clone()) })
+                    std.sys.set_file_mode(fd, 0o700)?
+                    assert result.is_ok() && notices[0].contains(fixture.preference) && notices[0].contains("was not selected")
+                    assert notices.filter({ msg => msg.contains(fixture.preference) }).len() == 1
+                    assert std.sys.Fs.read_link(fixture.preference)? == link && !(std.sys.Fs.exists(fixture.capture)?)
+                    assert std.sys.Fs.read_link("$xdg/hop")? == "../absent" && std.sys.Fs.read_link("$xdg/self")? == "ghostty/config"
+                    assertDesktopFile("$closed/terminal", "personal terminal", 0o640)?
+                    if link == "self" { assert !(std.sys.Fs.exists(fixture.config)?) }
+                    else { assertDesktopFile(fixture.config, GHOSTTY_FIXTURE, 0o644)? }
+                }
+            }?
+        }
     }
 }

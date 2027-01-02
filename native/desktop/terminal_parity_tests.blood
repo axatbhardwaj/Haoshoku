@@ -100,7 +100,7 @@ priv fn runParityCall(home: str, root: str, bash: bool) -> ParityResult
     .GhosttyDone
 }
 
-priv fn checkParityLink(scenario: ParityLinkCase, missingParent: bool)
+priv fn checkParityLink(scenario: ParityLinkCase, missingParent: bool, missingTarget: str = "")
     needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { std.sys.IoError, std.Malformed } {
     withDesktopFixture(.Both) { fixture =>
         let freshMode = modeUnderUmask("${fixture.root}/mode-reference")?
@@ -108,7 +108,7 @@ priv fn checkParityLink(scenario: ParityLinkCase, missingParent: bool)
         let bash = scenario is .Startup || scenario is .Fragment
         let hasCapture = scenario is .CaptureEmpty || scenario is .CaptureExisting || scenario is .CaptureLive
         let hasPreference = scenario is .CaptureExisting || scenario is .CaptureLive
-        let target = if missingParent { "absent/missing" } else { "dots/target" }
+        let target = if !missingTarget.is_empty() { missingTarget.clone() } else if missingParent { "absent/missing" } else { "dots/target" }
         let subject = match scenario {
             .Startup => PARITY_RC,
             .Fragment => PARITY_FRAGMENT,
@@ -273,7 +273,9 @@ test "Ghostty parity with a broken config whose destination parent is missing" {
 }
 
 test "Ghostty parity replacing a broken preference whose destination parent is missing" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed } { checkParityLink(.Preference, true)? }
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed } {
+        for target in ["absent/missing", "absent/", "absent/missing/"] { checkParityLink(.Preference, true, target)? }
+    }
 }
 
 priv fn checkRefusedCompanionChain(bash: bool)
