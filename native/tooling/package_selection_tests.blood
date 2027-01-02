@@ -21,6 +21,21 @@ test "arch packages select both worker profiles and filter both files" {
     }
 }
 
+test "Arch selection drops Windsurf and replaces the old Kiro package in place" {
+    assert selectArchPackages("zed\n windsurf \nkiro-ide-bin\r\nchromium\n", false) ==
+        ["zed", "kiro-ide", "chromium"]
+}
+
+test "native Arch selection keeps the shipped desktop apps and uses the current Kiro package" {
+    provide { std.sys.Host } {
+        let packages = readArchPackageList("..", "pc", true, { path => std.sys.Fs.read_text(path)? })?
+        assert !packages.contains("windsurf") && !packages.contains("kiro-ide-bin")
+        for name in ["kiro-ide", "omazed", "omakade", "omarchy-meeting-recorder-bin", "notion-desktop"] {
+            assert packages.contains(name)
+        }
+    }
+}
+
 test "arch packages propagate list read failures" {
     let root = "/synthetic"
     let absent = try {

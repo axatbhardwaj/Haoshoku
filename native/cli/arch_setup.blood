@@ -38,16 +38,22 @@ priv fn archSetupSteps(ctx: Context, execute: (Vec<str>, haoshoku_runtime.Option
     if cancelled { return 130 }
     let device = haoshoku_shared.readDeviceType(ctx.home, warn)
     let worker = haoshoku_shared.isEngineeringWorker(device)
-    info(haoshoku_runtime.formatExecuting(["sudo", "-v"]))
+    log("dim", haoshoku_runtime.formatExecuting(["sudo", "-v"]))
     let result = haoshoku_tooling.withLiveSudoSession({ =>
         let omarchy = haoshoku_runtime.commandExists("omarchy")
         let options = haoshoku_runtime.Options { env: .Some(ctx.env.clone()), stdout: .Forward, stderr: .Forward }
-        let .Some(gaming) = archPackages(ctx, device, worker, omarchy, options,
-            { argv, opts => loggedCommand(argv, opts, execute) })? else { return 1u8 }
+        let .Some(gaming) = archPackages(ctx, device, worker, omarchy, options, { argv, opts =>
+            let probe = (argv.len() >= 2 && argv[0] == "pacman" && (argv[1] == "-Si" || argv[1] == "-Q")) ||
+                (argv.len() >= 3 && (argv[0] == "yay" || argv[0] == "paru") &&
+                    argv[1] == "-Si" && argv[2] == "--aur")
+            loggedCommand(argv, opts, execute, probe)
+        })? else { return 1u8 }
         if gaming is .Cancelled { return 130u8 }
         if gaming is .Accepted { let _ = splitLock(ctx, true, execute) }
-        archApps(ctx, device, worker, omarchy, options,
-            { argv, opts => loggedCommand(argv, opts, execute) })?
+        archApps(ctx, device, worker, omarchy, options, { argv, opts =>
+            let probe = argv == ["gh", "extension", "list"] || argv == ["systemctl", "--user", "--version"]
+            loggedCommand(argv, opts, execute, probe)
+        })?
     }, .Some(ctx.env.clone()))?
     let .Some(code) = result else {
         log("error", "Sudo authentication failed. Aborting Arch setup.")
@@ -111,6 +117,12 @@ priv fn archServices(ctx: Context, device: str, worker: bool, curl: Option<str>,
     runner: (Vec<str>, haoshoku_runtime.Options) -> haoshoku_runtime.Outcome) -> bool
     needs { std.sys.Clock, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Tty, std.sys.Poll, std.os.Libc, Journal } {
     if !worker {
+        if !haoshoku_runtime.commandExists("unzip") {
+            let result = runner(["sudo", "-n", "pacman", "-S", "--needed", "--noconfirm", "unzip"], options)
+            if result.code != 0 || result.signal != 0 || result.timedOut {
+                warn("Could not install unzip. Continuing with uosc installation.")
+            }
+        }
         let _ = haoshoku_tooling.installUosc(device, curl, options.env, runner, info, warn)
         if haoshoku_tooling.enableBluetooth(device, askSetup, options.env, runner, info, warn) is .Cancelled { return false }
     }
