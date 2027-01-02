@@ -197,16 +197,16 @@ priv fn runsOn(s: str, start: u64) -> bool {
 }
 
 // A YAML block indicator is not the value. Its indented lines follow.
-// An anchor, or a tag behind a key, also leaves the value's end unknown.
+// An anchor or a leading separator also leaves the value's end unknown,
+// and so does a tag behind a key.
 priv fn blockValue(s: str, start: u64) -> bool {
     let c = s.byte(start)
-    if c == 38 || (start > 0 && s.byte(start - 1) == 38) { return true }
-    if c == 33 {
-        // Any gap can follow the key, or a line break and a list marker.
-        let j = start
-        while j > 0 && (s.byte(j - 1) == 32 || s.byte(j - 1) == 9 || s.byte(j - 1) == 1 || s.byte(j - 1) == 45) { j -= 1 }
-        return j < start && (j == 0 || s.byte(j - 1) == 58)
-    }
+    // Any gap can follow the key, or a line break and a list marker.
+    let j = start
+    while j > 0 && (s.byte(j - 1) == 32 || s.byte(j - 1) == 9 || s.byte(j - 1) == 1 || s.byte(j - 1) == 45) { j -= 1 }
+    let before: u8 = if j > 0 { s.byte(j - 1) } else { 0 }
+    if c == 38 || c == 59 || before == 38 || before == 59 { return true }
+    if c == 33 { return j < start && (j == 0 || before == 58) }
     if c != 124 && c != 62 { return false }
     let i = start + 1
     while i < s.len() && (std.text.is_ascii_digit(s.byte(i)) || s.byte(i) == 43 || s.byte(i) == 45) { i += 1 }
