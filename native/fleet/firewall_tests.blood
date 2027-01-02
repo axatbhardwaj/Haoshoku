@@ -92,7 +92,7 @@ test "firewall needs active SSH rules on tailscale0 for both address families" {
 test "firewall refuses an unclear state, header or line and shows the bad rule safely" {
     let asked: Vec<str> = []
     for status in ["", "Status: active\nStatus: inactive\n", "Status: active\nStatus: active\n", "Status: unknown\n", " Status: active\n",
-        ufwStatusText("nonsense"), ufwStatusText("22/tcp OPEN Anywhere"), ufwStatusText("ALLOW Anywhere")] {
+        ufwStatusText("nonsense"), ufwStatusText("22/tcp OPEN Anywhere"), ufwStatusText("80/tcp allow Anywhere"), ufwStatusText("ALLOW Anywhere")] {
         assert ufwRefused(ufwAnswer(status, ufwAddedText("(None)"), "", .None, mut asked))
     }
     for added in ["", "ufw allow 80/tcp\n", "\n$UFW_ADDED_HEADER\n(None)\n", "$UFW_ADDED_HEADER ufw allow 22/tcp\n",
