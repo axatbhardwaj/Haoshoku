@@ -1,0 +1,184 @@
+namespace haoshoku_desktop
+
+priv fn vicinaeTestRefusal(fixture: VicinaeFixture, fleet: haoshoku_shared.Fleet, why: str,
+    host: str = "io", omarchy: bool = true) needs { std.sys.Fs } {
+    vicinaeTestRun(fixture, fleet, host, omarchy) catch {
+        VicinaeError { message } => { assert message.contains(why); return }
+        std.sys.IoError { .. } => { assert false; return }
+    }
+    assert false
+}
+
+test "Vicinae refuses workers and Debian using the lowercased short fleet name" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let fixture = vicinaeTestFixture(tmp.join("case")?)?
+        let home = fixture.home
+        let fleet = vicinaeTestFleet()?
+        for host in ["IOBOX.example", "IoSatellite.example", "AXAT-VPS.example"] {
+            vicinaeTestRefusal(fixture, fleet, "requires an Omarchy desktop", host)
+        }
+        for kind in ["iobox", "iosatellite"] {
+            std.sys.write_text("$home/.haoshoku.json", "{\"deviceType\":\"$kind\"}")?
+            vicinaeTestRefusal(fixture, fleet, "requires an Omarchy desktop")
+        }
+        std.sys.Fs.remove("$home/.haoshoku.json")?
+        vicinaeTestRefusal(fixture, fleet, "requires an Omarchy desktop", "io", false)
+        assert !std.sys.Fs.exists("$home/.config")?
+        assert !std.sys.Fs.exists("$home/$VICINAE_TEST_DESKTOP")?
+    }
+}
+
+test "Vicinae warns and treats malformed local device state as unset" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let fixture = vicinaeTestFixture(tmp.join("case")?)?
+        let home = fixture.home
+        let path = "$home/.haoshoku.json"
+        let original = "{synthetic-private-marker"
+        std.sys.write_text(path, original)?
+        let launcher = "$home/$VICINAE_TEST_LAUNCHER"
+        let warnings: Vec<str> = []
+        configureVicinae(home, fixture.root, "io", vicinaeTestFleet()?,
+            { name => vicinaeTestLookup(name, launcher, true, true) },
+            vicinaeTestQuiet, { message => warnings.push(message.clone()) })?
+        assert warnings.len() == 1
+        assert warnings[0].contains("Malformed ~/.haoshoku.json")
+        assert !warnings[0].contains("synthetic-private-marker")
+        assert std.sys.Fs.read_text(path)? == original
+        assert std.sys.Fs.exists("$home/$VICINAE_TEST_DESKTOP")?
+    }
+}
+
+test "Vicinae rejects a missing, dangling, non-file or non-executable launcher" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let fixture = vicinaeTestFixture(tmp.join("case")?)?
+        let home = fixture.home
+        let fleet = vicinaeTestFleet()?
+        let launcher = "$home/$VICINAE_TEST_LAUNCHER"
+        vicinaeTestPut(launcher, std.bytes.of_str("fake launcher"), 0o600)?
+        vicinaeTestRefusal(fixture, fleet, "Install an executable")
+        std.sys.Fs.remove(launcher)?
+        vicinaeTestRefusal(fixture, fleet, "Install an executable")
+        std.sys.Fs.symlink("$home/missing", launcher)?
+        vicinaeTestRefusal(fixture, fleet, "Install an executable")
+        std.sys.Fs.remove(launcher)?
+        std.sys.Fs.make_dir_all(launcher)?
+        vicinaeTestRefusal(fixture, fleet, "Install an executable")
+        std.sys.Fs.remove_tree(launcher)?
+        vicinaeTestPut(launcher, std.bytes.of_str("fake launcher"), 0o700)?
+        let result: Option<()> = try configureVicinae(home, fixture.root, "io", fleet,
+            { name => vicinaeTestLookup(name, "/different/launcher", true, true) },
+            vicinaeTestQuiet, vicinaeTestQuiet)
+        assert result.is_none()
+        assert !std.sys.Fs.exists("$home/.config")?
+    }
+}
+
+test "Vicinae refuses unsafe home strings and symlinked home paths" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let fixture = vicinaeTestFixture(tmp.join("case")?)?
+        let home = fixture.home
+        let fleet = vicinaeTestFleet()?
+        for suffix in ["\n", "\t", "\u{7f}", "\u{85}", "\\", "%", "%f", "="] {
+            let unsafe = "$home$suffix"
+            std.sys.Fs.make_dir_all(unsafe)?
+            vicinaeTestRefusal(VicinaeFixture { home: unsafe.clone(), root: fixture.root.clone() },
+                fleet, "Invalid home")
+            assert std.sys.Fs.list(unsafe)?.is_empty()
+        }
+        let nul = VicinaeFixture { home: "$home\u{0}", root: fixture.root.clone() }
+        vicinaeTestRefusal(nul, fleet, "Invalid home")
+        let base = tmp.path()
+        let link = "$base/link"
+        std.sys.Fs.symlink(home, link)?
+        for bad in ["relative", "/", "$home/", "$home/../home", link] {
+            vicinaeTestRefusal(VicinaeFixture { home: bad.clone(), root: fixture.root.clone() },
+                fleet, "Invalid home")
+        }
+        let missing = VicinaeFixture { home: "$base/missing", root: fixture.root }
+        let result: Option<()> = try vicinaeTestRun(missing, fleet)
+        assert result.is_none()
+        assert !std.sys.Fs.exists("$home/.config")?
+    }
+}
+
+test "Vicinae preflights every destination and refuses live and dangling links" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let outside = tmp.join("outside")?
+        std.sys.Fs.make_dir_all(outside)?
+        let fleet = vicinaeTestFleet()?
+        let entries = [".haoshoku.json", ".config", ".local/share",
+            VICINAE_TEST_SETTINGS, VICINAE_TEST_THEME, VICINAE_TEST_SERVICE, VICINAE_TEST_DESKTOP]
+        for (variant, target) in [("live", outside.clone()), ("dangling", "$outside/missing")] {
+            for i in 0..entries.len() {
+                let fixture = vicinaeTestFixture(tmp.join("case-$i-$variant")?)?
+                let home = fixture.home
+                let relative = entries[i]
+                let link = "$home/$relative"
+                std.sys.Fs.make_dir_all(std.path.parent(link)?)?
+                std.sys.Fs.symlink(target, link)?
+                vicinaeTestRefusal(fixture, fleet, "Refusing symlink")
+                assert std.sys.Fs.read_link(link)? == target
+                for other in [VICINAE_TEST_SETTINGS, VICINAE_TEST_THEME, VICINAE_TEST_SERVICE, VICINAE_TEST_DESKTOP] {
+                    if relative != other && !other.starts_with("$relative/") {
+                        assert !std.sys.Fs.exists("$home/$other")?
+                    }
+                }
+            }
+        }
+        assert std.sys.Fs.list(outside)?.is_empty()
+    }
+}
+
+test "Vicinae leaves earlier destinations untouched when a later destination has the wrong type" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let fleet = vicinaeTestFleet()?
+        let fixture = vicinaeTestFixture(tmp.join("leaf")?)?
+        let home = fixture.home
+        std.sys.Fs.make_dir_all("$home/$VICINAE_TEST_DESKTOP")?
+        vicinaeTestRefusal(fixture, fleet, "Unexpected file type")
+        assert !std.sys.Fs.exists("$home/.config")?
+        let blocked = vicinaeTestFixture(tmp.join("ancestor")?)?
+        let blockedHome = blocked.home
+        vicinaeTestPut("$blockedHome/.local/share", std.bytes.of_str("kept"), 0o640)?
+        vicinaeTestRefusal(blocked, fleet, "Unexpected file type")
+        assert !std.sys.Fs.exists("$blockedHome/.config")?
+        assert std.sys.Fs.read_text("$blockedHome/.local/share")? == "kept"
+    }
+}
+
+test "Vicinae preserves a competing destination created after preflight" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let fixture = vicinaeTestFixture(tmp.join("case")?)?
+        let home = fixture.home
+        let theme = "$home/$VICINAE_TEST_THEME"
+        let launcher = "$home/$VICINAE_TEST_LAUNCHER"
+        let captured: Vec<str> = []
+        let result: Option<()> = try configureVicinae(home, fixture.root, "io", vicinaeTestFleet()?,
+            { name => vicinaeTestLookup(name, launcher, true, true) },
+            { message =>
+                captured.push(message.clone())
+                if captured.len() == 1 {
+                    vicinaeTestPut(theme, std.bytes.of_str("competing bytes"), 0o640) catch { _ => assert false }
+                }
+            }, vicinaeTestQuiet)
+        assert result.is_none()
+        assert captured.len() == 1
+        assert std.sys.Fs.read_text(theme)? == "competing bytes"
+        assert (std.sys.Fs.lstat(theme)?.mode & 0o777) == 0o640
+        assert !std.sys.Fs.exists("$home/$VICINAE_TEST_SERVICE")?
+    }
+}
