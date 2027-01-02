@@ -156,7 +156,7 @@ priv fn applyBravePolicies(input: BravePolicyInputs, inspect: str -> Option<Poli
         report(.Info("Brave Origin not found. Skipping managed-policy configuration."))
         return true
     }
-    let policies = planBraveManagedPolicies(true, policyTheme(input.home))
+    let policies = planBraveManagedPolicies(policyTheme(input.home))
 
     // Omarchy's theme command writes color.json as the user, so only the Brave leaf
     // belongs to the user. Its parents stay root-owned and are repaired first.
