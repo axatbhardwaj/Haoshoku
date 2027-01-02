@@ -1,0 +1,115 @@
+namespace haoshoku_desktop
+
+priv const DISCORD_OLD: str = "{ \"keep\":900719925474099300001, \"enabledThemes\":null, \"\\u0065nabledThemes\" : false }\r\n"
+priv const DISCORD_NEW: str = "{ \"keep\":900719925474099300001, \"enabledThemes\":null, \"\\u0065nabledThemes\" : [\"aurora.theme.css\"] }\r\n"
+
+fn discordTestMode(path: str, mode: u32) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let descriptor = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close(move descriptor)?
+    std.sys.set_file_mode(descriptor, mode)?
+}
+
+test "Discord applies shared settings policy and proceeds past a blocked first client" {
+    provide { std.sys.Host, std.os.Libc } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close()?
+        for shape in ["live", "dangling", "malformed", "non-object", "deep", "loop", "backup", "read-only",
+            "read-only-correct", "linked-read-only", "closed", "closed-correct", "linked-closed"] {
+            checkDiscordSettingsCase(discordFixture("${temp.path()}/$shape"), shape)?
+        }
+    }
+}
+
+priv fn checkDiscordSettingsCase(fixture: DiscordFixture, shape: str)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc, std.test.Asserts }
+    fails { std.sys.IoError, std.Malformed } {
+    let client = fixture.vesktop
+    let directory = "$client/settings"
+    let settings = "$directory/settings.json"
+    let privateDirectory = "${fixture.home}/data"
+    let hop = "$privateDirectory/hop.json"
+    let backup = "$client/theme-backups/aurora-existing/$DISCORD_TEST_CSS"
+    let linked = shape == "live" || shape == "dangling" || shape == "loop" ||
+        shape == "backup" || shape == "linked-closed" || shape == "linked-read-only"
+    let target = if linked { "$privateDirectory/private.json" } else { settings.clone() }
+    let prior = match shape {
+        "malformed" => "{synthetic-secret",
+        "non-object" => "[]",
+        "deep" => {
+            let text = "{\"keep\":"
+            for _ in 0..256 { text.push("[") }
+            text.push("0")
+            for _ in 0..256 { text.push("]") }
+            text.push("}")
+            text
+        },
+        "read-only-correct" | "closed-correct" => DISCORD_NEW,
+        _ => DISCORD_OLD,
+    }
+    discordTestWrite(fixture.source, "fixture CSS")?
+    std.sys.Fs.make_dir_all(directory)?
+    std.sys.Fs.make_dir_all(privateDirectory)?
+    std.sys.Fs.make_dir_all(fixture.vencord)?
+    if shape != "dangling" && shape != "loop" && shape != "backup" {
+        discordTestWrite(target, prior)?
+        discordTestMode(target, if shape.ends_with("read-only") || shape == "read-only-correct" { 0o440 } else { 0o640 })?
+    }
+    let pointer = match shape {
+        "loop" => {
+            std.sys.Fs.symlink(settings, hop)?
+            hop.clone()
+        },
+        "backup" => {
+            discordTestWrite(backup, prior)?
+            std.sys.Fs.symlink(backup, hop)?
+            hop.clone()
+        },
+        "live" => {
+            std.sys.Fs.symlink("private.json", hop)?
+            hop.clone()
+        },
+        _ => target.clone(),
+    }
+    if linked { std.sys.Fs.symlink(pointer, settings)? }
+    let protectedFolder = if shape.starts_with("closed") { directory.clone() } else { privateDirectory.clone() }
+    let existing = if shape == "live" || shape == "linked-closed" {
+        let other = "$privateDirectory/other.json"
+        std.sys.Fs.link_os(std.path.OsPath.from_str(target), std.path.OsPath.from_str(other))?
+        (std.sys.Fs.lstat(target)?).inode
+    } else { 0 }
+    if shape.contains("closed") { discordTestMode(protectedFolder, 0o555)? }
+    defer discordTestMode(protectedFolder, 0o755)?
+    for _ in 0..2 {
+        let warnings: Vec<str> = []
+        let result = configureDiscordTheme(discordRequest(fixture), discordTestQuiet,
+            { message => warnings.push(message.clone()) }, discordTestQuiet)?
+        let expected: DiscordThemeResult = match shape {
+            "dangling" | "live" | "read-only-correct" | "closed-correct" | "linked-closed" => .Configured(["Vesktop", "Vencord"]),
+            "read-only" | "linked-read-only" | "closed" => .ReadOnly(["Vencord"], ["Vesktop"]),
+            _ => .SettingsInvalid("Vesktop"),
+        }
+        assert result == expected
+        if expected is .Configured(_) { assert warnings.is_empty() }
+        else {
+            assert warnings.len() == 1 && warnings[0].contains("Vesktop")
+            assert !warnings[0].contains("synthetic-secret")
+            if shape == "closed" { assert warnings[0].contains(directory) }
+        }
+        if linked { assert std.sys.Fs.read_link(settings)? == pointer }
+        match shape {
+            "loop" => assert std.sys.Fs.read_link(hop)? == settings,
+            "backup" => assert std.sys.Fs.read_text(backup)? == prior,
+            "dangling" => assert std.sys.Fs.read_text(target)?.contains("\"aurora.theme.css\""),
+            "live" | "linked-closed" => {
+                assert std.sys.Fs.read_text(target)? == DISCORD_NEW
+                assert std.sys.Fs.read_text("$privateDirectory/other.json")? == DISCORD_NEW
+                assert (std.sys.Fs.lstat(target)?).inode == existing
+                assert (std.sys.Fs.lstat(target)?).mode & 0o777 == 0o640
+            },
+            _ => assert std.sys.Fs.read_text(target)? == prior,
+        }
+        assert std.sys.Fs.read_link("$client/themes/$DISCORD_TEST_CSS")? == fixture.source
+        assert std.sys.Fs.read_link("${fixture.vencord}/themes/$DISCORD_TEST_CSS")? == fixture.source
+        assert std.sys.Fs.read_text("${fixture.vencord}/settings/settings.json")?.contains("\"aurora.theme.css\"")
+    }
+}
