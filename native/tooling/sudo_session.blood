@@ -1,0 +1,36 @@
+namespace haoshoku_tooling
+
+priv fn setupStepSucceeded(outcome: haoshoku_runtime.Outcome) -> bool {
+    outcome.code == 0 && outcome.signal == 0 && !outcome.timedOut
+}
+
+pub fn authenticateSudo(
+    runner: (Vec<str>, haoshoku_runtime.Options) -> haoshoku_runtime.Outcome,
+    env: Option<Vec<str>> = .None) -> bool {
+    setupStepSucceeded(runner(["sudo", "-v"], haoshoku_runtime.Options {
+        env: env.clone(), stdout: .Forward, stderr: .Forward,
+    }))
+}
+
+pub fn refreshSudo(
+    runner: (Vec<str>, haoshoku_runtime.Options) -> haoshoku_runtime.Outcome,
+    env: Option<Vec<str>> = .None) -> bool {
+    setupStepSucceeded(runner(["sudo", "-n", "-v"], haoshoku_runtime.Options {
+        env: env.clone(), ignoreInput: true, stdout: .Quiet, stderr: .Quiet,
+    }))
+}
+
+pub linear struct SudoSession { timer: u64 }
+
+/// The caller's timer calls refreshSudo at the requested interval in milliseconds.
+pub fn startSudoSession(
+    runner: (Vec<str>, haoshoku_runtime.Options) -> haoshoku_runtime.Outcome,
+    startTimer: u64 -> u64, env: Option<Vec<str>> = .None) -> Option<SudoSession> {
+    if !authenticateSudo(runner, env) { return .None }
+    .Some(SudoSession { timer: startTimer(60000) })
+}
+
+pub fn stopSudoSession(move session: SudoSession, stopTimer: u64 -> ()) {
+    let SudoSession { timer } = move session
+    stopTimer(timer)
+}

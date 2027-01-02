@@ -1,0 +1,40 @@
+namespace haoshoku_tooling
+
+pub const UOSC_INSTALL_URL: str = "https://raw.githubusercontent.com/tomasklaen/uosc/HEAD/installers/unix.sh"
+
+pub fn installUosc(deviceType: str, curl: Option<str>, env: Option<Vec<str>>,
+    runner: (Vec<str>, haoshoku_runtime.Options) -> haoshoku_runtime.Outcome,
+    info: str -> (), warn: str -> ()) -> bool needs { std.sys.Fs } {
+    if haoshoku_shared.isEngineeringWorker(deviceType) { return true }
+    info("Installing uosc for MPV...")
+    match downloadAndRunInstaller(curl, UOSC_INSTALL_URL, { path => ["bash", path.clone()] }, env, runner) {
+        .Ok => true,
+        .MissingCurl(message) | .DownloadFailed(message) | .RunFailed(message) => {
+            warn("uosc installation failed: $message")
+            false
+        },
+    }
+}
+
+pub enum BluetoothResult { Skipped, Declined, Enabled, Failed(str), Cancelled }
+
+pub fn enableBluetooth(deviceType: str, prompt: (str, bool) -> Option<bool>,
+    env: Option<Vec<str>>,
+    runner: (Vec<str>, haoshoku_runtime.Options) -> haoshoku_runtime.Outcome,
+    info: str -> (), warn: str -> ()) -> BluetoothResult {
+    if haoshoku_shared.isEngineeringWorker(deviceType) { return .Skipped }
+    match prompt("Enable Bluetooth?", false) {
+        .None => return .Cancelled,
+        .Some(false) => return .Declined,
+        .Some(true) => (),
+    }
+    info("Enabling Bluetooth service...")
+    let result = runner(["sudo", "-n", "systemctl", "enable", "--now", "bluetooth"],
+        haoshoku_runtime.Options {
+            env: env.clone(), ignoreInput: true, stdout: .Forward, stderr: .Forward,
+        })
+    if setupStepSucceeded(result) { return .Enabled }
+    let message = "Could not enable and start the Bluetooth service."
+    warn(message)
+    .Failed(message.clone())
+}
