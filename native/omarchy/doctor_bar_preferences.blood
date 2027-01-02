@@ -1,0 +1,144 @@
+namespace haoshoku_omarchy
+
+priv fn doctorBarChoice(message: str, evidence: str) -> DoctorFinding {
+    DoctorFinding { class: .Personal, area: "bar", message: message.clone(), evidence: evidence.clone() }
+}
+
+priv fn doctorCloneSource(clones: Map<str, Option<str>>, id: str) -> Option<str> {
+    clones.lookup(id) ?? .None
+}
+
+priv fn checkDoctorBarPreferences(manifest: BarManifest, bar: LiveBar, clones: Map<str, Option<str>>,
+    mut findings: Vec<DoctorFinding>) {
+    if bar.legacyTransparent {
+        findings.push(DoctorFinding { class: .SchemaDrift, area: "bar", evidence: "bar.transparent",
+            message: "shell.json still has the pre-4.6 transparent key." })
+    }
+    for entry in bar.entries {
+        if (doctorCloneSource(clones, entry.id) ?? entry.id) == "omarchy.tray" &&
+            entry.settings is .Some(settings) && doctorBarSetting(settings, "embeddedWidgets").is_some() {
+            findings.push(DoctorFinding { class: .SchemaDrift, area: "bar", evidence: "omarchy.tray.embeddedWidgets",
+                message: "The tray entry still has the legacy embedded widget list." })
+            break
+        }
+    }
+    if bar.position.as_str() != .Some(manifest.position.clone()) {
+        findings.push(doctorBarChoice("Bar position differs from the manifest.", "position"))
+    }
+    if bar.background.as_str() != .Some(manifest.background.clone()) {
+        findings.push(doctorBarChoice("Bar background differs from the manifest.", "background"))
+    }
+
+    let declared: Set<str> = Set.new()
+    let effective: Map<str, u64> = Map.new()
+    for section in BAR_SECTIONS {
+        for id in manifest.widgets.lookup(section) ?? [] {
+            declared.insert(id.clone())
+            if doctorBarEffective(bar.entries, clones, id) is .Some(at) {
+                effective.insert(id.clone(), at)
+                if bar.entries[at].section != section {
+                    findings.push(doctorBarChoice("Declared widget sits in another section.", id))
+                }
+            } else {
+                findings.push(doctorBarChoice("Declared widget is missing from the bar.", id))
+            }
+        }
+    }
+    checkDoctorBarOrder(manifest, bar.entries, declared, effective, clones, mut findings)
+    checkDoctorBarKeys(manifest, bar.entries, declared, effective, clones, mut findings)
+}
+
+priv fn doctorBarEffective(entries: Vec<LiveBarEntry>, clones: Map<str, Option<str>>, id: str) -> Option<u64> {
+    // The doctor checks the first live clone only when the source itself is absent.
+    for i in 0..entries.len() { if entries[i].id == id { return .Some(i) } }
+    for i in 0..entries.len() {
+        if doctorCloneSource(clones, entries[i].id) is .Some(source) && source == id { return .Some(i) }
+    }
+    .None
+}
+
+priv fn checkDoctorBarOrder(manifest: BarManifest, entries: Vec<LiveBarEntry>, declared: Set<str>,
+    effective: Map<str, u64>, clones: Map<str, Option<str>>, mut findings: Vec<DoctorFinding>) {
+    for section in BAR_SECTIONS {
+        let wanted: Vec<str> = []
+        for id in manifest.widgets.lookup(section) ?? [] {
+            if effective.lookup(id) is .Some(at) && entries[at].section == section { wanted.push(id.clone()) }
+        }
+        let order: Vec<str> = []
+        let seen: Set<str> = Set.new()
+        for entry in entries {
+            if entry.section != section { continue }
+            let id: Option<str> = if declared.contains(entry.id) { .Some(entry.id.clone()) } else {
+                doctorCloneSource(clones, entry.id)
+            }
+            if id is .Some(name) && wanted.contains(name) && seen.insert(name.clone()) { order.push(name) }
+        }
+        if order != wanted { findings.push(doctorBarChoice("Widget order differs from the manifest.", section)) }
+    }
+}
+
+priv fn doctorBarSetting(settings: Vec<BarSetting>, key: str) -> Option<u64> {
+    for i in 0..settings.len() { if settings[i].key == key { return .Some(i) } }
+    .None
+}
+
+priv fn doctorWidgetSettings(manifest: BarManifest, id: str) -> Option<Vec<BarSetting>> {
+    for row in manifest.settings {
+        if row.id == id { return .Some(row.values.clone()) }
+    }
+    .None
+}
+
+priv fn doctorObjectHasInheritedKey(key: str) -> bool {
+    match key {
+        "__defineGetter__" | "__defineSetter__" | "__lookupGetter__" | "__lookupSetter__" | "__proto__" |
+        "constructor" | "hasOwnProperty" | "isPrototypeOf" | "propertyIsEnumerable" | "toLocaleString" |
+        "toString" | "valueOf" => true,
+        _ => false,
+    }
+}
+
+priv fn checkDoctorBarKeys(manifest: BarManifest, entries: Vec<LiveBarEntry>, declared: Set<str>,
+    effective: Map<str, u64>, clones: Map<str, Option<str>>, mut findings: Vec<DoctorFinding>) {
+    for entry in entries {
+        let source = doctorCloneSource(clones, entry.id)
+        let hasDeclaredSource = if source is .Some(name) {
+            declared.contains(name) && !(for candidate in entries { if candidate.id == name { break true } } else { false })
+        } else { false }
+        if !declared.contains(entry.id) && !hasDeclaredSource {
+            findings.push(doctorBarChoice("Live-only bar widget.", entry.id))
+        }
+        let .Some(settings) = entry.settings else { continue }
+        let name = source ?? entry.id
+        let managed = doctorWidgetSettings(manifest, name) ?? doctorWidgetSettings(manifest, entry.id) ?? []
+        for i in barPropertyOrder([settings[j].key.clone() for j in 0..settings.len()]) {
+            let setting = settings[i]
+            let key = setting.key
+            if key == "embeddedWidgets" { continue }
+            if doctorBarSetting(managed, key) is .Some(at) {
+                if !sameBarSettingValue(setting.value, managed[at].value) {
+                    findings.push(doctorBarChoice("Managed widget setting differs.", "$name.$key"))
+                }
+            } else if doctorObjectHasInheritedKey(key) {
+                // Bun compares JSON {} equal to the inherited __proto__ value.
+                let emptyObject = setting.value is .Object { keys, .. } && keys.len() == 0
+                if key != "__proto__" || !emptyObject {
+                    findings.push(doctorBarChoice("Managed widget setting differs.", "$name.$key"))
+                }
+            } else {
+                findings.push(doctorBarChoice("Undeclared per-widget setting.", "${entry.id}.$key"))
+            }
+        }
+    }
+    for i in barPropertyOrder([manifest.settings[j].id.clone() for j in 0..manifest.settings.len()]) {
+        let row = manifest.settings[i]
+        let .Some(at) = effective.lookup(row.id) else { continue }
+        for j in barPropertyOrder([row.values[k].key.clone() for k in 0..row.values.len()]) {
+            let key = row.values[j].key
+            // The shared live reader retains the ID separately from object keys.
+            if entries[at].settings is .Some(settings) &&
+                (key == "id" || doctorObjectHasInheritedKey(key) || doctorBarSetting(settings, key).is_some()) { continue }
+            findings.push(doctorBarChoice("Managed widget setting is unset.", "${row.id}.$key"))
+        }
+    }
+}

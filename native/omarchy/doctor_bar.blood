@@ -1,0 +1,92 @@
+namespace haoshoku_omarchy
+
+priv fn runOmarchyDoctorBar(scope: DoctorScope, hasBar: bool, env: Vec<str>, readRepo: str -> Option<str>,
+    readBar: str -> LiveBarRead, runner: (Vec<str>, haoshoku_runtime.Options) -> haoshoku_runtime.Outcome)
+    -> Vec<DoctorFinding> {
+    let findings: Vec<DoctorFinding> = []
+    if !(scope is .Common(.Desktop)) { return findings }
+    let live = readBar(".config/omarchy/shell.json")
+    if live is .Unusable(_) {
+        return [DoctorFinding { class: .Broken, area: "bar", evidence: "~/.config/omarchy/shell.json",
+            message: "shell.json is malformed; Omarchy cannot read the bar." }]
+    }
+
+    let snapshot = doctorBarInventory(hasBar, env, runner, mut findings)
+    if live is .MissingShell {
+        findings.push(DoctorFinding { class: .Unverified, area: "bar",
+            message: "shell.json is absent; the bar has not been written yet." })
+        return findings
+    }
+    let manifest = parseBarManifest(readRepo("configs/omarchy/bar.json") ?? "") catch {
+        BarManifestError { .. } => {
+            findings.push(DoctorFinding { class: .Unverified, area: "bar",
+                message: "configs/omarchy/bar.json is unreadable." })
+            return findings
+        },
+    }
+    let bar = if live is .Present(bar) { bar } else {
+        LiveBar { position: .Str { value: "top" }, background: .Str { value: "none" },
+            legacyTransparent: false, entries: [] }
+    }
+    let clones: Map<str, Option<str>> = if snapshot is .Some(inventory) { inventory.activeClones.clone() } else { Map.new() }
+    checkDoctorBarPreferences(manifest, bar, clones, mut findings)
+    if snapshot is .Some(inventory) { checkDoctorBarInstalled(bar.entries, inventory, readRepo, mut findings) }
+    findings
+}
+
+priv fn doctorBarInventory(hasBar: bool, env: Vec<str>,
+    runner: (Vec<str>, haoshoku_runtime.Options) -> haoshoku_runtime.Outcome,
+    mut findings: Vec<DoctorFinding>) -> Option<PluginInventory> {
+    let code: u8 = 0
+    let reason = if hasBar {
+        let snapshot = readPluginSnapshot(env, "", { argv, options =>
+            let result = runner(argv, options)
+            code = result.code
+            result
+        })
+        match snapshot {
+            .Ready(inventory) => return .Some(inventory.clone()),
+            .Unavailable(.OutputTooLong) => {
+                findings.push(DoctorFinding { class: .Broken, area: "plugins", evidence: "exit $code",
+                    message: "Omarchy plugin list output was too long to read fully." })
+                return .None
+            },
+            .Unavailable(.CommandFailed(status)) => "plugin list exited $status",
+            .Unavailable(.IncompleteOutput) => if code == 0 { "plugin list was interrupted" } else { "plugin list exited $code" },
+            .Unavailable(.InvalidJson) => "plugin list returned invalid JSON",
+            .Unavailable(.NotArray) => "plugin list is not a JSON array",
+            .Unavailable(.NoFirstParty) => "plugin list has no first-party plugin ids",
+        }
+    } else { "bar capability is missing" }
+    findings.push(DoctorFinding { class: .Unverified, area: "plugins", evidence: reason,
+        message: "Omarchy plugin inventory is unavailable or incomplete (headless or still starting)." })
+    .None
+}
+
+priv fn checkDoctorBarInstalled(entries: Vec<LiveBarEntry>, inventory: PluginInventory, readRepo: str -> Option<str>,
+    mut findings: Vec<DoctorFinding>) {
+    let absent: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    for entry in entries {
+        if !inventory.installedIds.contains(entry.id) && seen.insert(entry.id.clone()) { absent.push(entry.id.clone()) }
+    }
+    if !absent.is_empty() {
+        findings.push(DoctorFinding { class: .Broken, area: "bar", evidence: std.text.join(absent, ", "),
+            message: "The bar shows widgets whose plugin is not installed." })
+    }
+    let catalog = parsePluginCatalogIds(readRepo("common/omarchy-plugins.json") ?? "") catch {
+        PluginCatalogError { .. } => {
+            findings.push(DoctorFinding { class: .Unverified, area: "plugins",
+                message: "common/omarchy-plugins.json is unreadable." })
+            return
+        },
+    }
+    for id in inventory.installedIds {
+        let message = if id == "xzat.tray" || id == "crmne.hyprmoncfg" {
+            "Retired plugin is still installed."
+        } else if !id.starts_with("omarchy.") && !catalog.contains(id) {
+            "Plugin installed outside the manifest."
+        } else { continue }
+        findings.push(DoctorFinding { class: .Personal, area: "plugins", message, evidence: id.clone() })
+    }
+}

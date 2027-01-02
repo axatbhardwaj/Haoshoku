@@ -1,0 +1,33 @@
+namespace haoshoku_omarchy
+
+/// Run the full read-only doctor. Repository and home callbacks receive fixed
+/// relative paths. Stock callbacks receive paths under the system Omarchy tree.
+/// The shell callback should use readLiveBar so it can distinguish an absent
+/// shell from an unreadable one. Only the six fixed probes reach the runner.
+pub fn runOmarchyDoctor(deviceType: str, env: Vec<str>, which: (str, str) -> bool,
+    runner: (Vec<str>, haoshoku_runtime.Options) -> haoshoku_runtime.Outcome,
+    readRepo: str -> Option<str>, readHome: str -> Option<str>, existsHome: str -> bool,
+    listStock: str -> Option<Vec<DoctorStockEntry>>, readStock: str -> Option<str>,
+    readBar: str -> LiveBarRead) -> DoctorReport {
+    let common = runOmarchyDoctorCommon(deviceType, env, which, runner,
+        { => readRepo("configs/omarchy/appearance.json") })
+    let scope = common.report.scope
+    let .Common(role) = scope else { return common.report }
+    let findings = common.report.findings
+    if role is .Desktop && common.capabilities is .Some(capabilities) {
+        let path = appearanceEnvValue(env, "PATH")
+        for finding in runOmarchyDoctorOverlays(scope, path, readRepo, readHome, existsHome, which) {
+            findings.push(finding.clone())
+        }
+        for finding in runOmarchyDoctorSwaps(scope, readRepo, listStock, readStock) {
+            findings.push(finding.clone())
+        }
+        for finding in runOmarchyDoctorBar(scope, capabilities.bar, env, readRepo, readBar, runner) {
+            findings.push(finding.clone())
+        }
+        for finding in runOmarchyDoctorSession(scope, env, readHome, runner) {
+            findings.push(finding.clone())
+        }
+    }
+    DoctorReport { scope: .Complete(role), findings }
+}

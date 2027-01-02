@@ -1,0 +1,78 @@
+namespace haoshoku_omarchy
+
+test "doctor compares position, background and legacy tray keys regardless of raw settings types" {
+    let manifest = r#"{"schemaVersion":2,"position":"top","background":"none","widgets":{"tray":["omarchy.tray"]}}"#
+    let plugins = r#"[{"id":"omarchy.tray"},{"id":"tray-copy","enabled":true,"clonedFrom":"omarchy.tray"}]"#
+    let shell = r#"{"bar":{"position":false,"transparent":false,"layout":{"tray":[{"id":"tray-copy","embeddedWidgets":null}]}}}"#
+    let findings = doctorBarFixture(shell, .Some(manifest), r#"[{"id":"tray-copy"}]"#, plugins)
+    assert doctorBarEvidence(findings) == ["bar.transparent", "omarchy.tray.embeddedWidgets", "position", "background"]
+    assert findings[0].class is .SchemaDrift && findings[1].class is .SchemaDrift
+    assert findings[2].class is .Personal && findings[3].class is .Personal
+    assert doctorExitCode(findings) == 0
+}
+
+test "doctor uses first clone in live order with last qualifying inventory source" {
+    let manifest = r#"{"schemaVersion":2,"position":"top","background":"none","widgets":{"left":["omarchy.a","omarchy.b"]},"settings":{"omarchy.a":{"key":"FIXTURE_SECRET"}}}"#
+    let plugins = r#"[{"id":"omarchy.a"},{"id":"omarchy.b"},{"id":"clone-last","enabled":true,"clonedFrom":"omarchy.a"},{"id":"clone-first","enabled":true,"clonedFrom":"omarchy.b"},{"id":"clone-first","enabled":1,"clonedFrom":"omarchy.a"},{"id":"clone-first","enabled":false,"clonedFrom":"omarchy.b"}]"#
+    let catalog = r#"[{"id":"clone-last"},{"id":"clone-first"}]"#
+    let clones = r#"{"bar":{"layout":{"left":["clone-first","omarchy.b",{"id":"clone-last","key":"FIXTURE_SECRET"}]}}}"#
+    let unresolved = doctorBarFixture(clones, .Some(manifest.clone()), catalog, plugins)
+    assert unresolved.len() == 1 && unresolved[0].message == "Managed widget setting is unset."
+    assert unresolved[0].evidence == "omarchy.a.key"
+    let withSource = r#"{"bar":{"layout":{"right":[{"id":"omarchy.a","key":"FIXTURE_SECRET"}],"left":["clone-first","omarchy.b"]}}}"#
+    let duplicate = doctorBarFixture(withSource, .Some(manifest), catalog, plugins)
+    assert doctorBarEvidence(duplicate) == ["omarchy.a", "clone-first"]
+    assert duplicate[0].message == "Declared widget sits in another section."
+    assert duplicate[1].message == "Live-only bar widget."
+}
+
+test "doctor checks widget order, preserving duplicate raw rows and numeric property order" {
+    let manifest = r#"{"schemaVersion":2,"position":"top","background":"none","widgets":{"left":["omarchy.a","omarchy.b","omarchy.c"]}}"#
+    let shell = r#"{"bar":{"layout":{"other":["omarchy.extra"],"10":["omarchy.tenth"],"2":[{"id":"omarchy.second","last":0,"10":0,"2":0}],"left":["omarchy.b","omarchy.a","omarchy.b",{},null,false,{"id":9},"omarchy.c"]}}}"#
+    let plugins = r#"[{"id":"omarchy.a"},{"id":"omarchy.b"},{"id":"omarchy.c"},{"id":"omarchy.extra"},{"id":"omarchy.tenth"},{"id":"omarchy.second"}]"#
+    let findings = doctorBarFixture(shell, .Some(manifest), "[]", plugins)
+    assert doctorBarEvidence(findings) == ["left", "omarchy.second", "omarchy.second.2", "omarchy.second.10",
+        "omarchy.second.last", "omarchy.tenth", "omarchy.extra"]
+    assert findings[0].message == "Widget order differs from the manifest."
+    assert findings[2].message == "Undeclared per-widget setting."
+}
+
+test "doctor compares raw object keys and structured values without printing values" {
+    let manifest = r#"{"schemaVersion":2,"position":"top","background":"none","widgets":{"left":["omarchy.a"]},"settings":{"omarchy.a":{"id":4,"embeddedWidgets":[1],"__proto__":{"ordinary":true},"toString":false,"key":{"a":1,"b":[2]},"wrong":9,"absent":true}}}"#
+    let shell = r#"{"bar":{"layout":{"left":[{"id":"invalid","id":"omarchy.a","embeddedWidgets":0,"__proto__":{"ordinary":true},"key":{"b":[2.0],"a":1},"wrong":"FIXTURE_SECRET","constructor":false,"extra":"FIXTURE_SECRET"}]}}}"#
+    let findings = doctorBarFixture(shell, .Some(manifest.clone()), "[]", DOCTOR_TEST_INVENTORY)
+    assert doctorBarEvidence(findings) == ["omarchy.a.wrong", "omarchy.a.constructor", "omarchy.a.extra", "omarchy.a.absent"]
+    assert findings[0].message == "Managed widget setting differs."
+    assert findings[1].message == "Managed widget setting differs."
+    assert findings[2].message == "Undeclared per-widget setting."
+    assert findings[3].message == "Managed widget setting is unset."
+    let report = DoctorReport { scope: .Complete(.Desktop), findings }
+    assert !formatDoctorReport(report).contains("FIXTURE_SECRET")
+    let plain = doctorBarFixture(r#"{"bar":{"layout":{"left":["omarchy.a"]}}}"#, .Some(manifest), "[]", DOCTOR_TEST_INVENTORY)
+    assert doctorBarEvidence(plain) == ["omarchy.a.id", "omarchy.a.embeddedWidgets", "omarchy.a.__proto__",
+        "omarchy.a.toString", "omarchy.a.key", "omarchy.a.wrong", "omarchy.a.absent"]
+    let inherited = r#"{"bar":{"layout":{"left":[{"id":"omarchy.a","__proto__":{},"valueOf":false}]}}}"#
+    let inheritedKeys = doctorBarFixture(inherited, .Some(DOCTOR_TEST_BAR_MANIFEST), "[]", DOCTOR_TEST_INVENTORY)
+    assert doctorBarEvidence(inheritedKeys) == ["omarchy.a.valueOf"]
+    assert inheritedKeys[0].message == "Managed widget setting differs."
+}
+
+test "doctor treats widget IDs as literal names and keeps own clone settings" {
+    let manifest = r#"{"schemaVersion":2,"position":"top","background":"none","widgets":{"left":["constructor","__proto__","","omarchy.clone"]},"settings":{"__proto__":{"own":true},"omarchy.clone":{"key":12}}}"#
+    let shell = r#"{"bar":{"layout":{"left":[{"id":"constructor","name":"FIXTURE_SECRET"},{"id":"__proto__","own":true},"",{"id":"omarchy.clone","key":12}]}}}"#
+    let plugins = r#"[{"id":"omarchy.a"},{"id":"constructor"},{"id":"__proto__"},{"id":""},{"id":"omarchy.clone","enabled":true,"clonedFrom":"constructor"}]"#
+    let catalog = r#"[{"id":"constructor"},{"id":"__proto__"},{"id":""}]"#
+    let findings = doctorBarFixture(shell, .Some(manifest), catalog, plugins)
+    assert doctorBarEvidence(findings) == ["constructor.name"]
+    assert findings[0].message == "Undeclared per-widget setting."
+}
+
+test "doctor masks malformed clone sources with a widget ID and key" {
+    let manifest = r#"{"schemaVersion":2,"position":"top","background":"none","widgets":{"left":["omarchy.clone"]},"settings":{"omarchy.clone":{"key":1}}}"#
+    let shell = r#"{"bar":{"layout":{"left":[{"id":"omarchy.clone","key":2}]}}}"#
+    let plugins = r#"[{"id":"omarchy.clone","enabled":true,"clonedFrom":["FIXTURE_SECRET"]}]"#
+    let findings = doctorBarFixture(shell, .Some(manifest), "[]", plugins)
+    assert doctorBarEvidence(findings) == ["omarchy.clone.key"]
+    assert findings[0].message == "Managed widget setting differs."
+    assert doctorExitCode(findings) == 0
+}
