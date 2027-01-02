@@ -1,0 +1,177 @@
+namespace haoshoku_fleet
+
+priv const ALLOW_TAILNET: str = "sudo ufw allow in on tailscale0 to any app OpenSSH"
+priv const ENABLE_UFW: str = "sudo ufw enable"
+priv const WEB_AND_DEFAULTS: str = "sudo ufw default deny incoming, sudo ufw default allow outgoing, sudo ufw allow http, sudo ufw allow https"
+
+/// A pretend firewall. Commands change only these fields.
+priv struct FakeFirewall {
+    active: bool = false,
+    /// Rows and saved commands from before this run.
+    rows: str = "",
+    added: str = "(None)",
+    ports: str = "22/tcp",
+    ipv6: str = "IPV6=yes",
+    evidence: RouteEvidence = RouteEvidence { sshConnection: .Some("100.64.0.9 50000 100.64.0.1 22") },
+    /// A command that fails, and a family or step that gets lost without an error.
+    failing: str = "",
+    lost: str = "",
+    /// Answers to the risk question, where none means that nobody is asked, and to the usual one.
+    risk: Option<haoshoku_runtime.Confirmation> = .None,
+    enable: haoshoku_runtime.Confirmation = .Accepted,
+}
+
+priv struct FakeRun { outcome: str, commands: str, asked: str }
+
+priv fn fakeUserRules(present: bool, any: str) -> str {
+    let rule = if present { "### tuple ### allow tcp 22 $any any $any OpenSSH - in_tailscale0 comment=6d79\n-A ufw-user-input -i tailscale0 -p tcp --dport 22 -j ACCEPT\n" } else { "" }
+    "*filter\n### RULES ###\n\n### tuple ### allow tcp 80 $any any $any in\n$rule\n### END RULES ###\n"
+}
+
+priv fn runFakeFirewall(fake: FakeFirewall) -> FakeRun {
+    let none: Vec<str> = []
+    let commands = std.sync.Mutex.new(none.clone())
+    let asked = std.sync.Mutex.new(move none)
+    let outcome = setupFirewall({ argv, options =>
+        assert options.ignoreInput && argv[0] == "env" && argv[1] == "LC_ALL=C"
+        let (allowed, enabled) = commands.with { mut ran => (ran.contains(ALLOW_TAILNET), ran.contains(ENABLE_UFW)) }
+        let active = if enabled { fake.lost != "enable" } else { fake.active }
+        let (ipv4, ipv6) = (allowed && fake.lost != "IPv4", allowed && fake.lost != "IPv6")
+        let rows = fake.rows.clone()
+        if ipv4 { rows.push("\nOpenSSH on tailscale0       ALLOW       Anywhere") }
+        if ipv6 { rows.push("\nOpenSSH (v6) on tailscale0  ALLOW       Anywhere (v6)") }
+        let report = match std.text.join(argv[2..].to_vec(), " ") {
+            "tailscale status --json" => TAILNET_STATUS.clone(),
+            "ip -j address show dev tailscale0" => TAILNET_LINK.clone(),
+            "sudo ufw app info OpenSSH" => if fake.ports.is_empty() { "" } else { ufwProfileText("OpenSSH", fake.ports) },
+            "sudo ufw status" => if active { ufwStatusText(rows) } else { "Status: inactive\n" },
+            "sudo ufw show added" => ufwAddedText(fake.added),
+            "sudo cat /etc/default/ufw" => "# IPV6=no\n${fake.ipv6}\nDEFAULT_INPUT_POLICY=\"DROP\"\n",
+            "sudo cat /etc/ufw/user.rules" => fakeUserRules(ipv4, "0.0.0.0/0"),
+            "sudo cat /etc/ufw/user6.rules" => if fake.lost == "file" { "" } else { fakeUserRules(ipv6, "::/0") },
+            _ => "",
+        }
+        haoshoku_runtime.Outcome { code: if report.is_empty() { 1 } else { 0 }, stdout: report }
+    }, { argv, options =>
+        assert !options.ignoreInput && options.stdout is .Forward && options.stderr is .Forward
+        let command = std.text.join(argv, " ")
+        commands.with { mut ran => ran.push(command.clone()) }
+        haoshoku_runtime.Outcome { code: if command == fake.failing { 1 } else { 0 } }
+    }, { message, initial =>
+        assert initial
+        asked.with { mut questions => questions.push(message.clone()) }
+        fake.enable
+    }, fake.evidence, { addresses, risk, active =>
+        assert commands.with { mut ran => ran.is_empty() } && addresses == ["100.64.0.1", "fd7a:115c:a1e0::1"] && active == fake.active
+        let cause = if risk.block is .Some(rule) { rule.text.clone() } else { "route" }
+        asked.with { mut questions => questions.push("risk $cause") }
+        fake.risk
+    })
+    let text = match outcome { .Configured => "configured", .Cancelled => "cancelled", .Incomplete(reason) => reason.clone() }
+    FakeRun { outcome: text, commands: std.text.join(std.sync.Mutex.into_inner(move commands), ", "), asked: std.text.join(std.sync.Mutex.into_inner(move asked), ", ") }
+}
+
+/// Nothing ran, and the message says so and names the command for later.
+priv fn leftAlone(run: FakeRun) -> bool {
+    run.commands.is_empty() && run.outcome.contains("othing was changed") && run.outcome.contains("haoshoku --os debian-server")
+}
+
+test "firewall allows tailnet SSH first, then sets the defaults and turns UFW on" {
+    for active in [false, true] {
+        let run = runFakeFirewall(FakeFirewall { active })
+        assert run.outcome == "configured" && run.asked == "Enable UFW now?"
+        assert run.commands == "$ALLOW_TAILNET, $WEB_AND_DEFAULTS, $ENABLE_UFW"
+    }
+    let console = runFakeFirewall(FakeFirewall { evidence: consoleEvidence() })
+    assert console.outcome == "configured" && console.asked == "Enable UFW now?"
+}
+
+test "firewall follows the answer to the usual question" {
+    let off = runFakeFirewall(FakeFirewall { enable: .Declined })
+    assert off.commands == "$ALLOW_TAILNET, $WEB_AND_DEFAULTS" && off.outcome.contains("UFW is off") && off.outcome.contains("haoshoku --os debian-server")
+    assert runFakeFirewall(FakeFirewall { active: true, enable: .Declined }).outcome == "configured"
+    let cancelled = runFakeFirewall(FakeFirewall { enable: .Cancelled })
+    assert cancelled.outcome == "cancelled" && !cancelled.commands.contains(ENABLE_UFW)
+}
+
+test "firewall changes nothing when a check before the first command fails" {
+    for ports in ["", "2222/tcp", "22/udp"] {
+        let run = runFakeFirewall(FakeFirewall { ports: ports.clone() })
+        assert leftAlone(run) && run.outcome.contains("OpenSSH") && run.asked.is_empty()
+    }
+    for ipv6 in ["IPV6=no", "", "IPV6=yes\nIPV6=no"] {
+        let run = runFakeFirewall(FakeFirewall { ipv6: ipv6.clone() })
+        assert leftAlone(run) && run.outcome.contains("IPv6")
+    }
+    let unread = runFakeFirewall(FakeFirewall { added: "ufw allow Mail" })
+    assert leftAlone(unread) && unread.outcome.contains("ufw allow Mail")
+}
+
+test "firewall stops before the first change on a risk when nobody is asked" {
+    let unknown = runFakeFirewall(FakeFirewall { active: true, evidence: RouteEvidence {} })
+    assert leftAlone(unknown) && unknown.outcome.contains("could not tell how you are connected") && !unknown.outcome.contains("SSH connection")
+    assert unknown.outcome.contains("ssh 100.64.0.1")
+    let pty = runFakeFirewall(FakeFirewall { evidence: RouteEvidence { terminal: .Some("/dev/pts/0"), ..consoleEvidence() } })
+    assert leftAlone(pty) && pty.outcome == unknown.outcome
+    let address = runFakeFirewall(FakeFirewall { evidence: sshEvidence("198.51.100.7 50000 203.0.113.5 22") })
+    assert leftAlone(address) && address.outcome.contains("SSH connection does not use a Tailscale address")
+    let port = runFakeFirewall(FakeFirewall { evidence: sshEvidence("100.64.0.9 50000 100.64.0.1 2222") })
+    assert leftAlone(port) && port.outcome.contains("SSH connection does not use port 22")
+    let block = runFakeFirewall(FakeFirewall { added: "ufw deny 22/tcp" })
+    assert leftAlone(block) && block.outcome.contains("\"ufw deny 22/tcp\"") && block.asked == "risk ufw deny 22/tcp"
+    assert block.outcome.contains("Remove or change that rule") && !block.outcome.contains("you are connected")
+}
+
+test "firewall follows the answer to the risk question" {
+    for active in [false, true] {
+        let yes = runFakeFirewall(FakeFirewall { active, evidence: RouteEvidence {}, risk: .Some(.Accepted) })
+        assert yes.outcome == "configured" && yes.asked == "risk route" && yes.commands == "$ALLOW_TAILNET, $WEB_AND_DEFAULTS, $ENABLE_UFW"
+        assert leftAlone(runFakeFirewall(FakeFirewall { active, evidence: RouteEvidence {}, risk: .Some(.Declined) }))
+        let cancelled = runFakeFirewall(FakeFirewall { active, evidence: RouteEvidence {}, risk: .Some(.Cancelled) })
+        assert cancelled.outcome == "cancelled" && cancelled.commands.is_empty()
+    }
+}
+
+test "firewall takes nothing away until tailnet SSH is allowed for both families" {
+    for active in [false, true] {
+        for family in ["IPv4", "IPv6"] {
+            let run = runFakeFirewall(FakeFirewall { active, lost: family.clone() })
+            assert run.commands == ALLOW_TAILNET && run.asked.is_empty()
+            assert run.outcome.contains("$family rule for SSH over Tailscale is missing") && run.outcome.contains("No access was taken away")
+        }
+        let failed = runFakeFirewall(FakeFirewall { active, failing: ALLOW_TAILNET })
+        assert failed.commands == ALLOW_TAILNET && failed.outcome.contains("No access was taken away")
+    }
+    let unread = runFakeFirewall(FakeFirewall { lost: "file" })
+    assert unread.commands == ALLOW_TAILNET && unread.outcome.contains("sudo cat /etc/ufw/user6.rules failed")
+}
+
+test "firewall stops at a failed command and lists what is in place and how to get back in" {
+    for active in [false, true] {
+        let run = runFakeFirewall(FakeFirewall { active, failing: "sudo ufw default allow outgoing" })
+        assert run.commands == "$ALLOW_TAILNET, sudo ufw default deny incoming, sudo ufw default allow outgoing" && run.asked.is_empty()
+        assert run.outcome.contains("sudo ufw default allow outgoing failed")
+        assert run.outcome.contains("In place: SSH over Tailscale for IPv4 and IPv6, other incoming connections denied by default.")
+        assert run.outcome.contains("Not confirmed: outgoing connections allowed by default. Not done: HTTP allowed, HTTPS allowed, UFW turned on.")
+        assert run.outcome.contains(if active { "apply now" } else { "UFW is still off" })
+        assert run.outcome.contains("To get back in, use ssh 100.64.0.1.") && run.outcome.contains("haoshoku --os debian-server")
+    }
+    let enable = runFakeFirewall(FakeFirewall { failing: ENABLE_UFW })
+    assert enable.outcome.contains("Not confirmed: UFW turned on.") && enable.outcome.contains("sudo ufw status") && !enable.outcome.contains("still off")
+}
+
+test "firewall reports what the last check finds missing" {
+    let off = runFakeFirewall(FakeFirewall { lost: "enable" })
+    assert off.commands.ends_with(ENABLE_UFW) && off.outcome.contains("UFW is not active") && off.outcome.contains("ssh 100.64.0.1")
+    for (rows, added) in [("22/tcp   DENY   Anywhere", "ufw deny 22/tcp"), ("22/tcp (v6)   REJECT   Anywhere (v6)", "ufw reject from ::/0 to any port 22 proto tcp")] {
+        let run = runFakeFirewall(FakeFirewall { active: true, rows: rows.clone(), added: added.clone(), risk: .Some(.Accepted) })
+        assert run.commands.ends_with(ENABLE_UFW) && run.outcome.contains("\"$rows\"") && run.outcome.contains("before the rule that allows SSH over Tailscale")
+    }
+}
+
+test "firewall keeps an existing public SSH rule and reports it" {
+    for (active, rows, added) in [(true, "22/tcp   ALLOW   Anywhere", "ufw allow 22/tcp"), (false, "", "ufw allow OpenSSH")] {
+        let run = runFakeFirewall(FakeFirewall { active, rows: rows.clone(), added: added.clone() })
+        assert run.commands.ends_with(ENABLE_UFW) && run.outcome.contains("public SSH rules remain") && run.outcome.contains("No existing rules were deleted")
+    }
+}
