@@ -455,6 +455,47 @@ test "Debian Fish settings name both paths and their backup after a write interr
     }
 }
 
+test "Debian Fish names both Starship paths when a linked update cannot start" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new_in("/tmp", "fish-setup")?
+        defer temp.close()?
+        for refusal in [true, false] {
+            let root = temp.join("starship-$refusal")?
+            let dest = "$root/$FISH_FIXTURE_STARSHIP"
+            let dir = "$root/settings"
+            let target = "$dir/prompt.toml"
+            std.sys.Fs.make_dir_all("$root/home/.config")?
+            std.sys.Fs.make_dir_all(dir)?
+            std.sys.Fs.symlink(target, dest)?
+            let folder = std.sys.Fs.open(dir, .Read)?
+            defer std.sys.Fs.close(move folder)?
+            defer std.sys.set_file_mode(folder, 0o700)?
+            if refusal {
+                fishSetupFile(target, "personal", 0o640)?
+                std.sys.Fs.link_os(std.path.OsPath.from_str(target),
+                    std.path.OsPath.from_str("$dest.bak"))?
+            } else {
+                std.sys.set_file_mode(folder, 0o500)?
+            }
+            let (result, _, notes, warnings) = runFishFixture(root)
+            assert !result.complete && !result.cancelled
+            assert std.sys.Fs.read_link(dest)? == target
+            assert fishSettingNotes(notes, dest).is_empty()
+            let messages = fishSettingNotes(warnings, dest)
+            assert messages.len() == 1
+            if refusal {
+                assertFishSetupFile(target, "personal", 0o640)?
+                assertFishSetupFile("$dest.bak", "personal", 0o640)?
+                assert messages[0] == "Could not safely update $dest at $target."
+            } else {
+                assert std.sys.Fs.list(dir)?.is_empty()
+                assert !std.sys.Fs.exists("$dest.bak")?
+                assert messages[0].starts_with("Could not update $dest at $target (")
+            }
+        }
+    }
+}
+
 test "Debian Fish preserves Starship on failed or empty presets and publishes packaged Fish mode" {
     provide { std.sys.Host } {
         let temp = std.r#test.TempDir.new_in("/tmp", "fish-setup")?
