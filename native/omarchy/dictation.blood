@@ -23,15 +23,15 @@ priv fn dictationFailed(message: str, warn: str -> ()) -> DictationResult {
     DictationResult { ok: false, desktop: .None, message: .Some(message.clone()) }
 }
 
-priv fn runDictationCommand(argv: Vec<str>, env: Vec<str>,
+priv fn runDictationCommand(argv: Vec<str>, env: Vec<str>, output: haoshoku_runtime.OutputMode,
     runner: (Vec<str>, haoshoku_runtime.Options) -> haoshoku_runtime.Outcome) -> haoshoku_runtime.Outcome {
     let commandEnv = if argv[0].starts_with("omarchy") { haoshoku_shared.omarchyEnv(env) } else { env.clone() }
-    runner(argv, haoshoku_runtime.Options { env: .Some(commandEnv), stdout: .Quiet, stderr: .Quiet })
+    runner(argv, haoshoku_runtime.Options { env: .Some(commandEnv), stdout: output, stderr: output })
 }
 
 priv fn dictationEffectFailure(argv: Vec<str>, env: Vec<str>,
     runner: (Vec<str>, haoshoku_runtime.Options) -> haoshoku_runtime.Outcome) -> Option<str> {
-    let result = runDictationCommand(argv, env, runner)
+    let result = runDictationCommand(argv, env, .Forward, runner)
     if appearanceCommandOk(result) { return .None }
     .Some("Dictation setup failed: ${std.text.join(argv, " ")}")
 }
@@ -39,7 +39,7 @@ priv fn dictationEffectFailure(argv: Vec<str>, env: Vec<str>,
 priv fn retireVoxtype(env: Vec<str>,
     runner: (Vec<str>, haoshoku_runtime.Options) -> haoshoku_runtime.Outcome) -> Option<str> {
     let service = runDictationCommand(
-        ["systemctl", "--user", "show", "voxtype.service", "--property=LoadState", "--value"], env, runner)
+        ["systemctl", "--user", "show", "voxtype.service", "--property=LoadState", "--value"], env, .Quiet, runner)
     if service.stdoutCapped { return .Some("Voxtype service query output was too long; retirement deferred.") }
     if service.signal != 0 || service.timedOut {
         return .Some("Voxtype service query was interrupted; retirement deferred.")
@@ -94,7 +94,13 @@ pub fn configureOmarchyDictation(request: DictationRequest,
     let host = request.hostname[0..labelEnd]
     let desktop = (host == "io" && device == "pc") || (host == "iobook" && device == "laptop")
     if !desktop { return DictationResult { ok: true, desktop: .Some(false), message: .None } }
-    if haoshoku_shared.checkOmarchyV4(.Unattempted, env, runner, warn) is .Refused(message) {
+    let version = runDictationCommand(["omarchy", "version"], env, .Quiet, runner)
+    if version.stdoutCapped {
+        let message = "Omarchy version output was too long."
+        warn(message)
+        return DictationResult { ok: false, desktop: .Some(false), message: .Some(message) }
+    }
+    if haoshoku_shared.checkOmarchyV4(.Supplied(.Some(version)), env, runner, warn) is .Refused(message) {
         return DictationResult { ok: false, desktop: .Some(false), message: .Some(message.clone()) }
     }
 
