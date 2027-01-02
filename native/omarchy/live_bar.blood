@@ -72,13 +72,13 @@ priv fn parseLiveBar(text: str) -> LiveBarRead {
     })
 }
 
-/// Read shell.json once. Return fixed failure kinds without exposing its contents.
+/// Check the resolved path, then read shell.json once without exposing its contents.
 pub fn readLiveBar(path: str) -> LiveBarRead needs { std.sys.Fs } {
+    let _ = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) catch {
+        std.sys.IoError { .. } => return .MissingShell,
+    }
     let bytes = std.sys.Fs.read(path) catch {
-        std.sys.IoError { kind, .. } => {
-            if kind is .NotFound { return .MissingShell }
-            return .Unusable(.ReadFailed)
-        },
+        std.sys.IoError { .. } => return .Unusable(.ReadFailed),
     }
     parseLiveBar(std.text.from_utf8_lossy(bytes.view_of()))
 }
