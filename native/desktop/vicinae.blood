@@ -1,0 +1,126 @@
+namespace haoshoku_desktop
+
+pub struct VicinaeError { message: str }
+
+priv fn validVicinaeHome(home: str)
+    needs { std.sys.Fs } fails { VicinaeError, std.sys.IoError } {
+    let invalid = "Invalid home directory for Vicinae"
+    if !home.starts_with("/") || home == "/" {
+        fail VicinaeError { message: invalid }
+    }
+    let bytes = std.bytes.of_str(home)
+    let offset: u64 = 0
+    while offset < bytes.len() {
+        let scalar = std.bytes.decode_utf8_at(bytes, offset) catch {
+            std.Malformed { .. } => fail VicinaeError { message: invalid.clone() },
+        }
+        let c = scalar.c
+        if c < 32 || (c >= 127 && c <= 159) || c == 92 || c == 37 || c == 61 {
+            fail VicinaeError { message: invalid }
+        }
+        offset += scalar.len
+    }
+    if std.sys.Fs.resolve(home)? != home {
+        fail VicinaeError { message: invalid }
+    }
+}
+
+priv fn vicinaeFileMissing(home: str, relative: str) -> bool
+    needs { std.sys.Fs } fails { VicinaeError, std.sys.IoError } {
+    let destination = std.path.join(home, relative)
+    let current = home.clone()
+    for part in relative.split("/") {
+        current = std.path.join(current, part)
+        let entry = std.sys.Fs.lstat(current) catch {
+            std.sys.IoError { kind, path } => {
+                if kind is .NotFound { return true }
+                fail std.sys.IoError { kind, path }
+            }
+        }
+        if entry.kind is .Symlink {
+            fail VicinaeError { message: "Refusing symlink at $current" }
+        }
+        let expected = if current == destination { std.sys.FileKind.File } else { std.sys.FileKind.Dir }
+        if entry.kind != expected {
+            fail VicinaeError { message: "Unexpected file type at $current" }
+        }
+    }
+    false
+}
+
+priv fn requireVicinaeDesktop(fullHost: str, fleet: haoshoku_shared.Fleet, home: str,
+    which: str -> Option<str>, warn: str -> ())
+    needs { std.sys.Fs } fails { VicinaeError } {
+    let short = fullHost.split(".")[0]
+    let excluded = if haoshoku_shared.lookupHost(fleet, short) is .Some(host) {
+        host.role == "worker" || host.os == .Debian
+    } else { false }
+    if excluded ||
+        haoshoku_shared.isEngineeringWorker(haoshoku_shared.readConfiguredDeviceType(home, warn) ?? "") ||
+        which("omarchy").is_none() {
+        fail VicinaeError { message: "--vicinae requires an Omarchy desktop" }
+    }
+}
+
+priv fn requireVicinaeLauncher(path: str, which: str -> Option<str>)
+    needs { std.sys.Fs } fails { VicinaeError, std.sys.IoError } {
+    let message = "Install an executable ~/.local/bin/vicinae first"
+    let launcher = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) catch {
+        std.sys.IoError { kind, path: label } => {
+            if kind is .NotFound { fail VicinaeError { message: message.clone() } }
+            fail std.sys.IoError { kind, path: label }
+        }
+    }
+    if launcher.kind != .File || (launcher.mode & 0o111) == 0 || which(path).is_none() {
+        fail VicinaeError { message }
+    }
+}
+
+priv fn renderVicinaeDesktop(template: str, executable: str) -> str {
+    // Desktop string decoding consumes one layer of Exec escaping.
+    let escaped = executable.replace("\"", "\\\\\"").replace("\u{24}", "\\\\\u{24}").replace("`", "\\\\`")
+    template.replace("@HOME@/.local/bin/vicinae", "\"$escaped\"")
+}
+
+priv fn createVicinaeFile(path: str, data: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let parent = std.path.parent(path) catch {
+        std.NotFound { .. } => fail std.sys.IoError { kind: .Invalid, path: path.clone() },
+    }
+    std.sys.Fs.make_dir_all(parent)?
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 0o600)?
+    defer std.sys.Fs.close(move fd)?
+    std.sys.Fs.write_all(fd, data)?
+}
+
+/// Restore the four stock settings files on an Omarchy desktop. The caller
+/// supplies Bun.which-equivalent lookup for a command name or absolute path.
+pub fn configureVicinae(home: str, projectRoot: str, hostname: str, fleet: haoshoku_shared.Fleet,
+    which: str -> Option<str>, info: str -> (), warn: str -> ())
+    needs { std.sys.Fs } fails { VicinaeError, std.sys.IoError } {
+    validVicinaeHome(home)?
+    let _ = vicinaeFileMissing(home, ".haoshoku.json")?
+    let host = std.text.lower(hostname)
+    requireVicinaeDesktop(host, fleet, home, which, warn)?
+    let executable = std.path.join(home, ".local/bin/vicinae")
+    // Follow the AppImage launcher link for validation, keeping its public name in Exec.
+    requireVicinaeLauncher(executable, which)?
+    let profile = if host == "io" && which("opencode").is_some() { "io.json" } else { "iobook.json" }
+    let files = [
+        (profile, ".config/vicinae/settings.json"),
+        ("vicinae.toml.tpl", ".config/omarchy/themed/vicinae.toml.tpl"),
+        ("vicinae.service", ".config/systemd/user/vicinae.service"),
+        ("vicinae.desktop", ".local/share/applications/vicinae.desktop"),
+    ]
+    let pending: Vec<(str, str)> = []
+    for (source, target) in files {
+        if vicinaeFileMissing(home, target)? { pending.push((source.clone(), target.clone())) }
+    }
+    for (source, target) in pending {
+        let asset = std.path.join(projectRoot, "configs/vicinae/$source")
+        let data = std.text.from_utf8_lossy(std.sys.Fs.read(asset)?)
+        let content = if source == "vicinae.desktop" { renderVicinaeDesktop(data, executable) } else { data }
+        createVicinaeFile(std.path.join(home, target), content)?
+        info("Created $target from $source")
+    }
+    info("Existing files preserved. See README for theme, shortcuts and service setup.")
+}
