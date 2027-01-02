@@ -8,85 +8,102 @@ priv fn ufwTableHead(line: str) -> bool {
     words == ["To", "Action", "From"] || words == ["--", "------", "----"]
 }
 
-/// The first action word with text around it separates the columns.
+/// The first action word after a destination separates the columns. All three columns have to be there.
 priv fn ufwRow(line: str) -> Option<UfwRow> {
     let at: u64 = 0
     while at < line.len() {
         let start = std.text.skip_bytes(line, at, { b => std.text.is_ascii_space(b) })
         let end = std.text.skip_bytes(line, start, { b => !std.text.is_ascii_space(b) })
         let word = line[start..end].clone()
-        let from = line[end..line.len()].trim()
-        if start > 0 && !from.is_empty() && word == std.text.ascii_upper_str(word) && ufwAction(std.text.ascii_lower_str(word)) is .Some(action) {
-            let incoming = !from.starts_with("OUT ") && !from.starts_with("FWD ")
-            if from.starts_with("IN ") { from = from[3..from.len()].trim() }
-            return .Some(UfwRow { action, to: line[0..start].trim(), from, incoming })
+        let to = line[0..start].trim()
+        if !to.is_empty() && word == std.text.ascii_upper_str(word) && ufwAction(std.text.ascii_lower_str(word)) is .Some(action) {
+            let from = line[end..line.len()].trim()
+            let direction = from.split_whitespace().get_cloned(0) ?? ""
+            if ufwOneOf(direction, ["IN", "OUT", "FWD"]) { from = from[direction.len()..from.len()].trim() }
+            return if from.is_empty() { .None } else { .Some(UfwRow { action, to, from, incoming: direction != "OUT" && direction != "FWD" }) }
         }
         at = end
     }
     .None
 }
 
-/// Split "22/tcp on eth0" into the target and its interface, which is empty without one.
-priv fn ufwInterface(text: str) -> (str, str) {
-    let at = text.rfind(" on ") ?? return (text.clone(), "")
-    let name = text[at + 4..text.len()].trim()
-    if name.split_whitespace().len() != 1 { return (text.clone(), "") }
-    (text[0..at].trim(), name)
+/// Split a destination from its interface, which is empty without one. UFW writes the (v6) mark before the interface.
+priv fn ufwInterface(text: str) -> (str, str) fails { UfwRefusal } {
+    let mark = text.rfind(" (v6)") ?? text.len()
+    let on = if mark < text.len() { mark + 5 } else { text.rfind(" on ") ?? mark }
+    if on == text.len() { return (text[0..mark].trim(), "") }
+    let name = if text[on..text.len()].starts_with(" on ") { text[on + 4..text.len()].trim() } else { "" }
+    if ufwInterfaceName(name) { return (text[0..std.num.min(mark, on)].trim(), name) }
+    if mark < text.len() { fail UfwRefusal { reason: "invalid interface name" } }
+    (text.clone(), "")
 }
 
-/// Split a protocol from the end of a word. A number after the slash is a prefix length.
-priv fn ufwSuffix(word: str) -> (str, Option<str>) {
-    let at = word.rfind("/") ?? return (word.clone(), .None)
-    let last = word[at + 1..word.len()].clone()
-    if ufwDigits(last) { return (word.clone(), .None) }
-    (word[0..at].clone(), .Some(last))
+/// Split a protocol from the end of a column. A number after the slash is a prefix length.
+priv fn ufwSuffix(text: str) -> (str, str) {
+    let at = text.rfind("/") ?? return (text.clone(), "any")
+    let last = text[at + 1..text.len()].clone()
+    if ufwDigits(last) || last.contains(" ") { return (text.clone(), "any") }
+    (text[0..at].clone(), last)
+}
+
+/// One column without its mark and interface. The port is any, a port list or a profile name.
+priv struct UfwSide { bits: u64, port: str, profile: bool, protocol: str }
+
+/// A column counts only as a whole: Anywhere, or an address, a port list or profile, or both.
+priv fn ufwSide(text: str) -> UfwSide fails { UfwRefusal } {
+    let (place, protocol) = ufwSuffix(text)
+    let first = place.split_whitespace().get_cloned(0) ?? ""
+    let bits = ufwAddressBits(first)?
+    let port = if bits > 0 { place[first.len()..place.len()].trim() } else { place }
+    if (bits > 0 && port.is_empty()) || (bits == 0 && std.text.eq_ignore_ascii_case(port, "anywhere")) { port = "any" }
+    let profile = port != "any" && ufwPorts(port)?.is_none()
+    if port.contains("/") || (profile && !ufwProfileName(port)) { fail UfwRefusal { reason: "unknown address, port or profile" } }
+    UfwSide { bits, port, profile, protocol }
+}
+
+/// Whether a saved rule or an earlier row already named this target. Ports and the SSH names need no lookup.
+priv fn ufwNamedBefore(side: UfwSide, profiles: FirewallProfiles) -> bool {
+    !side.profile || ufwOneOf(std.text.ascii_lower_str(side.port), ["openssh", "ssh"]) || profiles.ssh.contains(side.port)
 }
 
 /// One active row without its comment, or none if it does not cover incoming SSH.
 priv fn ufwStatusRule(line: str, mut profiles: FirewallProfiles, lookup: str -> Option<str>) -> Option<FirewallRule> fails { UfwRefusal } {
     let .Some(row) = ufwRow(line) else { fail UfwRefusal { reason: "unknown line" } }
     if !row.incoming { return .None }
-    let rule = ufwNewRule(row.action)
-    let covers = ufwStatusSsh(row, mut rule, mut profiles, lookup) catch { UfwRefusal { reason } => ufwUnread(mut rule, reason)? }
+    let rule = FirewallRule { action: row.action, family: .Unstated }
+    let covers = ufwStatusSsh(row, mut rule, mut profiles, lookup) catch { UfwRefusal { reason, unread } => ufwUnread(mut rule, reason, unread)? }
     if covers { .Some(rule) } else { .None }
 }
 
 /// Fill in the rule from the columns of its row. True if it covers SSH.
 priv fn ufwStatusSsh(row: UfwRow, mut rule: FirewallRule, mut profiles: FirewallProfiles, lookup: str -> Option<str>) -> bool fails { UfwRefusal } {
-    let (port, interface) = ufwInterface(row.to.replace("(v6)", "").trim())
-    rule.interface = interface
-    if port.is_empty() { fail UfwRefusal { reason: "missing destination" } }
-    let address = port.split_whitespace()[0].clone()
-    let (location, _) = ufwSuffix(address)
-    let bits = ufwAddressBits(location)?
-    let marked = row.to.contains("(v6)") || row.from.contains("(v6)")
-    // With a source port the protocol is shown under From only.
     let source = row.from.clone()
-    for mark in [" (v6)", " (log)", " (log-all)"] { source = source.replace(mark, "") }
-    let (from, _) = ufwInterface(source)
+    for mark in [" (log)", " (log-all)"] { if source.ends_with(mark) { source = source[0..source.len() - mark.len()].trim() } }
+    let marked = source.ends_with(" (v6)") || row.to.contains(" (v6)")
+    if source.ends_with(" (v6)") { source = source[0..source.len() - 5].trim() }
+    let from = ufwSide(source)?
+    let (target, interface) = ufwInterface(row.to)?
+    let read = try ufwSide(target)
+    // "Mail on LAN" is a profile on an interface or one longer name. The names already asked for decide. A marked row is never a name.
+    let second = ""
+    let longer = try ufwSide(row.to)
+    if !interface.is_empty() && longer is .Ok(whole) && (read.is_err() || ufwNamedBefore(whole, profiles)) {
+        if read is .Ok(side) && ufwNamedBefore(side, profiles) { second = whole.port.clone() } else { read = .Ok(whole.clone()) }
+        interface = ""
+    }
+    let to = read?
+    rule.interface = interface
     // An address on either side decides the family. UFW can leave out the (v6) mark beside an address.
-    let (place, _) = ufwSuffix(from.split_whitespace().get_cloned(0) ?? "")
-    let sourceBits = (try ufwAddressBits(place)).ok() ?? 0
-    rule.family = if bits == 128 || sourceBits == 128 || (marked && bits + sourceBits == 0) { .Ipv6 } else { .Ipv4 }
-    rule.limited = bits > 0 || !std.text.eq_ignore_ascii_case(place, "anywhere")
-    let protocol = "any"
-    for value in [address.clone(), port.clone(), from] {
-        let words = value.split_whitespace()
-        if words.is_empty() { continue }
-        let (ports, found) = ufwSuffix(words[words.len() - 1])
-        let .Some(suffix) = found else { continue }
-        let _ = ufwProtocol(suffix, bits == 128 || marked, ufwPorts(ports)?.is_some())?
-        if protocol != "any" && suffix != protocol { fail UfwRefusal { reason: "conflicting protocols" } }
-        protocol = suffix
-    }
-
-    if bits > 0 {
-        port = port[address.len()..port.len()].trim()
-        if port.is_empty() { port = "any" }
-    } else if std.text.eq_ignore_ascii_case(location, "anywhere") { port = "any" }
-    if !ufwProtocol(protocol, false, false)? {
-        if port != "any" && ufwPorts(port)?.is_none() { fail UfwRefusal { reason: "invalid port for the protocol" } }
-        return false
-    }
-    ufwOpensSsh(port, false, mut profiles, lookup)?
+    rule.family = if to.bits == 128 || from.bits == 128 || (marked && to.bits + from.bits == 0) { .Ipv6 } else { .Ipv4 }
+    rule.limited = to.bits > 0 || from.bits > 0 || from.port != "any"
+    // With a source port the protocol is shown under From only.
+    let protocol = if to.protocol == "any" { from.protocol.clone() } else { to.protocol.clone() }
+    if from.protocol != "any" && from.protocol != protocol { fail UfwRefusal { reason: "conflicting protocols" } }
+    if protocol != "any" && (to.profile || from.profile) { fail UfwRefusal { reason: "a profile cannot have a protocol" } }
+    let ports = ufwPorts(to.port)?.is_some() || ufwPorts(from.port)?.is_some()
+    if !ufwProtocol(protocol, rule.family == .Ipv6, ports)? { return false }
+    if second.is_empty() { return ufwOpensSsh(to.port, false, mut profiles, lookup)? }
+    let readings = [try ufwOpensSsh(to.port, false, mut profiles, { _ => .None }), try ufwOpensSsh(second, false, mut profiles, { _ => .None })]
+    rule.unclear = readings.any({ open => !(open is .Ok(false)) })
+    rule.unclear
 }
