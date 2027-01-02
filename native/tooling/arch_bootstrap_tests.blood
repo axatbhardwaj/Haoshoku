@@ -62,68 +62,145 @@ test "package operations Omarchy refresh sets env and failed base stops preparat
     assert warnings.len() == 1 && warnings[0].contains("base-devel/git")
 }
 
-test "package operations Rust skips when both commands resolve" {
-    let probes: Vec<str> = []
-    let result = ensureRustToolchain("/synthetic curl", packageOperationOptions(),
-        { name => probes.push(name.clone()); true },
-        { _, _ => assert false; haoshoku_runtime.Outcome { code: 1 } }, { _ => () })
-    assert result
-    assert probes == ["rustc", "cargo"]
+priv fn fixtureInstallerDownload(argv: Vec<str>, opts: haoshoku_runtime.Options,
+    curl: str, url: str, empty: bool = false) -> str needs { std.sys.Fs } {
+    assert argv.len() == 12
+    let path = argv[10]
+    assert argv == [curl.clone(), "-q", "--proto", "=https", "--proto-redir", "=https",
+        "--connect-timeout", "30", "-fsSL", "-o", path.clone(), url.clone()]
+    assert opts.ignoreInput && opts.timeoutMs == 0
+    let dir = std.path.parent(path) ?? assert false
+    assert ((std.sys.Fs.stat(dir) ?? assert false).mode & 0o777) == 0o700
+    assert ((std.sys.Fs.stat(path) ?? assert false).mode & 0o777) == 0o600
+    if !empty { std.sys.write_text(path, "exit 0") ?? assert false }
+    path.clone()
 }
 
-test "package operations Rust installs on either missing probe with exact policy" {
-    for available in ["rustc", "cargo", ""] {
+test "package operations Rust skips when both commands resolve" {
+    provide { std.sys.Host } {
         let probes: Vec<str> = []
-        let calls: Vec<Vec<str>> = []
-        let result = ensureRustToolchain("/synthetic curl", packageOperationOptions(),
-            { name => probes.push(name.clone()); name == available },
-            { argv, opts =>
-                assertPackageOperationOptions(opts)
-                calls.push(argv.clone())
-                haoshoku_runtime.Outcome { code: 0, timedOut: available.is_empty() }
-            }, { _ => () })
-        assert result == !available.is_empty()
-        assert probes == (if available == "rustc" { ["rustc", "cargo"] } else { ["rustc"] })
-        assert calls == [["bash", "-c", r#"set -o pipefail; "$@" | sh -s -- -y"#, "installer",
-            "/synthetic curl", "-q", "https://sh.rustup.rs", "-sSf"]]
+        let result = ensureRustToolchain(.None, packageOperationOptions(),
+            { name => probes.push(name.clone()); true },
+            { _, _ => assert false; haoshoku_runtime.Outcome { code: 1 } }, { _ => () })
+        assert result
+        assert probes == ["rustc", "cargo"]
     }
 }
 
-test "package operations dev tools continue from failed uv to Foundry" {
-    let probes: Vec<str> = []
-    let calls: Vec<Vec<str>> = []
-    let warnings: Vec<str> = []
-    let result = installDevTools("/synthetic curl", packageOperationOptions(),
-        { name => probes.push(name.clone()); false },
-        { argv, opts =>
-            assertPackageOperationOptions(opts)
-            calls.push(argv.clone())
-            haoshoku_runtime.Outcome { code: if calls.len() == 1 { 22 } else { 0 } }
-        }, { _ => () }, { message => warnings.push(message.clone()) })
-    assert !result.uv && result.foundry
-    assert probes == ["uv", "foundryup"]
-    assert calls == [
-        ["bash", "-c", r#"set -o pipefail; "$@" | sh"#, "installer",
-            "/synthetic curl", "-q", "-LsSf", "https://astral.sh/uv/install.sh"],
-        ["bash", "-c", r#"set -o pipefail; "$@" | bash"#, "installer",
-            "/synthetic curl", "-q", "-L", "https://foundry.paradigm.xyz"],
-    ]
-    assert warnings.len() == 1 && warnings[0].contains("uv")
+test "package operations Rust installs on either missing probe with exact policy" {
+    provide { std.sys.Host } {
+        for available in ["rustc", "cargo", ""] {
+            let probes: Vec<str> = []
+            let calls: Vec<Vec<str>> = []
+            let result = ensureRustToolchain(.Some("/synthetic curl"), packageOperationOptions(),
+                { name => probes.push(name.clone()); name == available },
+                { argv, opts =>
+                    assert opts.env == .Some(packageOperationEnv())
+                    calls.push(argv.clone())
+                    if calls.len() == 1 {
+                        let _ = fixtureInstallerDownload(argv, opts, "/synthetic curl", "https://sh.rustup.rs")
+                        haoshoku_runtime.Outcome { code: 0 }
+                    } else {
+                        assert argv == ["sh", calls[0][10].clone(), "-y"]
+                        haoshoku_runtime.Outcome { code: 0, timedOut: available.is_empty() }
+                    }
+                }, { _ => () })
+            assert result == !available.is_empty()
+            assert probes == (if available == "rustc" { ["rustc", "cargo"] } else { ["rustc"] })
+            assert calls.len() == 2
+            assert !std.sys.Fs.exists(std.path.parent(calls[0][10]) ?? assert false)?
+        }
+    }
 }
 
-test "package operations dev tools probe independently and skip on rerun" {
-    let calls: Vec<Vec<str>> = []
-    let warnings: Vec<str> = []
-    let installed = installDevTools("/synthetic curl", packageOperationOptions(),
-        { name => name == "uv" }, { argv, _ =>
-            calls.push(argv.clone())
-            haoshoku_runtime.Outcome { code: 1 }
-        }, { _ => () }, { message => warnings.push(message.clone()) })
-    assert installed.uv && !installed.foundry
-    assert calls.len() == 1 && calls[0].contains("https://foundry.paradigm.xyz")
-    assert warnings.len() == 1 && warnings[0].contains("Foundry")
-    let again = installDevTools("/synthetic curl", packageOperationOptions(),
-        { _ => true }, { _, _ => assert false; haoshoku_runtime.Outcome { code: 1 } },
-        { _ => () }, { _ => assert false })
-    assert again.uv && again.foundry
+test "package operations Rust never runs a partial or empty download" {
+    provide { std.sys.Host } {
+        for empty in [false, true] {
+            let paths: Vec<str> = []
+            let result = ensureRustToolchain(.Some("/synthetic curl"), packageOperationOptions(), { _ => false },
+                { argv, opts =>
+                    assert paths.is_empty()
+                    paths.push(fixtureInstallerDownload(argv, opts, "/synthetic curl", "https://sh.rustup.rs", empty))
+                    haoshoku_runtime.Outcome { code: if empty { 0 } else { 22 } }
+                }, { _ => () })
+            assert !result && paths.len() == 1
+            assert !std.sys.Fs.exists(std.path.parent(paths[0]) ?? assert false)?
+        }
+    }
+}
+
+test "package operations dev tools continue independently after installer failures" {
+    provide { std.sys.Host } {
+        for failUv in [true, false] {
+            let probes: Vec<str> = []
+            let calls: Vec<Vec<str>> = []
+            let warnings: Vec<str> = []
+            let result = installDevTools(.Some("/synthetic curl"), packageOperationOptions(),
+                { name => probes.push(name.clone()); false },
+                { argv, opts =>
+                    assert opts.env == .Some(packageOperationEnv())
+                    calls.push(argv.clone())
+                    match calls.len() {
+                        1 => {
+                            let _ = fixtureInstallerDownload(argv, opts, "/synthetic curl", "https://astral.sh/uv/install.sh")
+                        },
+                        2 => assert argv == ["sh", calls[0][10].clone()],
+                        3 => {
+                            let _ = fixtureInstallerDownload(argv, opts, "/synthetic curl", "https://foundry.paradigm.xyz")
+                        },
+                        4 => assert argv == ["bash", calls[2][10].clone()],
+                        _ => assert false,
+                    }
+                    let failed = calls.len() == (if failUv { 2 } else { 4 })
+                    haoshoku_runtime.Outcome { code: if failed { 1 } else { 0 } }
+                }, { _ => () }, { message => warnings.push(message.clone()) })
+            assert result.uv == !failUv && result.foundry == failUv
+            assert probes == ["uv", "foundryup"] && calls.len() == 4
+            assert !std.sys.Fs.exists(std.path.parent(calls[0][10]) ?? assert false)?
+            assert !std.sys.Fs.exists(std.path.parent(calls[2][10]) ?? assert false)?
+            let tool = if failUv { "uv" } else { "Foundry" }
+            assert warnings == ["$tool installation failed; continuing."]
+        }
+    }
+}
+
+test "package operations dev tools never run a partial or empty download" {
+    provide { std.sys.Host } {
+        for uv in [true, false] {
+            let url = if uv { "https://astral.sh/uv/install.sh" } else { "https://foundry.paradigm.xyz" }
+            for empty in [false, true] {
+                let paths: Vec<str> = []
+                let result = installDevTools(.Some("/synthetic curl"), packageOperationOptions(),
+                    { name => if uv { name == "foundryup" } else { name == "uv" } },
+                    { argv, opts =>
+                        assert paths.is_empty()
+                        paths.push(fixtureInstallerDownload(argv, opts, "/synthetic curl", url, empty))
+                        haoshoku_runtime.Outcome { code: if empty { 0 } else { 22 } }
+                    }, { _ => () }, { _ => () })
+                assert result.uv == !uv && result.foundry == uv
+                assert paths.len() == 1
+                assert !std.sys.Fs.exists(std.path.parent(paths[0]) ?? assert false)?
+            }
+        }
+    }
+}
+
+test "package operations Rust and dev tools require curl only for missing tools" {
+    provide { std.sys.Host } {
+        let missing: Vec<Option<str>> = [.None, .Some("")]
+        for curl in missing {
+            assert !ensureRustToolchain(curl, packageOperationOptions(), { _ => false },
+                { _, _ => assert false; haoshoku_runtime.Outcome { code: 1 } }, { _ => () })
+            let warnings: Vec<str> = []
+            let failed = installDevTools(curl, packageOperationOptions(), { _ => false },
+                { _, _ => assert false; haoshoku_runtime.Outcome { code: 1 } },
+                { _ => () }, { line => warnings.push(line.clone()) })
+            assert !failed.uv && !failed.foundry
+            assert warnings == ["uv installation failed; continuing.", "Foundry installation failed; continuing."]
+        }
+        let again = installDevTools(.None, packageOperationOptions(),
+            { _ => true }, { _, _ => assert false; haoshoku_runtime.Outcome { code: 1 } },
+            { _ => () }, { _ => assert false })
+        assert again.uv && again.foundry
+    }
 }

@@ -56,19 +56,22 @@ printf '%s\n' "$#" "$@" >> "$TRACE/apt"
 binary(root / 'bin/bash', r'''
 if [ "$1" = -c ]; then exec /bin/bash "$@"; fi
 printf '%s\n' "$#" "$@" >> "$TRACE/bash"
-IFS= read -r payload
+if [ "$1" = - ]; then IFS= read -r payload; else IFS= read -r payload < "$1"; fi
 case "$payload" in
   node) [ "$#" = 1 ] && [ "$1" = - ] ;;
-  claude) [ "$#" = 0 ] && /bin/cp "$STUBS/assistant" "$HOME/.local/bin/claude" ;;
+  claude) [ "$#" = 1 ] && /bin/cp "$STUBS/assistant" "$HOME/.local/bin/claude" ;;
   *) exit 93 ;;
 esac
 ''')
 binary(root / 'bin/curl', r'''
 printf '%s\n' "$#" "$@" >> "$TRACE/curl"
+if [ "$#" = 11 ] && [ "$9" = -o ] && [ "${11}" = https://claude.ai/install.sh ]; then
+    printf 'claude\n' > "${10}"
+    exit $?
+fi
 [ "$#" = 3 ] && [ "$1" = -q ] && [ "$2" = -fsSL ] || exit 94
 case "$3" in
   https://deb.nodesource.com/setup_24.x) printf 'node\n' ;;
-  https://claude.ai/install.sh) printf 'claude\n' ;;
   *) exit 95 ;;
 esac
 ''')
@@ -152,9 +155,12 @@ test "assistant fake installs preserve the complete home and literal prefix on f
                 assert after == installedHome
             }
         }
+        let bash = std.sys.Fs.read_text("$root/trace/bash")?
+        let staged = bash.split("\n")[1]
+        let flags = "11\n-q\n--proto\n=https\n--proto-redir\n=https\n--connect-timeout\n30\n-fsSL\n-o"
         assert std.sys.Fs.read_text("$root/trace/curl")? ==
-            "3\n-q\n-fsSL\nhttps://claude.ai/install.sh\n3\n-q\n-fsSL\nhttps://deb.nodesource.com/setup_24.x\n"
-        assert std.sys.Fs.read_text("$root/trace/bash")? == "0\n1\n-\n"
+            "$flags\n$staged\nhttps://claude.ai/install.sh\n3\n-q\n-fsSL\nhttps://deb.nodesource.com/setup_24.x\n"
+        assert bash == "1\n$staged\n1\n-\n"
         assert std.sys.Fs.read_text("$root/trace/apt")? == "4\napt-get\ninstall\n-y\nnodejs\n"
         assert std.sys.Fs.read_text("$root/trace/node")? == "--version\n"
         assert std.sys.Fs.read_text("$root/trace/npm")? == "5\ninstall\n--global\n--prefix\n$home/.local\n@openai/codex\n"

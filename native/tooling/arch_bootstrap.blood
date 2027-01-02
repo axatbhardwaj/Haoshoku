@@ -30,14 +30,16 @@ pub fn prepareArchPackageManager(isOmarchy: bool, env: Vec<str>, options: haosho
     true
 }
 
-pub fn ensureRustToolchain(curl: str, options: haoshoku_runtime.Options, commandExists: (str) -> bool,
-    runner: (Vec<str>, haoshoku_runtime.Options) -> haoshoku_runtime.Outcome, info: (str) -> ()) -> bool {
+pub fn ensureRustToolchain(curl: Option<str>, options: haoshoku_runtime.Options, commandExists: (str) -> bool,
+    runner: (Vec<str>, haoshoku_runtime.Options) -> haoshoku_runtime.Outcome, info: (str) -> ()) -> bool
+    needs { std.sys.Fs } {
     if commandExists("rustc") && commandExists("cargo") {
         info("Rust is already installed.")
         return true
     }
     info("Installing Rust via rustup...")
-    archCommandSucceeded(runInstaller(curl, ["https://sh.rustup.rs", "-sSf"], .RustupSh, options, runner))
+    downloadAndRunInstaller(curl, "https://sh.rustup.rs",
+        { script => ["sh", script.clone(), "-y"] }, options.env.clone(), runner) is .Ok
 }
 
 @derive(Copy)
@@ -47,16 +49,16 @@ pub struct DevToolsResult {
 }
 
 /// Both tools are optional. A failure installing one leaves the other eligible.
-pub fn installDevTools(curl: str, options: haoshoku_runtime.Options, commandExists: (str) -> bool,
+pub fn installDevTools(curl: Option<str>, options: haoshoku_runtime.Options, commandExists: (str) -> bool,
     runner: (Vec<str>, haoshoku_runtime.Options) -> haoshoku_runtime.Outcome,
-    info: (str) -> (), warn: (str) -> ()) -> DevToolsResult {
+    info: (str) -> (), warn: (str) -> ()) -> DevToolsResult needs { std.sys.Fs } {
     let uv = if commandExists("uv") {
         info("uv already installed.")
         true
     } else {
         info("Installing uv...")
-        let ok = archCommandSucceeded(runInstaller(curl, ["-LsSf", "https://astral.sh/uv/install.sh"],
-            .Sh, options, runner))
+        let ok = downloadAndRunInstaller(curl, "https://astral.sh/uv/install.sh",
+            { script => ["sh", script.clone()] }, options.env.clone(), runner) is .Ok
         if !ok { warn("uv installation failed; continuing.") }
         ok
     }
@@ -65,8 +67,8 @@ pub fn installDevTools(curl: str, options: haoshoku_runtime.Options, commandExis
         true
     } else {
         info("Installing Foundry...")
-        let ok = archCommandSucceeded(runInstaller(curl, ["-L", "https://foundry.paradigm.xyz"],
-            .Bash, options, runner))
+        let ok = downloadAndRunInstaller(curl, "https://foundry.paradigm.xyz",
+            { script => ["bash", script.clone()] }, options.env.clone(), runner) is .Ok
         if !ok { warn("Foundry installation failed; continuing.") }
         ok
     }
