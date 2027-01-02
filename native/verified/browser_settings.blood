@@ -8,32 +8,6 @@ pub const BRAVE_SYSTEM_FLAGS: str = "/usr/share/omarchy/config/chrome-flags.conf
 pub enum BrowserOriginal { Missing, DanglingLink, BrokenLink, Unreadable, Bytes(Vec<u8>) }
 
 @derive(Copy)
-pub enum BrowserFileState { Absent, MissingTarget, Live }
-
-/// The entry the write function found, its resolved target and its old bytes.
-pub struct BrowserFile { state: BrowserFileState, target: str = "", mode: u32 = 0, before: Vec<u8> = [] }
-
-/// Swap stages a file and renames it. InPlace keeps the file's identity.
-@derive(Copy)
-pub enum BrowserPublication { Swap, InPlace, SwapOrInPlaceForLink }
-
-/// freshMode applies to new files only, before the umask. Existing files keep
-/// their permissions.
-@derive(Copy)
-pub struct BrowserWriteOptions { publication: BrowserPublication, versionedBackup: bool, freshMode: u32 }
-
-/// The write function never raises. It returns WriteFailed for an I/O failure
-/// and names every backup it saved, also when the change was not published.
-pub enum BrowserWrite {
-    Unchanged,
-    Denied { target: str },
-    Refused { reason: str, path: str },
-    ChangedSinceRead { target: str, backup: Option<str> },
-    Written { target: str, backup: Option<str>, splitHardLinks: bool },
-    WriteFailed { target: str, backup: Option<str>, kind: std.sys.IoKind },
-}
-
-@derive(Copy)
 pub enum BrowserStatus { Unchanged, Written, Skipped, Failed }
 pub enum BrowserMessage { Info(str), Success(str), Warning(str) }
 
@@ -86,9 +60,15 @@ priv fn stoppedStep(warning: str) -> BrowserStep {
     BrowserStep { status: .Skipped, messages: [.Warning(warning.clone())] }
 }
 
-priv fn failedStep(label: str, error: std.sys.IoError) -> BrowserStep {
-    let reason = error.kind.message()
+// target is the file the edit was shown. It is empty before that point.
+// A swap and its backup both need write access to the folder around it.
+priv fn failedStep(label: str, target: str, error: std.sys.IoError) -> BrowserStep needs { std.sys.Fs } {
     let path = error.path
+    if error.kind is .Denied && !target.is_empty() && (path == target || !(std.sys.Fs.exists(path) ?? false)) {
+        let folder = std.path.parent(target) ?? "/"
+        return stoppedStep("Skipped $label because setup cannot write to its folder $folder. Check folder permissions and run setup again.")
+    }
+    let reason = error.kind.message()
     BrowserStep { status: .Failed, messages: [.Warning("Could not update $label ($path: $reason). It was left unchanged.")] }
 }
 
@@ -97,17 +77,26 @@ priv fn linkedLabel(label: str, path: str, target: str) -> str {
     if target.is_empty() || target == path { label.clone() } else { "$label (which points to $target)" }
 }
 
-// One step per write. stopped is the planner's own reason for no change.
-priv fn finishedStep(path: str, label: str, stopped: str, done: BrowserMessage, write: BrowserWrite) -> BrowserStep {
-    match write {
+// One step per update. stopped is the edit's own reason for no change, and
+// seen the target it was shown, so an empty one means the read was denied.
+priv fn finishedStep(path: str, label: str, result: haoshoku_files.SettingResult, done: BrowserMessage,
+    stopped: str, seen: str) -> BrowserStep {
+    match result {
         .Unchanged => stoppedStep(stopped),
         .Denied { target } => {
-            let file = linkedLabel(label, path, target)
-            stoppedStep("Skipped $file because setup cannot write to it. Check file permissions and run setup again.")
+            let file = linkedLabel(label, path, target ?? "")
+            let access = if seen.is_empty() { "read" } else { "write to" }
+            stoppedStep("Skipped $file because setup cannot $access it. Check file permissions and run setup again.")
         }
-        .Refused { reason, path: refused } => {
-            let file = linkedLabel(label, path, refused)
-            stoppedStep("Skipped $file: $reason. It was left unchanged.")
+        .Refused(refusal) => {
+            let reason = match refusal.reason {
+                .BrokenChain => "its link chain ends at a missing file",
+                .Loop => "its links loop",
+                .InaccessibleFolder => "setup cannot open a folder on its path",
+                .NotRegularFile => "it does not lead to a regular file",
+                .BackupAlias => "it shares a file with its own backup",
+            }
+            stoppedStep("Skipped $label: $reason (${refusal.path}). It was left unchanged.")
         }
         .ChangedSinceRead { target, backup } => savedStep(.Skipped, linkedLabel(label, path, target), backup,
             [.Warning("$label changed during setup. Review the file and run setup again.")]),
@@ -137,10 +126,10 @@ priv fn savedStep(status: BrowserStatus, file: str, backup: Option<str>, later: 
 // The planner works on text. For a file that is not valid UTF-8, put the same
 // registry into the original bytes. Both searched keys are ASCII, so masking
 // other bytes keeps every offset and never creates a match.
-priv fn profileBytes(plan: BrowserPlan, file: BrowserFile) -> Option<Vec<u8>> {
+priv fn profileBytes(plan: BrowserPlan, file: haoshoku_files.SettingInput) -> Option<Vec<u8>> {
     let .Some(text) = plan.bytes else { return .None }
     let output = text.clone().into_bytes().into_vec()
-    if !(file.state is .Live) { return .Some(output) }
+    if !(file.location.kind is .Live) { return .Some(output) }
     let data = file.before.view_of()
     if std.text.from_utf8_lossy(data).into_bytes().into_vec() == file.before { return .Some(output) }
     let scan = file.before.clone()
@@ -156,12 +145,10 @@ priv fn profileBytes(plan: BrowserPlan, file: BrowserFile) -> Option<Vec<u8>> {
     .Some(spliceArdia(data, field, "$name[$FLUX_PROFILE]"))
 }
 
-/// Workers skip this step in the caller. write resolves the path, shows edit
-/// the current file, and publishes the returned bytes. None means no change.
-/// It must check write access only after edit asks for a change.
-pub fn configureChromiumProfiles(home: str, original: BrowserOriginal,
-    write: (str, BrowserWriteOptions, BrowserFile -> Option<Vec<u8>>) -> BrowserWrite)
-    -> BrowserStep {
+/// Workers skip this step in the caller. original only decides eligibility.
+/// The registry goes into the bytes that are there now.
+pub fn configureChromiumProfiles(home: str, original: BrowserOriginal) -> BrowserStep
+    needs { std.sys.Fs, std.sys.Clock } {
     let label = "~/.haoshoku.json"
     if original is .BrokenLink { return stoppedStep("$label is a broken link; leaving it unchanged.") }
     let before = originalConfig(original, true)
@@ -170,13 +157,16 @@ pub fn configureChromiumProfiles(home: str, original: BrowserOriginal,
     if first.bytes.is_none() { return stoppedStep(first.warning) }
     let path = std.path.join(home, ".haoshoku.json")
     let stopped = ""
-    let result = write(path, BrowserWriteOptions { publication: .SwapOrInPlaceForLink, versionedBackup: false, freshMode: 0o666 }, { file =>
-        let current: BrowserConfig = if file.state is .Live { browserText(file.before) } else { .Missing }
+    let seen = ""
+    let options = haoshoku_files.SettingOptions { publication: .SwapOrInPlaceForLink, backup: .None }
+    let result = haoshoku_files.updateSetting(path, options) { file =>
+        seen = file.location.target.clone()
+        let current: BrowserConfig = if file.location.kind is .Live { browserText(file.before) } else { .Missing }
         let plan = planChromiumProfiles(before, current)
         stopped = plan.warning.clone()
         profileBytes(plan, file)
-    })
-    finishedStep(path, label, stopped, .Info("Seeded Haoshoku setup configuration."), result)
+    } catch { error => return failedStep(label, seen, error) }
+    finishedStep(path, label, result, .Info("Seeded Haoshoku setup configuration."), stopped, seen)
 }
 
 // Like existsSync, a file that cannot be reached counts as absent. One that
@@ -191,9 +181,8 @@ priv fn stockFlags(path: str) -> Option<str> needs { std.sys.Fs } fails { std.sy
 
 /// Only non-worker Omarchy setups call this step, with the config captured
 /// before device selection. installed runs before any file is read.
-pub fn configureBraveOriginFlags(home: str, original: BrowserOriginal, systemFlags: str, installed: () -> bool,
-    write: (str, BrowserWriteOptions, BrowserFile -> Option<Vec<u8>>) -> BrowserWrite)
-    -> BrowserStep needs { std.sys.Fs } {
+pub fn configureBraveOriginFlags(home: str, original: BrowserOriginal, systemFlags: str, installed: () -> bool)
+    -> BrowserStep needs { std.sys.Fs, std.sys.Clock } {
     if !installed() {
         return BrowserStep { status: .Skipped, messages: [.Info("Brave Origin not found. Skipping flags configuration.")] }
     }
@@ -202,19 +191,26 @@ pub fn configureBraveOriginFlags(home: str, original: BrowserOriginal, systemFla
     if overrides.skipped { return stoppedStep(overrides.warning) }
     let label = "~/.config/brave-origin-flags.conf"
     let path = std.path.join(home, ".config/brave-origin-flags.conf")
+    let linked = "$label is a symlink; leaving it unchanged."
+    let stopped = ""
+    let seen = ""
     try {
         let system = stockFlags(systemFlags)?
         let user: Option<str> = if system.is_some() { .None }
             else { stockFlags(std.path.join(home, ".local/share/omarchy/config/chrome-flags.conf"))? }
         if std.sys.Fs.exists(path)? {
-            if std.sys.Fs.lstat(path)?.kind is .Symlink { return stoppedStep("$label is a symlink; leaving it unchanged.") }
+            if std.sys.Fs.lstat(path)?.kind is .Symlink { return stoppedStep(linked) }
         } else { std.sys.Fs.make_dir_all(std.path.join(home, ".config"))? }
-        let result = write(path, BrowserWriteOptions { publication: .SwapOrInPlaceForLink, versionedBackup: true, freshMode: 0o666 }, { file =>
+        let options = haoshoku_files.SettingOptions { publication: .Swap, backup: .Versioned }
+        let result = haoshoku_files.updateSetting(path, options) { file =>
+            seen = file.location.target.clone()
+            // A link can still appear after the check above.
+            if file.location.isLink { stopped = linked.clone(); return .None }
             let plan = planBraveOriginFlags(true, config, system, user)
             let .Some(text) = plan.bytes else { return .None }
-            if file.state is .Live && std.text.from_utf8_lossy(file.before.view_of()) == text { return .None }
+            if file.location.kind is .Live && std.text.from_utf8_lossy(file.before.view_of()) == text { return .None }
             .Some(text.clone().into_bytes().into_vec())
-        })
-        finishedStep(path, label, "", .Success("Brave Origin flags written."), result)
-    } catch { error => failedStep(label, error) }
+        }?
+        finishedStep(path, label, result, .Success("Brave Origin flags written."), stopped, seen)
+    } catch { error => failedStep(label, seen, error) }
 }
