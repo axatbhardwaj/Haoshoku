@@ -316,6 +316,25 @@ describe("T3 server over Tailscale", () => {
 		expect(f.errors.join(" ")).toContain("tailscale serve status");
 	});
 
+	it("requires a tailnet-only HTTPS mapping", async () => {
+		const f = fixture();
+		const messages = [];
+		f.options.logger.success = (message) => messages.push(message);
+		f.overrides.set(
+			"tailscale serve status --json",
+			f.response(
+				JSON.stringify({
+					...serveConfig,
+					AllowFunnel: { "server.tail123.ts.net:443": true },
+				}),
+			),
+		);
+		expect(await configureT3CodeServer(f.options)).toBe(false);
+		expect(f.events.some((event) => event.startsWith("https://"))).toBe(false);
+		expect(f.errors.join(" ")).toContain("tailnet");
+		expect(messages).toEqual([]);
+	});
+
 	it("waits within a bound for Serve and HTTPS startup", async () => {
 		const f = fixture();
 		let attempts = 0;
