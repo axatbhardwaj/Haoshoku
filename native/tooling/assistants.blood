@@ -13,18 +13,21 @@ priv fn assistantInstallSucceeded(outcome: haoshoku_runtime.Outcome) -> bool {
 /// Install only the CLI. The caller supplies command discovery, execution and logging.
 pub fn installClaude(home: str, options: haoshoku_runtime.Options, commandExists: (str) -> bool,
     runner: (Vec<str>, haoshoku_runtime.Options) -> haoshoku_runtime.Outcome,
-    info: (str) -> (), error: (str) -> ()) -> AssistantInstallResult {
+    info: (str) -> (), error: (str) -> (), curl: Option<str> = .Some("curl"))
+    -> AssistantInstallResult needs { std.sys.Fs } {
     if commandExists("claude") || commandExists(std.path.join(home, ".local/bin/claude")) {
         info("Claude Code already installed.")
         return .AlreadyInstalled
     }
     info("Installing Claude Code...")
-    let outcome = runInstaller("curl", ["-fsSL", "https://claude.ai/install.sh"], .Bash, options, runner)
-    if !assistantInstallSucceeded(outcome) {
-        error("Could not install Claude Code.")
-        return .InstallFailed
+    match downloadAndRunInstaller(curl, "https://claude.ai/install.sh",
+        { script => ["bash", script.clone()] }, options.env.clone(), runner) {
+        .Ok => .Installed,
+        .MissingCurl(_) | .DownloadFailed(_) | .RunFailed(_) => {
+            error("Could not install Claude Code.")
+            .InstallFailed
+        },
     }
-    .Installed
 }
 
 /// Install Codex under the user's local prefix. The Node reader returns a version
