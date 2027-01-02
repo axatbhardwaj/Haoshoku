@@ -1,0 +1,190 @@
+namespace haoshoku_server
+
+pub const EXECUTOR_IMAGE: str = "ghcr.io/usefulsoftwareco/executor-selfhost:latest"
+pub const EXECUTOR_UID: u32 = 65532
+pub const EXECUTOR_GID: u32 = 65532
+
+priv const EXECUTOR_DIGEST_PREFIX: str = "ghcr.io/usefulsoftwareco/executor-selfhost@sha256:"
+priv const EXECUTOR_FILE_LIMIT: u64 = 65536
+
+pub enum ExecutorCreateResult { Created, Failed(str) }
+
+pub enum ExecutorDeploymentState {
+    Absent,
+    Managed(str),
+    InvalidRecord(str),
+    Conflict(str),
+}
+
+pub fn isValidExecutorDigest(value: str) -> bool {
+    let prefixLen = EXECUTOR_DIGEST_PREFIX.len()
+    if value.len() != prefixLen + 64 || !value.starts_with(EXECUTOR_DIGEST_PREFIX) { return false }
+    for i in prefixLen..value.len() {
+        let b = value.byte(i)
+        if !((b >= 48 && b <= 57) || (b >= 97 && b <= 102)) { return false }
+    }
+    true
+}
+
+pub fn executorCompose(origin: str, digest: str) -> str {
+    let encodedOrigin = std.json.encode(origin)
+    "# Managed by Haoshoku; conflicting deployments are never adopted.\nservices:\n  executor:\n    image: $digest\n    container_name: executor-selfhost\n    restart: unless-stopped\n    ports:\n      - \"127.0.0.1:4788:4788\"\n    environment:\n      EXECUTOR_WEB_BASE_URL: $encodedOrigin\n    volumes:\n      - ./data:/data\n"
+}
+
+priv fn setDirModeNoFollow(path: str, mode: u32) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
+    defer std.sys.Fs.close(move fd)?
+    if !(std.sys.Fs.stat_fd(fd)?.kind is .Dir) { fail std.sys.io(.NotDir, path) }
+    std.sys.set_file_mode(fd, mode)?
+}
+
+priv fn writeExclusiveFile(path: str, text: str, mode: u32)
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, mode)?
+    defer std.sys.Fs.close(move fd)?
+    std.sys.Fs.write_all(fd, std.bytes.of_str(text))?
+    std.sys.set_file_mode(fd, mode)?
+}
+
+priv fn readBoundedNoFollow(path: str, limit: u64) -> Vec<u8>
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
+    defer std.sys.Fs.close(move fd)?
+    if !(std.sys.Fs.stat_fd(fd)?.kind is .File) { fail std.sys.io(.Invalid, path) }
+    std.sys.Fs.read_regular_bounded_fd(fd, limit)?.into_vec()
+}
+
+priv fn isRegularFileNoFollow(path: str) -> bool needs { std.sys.Fs } {
+    let st = std.sys.Fs.lstat(path) catch { std.sys.IoError { .. } => return false }
+    st.kind is .File
+}
+
+priv fn ancestorsSafe(dir: str) -> bool needs { std.sys.Fs } {
+    let cur = dir.clone()
+    loop {
+        match try std.sys.Fs.lstat(cur) {
+            .Ok(st) => { if !(st.kind is .Dir) { return false } },
+            .Err(std.sys.IoError { kind, .. }) => { if !(kind is .NotFound) { return false } },
+        }
+        let parent = std.path.parent(cur) ?? ""
+        if parent.is_empty() || parent == cur { break }
+        cur = parent
+    }
+    true
+}
+
+priv fn parseExecutorRecord(text: str) -> Option<str> {
+    let .Some(doc) = parseJsonObject(text) else { return .None }
+    let .Some(digest) = (doc.get_view("digest") ?? .Null).as_str() else { return .None }
+    if (doc.get_view("version") ?? .Null).as_f64() != .Some(1.0) || !isValidExecutorDigest(digest) {
+        return .None
+    }
+    .Some(digest.clone())
+}
+
+pub fn createExecutorDeployment(dir: str, origin: str, digest: str,
+    chownData: (str, u32, u32) -> bool) -> ExecutorCreateResult needs { std.sys.Fs } {
+    if !isValidExecutorDigest(digest) { return .Failed("Invalid Executor image digest.") }
+    let data = std.path.join(dir, "data")
+    try {
+        std.sys.Fs.create_dir_mode(dir, 0o755)?
+        setDirModeNoFollow(dir, 0o755)?
+        std.sys.Fs.create_dir_mode(data, 0o700)?
+        setDirModeNoFollow(data, 0o700)?
+    } catch {
+        std.sys.IoError { .. } => return .Failed("Cannot create Executor deployment directories."),
+    }
+    let prepared = std.sys.Fs.lstat(data) catch {
+        std.sys.IoError { .. } => return .Failed("Cannot verify Executor data directory."),
+    }
+    let listing = std.sys.Fs.list_lossless(data) catch {
+        std.sys.IoError { .. } => return .Failed("Cannot verify Executor data directory."),
+    }
+    if !(prepared.kind is .Dir) || !listing.entries.is_empty() || !listing.invalid.is_empty() {
+        return .Failed("Executor data directory changed during preparation; refusing to modify it.")
+    }
+    if !chownData(data.clone(), EXECUTOR_UID, EXECUTOR_GID) {
+        return .Failed("Cannot set ownership on Executor data directory.")
+    }
+    let record = "{\"version\":1,\"digest\":${std.json.encode(digest)}}\n"
+    try {
+        writeExclusiveFile(std.path.join(dir, "docker-compose.yml"),
+            executorCompose(origin, digest), 0o600)?
+        writeExclusiveFile(std.path.join(dir, "haoshoku-executor.json"), record, 0o600)?
+    } catch {
+        std.sys.IoError { .. } => return .Failed("Cannot write Executor deployment files."),
+    }
+    .Created
+}
+
+pub fn readExecutorDeployment(dir: str, origin: str,
+    dataOwner: str -> Option<(u32, u32)>) -> ExecutorDeploymentState needs { std.sys.Fs } {
+    if !ancestorsSafe(dir) { return .Conflict("Executor deployment path contains a symlink or non-directory.") }
+    match try std.sys.Fs.lstat(dir) {
+        .Err(std.sys.IoError { kind, .. }) => {
+            return if kind is .NotFound { .Absent } else { .Conflict("Cannot inspect Executor deployment directory.") }
+        },
+        .Ok(st) => { if !(st.kind is .Dir) { return .Conflict("Executor deployment path is not a directory.") } },
+    }
+    let top = std.sys.Fs.list_lossless(dir) catch {
+        std.sys.IoError { .. } => return .Conflict("Cannot list Executor deployment directory."),
+    }
+    if !top.invalid.is_empty() { return .Conflict("Executor deployment directory contains unexpected entries.") }
+    let names: Vec<str> = [e.name.clone() for e in top.entries]
+    names.sort()
+    if names != ["data", "docker-compose.yml", "haoshoku-executor.json"] {
+        return .Conflict("Executor deployment directory is unmanaged or incomplete.")
+    }
+    let composePath = std.path.join(dir, "docker-compose.yml")
+    let recordPath = std.path.join(dir, "haoshoku-executor.json")
+    if !isRegularFileNoFollow(composePath) || !isRegularFileNoFollow(recordPath) {
+        return .Conflict("Executor configuration file is missing or not a regular file.")
+    }
+    let recordText = try {
+        std.text.from_utf8(readBoundedNoFollow(recordPath, EXECUTOR_FILE_LIMIT)?)?
+    } catch {
+        std.sys.IoError { .. } => return .InvalidRecord(recordPath),
+        std.Malformed { .. } => return .InvalidRecord(recordPath),
+    }
+    let .Some(digest) = parseExecutorRecord(recordText) else { return .InvalidRecord(recordPath) }
+    let composeText = try {
+        std.text.from_utf8(readBoundedNoFollow(composePath, EXECUTOR_FILE_LIMIT)?)?
+    } catch {
+        std.sys.IoError { .. } => return .Conflict("Cannot read Executor compose file."),
+        std.Malformed { .. } => return .Conflict("Executor compose file is not valid UTF-8."),
+    }
+    if composeText != executorCompose(origin, digest) {
+        return .Conflict("Executor compose file does not match the managed configuration.")
+    }
+    let dataDir = std.path.join(dir, "data")
+    let dataStat = std.sys.Fs.lstat(dataDir) catch {
+        std.sys.IoError { .. } => return .Conflict("Cannot inspect Executor data directory."),
+    }
+    if !(dataStat.kind is .Dir) || (dataStat.mode.to_u32() & 0o777) != 0o700 {
+        return .Conflict("Executor data directory permissions or type are incompatible.")
+    }
+    if dataOwner(dataDir.clone()) != .Some((EXECUTOR_UID, EXECUTOR_GID)) {
+        return .Conflict("Executor data directory ownership is incompatible.")
+    }
+    let dataListing = std.sys.Fs.list_lossless(dataDir) catch {
+        std.sys.IoError { .. } => return .Conflict("Cannot list Executor data directory."),
+    }
+    if !dataListing.invalid.is_empty() {
+        return .Conflict("Executor data directory contains unexpected entries.")
+    }
+    let allowed: Vec<str> = ["data.db", "data.db-wal", "data.db-shm", "secret.key", "auth-secret.key"]
+    let hasDb = false
+    let hasSecret = false
+    let hasAuthSecret = false
+    for entry in dataListing.entries {
+        if !allowed.contains(entry.name) { return .Conflict("Executor data directory contains an unknown file.") }
+        if !isRegularFileNoFollow(std.path.join(dataDir, entry.name)) {
+            return .Conflict("Executor data entry is not a regular file.")
+        }
+        if entry.name == "data.db" { hasDb = true }
+        else if entry.name == "secret.key" { hasSecret = true }
+        else if entry.name == "auth-secret.key" { hasAuthSecret = true }
+    }
+    if !hasDb || !hasSecret || !hasAuthSecret { return .Conflict("Executor data directory is incomplete.") }
+    .Managed(digest)
+}
