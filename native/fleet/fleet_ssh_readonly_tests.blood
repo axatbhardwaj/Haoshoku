@@ -21,7 +21,7 @@ priv fn sshReadOnlyNote(home: str, linked: bool, state: str) -> str needs { std.
     let behind = if linked { " The file behind it is ${std.sys.Fs.resolve("$home/.ssh/config")?}." } else { "" }
     let line = "By hand, add the line Include config.d/haoshoku-fleet. It must come first in the file and appear only once, in this spelling."
     let advice = "$line Then retry haoshoku --fleet-ssh."
-    let rest = "Fleet SSH is not finished and the generated files are not in use until then. $state"
+    let rest = "Fleet SSH is not finished. Without an Include that loads them, the generated files are not in use. $state"
     "Skipped $home/.ssh/config: it is read-only for this user, so it was left alone. $advice$behind $rest"
 }
 
@@ -90,6 +90,23 @@ test "fleetSshReadOnly config that needs the Include is left alone and Tailscale
                         checkSshGenerated(home, linked)?
                     }
                 }
+            }
+        }
+    }
+}
+
+test "fleetSshReadOnly message does not call files unused that an Include already loads" {
+    provide { std.sys.Host } {
+        for text in ["$SSH_INCLUDE$SSH_USER\n$SSH_INCLUDE", "INCLUDE  config.d/haoshoku-fleet\n$SSH_USER", "Include config.d/*\n$SSH_USER"] {
+            for linked in [false, true] {
+                let home = sshReadOnlyHome(text, 0o440, linked)?
+                let before = sshState("$home/.ssh/config")
+                let run = setUpSsh(home, true)
+                // The first line of the config still loads the fragment, which is current now.
+                checkSshGenerated(home, linked)?
+                assert sshState("$home/.ssh/config") == before && run.warnings.len() == 1
+                assert !run.warnings[0].contains("until then") && run.warnings[0].contains("read-only for this user, so it was left alone")
+                assert run.warnings == [sshReadOnlyNote(home, linked, SSH_STAYS_ON)?]
             }
         }
     }
@@ -235,9 +252,30 @@ test "fleetSshReadOnly permissions that are lost during setup never lead to a wr
             assert std.text.join(run.trace, " ") == (if on { SSH_CHECKED } else { SSH_TURNED_ON })
             assert std.sys.Fs.read_text("$home/.ssh/config")? == SSH_USER && sshMode("$home/.ssh/config")? == 0o444
         }
-        let home = sshHome(true)?
-        let run = setUpReadOnly(home, "fragment", 0o440, true)
-        assert sshFailure(run).message.contains("$home/.ssh/config changed after setup read it") && sshSpares("$home/.ssh").is_empty()
-        assert std.sys.Fs.read_text("$home/.ssh/config")? == SSH_USER && sshMode("$home/.ssh/config")? == 0o440
+        // Lost right after the last plan, before the Include is written or only the mode is set.
+        for text in [SSH_USER.clone(), "$SSH_INCLUDE$SSH_USER"] {
+            for linked in [false, true] {
+                for on in [false, true] {
+                    let home = sshReadOnlyHome(text, 0o644, linked)?
+                    let path = "$home/.ssh/config"
+                    let file = std.sys.Fs.resolve(path)?
+                    let inode = std.sys.Fs.lstat(file)?.inode
+                    let run = setUpReadOnly(home, "fragment", 0o440, on)
+                    assert sshMode(file)? == 0o440 && std.sys.Fs.read_text(path)? == text
+                    assert std.sys.Fs.resolve(path)? == file && std.sys.Fs.lstat(file)?.inode == inode
+                    checkSshGenerated(home, linked)?
+                    if text == SSH_USER {
+                        assert sshFailure(run).message.contains("$path changed after setup read it") && run.warnings.is_empty()
+                        continue
+                    }
+                    let behind = if linked { " The file behind it is $file." } else { "" }
+                    assert run.outcome is .Configured && run.warnings ==
+                        ["Skipped $path: it became read-only while setup ran, so its permissions were left alone.$behind"]
+                    // The Include was there already, so the next run has nothing to say.
+                    sshStable(home)?
+                    assert setUpSsh(home, on).warnings.is_empty()
+                }
+            }
+        }
     }
 }
