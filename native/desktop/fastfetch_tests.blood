@@ -47,14 +47,13 @@ test "Fastfetch installs bytes, preserves modes and reruns quietly" {
             let stamp = std.sys.Clock.wall().ns / 1000000
             let bytes: Vec<u8> = [255, 13, 10, 128]
             let old: Vec<u8> = [254, 0, 130]
-            desktopFixture("$root/$FASTFETCH_SOURCE", bytes)?
-            let fresh = modeUnderUmask("$root/mode-reference")?
+            desktopFixture("$root/$FASTFETCH_SOURCE", bytes, 0o644)?
             let priorModes: Vec<u32> = [0o600, 0o640]
             for index in 0..3 {
                 let home = "${fixture.home}-$index"
                 let dest = "$home/$FASTFETCH_PATH"
                 let dir = "$home/.config/fastfetch"
-                let mode = if index == 0 { fresh }
+                let mode = if index == 0 { 0o644 }
                     else { priorModes[index - 1] }
                 if index != 0 { desktopFixture(dest, old, mode)? }
                 let (result, notes, warnings) = runFastfetch(home, root)
@@ -78,6 +77,28 @@ test "Fastfetch installs bytes, preserves modes and reruns quietly" {
                 assert std.sys.Fs.list(dir)?.len() ==
                     (if index == 0 { 1 } else { 4 })
             }
+        }?
+    }
+}
+
+test "Fastfetch gives a dangling link target the packaged mode" {
+    provide { std.sys.Host } {
+        withDesktopFixture(.Empty) { fixture =>
+            let home = fixture.home
+            let dir = "$home/.config/fastfetch"
+            let dest = "$home/$FASTFETCH_PATH"
+            let target = "$home/target"
+            desktopFixture("${fixture.root}/$FASTFETCH_SOURCE", b"packaged", 0o644)?
+            std.sys.Fs.make_dir_all(dir)?
+            std.sys.Fs.symlink(target, dest)?
+            let (result, notes, warnings) = runFastfetch(home, fixture.root)
+            assert result is .Updated && warnings.is_empty()
+            assert notes.len() == 2
+            assert notes[0] == "Configuring Fastfetch..."
+            assert notes[1] == "Fastfetch user config updated."
+            assert std.sys.Fs.read_link(dest)? == target
+            assertDesktopFile(target, b"packaged", 0o644)?
+            assert std.sys.Fs.list(dir)?.len() == 1
         }?
     }
 }
