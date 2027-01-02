@@ -165,6 +165,6 @@ test "Executor preflight command failures and timeouts include safe manual comma
             else { execRunOut(TEST_EXEC_SECRET_OUT, 1, timedOut) }
         })
         let inspMsg = execPreflightDetail(inspRes)
-        assert inspMsg.contains("docker inspect executor-selfhost") && !inspMsg.contains(TEST_EXEC_SECRET_OUT) && !inspMsg.contains(TEST_EXEC_SECRET_ERR)
+        assert inspMsg.contains("docker inspect executor-selfhost --format '{{json .HostConfig.PortBindings}} {{json .State.Running}}'") && !inspMsg.contains(".Config.Env") && !inspMsg.contains(TEST_EXEC_SECRET_OUT) && !inspMsg.contains(TEST_EXEC_SECRET_ERR)
     }
 }
