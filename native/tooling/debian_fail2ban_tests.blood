@@ -1,9 +1,9 @@
 namespace haoshoku_tooling
 
 priv const EXPECTED_SSHD_JAIL: str = "[sshd]\nenabled = true\nport = ssh\nfilter = sshd\nbackend = systemd\nlogpath = /var/log/auth.log\nmaxretry = 5\nbantime = 3600\nfindtime = 600\n"
-priv const CHECK_JAIL: str = "sudo timeout --kill-after=5 60 fail2ban-client -t"
-priv const ENABLE_FAIL2BAN: str = "sudo systemctl enable fail2ban"
-priv const RESTART_FAIL2BAN: str = "sudo systemctl restart fail2ban"
+priv const CHECK_JAIL: str = "sudo -n timeout --kill-after=5 60 fail2ban-client -t"
+priv const ENABLE_FAIL2BAN: str = "sudo -n systemctl enable fail2ban"
+priv const RESTART_FAIL2BAN: str = "sudo -n systemctl restart fail2ban"
 priv const FAIL2BAN_CONFIGURED: str = "Fail2ban was enabled and restarted with the SSH jail. Check it with: sudo fail2ban-client status sshd"
 
 priv struct Fail2banFixtureRun {
@@ -24,12 +24,12 @@ priv fn runFail2banFixture(tmp: str, fixture: RootFixture, files: RootFixtureFil
     let tools: Vec<str> = ["cmp", "stat", "head", "sudo", "chmod", "timeout", "fail2ban-client"]
     let swapped = false
     let result = configureFail2ban(tmp, { tool => tools.contains(tool) }, { argv, options, mode =>
-        assert argv[0] == "sudo" && argv[1] != "-n"
-        if argv[1] == "systemctl" || argv[1] == "timeout" {
+        assert argv[0] == "sudo" && argv[1] == "-n"
+        if argv[2] == "systemctl" || argv[2] == "timeout" {
             let command = std.text.join(argv, " ")
             serviceCalls.push(command.clone())
             assert !options.ignoreInput
-            if argv[1] == "timeout" {
+            if argv[2] == "timeout" {
                 assert command == CHECK_JAIL && options.timeoutMs == 70_000
                 assert options.stdout is .Capture && options.stderr is .Quiet && mode is .OmitCapturedOutput
                 // Inspect the synthetic live file at the moment the syntax check runs.
@@ -39,7 +39,7 @@ priv fn runFail2banFixture(tmp: str, fixture: RootFixture, files: RootFixtureFil
             }
             return haoshoku_runtime.Outcome { code: if command == failingCommand { 1 } else { 0 } }
         }
-        let args = argv[1..].to_vec()
+        let args = argv[2..].to_vec()
         fileCalls.push(args[0].clone())
         if args[0] == "install" && args[1] == "-T" && args[8].starts_with("$tmp/haoshoku-fail2ban-") {
             assert args[8].ends_with("/jail.local") && args[9] == target.pending
@@ -157,6 +157,20 @@ test "Debian Fail2ban refuses existing and broken jail links before changing the
             else { assert !std.sys.Fs.exists(linkTarget)? }
             assertFail2banUnconfirmed(run)
         }
+    }
+}
+
+test "Debian Fail2ban leaves the jail and service untouched when sudo has expired" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let fixture = RootFixture { fault: .Some(.SudoDenied) }
+        let files = rootFixtureFiles(tmp.path(), fixture)?
+        let run = runFail2banFixture(tmp.path(), fixture, files)
+        assert run.result is .Incomplete(_) && run.serviceCalls.is_empty()
+        assert run.fileCalls == ["test", "test"]
+        assert !std.sys.Fs.exists(files.live)? && !std.sys.Fs.exists(files.pending)? && !std.sys.Fs.exists(files.backup)?
+        assertFail2banUnconfirmed(run)
     }
 }
 
