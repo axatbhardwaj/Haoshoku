@@ -1,0 +1,64 @@
+namespace haoshoku_tooling
+
+pub enum InstallerResult {
+    Ok,
+    MissingCurl(str),
+    DownloadFailed(str),
+    RunFailed(str),
+}
+
+/// A curl executable is resolved by the caller. An alternate temporary parent
+/// must be a private directory under a path controlled by the caller.
+pub fn downloadAndRunInstaller(curl: Option<str>, url: str, buildCommand: str -> Vec<str>,
+    env: Option<Vec<str>>,
+    runner: (Vec<str>, haoshoku_runtime.Options) -> haoshoku_runtime.Outcome,
+    tempParent: Option<str> = .None) -> InstallerResult needs { std.sys.Fs } {
+    if !url.starts_with("https://") {
+        return .DownloadFailed("Installer downloads require an HTTPS URL.")
+    }
+    let executable = curl ?? ""
+    if executable.is_empty() {
+        return .MissingCurl("Install curl with your package manager and retry the installer.")
+    }
+    try {
+        let parent = tempParent ?? "/tmp"
+        if tempParent.is_some() {
+            let entry = std.sys.Fs.stat(parent)?
+            if !(entry.kind is .Dir) || (entry.mode & 0o077) != 0 {
+                return .DownloadFailed("The installer temporary parent must be a private directory.")
+            }
+        }
+        let temp = std.r#test.TempDir.new_in(parent, "haoshoku-installer")?
+        defer temp.close()?
+        let directory = std.sys.Fs.stat(temp.path())?
+        if !(directory.kind is .Dir) || (directory.mode & 0o777) != 0o700 {
+            return .DownloadFailed("Could not create a private installer directory.")
+        }
+        let path = temp.join("installer.sh")?
+        {
+            let file = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 0o600)?
+            std.sys.Fs.close(move file)?
+        }
+        let download = haoshoku_shared.runCurl(executable, ["--proto", "=https",
+            "--proto-redir", "=https", "--connect-timeout", "30", "-fsSL", "-o",
+            path.clone(), url.clone()], haoshoku_runtime.Options {
+                env: env.clone(), ignoreInput: true, timeoutMs: 0,
+            }, runner)
+        if !setupStepSucceeded(download) {
+            return .DownloadFailed("Installer download did not complete successfully.")
+        }
+        let script = std.sys.Fs.stat(path)?
+        if !(script.kind is .File) || script.len == 0 || (script.mode & 0o777) != 0o600 {
+            return .DownloadFailed("Installer download must produce a nonempty private file.")
+        }
+        let result = runner(buildCommand(path), haoshoku_runtime.Options {
+            env: env.clone(), timeoutMs: 0, stdout: .Forward, stderr: .Forward,
+        })
+        if !setupStepSucceeded(result) {
+            return .RunFailed("Installer execution failed.")
+        }
+        .Ok
+    } catch {
+        std.sys.IoError { .. } => .DownloadFailed("Could not prepare or clean up the temporary installer."),
+    }
+}
