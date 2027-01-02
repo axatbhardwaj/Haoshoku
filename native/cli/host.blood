@@ -6,6 +6,7 @@ struct Context {
     env: Vec<str>,
     hostname: str,
     os: haoshoku_arguments.Os,
+    policyRoot: str = "/etc",
     linux: bool = true,
     tty: bool = false,
 }
