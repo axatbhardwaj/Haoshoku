@@ -1,0 +1,326 @@
+namespace haoshoku_fleet
+
+priv const FLEET_TEST_HOST: str = "node-a.example.ts.net"
+priv const FLEET_TEST_LISTEN: str = "LISTEN 0 128 127.0.0.1:3773 0.0.0.0:*"
+priv const FLEET_TEST_ENV: Vec<str> = ["HOME=/tmp/synthetic-t3"]
+priv const FLEET_TEST_STATUS: Vec<str> = ["tailscale", "serve", "status", "--json"]
+
+test "T3 operator setup verifies the preference and reports the caller's retry flag" {
+    let calls: Vec<Vec<str>> = []
+    let warnings: Vec<str> = []
+    let expectedPrefs: Vec<str> = ["tailscale", "debug", "prefs"]
+    let stdout = r#"{"OperatorUser":"sample"}"#
+    assert ensureTailscaleOperator("sample", "--tailscale-t3", FLEET_TEST_ENV, { argv, opts =>
+        calls.push(argv.clone())
+        assert opts.env == .Some(FLEET_TEST_ENV) && opts.timeoutMs > 0 && opts.ignoreInput
+        haoshoku_runtime.Outcome { code: 0, stdout: stdout.clone() }
+    }, { warning => warnings.push(warning.clone()) })
+    assert calls == [expectedPrefs.clone()] && warnings.is_empty()
+
+    for old in [r#"{}"#, r#"{"OperatorUser":"previous"}"#] {
+        let steps: Vec<Vec<str>> = []
+        let messages: Vec<str> = []
+        assert ensureTailscaleOperator("sample", "--server-t3-code", [], { argv, _ =>
+            steps.push(argv.clone())
+            haoshoku_runtime.Outcome { code: 0,
+                stdout: if steps.len() == 1 { old.clone() } else { stdout.clone() } }
+        }, { message => messages.push(message.clone()) })
+        assert steps == [expectedPrefs.clone(), ["sudo", "-n", "tailscale", "set", "--operator=sample"], expectedPrefs.clone()]
+        if old.contains("previous") {
+            assert messages.len() == 1 && messages[0].contains("Replacing Tailscale operator")
+        } else { assert messages.is_empty() }
+    }
+
+    for mode in ["sudo failure", "unchanged preference", "invalid preference", "capped preference"] {
+        let steps: Vec<Vec<str>> = []
+        let messages: Vec<str> = []
+        assert !ensureTailscaleOperator("sample", "--server-t3-code", [], { argv, _ =>
+            steps.push(argv.clone())
+            haoshoku_runtime.Outcome { code: if mode == "sudo failure" && steps.len() == 2 { 1 } else { 0 },
+                stdout: if mode == "invalid preference" { r#"{"OperatorUser":null}"# } else { "{}" },
+                stdoutCapped: mode == "capped preference" }
+        }, { message => messages.push(message.clone()) })
+        assert steps.len() == if mode == "unchanged preference" { 3 } else if mode == "sudo failure" { 2 } else { 1 }
+        assert messages.len() == 1 && messages[0].contains("sudo tailscale set --operator=sample")
+        assert messages[0].contains("haoshoku --server-t3-code")
+    }
+}
+
+test "T3 operator setup refuses unsafe users before running commands" {
+    for user in ["", " ", "sample\tuser", "sample\u{00a0}user", "sample\u{0}", "sample\u{007f}", "-sample"] {
+        let calls: Vec<Vec<str>> = []
+        let warnings: Vec<str> = []
+        assert !ensureTailscaleOperator(user, "--server-t3-code", [], { argv, _ =>
+            calls.push(argv.clone())
+            haoshoku_runtime.Outcome { code: 0, stdout: "{}" }
+        }, { msg => warnings.push(msg.clone()) })
+        assert calls.is_empty() && warnings.len() == 1
+    }
+}
+
+priv fn t3TestPort(body: str, owned: Vec<u64>) -> T3PortStatus {
+    checkT3PortAvailable(owned, FLEET_TEST_ENV, { argv, opts =>
+        assert argv == ["ss", "-Hltpn", "sport = :3773"]
+        assert opts.env == .Some(FLEET_TEST_ENV) && opts.timeoutMs > 0
+        haoshoku_runtime.Outcome { code: 0, stdout: body.clone() }
+    })
+}
+
+test "T3 start accepts the service's main and child listeners" {
+    let bind = FLEET_TEST_LISTEN.clone()
+    assert t3TestPort(" \n\t\n", []) is .Free
+    assert t3TestPort("$bind users:((\"sample\",pid=10,fd=3))", [10]) is .Free
+    assert t3TestPort("$bind users:((\"sample parent\",pid=10,fd=3),(\"sample child\",pid=11,fd=4))", [10, 11]) is .Free
+    assert t3TestPort("$bind users:((\"sample child\",pid=11,fd=3))", [10, 11]) is .Free
+}
+
+test "T3 start holds any foreign or unidentifiable listener" {
+    let bind = FLEET_TEST_LISTEN.clone()
+    for (users, expected) in [
+        ("users:((\"sample-other\",pid=12,fd=4))", "sample-other"),
+        ("users:((\"sample-owned\",pid=10,fd=3),(\"sample-other\",pid=12,fd=4))", "sample-other"),
+        ("users:((\"sample-owned\",pid=10,fd=3),(\"bad\",pid=bad,fd=4))", "unidentified process"),
+        ("users:((\"sample-owned\",pid=10,fd=3))\n$bind", "unidentified process"),
+        ("users:((\"sample-owned\",pid=10,fd=3),)", "unidentified process"),
+        ("users:((\"sample-owned\",pid=10,fd=3),(\"unavailable\",fd=4))", "unidentified process"),
+        ("users:()", "unidentified process"),
+        ("", "unidentified process"),
+    ] {
+        let .Occupied { address, processName } = t3TestPort("$bind $users", [10]) else { assert false; return }
+        assert address == "127.0.0.1:3773" && processName == expected
+    }
+}
+
+test "T3 start holds when listener output cannot be verified" {
+    for outcome in [
+        haoshoku_runtime.Outcome { code: 1 },
+        haoshoku_runtime.Outcome { code: 0, timedOut: true },
+        haoshoku_runtime.Outcome { code: 0, stdoutCapped: true },
+        haoshoku_runtime.Outcome { code: 0, stdout: "unexpected non-empty row" },
+    ] {
+        assert checkT3PortAvailable([], [], { _, _ => outcome.clone() }) is .Unconfirmed
+    }
+}
+
+priv fn t3TestFunnel(body: str) -> T3FunnelStatus {
+    checkT3FunnelClosed(FLEET_TEST_ENV, { argv, opts =>
+        assert argv == FLEET_TEST_STATUS && opts.timeoutMs > 0
+        haoshoku_runtime.Outcome { code: 0, stdout: body.clone() }
+    })
+}
+
+priv fn t3WebFunnel(port: u16, proxy: str) -> str {
+    let host = "$FLEET_TEST_HOST:$port"
+    "{\"AllowFunnel\":{\"$host\":true},\"Web\":{\"$host\":{\"Handlers\":{\"/app\":{\"Proxy\":\"$proxy\"}}}}}"
+}
+
+priv fn t3TcpFunnel(port: u16, forward: str, tls: str = "") -> str {
+    let suffix = if tls.is_empty() { "" } else { ",\"TerminateTLS\":\"$tls\"" }
+    "{\"AllowFunnel\":{\"$FLEET_TEST_HOST:$port\":true},\"TCP\":{\"$port\":{\"TCPForward\":\"$forward\"$suffix}}}"
+}
+
+priv fn t3TestForeground(scope: str) -> str {
+    "{\"Foreground\":{\"synthetic-session\":$scope}}"
+}
+
+priv fn assertPublicT3(body: str, port: u16, mode: str) {
+    let .PublicT3 { hostPort, closeCommand } = t3TestFunnel(body) else { assert false; return }
+    assert hostPort == "$FLEET_TEST_HOST:$port" && closeCommand == "tailscale funnel --$mode=$port off"
+}
+
+test "T3 Funnel leaves unrelated Web, raw TCP and static handlers alone" {
+    assert t3TestFunnel("{}") is .Closed
+    assert t3TestFunnel(t3WebFunnel(443, "http://127.0.0.1:6124")) is .Closed
+    assert t3TestFunnel(t3TcpFunnel(8443, "127.0.0.1:6124")) is .Closed
+    assert t3TestFunnel(t3TcpFunnel(8443, "unix:/tmp/synthetic.sock")) is .Closed
+    assert t3TestFunnel(r#"{"AllowFunnel":{"unreadable":false}}"#) is .Closed
+    for handler in [r#"{"Text":"sample"}"#, r#"{"Path":"/tmp/synthetic"}"#, r#"{"Redirect":"https://example.test/"}"#] {
+        assert t3TestFunnel("{\"AllowFunnel\":{\"$FLEET_TEST_HOST:443\":true},\"Web\":{\"$FLEET_TEST_HOST:443\":{\"Handlers\":{\"/\":$handler}}}}") is .Closed
+    }
+}
+
+test "T3 Funnel finds Web proxies by target regardless of scheme, path or scope" {
+    for proxy in [
+        "http://127.0.0.1:3773", "https+insecure://localhost:3773", "http://[::1]:3773/api",
+        "localhost:3773", "3773", "wss://localhost:3773?probe=1", "ws://localhost:3773/",
+        "https://0.0.0.0:3773", "https://[::]:3773", ":3773",
+    ] {
+        assertPublicT3(t3WebFunnel(443, proxy), 443, "https")
+        assertPublicT3(t3TestForeground(t3WebFunnel(8443, proxy)), 8443, "https")
+    }
+}
+
+test "T3 Funnel reports exact raw and TLS-terminated TCP close commands in both scopes" {
+    for target in ["127.0.0.1:3773", "localhost:3773", "tcp://localhost:3773",
+        "[::1]:3773", "0.0.0.0:3773", "[::]:3773", ":3773"] {
+        let plain = t3TcpFunnel(8443, target)
+        let tls = t3TcpFunnel(8443, target, FLEET_TEST_HOST)
+        assertPublicT3(plain, 8443, "tcp")
+        assertPublicT3(tls, 8443, "tls-terminated-tcp")
+        assertPublicT3(t3TestForeground(plain), 8443, "tcp")
+        assertPublicT3(t3TestForeground(tls), 8443, "tls-terminated-tcp")
+    }
+}
+
+test "T3 Funnel recognizes mapped IPv6 and localhost names in Web and TCP targets" {
+    for target in ["[::ffff:127.0.0.1]:3773", "[::ffff:7f00:1]:3773",
+        "[::ffff:0.0.0.0]:3773", "localhost.:3773", "t3.localhost:3773"] {
+        assertPublicT3(t3WebFunnel(443, "http://$target"), 443, "https")
+        assertPublicT3(t3TcpFunnel(8443, target), 8443, "tcp")
+    }
+}
+
+test "T3 Funnel holds unknown hosts only on the T3 target port" {
+    for host in ["127.1", "0", "192.0.2.1"] {
+        assert t3TestFunnel(t3WebFunnel(443, "http://$host:3773")) is .NotConfirmed
+        assert t3TestFunnel(t3TcpFunnel(8443, "$host:3773")) is .NotConfirmed
+    }
+    assert t3TestFunnel(t3WebFunnel(443, "http://192.0.2.1:4788")) is .Closed
+    assert t3TestFunnel(t3TcpFunnel(8443, "192.0.2.1:5432")) is .Closed
+}
+
+test "T3 Funnel confirms public routes before or after unknown entries" {
+    let h = "$FLEET_TEST_HOST:443"
+    let confirmed = "\"$h\":true"
+    let dangling = "\"missing.example.test:8443\":true"
+    let web = "\"Web\":{\"$h\":{\"Handlers\":{\"/\":{\"Proxy\":\"3773\"}}}}"
+    let session = "\"ready\":{\"AllowFunnel\":{$confirmed},$web}"
+    let proxy = "\"/t3\":{\"Proxy\":\"3773\"}"
+    let broken = "\"/broken\":null"
+    let cases: Vec<str> = [
+        "{\"AllowFunnel\":{$dangling,$confirmed},$web}", "{\"AllowFunnel\":{$confirmed,$dangling},$web}",
+        "{\"AllowFunnel\":{$dangling},\"Foreground\":{$session}}",
+        "{\"AllowFunnel\":{$confirmed},$web,\"Foreground\":null}",
+        "{\"Foreground\":{\"broken\":null,$session}}", "{\"Foreground\":{$session,\"broken\":null}}",
+        "{\"AllowFunnel\":{$confirmed},\"TCP\":{\"443\":null},$web}",
+        "{\"AllowFunnel\":{$confirmed},\"TCP\":null,$web}",
+        "{\"AllowFunnel\":{$confirmed},\"Web\":{\"$h\":{\"Handlers\":{$broken,$proxy}}}}",
+        "{\"AllowFunnel\":{$confirmed},\"Web\":{\"$h\":{\"Handlers\":{$proxy,$broken}}}}",
+    ]
+    for body in cases {
+        assertPublicT3(body, 443, "https")
+        let warnings: Vec<str> = []
+        assert !waitForT3Tailscale(443, [], 3, { argv, _ =>
+            assert argv == FLEET_TEST_STATUS
+            haoshoku_runtime.Outcome { code: 0, stdout: body.clone() }
+        }, { _ => assert false }, { _ => assert false }, { msg => warnings.push(msg.clone()) })
+        assert warnings.len() == 1 && warnings[0].contains("tailscale funnel --https=443 off")
+    }
+    assertPublicT3("{\"AllowFunnel\":{$confirmed},\"TCP\":{\"443\":{\"TCPForward\":\"3773\"}},\"Web\":null}", 443, "tcp")
+}
+
+test "T3 Funnel reports unreadable or dangling public entries as unconfirmed" {
+    let h = "$FLEET_TEST_HOST:8443"
+    for body in [
+        "null", "[]", "{", r#"{"Foreground":null}"#, r#"{"AllowFunnel":[]}"#,
+        r#"{"Web":null}"#, r#"{"TCP":[]}"#, r#"{"Foreground":{"session":[]}}"#,
+        "{\"AllowFunnel\":{\"$h\":true}}",
+        "{\"AllowFunnel\":{\"$h\":1}}",
+        "{\"AllowFunnel\":{\"$FLEET_TEST_HOST:0\":true}}",
+        "{\"AllowFunnel\":{\"$FLEET_TEST_HOST:65536\":true}}",
+        "{\"AllowFunnel\":{\"$FLEET_TEST_HOST\":true}}",
+        "{\"AllowFunnel\":{\"$h\":true},\"TCP\":{\"8443\":{\"TCPForward\":7}}}",
+        "{\"AllowFunnel\":{\"$h\":true},\"TCP\":{\"8443\":{\"TCPForward\":\"localhost:3773\",\"TerminateTLS\":true}}}",
+        "{\"AllowFunnel\":{\"$h\":true},\"Web\":{\"$h\":{\"Handlers\":{\"/\":{}}}}}",
+        "{\"AllowFunnel\":{\"$h\":true},\"Web\":{\"$h\":{\"Handlers\":{}}}}",
+        "{\"AllowFunnel\":{\"$h\":true},\"Web\":{\"$h\":{\"Handlers\":{\"/\":{\"Proxy\":false}}}}}",
+        t3WebFunnel(8443, "malformed-target"), t3TcpFunnel(8443, "localhost:not-a-port"),
+        t3TestForeground(t3WebFunnel(8443, "https://localhost:bad")),
+    ] { assert t3TestFunnel(body) is .NotConfirmed }
+    for outcome in [
+        haoshoku_runtime.Outcome { code: 1 },
+        haoshoku_runtime.Outcome { code: 0, timedOut: true },
+        haoshoku_runtime.Outcome { code: 0, stdout: "{}", stdoutCapped: true },
+    ] { assert checkT3FunnelClosed([], { _, _ => outcome.clone() }) is .NotConfirmed }
+}
+
+priv fn t3TestReadyStatus(port: u16) -> str {
+    let otherTcp = if port == 443 { "" } else { "\"443\":{\"HTTPS\":true}," }
+    let otherWeb = if port == 443 { "" } else {
+        "\"$FLEET_TEST_HOST:443\":{\"Handlers\":{\"/\":{\"Proxy\":\"http://localhost:6124\"}}},"
+    }
+    "{\"TCP\":{$otherTcp\"$port\":{\"HTTPS\":true}},\"Web\":{$otherWeb\"$FLEET_TEST_HOST:$port\":{\"Handlers\":{\"/\":{\"Proxy\":\"http://127.0.0.1:3773\"}}}}}"
+}
+
+test "T3 readiness probes the selected HTTPS port with redirects disabled" {
+    for port in [443u16, 8443u16] {
+        let calls: Vec<Vec<str>> = []
+        let notices: Vec<str> = []
+        let url = if port == 443 { "https://$FLEET_TEST_HOST" } else { "https://$FLEET_TEST_HOST:$port" }
+        assert waitForT3Tailscale(port, [], 1, { argv, _ =>
+            calls.push(argv.clone())
+            if argv == FLEET_TEST_STATUS { haoshoku_runtime.Outcome { code: 0, stdout: t3TestReadyStatus(port) } }
+            else if argv[0] == "curl" { haoshoku_runtime.Outcome { code: 0, stdout: "204" } }
+            else { haoshoku_runtime.Outcome { code: 0, stdout: " \n$FLEET_TEST_LISTEN\nLISTEN 0 128 [::1]:3773 [::]:*\n " } }
+        }, { _ => assert false }, { msg => notices.push(msg.clone()) }, { _ => assert false })
+        assert calls == [FLEET_TEST_STATUS,
+            ["curl", "-q", "--proto", "=https", "--max-redirs", "0", "--max-time", "5",
+                "-fsS", "-o", "/dev/null", "-w", "%{http_code}", url.clone()],
+            ["ss", "-Hltn", "sport = :3773"]]
+        assert notices.len() == 1 && notices[0].contains(url)
+    }
+}
+
+test "T3 readiness stops at the first public route without probing or sleeping" {
+    for (body, mode) in [(t3WebFunnel(443, "3773"), "https"), (t3TcpFunnel(443, "localhost:3773"), "tcp")] {
+        let messages: Vec<str> = []
+        let calls: Vec<str> = []
+        assert !waitForT3Tailscale(443, [], 3, { argv, _ =>
+            calls.push(argv[0].clone())
+            haoshoku_runtime.Outcome { code: 0, stdout: body.clone() }
+        }, { _ => assert false }, { _ => assert false }, { msg => messages.push(msg.clone()) })
+        assert calls == ["tailscale"]
+        assert messages.len() == 1 && messages[0].contains("$FLEET_TEST_HOST:443")
+        assert messages[0].contains("tailscale funnel --$mode=443 off")
+    }
+}
+
+test "T3 readiness retries unreadable status, redirects and timeouts" {
+    let calls: Vec<str> = []
+    let delays: Vec<u64> = []
+    assert waitForT3Tailscale(443, [], 4, { argv, _ =>
+        calls.push(argv[0].clone())
+        match calls.len() {
+            1 => haoshoku_runtime.Outcome { code: 0, stdout: "null" },
+            3 => haoshoku_runtime.Outcome { code: 0, stdout: "302" },
+            5 => haoshoku_runtime.Outcome { code: 28, timedOut: true },
+            7 => haoshoku_runtime.Outcome { code: 0, stdout: "200" },
+            8 => haoshoku_runtime.Outcome { code: 0, stdout: FLEET_TEST_LISTEN },
+            _ => haoshoku_runtime.Outcome { code: 0, stdout: t3TestReadyStatus(443) },
+        }
+    }, { ms => delays.push(ms) }, { _ => () }, { _ => assert false })
+    assert calls == ["tailscale", "tailscale", "curl", "tailscale", "curl", "tailscale", "curl", "ss"]
+    assert delays == [2000, 2000, 2000]
+}
+
+test "T3 readiness holds non-loopback or unverified binds and warns if ss is absent" {
+    for outcome in [
+        haoshoku_runtime.Outcome { code: 0, stdout: "LISTEN 0 128 0.0.0.0:3773 0.0.0.0:*" },
+        haoshoku_runtime.Outcome { code: 0, stdout: "LISTEN 0 128 [::]:3773 [::]:*" },
+        haoshoku_runtime.Outcome { code: 0, stdout: "LISTEN 0 128 *:3773 *:*" },
+        haoshoku_runtime.Outcome { code: 0, stdout: "LISTEN 0 128 192.0.2.1:3773 0.0.0.0:*" },
+        haoshoku_runtime.Outcome { code: 0 }, haoshoku_runtime.Outcome { code: 1 },
+        haoshoku_runtime.Outcome { code: 127, stderr: "Cannot execute ss (No such file or directory)" },
+    ] {
+        let warnings: Vec<str> = []
+        let ready = waitForT3Tailscale(443, [], 1, { argv, _ =>
+            if argv == FLEET_TEST_STATUS { haoshoku_runtime.Outcome { code: 0, stdout: t3TestReadyStatus(443) } }
+            else if argv[0] == "curl" { haoshoku_runtime.Outcome { code: 0, stdout: "200" } }
+            else { outcome.clone() }
+        }, { _ => assert false }, { _ => () }, { msg => warnings.push(msg.clone()) })
+        assert ready == (outcome.code == 127)
+        assert warnings.len() == 1 && warnings[0].contains("T3")
+    }
+}
+
+test "T3 readiness bounds attempts while preserving unconfirmed status" {
+    let calls: Vec<str> = []
+    let sleeps: Vec<u64> = []
+    let warnings: Vec<str> = []
+    assert !waitForT3Tailscale(443, [], 75, { argv, _ =>
+        calls.push(argv[0].clone())
+        haoshoku_runtime.Outcome { code: 0, stdout: "null" }
+    }, { n => sleeps.push(n) }, { _ => assert false }, { msg => warnings.push(msg.clone()) })
+    assert calls.len() == 30 && sleeps.len() == 29
+    assert warnings.len() == 1 && warnings[0].contains("not confirmed")
+}

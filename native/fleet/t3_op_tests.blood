@@ -1,0 +1,216 @@
+namespace haoshoku_fleet
+
+priv const FLEET_TEST_TOKEN: str = "SYNTHETIC_T3_ACCOUNT_BYTES"
+priv const FLEET_TEST_OP_DROP: str = "[Service]\nEnvironmentFile=-%h/.config/op/service-account.env\n"
+
+priv fn t3TestOpFile(path: str, body: str, mode: u32 = 0o600)
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.write_text(path, body)?
+    setCliMode(path, mode)?
+}
+
+test "T3 1Password skips non-workers before touching their home" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let home = tmp.join("synthetic-worker")?
+        assert configureT3Op(home, 0, false, { _ => assert false }, { _ => assert false }) is .SkippedNonWorker
+        assert !std.sys.Fs.exists(home)?
+    }
+}
+
+test "T3 1Password preserves the working drop-in for absent or invalid credentials" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let uid = (std.os.current_euid() ?? 0).to_u64()
+        let content = "OP_SERVICE_ACCOUNT_TOKEN=$FLEET_TEST_TOKEN"
+        for scenario in ["absent", "open mode", "special mode", "symlink", "dangling symlink",
+            "directory", "wrong owner", "multi-line", "bad key", "empty token", "NUL",
+            "embedded whitespace", "unicode whitespace", "two trailing newlines", "invalid UTF-8"] {
+            let home = tmp.join(scenario)?
+            std.sys.Fs.make_dir_all("$home/.config/op")?
+            let dropDir = "$home/.config/systemd/user/t3code.service.d"
+            std.sys.Fs.make_dir_all(dropDir)?
+            let drop = "$dropDir/haoshoku-op.conf"
+            t3TestOpFile(drop, FLEET_TEST_OP_DROP)?
+            let before = std.sys.Fs.lstat(drop)?
+            let path = "$home/.config/op/service-account.env"
+            match scenario {
+                "open mode" => { t3TestOpFile(path, content, 0o644)? },
+                "special mode" => { t3TestOpFile(path, content, 0o4600)? },
+                "symlink" => {
+                    t3TestOpFile("$home/fixture.env", content)?
+                    std.sys.Fs.symlink("$home/fixture.env", path)?
+                },
+                "dangling symlink" => { std.sys.Fs.symlink("$home/missing.env", path)? },
+                "directory" => { std.sys.Fs.make_dir_all(path)? },
+                "wrong owner" => { t3TestOpFile(path, content)? },
+                "multi-line" => { t3TestOpFile(path, "$content\nEXTRA=example")? },
+                "bad key" => { t3TestOpFile(path, "OTHER=$FLEET_TEST_TOKEN")? },
+                "empty token" => { t3TestOpFile(path, "OP_SERVICE_ACCOUNT_TOKEN=\n")? },
+                "NUL" => { t3TestOpFile(path, "$content\u{0}")? },
+                "embedded whitespace" => { t3TestOpFile(path, "$content rest")? },
+                "unicode whitespace" => { t3TestOpFile(path, "$content\u{00a0}rest")? },
+                "two trailing newlines" => { t3TestOpFile(path, "$content\n\n")? },
+                "invalid UTF-8" => { std.sys.Fs.write(path, [255])?; setCliMode(path, 0o600)? },
+                _ => (),
+            }
+            let suppliedUid = if scenario == "wrong owner" { uid + 1 } else { uid }
+            let status = checkOpEnvironment(home, suppliedUid)
+            assert if scenario == "absent" { status is .Absent } else { status is .Invalid }
+            let notes: Vec<str> = []
+            let errors: Vec<str> = []
+            let result = configureT3Op(home, suppliedUid, true, { message => notes.push(message.clone()) },
+                { message => errors.push(message.clone()) })
+            assert if scenario == "absent" { result is .SkippedAbsent && errors.is_empty() }
+                else { result is .SkippedInvalid && errors.len() == 1 }
+            let infoText = std.text.join(notes, "\n")
+            let warningText = std.text.join(errors, "\n")
+            let guidance = "$infoText\n$warningText"
+            assert guidance.contains("~/.config/op/service-account.env") && guidance.contains("0600")
+            assert guidance.contains("OP_SERVICE_ACCOUNT_TOKEN=<token>") && !guidance.contains(FLEET_TEST_TOKEN)
+            assert std.sys.Fs.read_text(drop)? == FLEET_TEST_OP_DROP
+            assert std.sys.Fs.lstat(drop)?.file_id() == before.file_id()
+            assert std.sys.Fs.list(dropDir)?.len() == 1
+        }
+    }
+}
+
+test "T3 1Password writes only the drop-in and keeps it on an unchanged rerun" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let home = tmp.path()
+        let uid = (std.os.current_euid() ?? 0).to_u64()
+        std.sys.Fs.make_dir_all("$home/.config/op")?
+        let path = "$home/.config/op/service-account.env"
+        let content = "OP_SERVICE_ACCOUNT_TOKEN=$FLEET_TEST_TOKEN"
+        t3TestOpFile(path, content)?
+        assert checkOpEnvironment(home, uid) is .Valid
+        let notes: Vec<str> = []
+        let .Configured(changed) = configureT3Op(home, uid, true, { msg => notes.push(msg.clone()) },
+            { _ => assert false }) else { assert false; return }
+        assert changed
+        let drop = "$home/.config/systemd/user/t3code.service.d/haoshoku-op.conf"
+        let before = std.sys.Fs.lstat(drop)?
+        t3TestOpFile(path, "$content\n")?
+        assert checkOpEnvironment(home, uid) is .Valid
+        let .Configured(changedAgain) = configureT3Op(home, uid, true, { msg => notes.push(msg.clone()) },
+            { _ => assert false }) else { assert false; return }
+        assert !changedAgain && std.sys.Fs.lstat(drop)?.file_id() == before.file_id()
+        assert std.sys.Fs.read_text(drop)? == FLEET_TEST_OP_DROP
+        assert std.sys.Fs.read_text(path)? == "$content\n"
+        assert !std.text.join(notes, "\n").contains(FLEET_TEST_TOKEN)
+    }
+}
+
+priv fn t3TestOpBackup(folder: str, original: str, notes: Vec<str>)
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let backup = for entry in std.sys.Fs.list(folder)? {
+        if entry.name.starts_with("haoshoku-op.conf.bak.") { break "$folder/${entry.name}" }
+    } else { "" }
+    assert !backup.is_empty() && !backup.ends_with(".conf")
+    assert std.sys.Fs.read(backup)? == std.bytes.of_str(original)
+    assert std.sys.Fs.lstat(backup)?.mode.to_u32() & 0o7777 == 0o600
+    assert std.text.join(notes, "\n").contains(backup)
+}
+
+priv fn t3TestOpLinked(original: str, mode: u32, expected: Option<bool>)
+    needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.os.Libc } fails { std.sys.IoError } {
+    let tmp = std.r#test.TempDir.new()?
+    defer tmp.close()?
+    let home = tmp.path()
+    let uid = (std.os.current_euid() ?? 0).to_u64()
+    std.sys.Fs.make_dir_all("$home/.config/op")?
+    t3TestOpFile("$home/.config/op/service-account.env", "OP_SERVICE_ACCOUNT_TOKEN=$FLEET_TEST_TOKEN")?
+    let folder = "$home/.config/systemd/user/t3code.service.d"
+    std.sys.Fs.make_dir_all(folder)?
+    let target = "$home/prior.conf"
+    t3TestOpFile(target, original, mode)?
+    let drop = "$folder/haoshoku-op.conf"
+    std.sys.Fs.symlink(target, drop)?
+    let linkBefore = std.sys.Fs.lstat(drop)?.file_id()
+    let targetBefore = std.sys.Fs.lstat(target)?.file_id()
+    let notes: Vec<str> = []
+    let warnings: Vec<str> = []
+    let result = configureT3Op(home, uid, true, { msg => notes.push(msg.clone()) }, { msg => warnings.push(msg.clone()) })
+    let infoText = std.text.join(notes, "\n")
+    if expected is .Some(changed) {
+        let .Configured(actual) = result else { assert false; return }
+        assert actual == changed && warnings.is_empty()
+    } else {
+        assert result is .Held && warnings.len() == 1
+        assert warnings[0].contains(drop) && warnings[0].contains(target)
+    }
+    assert !infoText.contains(FLEET_TEST_TOKEN) && !std.text.join(warnings, "\n").contains(FLEET_TEST_TOKEN)
+    assert std.sys.Fs.read_link(drop)? == target && std.sys.Fs.lstat(drop)?.file_id() == linkBefore
+    assert std.sys.Fs.lstat(target)?.mode.to_u32() & 0o7777 == mode
+    if expected == .Some(true) {
+        assert std.sys.Fs.read(target)? == std.bytes.of_str(FLEET_TEST_OP_DROP)
+        assert infoText.contains(drop) && infoText.contains(target)
+        t3TestOpBackup(folder, original, notes)?
+    } else {
+        assert std.sys.Fs.read(target)? == std.bytes.of_str(original) && std.sys.Fs.lstat(target)?.file_id() == targetBefore
+        assert std.sys.Fs.list(folder)?.len() == 1 && notes.len() == 1 && notes[0].contains("Token rotation")
+    }
+}
+
+test "T3 1Password leaves an identical linked drop-in untouched" {
+    provide { std.sys.Host, std.os.Libc } { t3TestOpLinked(FLEET_TEST_OP_DROP, 0o600, .Some(false))? }
+}
+
+test "T3 1Password updates a linked drop-in and reports its target and backup" {
+    provide { std.sys.Host, std.os.Libc } { t3TestOpLinked("[Service]\n# Previous\n", 0o600, .Some(true))? }
+}
+
+test "T3 1Password holds a read-only link target and names both paths" {
+    provide { std.sys.Host, std.os.Libc } { t3TestOpLinked("[Service]\n# Previous\n", 0o444, .None)? }
+}
+
+test "T3 1Password reports a private drop-in backup and warns once for split hard links" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let home = tmp.path()
+        let uid = (std.os.current_euid() ?? 0).to_u64()
+        std.sys.Fs.make_dir_all("$home/.config/op")?
+        t3TestOpFile("$home/.config/op/service-account.env", "OP_SERVICE_ACCOUNT_TOKEN=$FLEET_TEST_TOKEN")?
+        let folder = "$home/.config/systemd/user/t3code.service.d"
+        std.sys.Fs.make_dir_all(folder)?
+        let prior = "[Service]\n# Previous\n"
+        let drop = "$folder/haoshoku-op.conf"
+        let alias = "$home/other-drop-in"
+        t3TestOpFile(drop, prior)?
+        std.sys.Fs.link_os(std.path.OsPath.from_str(drop), std.path.OsPath.from_str(alias))?
+        let notes: Vec<str> = []
+        let warnings: Vec<str> = []
+        let .Configured(changed) = configureT3Op(home, uid, true, { msg => notes.push(msg.clone()) },
+            { msg => warnings.push(msg.clone()) }) else { assert false; return }
+        assert changed && std.sys.Fs.read_text(drop)? == FLEET_TEST_OP_DROP && std.sys.Fs.read_text(alias)? == prior
+        assert std.sys.Fs.lstat(drop)?.mode.to_u32() & 0o7777 == 0o600
+        assert warnings.len() == 1 && warnings[0].contains("hard links")
+        assert !warnings[0].contains(FLEET_TEST_TOKEN) && !std.text.join(notes, "\n").contains(FLEET_TEST_TOKEN)
+        t3TestOpBackup(folder, prior, notes)?
+        let .Configured(again) = configureT3Op(home, uid, true, { msg => notes.push(msg.clone()) },
+            { msg => warnings.push(msg.clone()) }) else { assert false; return }
+        assert !again && warnings.len() == 1
+    }
+}
+
+test "T3 1Password bounds the credential file to 65536 bytes" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let home = tmp.path()
+        let uid = (std.os.current_euid() ?? 0).to_u64()
+        std.sys.Fs.make_dir_all("$home/.config/op")?
+        let path = "$home/.config/op/service-account.env"
+        let prefix = "OP_SERVICE_ACCOUNT_TOKEN="
+        let boundary = "$prefix${"a".repeat(65536 - prefix.len())}"
+        t3TestOpFile(path, boundary)?
+        assert checkOpEnvironment(home, uid) is .Valid
+        t3TestOpFile(path, "$boundary\n")?
+        assert checkOpEnvironment(home, uid) is .Invalid
+    }
+}
