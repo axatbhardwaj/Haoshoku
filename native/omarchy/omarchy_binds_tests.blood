@@ -1,0 +1,437 @@
+namespace haoshoku_omarchy
+
+priv const BINDINGS_FILE: str = "configs/omarchy/haoshoku/bindings.lua"
+priv const WORKSPACES_FILE: str = "configs/omarchy/haoshoku/workspaces.lua"
+
+priv struct OverlayBindOp { isBind: bool, chord: str, offset: u64 }
+
+priv fn canonicalBindChord(chord: str) -> str {
+    let parts = [part.clone() for part in chord.replace(",", " ").replace("+", " ").split(" ") if !part.is_empty()]
+    assert !parts.is_empty()
+    let ordered: Vec<str> = []
+    for modifier in ["SUPER", "CTRL", "SHIFT", "ALT"] {
+        for i in 0..(parts.len() - 1) {
+            if parts[i] == modifier { ordered.push(modifier.clone()) }
+        }
+    }
+    assert ordered.len() + 1 == parts.len()
+    ordered.push(parts[parts.len() - 1].clone())
+    std.text.join(ordered, " + ")
+}
+
+priv fn mappedKey(name: str, keys: Vec<(str, str)>) -> str {
+    for (symbol, key) in keys { if symbol == name { return key.clone() } }
+    name.clone()
+}
+
+priv fn bindKeyLocals(code: str, keyMap: Vec<(str, str)>) -> Vec<(str, str)> {
+    let locals: Vec<(str, str)> = []
+    for line in code.split("\n") {
+        let parts = std.text.trim(line).split("=")
+        if parts.len() != 2 || !parts[0].starts_with("local ") { continue }
+        let rhs = std.text.trim(parts[1])
+        if !rhs.starts_with("keyboard.key(") { continue }
+        let .Some(key) = doctorLuaString(rhs, doctorSkipLuaSpace(rhs, 13)) else { continue }
+        locals.push((std.text.trim(parts[0][6..parts[0].len()]).clone(), mappedKey(rhs[key.bodyStart..key.bodyEnd].clone(), keyMap)))
+    }
+    locals
+}
+
+// Offsets refer to comment-free Lua. A rebind takes two consecutive positions.
+priv fn parseOverlayBindOps(source: str, keyMap: Vec<(str, str)> = []) -> Vec<OverlayBindOp> {
+    let code = doctorLuaCode(source)
+    let locals = bindKeyLocals(code, keyMap)
+    let ops: Vec<OverlayBindOp> = []
+    let i: u64 = 0
+    while i < code.len() {
+        if doctorLuaString(code, i) is .Some(literal) { i = literal.end; continue }
+        let start = i
+        i += 1
+        if start > 0 && (doctorLuaWordByte(code.byte(start - 1)) || code.byte(start - 1) == 46) { continue }
+        let api = if code.matches_at(start, "hl.unbind") { "hl.unbind" }
+            else if code.matches_at(start, "o.rebind") { "o.rebind" }
+            else if code.matches_at(start, "o.bind") { "o.bind" } else { continue }
+        let open = doctorSkipLuaSpace(code, start + api.len())
+        if !code.matches_at(open, "(") { continue }
+        i = doctorSkipLuaSpace(code, open + 1)
+        let value = ""
+        loop {
+            let lookup = code.matches_at(i, "keyboard.key(")
+            if lookup { i = doctorSkipLuaSpace(code, i + 13) }
+            if doctorLuaString(code, i) is .Some(term) {
+                let text = code[term.bodyStart..term.bodyEnd].clone()
+                value.push(if lookup { mappedKey(text, keyMap) } else { text.clone() })
+                i = doctorSkipLuaSpace(code, term.end)
+                if lookup { assert code.matches_at(i, ")"); i = doctorSkipLuaSpace(code, i + 1) }
+            } else {
+                let end = std.text.skip_bytes(code, i, { byte => doctorLuaWordByte(byte) })
+                assert end > i
+                value.push(mappedKey(code[i..end].clone(), locals))
+                i = doctorSkipLuaSpace(code, end)
+            }
+            if !code.matches_at(i, "..") { break }
+            i = doctorSkipLuaSpace(code, i + 2)
+        }
+        let chord = canonicalBindChord(value)
+        if api != "o.bind" { ops.push(OverlayBindOp { isBind: false, chord: chord.clone(), offset: start }) }
+        if api != "hl.unbind" {
+            ops.push(OverlayBindOp { isBind: true, chord, offset: if api == "o.rebind" { start + 1 } else { start } })
+        }
+    }
+    ops
+}
+
+priv fn bindTypes(ops: Vec<OverlayBindOp>, chord: str) -> Vec<bool> {
+    [op.isBind for op in ops if op.chord == chord]
+}
+
+test "overlay reader resolves local and direct layout keys in ordered calls" {
+    let ops = parseOverlayBindOps(r#"local slash = keyboard.key("SLASH")
+-- o.bind("SUPER + A")
+o.rebind(
+    'SHIFT + SUPER + ' .. slash, "action -- label")
+hl.unbind("SUPER + SHIFT + " .. keyboard.key('SLASH'))
+"#, [("SLASH", "code:61")])
+    assert canonicalBindChord("ALT SHIFT CTRL SUPER, E") == "SUPER + CTRL + SHIFT + ALT + E"
+    assert ops.len() == 3 && ops[0].offset < ops[1].offset && ops[1].offset < ops[2].offset
+    assert bindTypes(ops, "SUPER + SHIFT + code:61") == [false, true, false]
+}
+
+priv struct OverlaySwap {
+    owner: str, taken: str, chord: str, previous: str, dispatcher: str, arg: str, reason: str,
+    moved: str = "", action: str = "", target: str = "", redacted: bool = false, fields: u64 = 0,
+}
+
+priv fn swapText(row: std.json.Cursor, key: str) -> str fails { std.json.Bad } {
+    let .Some(field) = row.get_field(key)? else { assert false; return "" }
+    field.as_str()?
+}
+
+priv fn shippedSwaps() -> Vec<OverlaySwap> needs { std.sys.Fs } fails { std.Malformed, std.sys.IoError, std.json.Bad } {
+    let document = std.json.Cursor.new(std.sys.Fs.read_text("../$DOCTOR_SWAP_REGISTRY")?)
+    let .Some(root) = document.next_doc()? else { assert false; return [] }
+    assert document.at_end() && root.get_field("schema_version")? is .Some(version) && version.as_f64()? == 2.0
+    let .Some(rows) = root.get_field("swaps")? else { assert false; return [] }
+    let swaps: Vec<OverlaySwap> = []
+    while rows.next_elem()? is .Some(row) {
+        let call = swapText(row, "hl_unbind")?
+        assert call.starts_with("hl.unbind(\"") && call.ends_with("\")")
+        let swap = OverlaySwap {
+            owner: swapText(row, "config_file")?, taken: swapText(row, "key_combination_taken")?,
+            chord: call[11..call.len() - 2].clone(), previous: swapText(row, "previous_binding")?,
+            dispatcher: swapText(row, "moved_from_dispatcher")?, arg: swapText(row, "moved_from_arg")?,
+            reason: swapText(row, "reason")?,
+        }
+        assert canonicalBindChord(swap.chord) == canonicalBindChord(swap.taken)
+        if row.get_field("previous_binding_redacted")? is .Some(flag) { swap.redacted = flag.as_bool()? }
+        if row.get_field("moved_to")? is .Some(dest) {
+            swap.moved = canonicalBindChord(dest.as_str()?)
+            swap.action = swapText(row, "moved_to_dispatcher")?
+            swap.target = swapText(row, "moved_to_arg")?
+        } else {
+            assert row.get_field("moved_to_dispatcher")?.is_none() && row.get_field("moved_to_arg")?.is_none()
+        }
+        let fields = row
+        while fields.next_field()? is .Some(_) { swap.fields += 1 }
+        swaps.push(swap)
+    }
+    assert !swaps.is_empty()
+    swaps
+}
+
+priv fn swapFor(swaps: Vec<OverlaySwap>, chord: str) -> OverlaySwap {
+    let matches = [swap.clone() for swap in swaps if swap.chord == chord]
+    assert matches.len() == 1
+    matches[0].clone()
+}
+
+priv fn shippedCode(path: str) -> str needs { std.sys.Fs } fails { std.Malformed, std.sys.IoError } {
+    doctorLuaCode(std.sys.Fs.read_text("../$path")?)
+}
+
+test "shipped bindings retain stock swap literals and declarative overrides" {
+    provide { std.sys.Host } {
+        let swaps = shippedSwaps()?
+        let code = shippedCode(BINDINGS_FILE)?
+        let ops = parseOverlayBindOps("$code\n${shippedCode(WORKSPACES_FILE)?}")
+        assert code.contains(r#"o.bind("SUPER + E", "File manager", { omarchy = "files" })"#)
+        assert code.contains(r#"o.bind("SUPER + Z", "Zed", { launch = "zeditor --new" })"#)
+        assert code.contains(r#"o.rebind("SUPER + SHIFT + D", "Docker", { tui = "lazydocker" })"#)
+        assert code.contains(r#"o.rebind("SUPER + SHIFT + W", "Typora", { launch = "typora --enable-wayland-ime" })"#)
+        let close = swapFor(swaps, "SUPER + W")
+        assert close.owner == BINDINGS_FILE && close.taken == "SUPER, W" && close.fields == 7
+        assert close.previous == "bindd = SUPER, W, Close window, killactive" && close.reason == "deleted_by_user"
+        assert close.dispatcher == "killactive" && close.arg == ""
+        for (key, label, action, arg) in [
+            ("F", "File manager", "omarchy", "files"), ("D", "Docker", "tui", "omarchy-launch-docker-tui"),
+            ("W", "Omawrite", "launch", "omawrite"),
+        ] {
+            let chord = "SUPER + SHIFT + $key"
+            let swap = swapFor(swaps, chord)
+            assert swap.owner == BINDINGS_FILE && swap.dispatcher == action && swap.arg == arg
+            assert swap.previous == "o.bind(\"$chord\", \"$label\", { $action = \"$arg\" })"
+            if key == "F" { assert swap.reason == "deleted_by_user" }
+            else { assert swap.reason == "reclaimed_by_overlay" && !code.contains("hl.unbind(\"$chord\")") }
+        }
+        for key in ["X", "ALT + A", "ALT + E", "ALT + X"] {
+            let chord = "SUPER + SHIFT + $key"
+            let swap = swapFor(swaps, chord)
+            assert swap.owner == BINDINGS_FILE && swap.reason == "deleted_by_user" && bindTypes(ops, chord) == [false]
+        }
+        let email = swapFor(swaps, "SUPER + SHIFT + ALT + E")
+        assert email.redacted && email.taken == "ALT SHIFT SUPER, E" && email.dispatcher == "webapp" && email.arg == "<removed>"
+        assert email.previous == r#"o.bind("SUPER + SHIFT + ALT + E", "New email", { webapp = "<removed>" })"#
+    }
+}
+
+test "stock shortcuts and retired overlay slots stay untouched" {
+    provide { std.sys.Host } {
+        let bindings = std.sys.Fs.read_text("../$BINDINGS_FILE")?
+        let workspaces = std.sys.Fs.read_text("../$WORKSPACES_FILE")?
+        let ops = parseOverlayBindOps(bindings)
+        let swaps = shippedSwaps()?
+        for key in ["RETURN", "SHIFT + RETURN", "SHIFT + B", "SHIFT + ALT + B", "SHIFT + ALT + F", "SHIFT + ALT + M", "P"] {
+            let chord = "SUPER + $key"
+            for swap in swaps { assert canonicalBindChord(swap.chord) != chord }
+            assert bindTypes(ops, chord).is_empty()
+        }
+        for key in ["Q", "CTRL + SHIFT + P", "F", "J", "SHIFT + T", "N", "Y", "R", "CTRL + SHIFT + F", "CTRL + SHIFT + J"] {
+            assert bindTypes(ops, "SUPER + $key").is_empty()
+        }
+        assert bindings.contains(r#"require("default.hypr.keyboard")"#) && bindings.contains(r#"keyboard.key("SLASH")"#)
+        assert !bindings.contains("voa_desk") && !workspaces.contains("voa_desk")
+        assert !std.sys.Fs.exists("../configs/omarchy/haoshoku/voa_desk.lua")?
+        assert bindTypes(ops, "SUPER + V").is_empty() && bindTypes(parseOverlayBindOps(workspaces), "SUPER + V").is_empty()
+    }
+}
+
+test "workspace reclaims preserve stock actions number keys and Maps stash" {
+    provide { std.sys.Host } {
+        let code = shippedCode(WORKSPACES_FILE)?
+        let swaps = shippedSwaps()?
+        for (key, previous) in [
+            ("O", r#"o.bind("SUPER + O", "Pop window out (float & pin)", "omarchy-hyprland-window-pop")"#),
+            ("M", r#"o.bind("SUPER + M", "Minimize window to the dock", "omarchy-hyprland-window-minimize")"#),
+            ("G", r#"o.bind("SUPER + G", "Toggle window grouping", hl.dsp.group.toggle())"#),
+            ("S", r#"o.bind("SUPER + S", "Toggle scratchpad", hl.dsp.workspace.toggle_special("scratchpad"))"#),
+            ("ALT + S", r#"o.bind("SUPER + ALT + S", "Move window to scratchpad", hl.dsp.window.move({ workspace = "special:scratchpad", follow = false }))"#),
+            ("SHIFT + S", r#"o.bind("SUPER + SHIFT + S", "Google Maps", { webapp = "https://maps.google.com/", focus = true })"#),
+            ("L", r#"o.bind("SUPER + L", "Cycle workspace layout", "omarchy-hyprland-workspace-layout-toggle")"#),
+            ("F", r#"o.bind("SUPER + F", "Full screen", hl.dsp.window.fullscreen({ mode = "fullscreen" }))"#),
+            ("J", r#"o.bind("SUPER + J", "Toggle window split", hl.dsp.layout("togglesplit"))"#),
+            ("SHIFT + T", r#"o.bind("SUPER + SHIFT + T", "Activity", { tui = "btop" })"#),
+        ] {
+            let chord = "SUPER + $key"
+            let swap = swapFor(swaps, chord)
+            assert swap.owner == WORKSPACES_FILE && swap.previous == previous && code.contains("o.rebind(\"$chord\"")
+        }
+        let stash = swapFor(swaps, "SUPER + SHIFT + S")
+        assert stash.fields == 7 && stash.taken == "SUPER SHIFT, S" && stash.reason == "superseded_by_workspace_toggle"
+        assert stash.dispatcher == "webapp" && stash.arg == "https://maps.google.com/"
+        assert code.contains(r#"o.rebind("SUPER + SHIFT + S", "Stash focused window", hl.dsp.window.move({ workspace = "special:stash", follow = false }))"#)
+        let numbers: u64 = 0
+        for swap in swaps {
+            assert canonicalBindChord(swap.chord) != "SUPER + I"
+            if std.text.lower(swap.chord).contains("code:") { numbers += 1 }
+        }
+        assert numbers == 7
+        for slot in 1..=7 {
+            let key = slot + 9
+            let swap = swapFor(swaps, "SUPER + code:$key")
+            assert swap.owner == WORKSPACES_FILE && swap.taken == "SUPER, code:$key" && swap.fields == 7
+            assert swap.dispatcher == "workspace" && swap.arg == "$slot" && swap.reason == "reclaimed_by_overlay"
+            assert swap.previous == r#"o.bind("SUPER + " .. key, "Switch to workspace " .. workspace, o.workspaces.focus(workspace))"#
+            assert code.contains("o.rebind(\"SUPER + code:$key\"")
+        }
+        assert bindTypes(parseOverlayBindOps(code), "SUPER + I").is_empty()
+        assert bindTypes(parseOverlayBindOps(shippedCode(BINDINGS_FILE)?), "SUPER + I").is_empty()
+    }
+}
+
+test "streaming shortcuts keep video opaque and leave scaling to monitors" {
+    provide { std.sys.Host } {
+        let source = std.sys.Fs.read_text("../$WORKSPACES_FILE")?
+        let code = doctorLuaCode(source)
+        let ops = parseOverlayBindOps(code)
+        for key in ["R", "CTRL + SHIFT + J", "CTRL + SHIFT + F"] { assert bindTypes(ops, "SUPER + $key") == [true] }
+        for key in ["J", "F", "SHIFT + T"] { assert bindTypes(ops, "SUPER + $key") == [false, true] }
+        for key in ["Y", "N"] { assert bindTypes(ops, "SUPER + $key").is_empty() }
+        assert code.contains(r#"o.bind("SUPER + R", "Re:ANIME overlay", M.overlay("reanime"))"#)
+        assert code.contains(r#"o.rebind("SUPER + F", "FanCode overlay", M.overlay("fancode"))"#)
+        for retired in ["special:youtube", "special:netflix", "special:crunchyroll", "special:x", "GDK_SCALE",
+            "brave-youtube.com__-Default", "brave-www.netflix.com__-Default", "brave-www.crunchyroll.com__-Default",
+            "brave-x.com__-Default"] { assert !source.contains(retired) }
+        let glass = code.find(r#"o.window("^brave-.*__-Default$", { opacity = "0.88 override 0.84 override" })"#)?
+        let opaque = code.find(r#"o.window("^(brave-www\\.jiohotstar\\.com__-Default|brave-reanime\\.to__home-Default|brave-www\\.fancode\\.com__-Default|brave-www\\.twitch\\.tv__-Default)$", { opacity = "1 override 1 override" })"#)?
+        assert glass < opaque
+    }
+}
+
+priv fn operationOffset(ops: Vec<OverlayBindOp>, chord: str, bind: bool) -> u64 {
+    for op in ops { if op.isBind == bind && op.chord == chord { return op.offset } }
+    assert false
+    0
+}
+
+test "swap schema routes relocations to matching overlay dispatchers" {
+    provide { std.sys.Host } {
+        let bindings = shippedCode(BINDINGS_FILE)?
+        let workspaces = shippedCode(WORKSPACES_FILE)?
+        let reasons = ["workspace_collision", "modifier_reordering", "displaced_by_app_launcher",
+            "displaced_by_workspace_toggle", "deleted_by_user", "reclaimed_by_overlay",
+            "relocated_to_different_key", "superseded_by_workspace_toggle"]
+        for swap in shippedSwaps()? {
+            assert swap.owner == BINDINGS_FILE || swap.owner == WORKSPACES_FILE
+            assert (for reason in reasons { if reason == swap.reason { break true } } else { false })
+            if swap.moved.is_empty() { continue }
+            let code = if swap.owner == BINDINGS_FILE { bindings } else { workspaces }
+            let start = operationOffset(parseOverlayBindOps(code), swap.moved, true)
+            let end = if start + 400 < code.len() { start + 400 } else { code.len() }
+            let target = swap.target
+            let expected = match swap.action {
+                "exec" => target.clone(),
+                "fullscreen" => "hl.dsp.window.fullscreen",
+                "layoutmsg" => "hl.dsp.layout(\"$target\")",
+                "togglegroup" => "hl.dsp.group.toggle()",
+                "togglefloating" => r#"hl.dsp.window.float({ action = "toggle" })"#,
+                "togglespecialworkspace" => "hl.dsp.workspace.toggle_special(\"$target\")",
+                "killactive" => "hl.dsp.window.close()",
+                _ => { assert false; "" },
+            }
+            assert code[start..end].contains(expected)
+        }
+    }
+}
+
+test "owner unbinds precede relocated and reclaimed replacements" {
+    provide { std.sys.Host } {
+        let bindings = parseOverlayBindOps(shippedCode(BINDINGS_FILE)?)
+        let workspaces = parseOverlayBindOps(shippedCode(WORKSPACES_FILE)?)
+        for swap in shippedSwaps()? {
+            let local = swap.owner == BINDINGS_FILE
+            let ops = if local { bindings } else { workspaces }
+            let chord = canonicalBindChord(swap.chord)
+            let start = operationOffset(ops, chord, false)
+            if !swap.moved.is_empty() { assert operationOffset(ops, swap.moved, true) > start }
+            if swap.reason == "reclaimed_by_overlay" || swap.reason == "superseded_by_workspace_toggle" {
+                if local && bindTypes(workspaces, chord) == [true] { continue }
+                assert operationOffset(ops, chord, true) > start
+            }
+        }
+    }
+}
+
+test "overlay load order avoids duplicates and preserves workspace ownership" {
+    provide { std.sys.Host } {
+        let first = shippedCode(BINDINGS_FILE)?
+        let last = shippedCode(WORKSPACES_FILE)?
+        let active: Map<str, bool> = Map.new()
+        let count: u64 = 0
+        for op in parseOverlayBindOps("$first\n$last") {
+            let bound = active.lookup(op.chord) ?? false
+            if op.isBind { assert !bound; count += 1 } else if bound { count -= 1 }
+            active.insert(op.chord.clone(), op.isBind)
+        }
+        assert count > 20
+        let reversed: Map<str, bool> = Map.new()
+        for op in parseOverlayBindOps("$last\n$first") { reversed.insert(op.chord.clone(), op.isBind) }
+        let bindings = parseOverlayBindOps(first)
+        let reclaimed: Set<str> = Set.new()
+        for op in parseOverlayBindOps(last) {
+            if !op.isBind { continue }
+            let types = bindTypes(bindings, op.chord)
+            if !(for bind in types { if !bind { break true } } else { false }) { continue }
+            for bind in types { assert !bind }
+            reclaimed.insert(op.chord.clone())
+            assert active.lookup(op.chord) == .Some(true) && reversed.lookup(op.chord) == .Some(false)
+        }
+        assert reclaimed.contains("SUPER + SHIFT + G")
+    }
+}
+
+test "password unbind follows US and German slash layouts" {
+    provide { std.sys.Host } {
+        let source = shippedCode(BINDINGS_FILE)?
+        let german: Vec<(str, str)> = [("SLASH", "code:61")]
+        assert bindTypes(parseOverlayBindOps(source), "SUPER + SHIFT + SLASH") == [false]
+        assert bindTypes(parseOverlayBindOps(source, german), "SUPER + SHIFT + code:61") == [false]
+        let literal = parseOverlayBindOps(r#"hl.unbind("SUPER + SHIFT + SLASH")"#, german)
+        assert bindTypes(literal, "SUPER + SHIFT + code:61").is_empty()
+    }
+}
+
+priv fn suppressed(ops: Vec<OverlayBindOp>, chord: str) -> bool {
+    let types = bindTypes(ops, chord)
+    for bind in types { if bind { return false } }
+    !types.is_empty()
+}
+
+test "deleted shortcuts stay suppressed across both overlays" {
+    provide { std.sys.Host } {
+        let code = "${shippedCode(BINDINGS_FILE)?}\n${shippedCode(WORKSPACES_FILE)?}"
+        let ops = parseOverlayBindOps(code)
+        let mutated = parseOverlayBindOps("$code\no.bind(\"SUPER + SHIFT + A\", \"Regression\", \"false\")")
+        let violations: Vec<str> = []
+        for swap in shippedSwaps()? {
+            if swap.reason != "deleted_by_user" { continue }
+            let chord = canonicalBindChord(swap.chord)
+            assert suppressed(ops, chord)
+            if !suppressed(mutated, chord) { violations.push(chord) }
+        }
+        assert violations == ["SUPER + SHIFT + A"]
+    }
+}
+
+test "distinct Lua unbinds correspond one to one with registry rows" {
+    provide { std.sys.Host } {
+        let unbound: Set<str> = Set.new()
+        for path in [BINDINGS_FILE, WORKSPACES_FILE] {
+            for op in parseOverlayBindOps(shippedCode(path)?) { if !op.isBind { unbound.insert(op.chord.clone()) } }
+        }
+        let registered: Set<str> = Set.new()
+        for swap in shippedSwaps()? {
+            let chord = canonicalBindChord(swap.chord)
+            assert unbound.contains(chord) && registered.insert(chord)
+        }
+        assert registered.len() == unbound.len()
+    }
+}
+
+test "shipped Lua parses and matches the top level call inventory" {
+    provide { std.sys.Host } {
+        let calls = ["hl.unbind(", "o.bind(", "o.rebind(", "o.window(", "hl.workspace_rule(", "o.exec_on_start(", "hl.env("]
+        for (path, expected) in [(BINDINGS_FILE, [20u64, 5, 2, 0, 0, 0, 0]), (WORKSPACES_FILE, [0u64, 13, 17, 17, 3, 3, 0])] {
+            let result = haoshoku_runtime.execute(["luac5.4", "-p", "../$path"])
+            assert result.code == 0 && result.signal == 0 && result.stdout == "" && result.stderr == ""
+            let lines = shippedCode(path)?.split("\n")
+            for i in 0..calls.len() {
+                let count: u64 = 0
+                for line in lines { if line.starts_with(calls[i]) { count += 1 } }
+                assert count == expected[i]
+            }
+        }
+    }
+}
+
+priv fn checkShippedPaths(dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for entry in std.sys.Fs.list(dir)? {
+        let path = "$dir/${entry.name}"
+        if entry.kind is .Dir { checkShippedPaths(path)? }
+        else if entry.kind is .File {
+            let text = std.text.from_utf8_lossy(std.sys.Fs.read(path)?)
+            assert !text.contains("~/.config/omarchy/current")
+            if path.starts_with("../configs/omarchy/") { assert !text.contains("nautilus") }
+        }
+    }
+}
+
+test "shipped configs retire stale paths and consistently select Vesktop" {
+    provide { std.sys.Host } {
+        checkShippedPaths("../configs")?
+        let packages = std.sys.Fs.read_text("../common/paru_applist.txt")?.split("\n")
+        for name in packages { assert name != "discord" }
+        assert (for name in packages { if name == "vesktop" { break true } } else { false })
+        assert std.sys.Fs.read_text("../configs/mimeapps/mimeapps.list")?.contains("x-scheme-handler/discord=vesktop.desktop")
+        assert shippedCode(WORKSPACES_FILE)?.contains(r#"vesktop = { "vesktop" }"#)
+    }
+}
