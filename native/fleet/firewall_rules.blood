@@ -11,14 +11,14 @@ pub enum FirewallFamily { Ipv4, Ipv6, Unstated }
 pub struct FirewallRule {
     pub action: FirewallAction,
     pub family: FirewallFamily,
-    /// Empty for every interface. A + at the end stands for any ending, so tailscale+ includes tailscale0.
-    pub interface: str,
+    /// Empty for every interface, or if it is not certain. A + at the end stands for any ending, so tailscale+ includes tailscale0.
+    pub interface: str = "",
     /// Only for some source or destination addresses, or only from some source ports.
-    pub limited: bool,
-    /// The rule or its profile could not be read, so it may or may not cover SSH. Only for a block or a saved rule on tailscale0.
-    pub unclear: bool,
+    pub limited: bool = false,
+    /// The profile could not be read or the row has two meanings, so it may or may not cover SSH. Never proof of SSH.
+    pub unclear: bool = false,
     /// The whole line from the report with its comment, safe to print.
-    pub text: str,
+    pub text: str = "",
 }
 
 /// The SSH rules of each report in its own order, the only source for the answers below. Active rows follow the order in the kernel.
@@ -29,13 +29,13 @@ pub fn FirewallRule.permits(rule: FirewallRule) -> bool { rule.action == .Allow 
 
 /// Whether an incoming allow or limit rule outside tailscale0 covers SSH in either report. Blocks do not change this answer.
 pub fn FirewallView.publicSsh(view: FirewallView) -> bool {
-    view.activeRules.any({ rule => rule.permits() && rule.interface != "tailscale0" }) ||
-        view.savedRules.any({ rule => rule.permits() && rule.interface != "tailscale0" })
+    view.activeRules.any({ rule => rule.permits() && !rule.unclear && rule.interface != "tailscale0" }) ||
+        view.savedRules.any({ rule => rule.permits() && !rule.unclear && rule.interface != "tailscale0" })
 }
 
 /// Whether an active allow or limit rule for SSH on tailscale0 exists for this family. It does not prove a working connection.
 pub fn FirewallView.tailnetSsh(view: FirewallView, family: FirewallFamily) -> bool {
-    view.activeRules.any({ rule => rule.permits() && rule.interface == "tailscale0" && rule.family == family })
+    view.activeRules.any({ rule => rule.permits() && !rule.unclear && rule.interface == "tailscale0" && rule.family == family })
 }
 
 priv fn ufwAction(word: str) -> Option<FirewallAction> {
@@ -43,13 +43,9 @@ priv fn ufwAction(word: str) -> Option<FirewallAction> {
     .None
 }
 
-priv fn ufwNewRule(action: FirewallAction) -> FirewallRule {
-    FirewallRule { action, family: .Unstated, interface: "", limited: false, unclear: false, text: "" }
-}
-
-/// An unreadable allow stops. An unreadable block never stopped before, so it stays in the list as a possible block.
-priv fn ufwUnread(mut rule: FirewallRule, reason: str) -> bool fails { UfwRefusal } {
-    if rule.permits() { fail UfwRefusal { reason: reason.clone() } }
+/// A malformed line stops, and so does an allow that cannot be read. A complete block that cannot be read stays in the list as a possible block.
+priv fn ufwUnread(mut rule: FirewallRule, reason: str, unread: bool) -> bool fails { UfwRefusal } {
+    if rule.permits() || !unread { fail UfwRefusal { reason: reason.clone(), unread } }
     rule.unclear = true
     true
 }
