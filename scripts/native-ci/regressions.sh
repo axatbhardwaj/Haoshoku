@@ -58,6 +58,28 @@ EOF
 expect_rejection "skipped test" "Expected 5 executed and passing tests with no exclusions"
 sed -i '/@skip/,$d' native/arguments/answer_tests.blood
 
+printf 'namespace haoshoku_files\npub fn main() {}\n' > native/files/main.blood
+expect_rejection "library main" "Native library defines a program main: ['haoshoku_files.main']"
+rm native/files/main.blood
+sed -i 's/caps: /entry: "haoshoku_files.main", caps: /' native/files/package.blood
+expect_rejection "library entry" "must be a library without a program entry"
+sed -i 's/entry: "haoshoku_files.main", //' native/files/package.blood
+
+mkdir native/cli
+printf 'Package { name: "haoshoku_cli", caps: [] }\n' > native/cli/package.blood
+printf 'namespace haoshoku_cli\npub fn main() {}\n' > native/cli/main.blood
+printf 'namespace haoshoku_cli\ntest "cli test" { assert true }\n' > native/cli/main_tests.blood
+# The small workspace has no runtime integration fixtures or standalone caller.
+PYTHONPATH="$(dirname "$suite")" python3 -B - <<'PY'
+from pathlib import Path
+import suite
+
+native = Path("native")
+tests = suite.check_and_discover(native, suite.workspace_members(native))
+suite.joined_tests(native, tests)
+PY
+echo "Accepted CLI main and ran its tests"
+
 mkdir bin
 printf '#!/bin/sh\nprintf "blood 0.0.25\\n"\n' > bin/blood
 chmod +x bin/blood
