@@ -1,0 +1,122 @@
+namespace haoshoku_server
+
+const TEST_URL: str = "https://hermes-agent.nousresearch.com/install.sh"
+const TEST_COMMIT: str = "67764dc0863349a384c16425e73ee8571f3a94b7"
+const TEST_LOCK: str = r#"{"version":1,"installer":"https://hermes-agent.nousresearch.com/install.sh","commit":"67764dc0863349a384c16425e73ee8571f3a94b7"}"#
+const RAW_OUT: str = "SYNTHETIC_RAW_STDOUT_SECRET"
+const RAW_ERR: str = "SYNTHETIC_RAW_STDERR_SECRET"
+const OK_CREDS: str = r#"{"ready":true}"#
+const OK_IDENT: str = r#"{"chatId":"123","userId":"123"}"#
+const OK_GW: str = r#"{"activity":"idle"}"#
+
+struct HermesFixture { home: str, hermesHome: str, projectRoot: str, python: str }
+struct RecordedCall { argv: Vec<str>, options: haoshoku_runtime.Options }
+struct ProbeReplies { creds: str = OK_CREDS, ident: str = OK_IDENT, gw: str = OK_GW }
+
+fn whichHermes(cmd: str) -> Option<str> { if cmd == "hermes" { .Some("/mock/hermes") } else { .None } }
+fn whichTools(cmd: str) -> Option<str> {
+    if cmd == "curl" { .Some("/mock/curl") } else if cmd == "bash" { .Some("/mock/bash") } else { .None }
+}
+fn whichAll(cmd: str) -> Option<str> { if cmd == "hermes" { .Some("/mock/hermes") } else { whichTools(cmd) } }
+fn whichNone(_cmd: str) -> Option<str> { .None }
+fn noisyOut(code: u8, timedOut: bool = false) -> haoshoku_runtime.Outcome {
+    haoshoku_runtime.Outcome { code, timedOut, stdout: RAW_OUT.clone(), stderr: RAW_ERR.clone() }
+}
+
+fn setMode(path: str, mode: u32) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
+    defer std.sys.Fs.close(move fd)?
+    std.sys.set_file_mode(fd, mode)?
+}
+
+fn entryMode(path: str) -> u32 needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.lstat(path)?.mode.to_u32() & 0o777
+}
+
+fn writeFileMode(path: str, text: str, mode: u32) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let dir = std.path.parent(path) ?? ""
+    if !dir.is_empty() { std.sys.Fs.make_dir_all(dir)? }
+    std.sys.write_text(path, text)?
+    setMode(path, mode)?
+}
+
+fn makeFixture(root: str) -> HermesFixture needs { std.sys.Fs } fails { std.sys.IoError } {
+    let home = std.path.join(root, "home")
+    let hermesHome = std.path.join(home, "custom-hermes")
+    let projectRoot = std.path.join(root, "project")
+    let python = std.path.join(hermesHome, "hermes-agent/venv/bin/python")
+    std.sys.Fs.make_dir_all(hermesHome)?
+    writeFileMode(python, "#!/bin/sh\n", 0o755)?
+    writeFileMode(std.path.join(hermesHome, "config.yaml"), "platforms: {}\n", 0o600)?
+    writeFileMode(std.path.join(projectRoot, "configs/hermes-relay/hermes-runtime.json"), TEST_LOCK, 0o644)?
+    HermesFixture { home, hermesHome, projectRoot, python }
+}
+
+fn baseInputs(fx: HermesFixture) -> HermesInputs {
+    HermesInputs {
+        home: fx.home.clone(), projectRoot: fx.projectRoot.clone(),
+        env: ["HERMES_HOME=${fx.hermesHome}", "SYNTHETIC_TOKEN=DO_NOT_LEAK"],
+        hermesCandidates: .Some([]), pythonCandidates: .Some([fx.python.clone()]),
+    }
+}
+
+fn assertClean(calls: Vec<RecordedCall>, errors: Vec<str>, successes: Vec<str>) {
+    for msg in errors { assert !msg.contains(RAW_OUT) && !msg.contains(RAW_ERR) && !msg.contains("DO_NOT_LEAK") }
+    for msg in successes { assert !msg.contains(RAW_OUT) && !msg.contains(RAW_ERR) && !msg.contains("DO_NOT_LEAK") }
+    for call in calls {
+        let bin = call.argv[0]
+        assert !bin.contains("tailscale") && !bin.contains("systemctl") && !bin.contains("sudo")
+        assert bin != "op" && !bin.ends_with("/op")
+        for arg in call.argv {
+            assert arg != "start" && arg != "restart" && arg != "-k" && arg != "--insecure" && !arg.contains("DO_NOT_LEAK")
+        }
+    }
+}
+
+fn probeOut(mode: str, replies: ProbeReplies) -> haoshoku_runtime.Outcome {
+    let body = if mode == "telegram-credentials" { replies.creds }
+        else if mode == "telegram-identity" { replies.ident } else { replies.gw }
+    haoshoku_runtime.Outcome { code: 0, stdout: body.clone(), stderr: RAW_ERR.clone() }
+}
+
+fn handleReadOnly(argv: Vec<str>, opts: haoshoku_runtime.Options,
+    python: str, replies: ProbeReplies, mut calls: Vec<RecordedCall>) -> haoshoku_runtime.Outcome {
+    calls.push(RecordedCall { argv: argv.clone(), options: opts.clone() })
+    if argv.len() >= 2 && argv[1] == "--version" { return haoshoku_runtime.Outcome { code: 0, stdout: "v0.21.1\n", stderr: RAW_ERR.clone() } }
+    if argv.len() >= 5 && argv[0] == python && argv[1] == "-c" { return probeOut(argv[3], replies) }
+    noisyOut(127)
+}
+
+/// Enforces owner permissions (even when tests run as root) or absent host binaries hermetically.
+layer DenyFs(denyRead: str, denyDir: str, denyStat: str): std.sys.Fs needs { std.sys.Fs } {
+    fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } {
+        if !denyRead.is_empty() && path == denyRead { fail std.sys.io(.Denied, path) }
+        std.sys.Fs.open(path, how)?
+    }
+    fn make_dir_all(path: str) fails { std.sys.IoError } {
+        if !denyDir.is_empty() && path.starts_with(denyDir) { fail std.sys.io(.Denied, path) }
+        std.sys.Fs.make_dir_all(path)?
+    }
+    fn create_dir_mode(path: str, mode: u32) fails { std.sys.IoError } {
+        if !denyDir.is_empty() && path.starts_with(denyDir) { fail std.sys.io(.Denied, path) }
+        std.sys.Fs.create_dir_mode(path, mode)?
+    }
+    fn stat_follow_os(path: std.path.OsPath) -> std.sys.Stat fails { std.sys.IoError } {
+        if !denyStat.is_empty() && (path.to_str() ?? "") == denyStat { fail std.sys.io(.NotFound, denyStat) }
+        std.sys.Fs.stat_follow_os(path)?
+    }
+    ..
+}
+
+fn runDenied(inputs: HermesInputs, useLayer: bool, denyRead: str, denyDir: str, mut errors: Vec<str>)
+    -> bool needs { std.sys.Fs } {
+    if useLayer {
+        provide { DenyFs(denyRead, denyDir, "") } {
+            configureHermesRelay(inputs, whichTools, { _, _ => assert false; haoshoku_runtime.Outcome { code: 0 } },
+                { msg => errors.push(msg.clone()) }, { _ => assert false })
+        }
+    } else {
+        configureHermesRelay(inputs, whichTools, { _, _ => assert false; haoshoku_runtime.Outcome { code: 0 } },
+            { msg => errors.push(msg.clone()) }, { _ => assert false })
+    }
+}

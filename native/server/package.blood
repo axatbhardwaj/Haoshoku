@@ -1,0 +1,12 @@
+Package {
+    name: "haoshoku_server"
+    caps: [.Process, .Clock, .Stdio, .Env, .Fs, .Net, .Tty]
+    deps: [
+        Dep { name: "haoshoku_shared", caps: [.Process, .Clock, .Stdio, .Env, .Fs, .Net, .Tty] },
+        Dep {
+            name: "haoshoku_runtime"
+            caps: [.Process, .Clock, .Stdio, .Env, .Fs, .Net, .Tty]
+            allow_ffi: true
+        }
+    ]
+}

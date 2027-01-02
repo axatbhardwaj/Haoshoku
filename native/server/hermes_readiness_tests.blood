@@ -1,0 +1,164 @@
+namespace haoshoku_server
+
+test "existing Hermes passes for idle and busy gateways, reruns idempotently, and stays read-only" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        for activity in ["idle", "busy"] {
+            let fx = makeFixture(tmp.join(activity)?)?
+            let marker = std.path.join(fx.home, ".config/haoshoku/hermes-relay.json")
+            let plugin = std.path.join(fx.hermesHome, "plugin-data/paseo-review-relay/config.json")
+            writeFileMode(std.path.join(fx.hermesHome, ".env"), "TELEGRAM_BOT_TOKEN=SYNTHETIC\n", 0o400)?
+            setMode(std.path.join(fx.hermesHome, "config.yaml"), 0o400)?
+            writeFileMode(marker, "legacy marker\n", 0o600)?
+            writeFileMode(plugin, "preserved plugin\n", 0o600)?
+            let calls: Vec<RecordedCall> = []
+            let errors: Vec<str> = []
+            let successes: Vec<str> = []
+            for _ in 0..2 {
+                assert configureHermesRelay(baseInputs(fx), whichHermes,
+                    { argv, opts => handleReadOnly(argv, opts, fx.python,
+                        ProbeReplies { gw: "{\"activity\":\"$activity\"}" }, mut calls) },
+                    { msg => errors.push(msg.clone()) }, { msg => successes.push(msg.clone()) })
+            }
+            assert errors.is_empty() && successes.len() == 2 && calls.len() == 8
+            assert successes[0] == "Hermes is ready for Telegram transport on this host."
+            for call in calls {
+                assert call.options.timeoutMs == 60000 && call.options.ignoreInput && call.options.stderr is .Quiet
+                if call.argv[1] == "-c" {
+                    assert call.options.stdout is .Capture && call.argv[2] == HERMES_PROBE && call.argv[4] == fx.hermesHome
+                    let .Some(env) = call.options.env else { assert false; return }
+                    assert env.contains("HERMES_HOME=${fx.hermesHome}")
+                } else {
+                    assert call.argv == ["/mock/hermes", "--version"] && call.options.stdout is .Quiet
+                }
+            }
+            assert std.sys.Fs.read_text(marker)? == "legacy marker\n" && std.sys.Fs.read_text(plugin)? == "preserved plugin\n"
+            assert (try std.sys.Fs.lstat(std.path.join(fx.hermesHome, ".cache"))) is .Err(_)
+            assertClean(calls, errors, successes)
+        }
+    }
+}
+
+test "symlinked hermes binary, 2-link config chain, broken config link, and default HERMES_HOME" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let root = tmp.join("links")?
+        let home = std.path.join(root, "home")
+        let defaultHome = std.path.join(home, ".hermes")
+        let python = std.path.join(defaultHome, "hermes-agent/venv/bin/python")
+        let realBin = std.path.join(root, "real-hermes")
+        let linkBin = std.path.join(root, "link-hermes")
+        let nonExec = std.path.join(root, "non-exec")
+        let brokenBin = std.path.join(root, "broken-bin")
+        writeFileMode(realBin, "#!/bin/sh\n", 0o755)?
+        writeFileMode(nonExec, "text", 0o644)?
+        std.sys.Fs.symlink(realBin, linkBin)?
+        std.sys.Fs.symlink(std.path.join(root, "missing-bin"), brokenBin)?
+        writeFileMode(python, "#!/bin/sh\n", 0o755)?
+        let realCfg = std.path.join(root, "real-config.yaml")
+        let midCfg = std.path.join(root, "mid-config.yaml")
+        writeFileMode(realCfg, "platforms: {}\n", 0o400)?
+        std.sys.Fs.symlink(realCfg, midCfg)?
+        std.sys.Fs.symlink(midCfg, std.path.join(defaultHome, "config.yaml"))?
+
+        let inputs = HermesInputs {
+            home: home.clone(), projectRoot: std.path.join(root, "project"), env: ["HERMES_HOME="],
+            hermesCandidates: .Some([nonExec, brokenBin, linkBin.clone()]), pythonCandidates: .Some([python.clone()]),
+        }
+        let calls: Vec<RecordedCall> = []
+        assert configureHermesRelay(inputs, whichNone,
+            { argv, opts => handleReadOnly(argv, opts, python,
+                ProbeReplies { ident: r#"{"chatId":" 42 ","userId":" 42 "}"# }, mut calls) },
+            { _ => assert false }, { _ => () })
+        assert calls.len() == 4 && calls[0].argv[0] == linkBin && calls[0].argv[1] == "--version" && calls[1].argv[4] == defaultHome
+
+        std.sys.Fs.remove(realCfg)?
+        let brokenCalls: Vec<RecordedCall> = []
+        let brokenErrors: Vec<str> = []
+        assert !configureHermesRelay(inputs, whichNone,
+            { argv, opts => handleReadOnly(argv, opts, python, ProbeReplies {}, mut brokenCalls) },
+            { msg => brokenErrors.push(msg.clone()) }, { _ => assert false })
+        assert brokenCalls.len() == 1 && brokenErrors.len() == 1 && brokenErrors[0].contains(std.path.join(defaultHome, "config.yaml"))
+    }
+}
+
+test "readiness probe failures, invalid JSON, missing python, and unusable CLI fail cleanly without leaks" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let cases: Vec<(str, str, str, str, str)> = [
+            ("missing-token", r#"{"ready":false}"#, OK_IDENT, OK_GW, "TELEGRAM_BOT_TOKEN"),
+            ("null-ident", OK_CREDS, "null", OK_GW, "TELEGRAM_ALLOWED_USERS"),
+            ("group-chat", OK_CREDS, r#"{"chatId":"-123","userId":"123"}"#, OK_GW, "TELEGRAM_ALLOWED_USERS"),
+            ("other-owner", OK_CREDS, r#"{"chatId":"124","userId":"123"}"#, OK_GW, "TELEGRAM_ALLOWED_USERS"),
+            ("bad-owner", OK_CREDS, r#"{"chatId":"YOUR_ID","userId":"YOUR_ID"}"#, OK_GW, "TELEGRAM_ALLOWED_USERS"),
+            ("unknown-gw", OK_CREDS, OK_IDENT, r#"{"activity":"unknown"}"#, "hermes gateway install --no-start-now --start-on-login"),
+            ("bad-json", "not-json", OK_IDENT, OK_GW, "TELEGRAM_BOT_TOKEN"),
+        ]
+        for (name, creds, ident, gw, expected) in cases {
+            let fx = makeFixture(tmp.join(name)?)?
+            let calls: Vec<RecordedCall> = []
+            let errors: Vec<str> = []
+            let replies = ProbeReplies { creds: creds.clone(), ident: ident.clone(), gw: gw.clone() }
+            assert !configureHermesRelay(baseInputs(fx), whichHermes,
+                { argv, opts => handleReadOnly(argv, opts, fx.python, replies, mut calls) },
+                { msg => errors.push(msg.clone()) }, { _ => assert false })
+            assert errors.len() == 1 && errors[0].contains(expected)
+            assertClean(calls, errors, [])
+        }
+
+        let fx = makeFixture(tmp.join("bad-cli")?)?
+        let calls: Vec<RecordedCall> = []
+        let errors: Vec<str> = []
+        assert !configureHermesRelay(baseInputs(fx), whichHermes,
+            { argv, opts => calls.push(RecordedCall { argv: argv.clone(), options: opts.clone() }); noisyOut(2) },
+            { msg => errors.push(msg.clone()) }, { _ => assert false })
+        assert calls.len() == 1 && errors.len() == 1 && errors[0].contains("exit 2") && errors[0].contains("not upgraded")
+        assertClean(calls, errors, [])
+
+        let fx2 = makeFixture(tmp.join("probe-exit")?)?
+        let errExit: Vec<str> = []
+        assert !configureHermesRelay(baseInputs(fx2), whichHermes,
+            { argv, _ => if argv[1] == "--version" { haoshoku_runtime.Outcome { code: 0 } } else { noisyOut(1) } },
+            { msg => errExit.push(msg.clone()) }, { _ => assert false })
+        assert errExit.len() == 1 && errExit[0].contains("TELEGRAM_BOT_TOKEN")
+        assertClean([], errExit, [])
+
+        let noPy = baseInputs(fx2)
+        noPy.pythonCandidates = .Some([std.path.join(fx2.hermesHome, "missing-python")])
+        let noPyCalls: Vec<RecordedCall> = []
+        let noPyErrors: Vec<str> = []
+        assert !configureHermesRelay(noPy, whichHermes,
+            { argv, opts => handleReadOnly(argv, opts, fx2.python, ProbeReplies {}, mut noPyCalls) },
+            { msg => noPyErrors.push(msg.clone()) }, { _ => assert false })
+        assert noPyCalls.len() == 1 && noPyErrors.len() == 1
+    }
+}
+
+test "60s timeouts on version and each probe report not confirmed and never trigger reinstall" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        for target in ["version", "telegram-credentials", "telegram-identity", "gateway-activity"] {
+            let fx = makeFixture(tmp.join(target)?)?
+            let calls: Vec<RecordedCall> = []
+            let errors: Vec<str> = []
+            assert !configureHermesRelay(baseInputs(fx), whichAll,
+                { argv, opts =>
+                    calls.push(RecordedCall { argv: argv.clone(), options: opts.clone() })
+                    if argv[1] == "--version" {
+                        return if target == "version" { noisyOut(124, true) } else { haoshoku_runtime.Outcome { code: 0 } }
+                    }
+                    if argv[1] == "-c" && argv[3] == target { return noisyOut(124, true) }
+                    probeOut(argv[3], ProbeReplies {})
+                }, { msg => errors.push(msg.clone()) }, { _ => assert false })
+            assert errors.len() == 1
+            let lower = std.text.ascii_lower_str(errors[0])
+            assert lower.contains("timed out") && lower.contains("not confirmed")
+            for call in calls { assert call.argv[0] != "/mock/curl" && call.argv[0] != "/mock/bash" && call.options.timeoutMs == 60000 }
+            assertClean(calls, errors, [])
+        }
+    }
+}
