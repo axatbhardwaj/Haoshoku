@@ -1,0 +1,375 @@
+namespace haoshoku_tooling
+
+priv const POWER_TEST_PARENT: str = "/etc/systemd/logind.conf.d"
+priv const POWER_TEST_PATH: str = "/etc/systemd/logind.conf.d/90-haoshoku-iosatellite.conf"
+priv const POWER_TEST_PENDING: str = "/etc/systemd/logind.conf.d/.90-haoshoku-iosatellite.conf.new"
+priv const POWER_TEST_LINK: str = "/fixture/prior.conf"
+priv const POWER_TEST_BACKUPS: str = "/var/backups/haoshoku"
+priv const POWER_TEST_OLD: str = "[Login]\nHandleLidSwitch=suspend\n"
+priv const POWER_TEST_CONTENT: str = "# Managed by Haoshoku: iosatellite always-awake worker\n[Login]\nHandleLidSwitch=ignore\nHandleLidSwitchExternalPower=ignore\nHandleLidSwitchDocked=ignore\n"
+priv const POWER_TEST_REVERT: str = "To revert: remove /etc/systemd/logind.conf.d/90-haoshoku-iosatellite.conf (or restore the printed /var/backups/haoshoku backup) and reboot so systemd-logind uses the previous settings (do not restart systemd-logind during a graphical session)."
+
+priv struct PowerTestFiles {
+    parent: bool = true,
+    parentMode: str = "0:0:755\n",
+    live: Option<str> = .None,
+    link: bool = false,
+    pending: Option<str> = .None,
+    backups: Map<str, str> = Map.new(),
+}
+
+priv struct PowerTestInput {
+    profile: str = "iosatellite",
+    missingTool: str = "",
+    cat: haoshoku_runtime.Outcome = haoshoku_runtime.Outcome { code: 0, stdout: POWER_TEST_CONTENT },
+    bus: haoshoku_runtime.Outcome = haoshoku_runtime.Outcome { code: 0, stdout: "s \"ignore\"\n" },
+    inhibitors: haoshoku_runtime.Outcome = haoshoku_runtime.Outcome { code: 0 },
+    faultAt: Option<u64> = .None,
+}
+
+priv struct PowerTestResult { ok: bool, tools: Vec<str>, calls: Vec<str>, info: Vec<str>, warnings: Vec<str> }
+
+priv fn powerTestExit(ok: bool) -> haoshoku_runtime.Outcome {
+    haoshoku_runtime.Outcome { code: if ok { 0 } else { 1 } }
+}
+
+// Every command is handled by this model. Only the installer's private stage is read from disk.
+priv fn powerTestRoot(mut files: PowerTestFiles, args: Vec<str>, tmp: str) -> haoshoku_runtime.Outcome needs { std.sys.Fs } {
+    let path = args[args.len() - 1]
+    match args[0] {
+        "test" => {
+            let yes = match args[1] {
+                "-L" => path == POWER_TEST_PATH && files.link,
+                "-d" => path == POWER_TEST_PARENT && files.parent,
+                "-f" => path == POWER_TEST_PATH && files.live.is_some(),
+                "!" if args[2] == "-L" => path == POWER_TEST_PARENT || (path == POWER_TEST_PATH && !files.link),
+                "!" if args[2] == "-e" => {
+                    if path == POWER_TEST_PATH { files.live.is_none() }
+                    else if path == POWER_TEST_PARENT { !files.parent }
+                    else { path.starts_with("$POWER_TEST_BACKUPS/") && (files.backups.get(path) ?? "") == "" }
+                },
+                _ => { assert false; false },
+            }
+            return powerTestExit(yes)
+        },
+        "stat" => {
+            assert args == ["stat", "-L", "-c", "%u:%g:%a", POWER_TEST_PARENT] ||
+                args == ["stat", "-c", "%u:%g:%a", POWER_TEST_PATH]
+            return haoshoku_runtime.Outcome { code: 0, stdout: if path == POWER_TEST_PARENT { files.parentMode.clone() }
+                else if files.live == .Some(POWER_TEST_CONTENT) { "0:0:644\n" } else { "1001:1002:640\n" } }
+        },
+        "readlink" => {
+            assert path == POWER_TEST_PATH
+            return haoshoku_runtime.Outcome { code: 0, stdout: "$POWER_TEST_LINK\n" }
+        },
+        "cmp" => {
+            assert args[1] == "-s" && path == POWER_TEST_PATH
+            return powerTestExit(files.live == .Some(rootFixtureRead(args[2]) ?? ""))
+        },
+        "install" => {
+            assert args[1] == "-d" || args[1] == "-T"
+            if args[1] == "-d" {
+                assert args[2..7].to_vec() == ["-o", "root", "-g", "root", "-m"]
+                if path == POWER_TEST_PARENT { assert args[7] == "0755"; files.parent = true }
+                else { assert path == POWER_TEST_BACKUPS && args[7] == "0700" }
+            } else if path.starts_with("$POWER_TEST_BACKUPS/") {
+                assert args[2..9].to_vec() == ["-o", "root", "-g", "root", "-m", "0400", POWER_TEST_PATH]
+                files.backups.insert(path.clone(), (files.live ?? "").clone())
+            } else {
+                assert path == POWER_TEST_PENDING
+                let source = args[8]
+                if source.starts_with("$tmp/haoshoku-iosatellite-") {
+                    assert source.ends_with("/90-haoshoku-iosatellite.conf")
+                    assert args[2..8].to_vec() == ["-o", "root", "-g", "root", "-m", "0600"]
+                    files.pending = .Some(rootFixtureRead(source) ?? "")
+                } else {
+                    assert args[2..8].to_vec() == ["-o", "1001", "-g", "1002", "-m", "640"]
+                    let backup = files.backups.get(source) ?? ""
+                    assert backup == POWER_TEST_OLD
+                    files.pending = .Some(backup.clone())
+                }
+            }
+        },
+        "head" => {
+            assert path == POWER_TEST_PENDING && args[1] == "-c" && args[2] == "${POWER_TEST_CONTENT.len() + 1}"
+            return haoshoku_runtime.Outcome { code: 0, stdout: (files.pending ?? "").clone() }
+        },
+        "chmod" => assert args == ["chmod", "0644", POWER_TEST_PENDING],
+        "mv" => {
+            assert args == ["mv", "-fT", POWER_TEST_PENDING, POWER_TEST_PATH] && files.pending.is_some()
+            files.live = files.pending.clone()
+            files.pending = .None
+        },
+        "rm" => {
+            assert args[1] == "-f"
+            if path == POWER_TEST_PATH { files.live = .None }
+            else { assert path == POWER_TEST_PENDING; files.pending = .None }
+        },
+        _ => assert false,
+    }
+    powerTestExit(true)
+}
+
+priv fn powerTestRunWithLog(tmp: str, mut files: PowerTestFiles, input: PowerTestInput,
+    record: (Vec<str>, haoshoku_runtime.Outcome, RootFileLogMode) -> ())
+    -> PowerTestResult needs { std.sys.Fs, std.sys.Clock } {
+    let tools: Vec<str> = []
+    let calls: Vec<str> = []
+    let info: Vec<str> = []
+    let warnings: Vec<str> = []
+    let keys = ["HandleLidSwitch", "HandleLidSwitchExternalPower", "HandleLidSwitchDocked"]
+    let busCalls = 0u64
+    let ok = configureIosatellitePower(input.profile, tmp, { tool => tools.push(tool.clone()); tool != input.missingTool }, { argv, options, mode =>
+        let command = argv[0]
+        if command != "sudo" || argv[2] == "timeout" {
+            assert options.stdout is .Capture && options.stderr is .Quiet && mode is .OmitCapturedOutput
+        }
+        let step = calls.len()
+        calls.push(if command == "sudo" { "sudo ${argv[2]}" } else { command.clone() })
+        let out = if input.faultAt == .Some(step) { haoshoku_runtime.Outcome { code: 2 } } else {
+            match command {
+                "sudo" => {
+                    assert argv[0..2].to_vec() == ["sudo", "-n"]
+                    if argv[2] == "timeout" {
+                        assert argv[2..].to_vec() == ["timeout", "--kill-after=5", "60", "systemd-analyze", "--no-pager", "cat-config", "systemd/logind.conf"]
+                        assert files.live == .Some(POWER_TEST_CONTENT)
+                        input.cat.clone()
+                    } else { powerTestRoot(mut files, argv[2..].to_vec(), tmp) }
+                },
+                "busctl" => {
+                    assert argv == ["busctl", "get-property", "org.freedesktop.login1", "/org/freedesktop/login1",
+                        "org.freedesktop.login1.Manager", keys[busCalls].clone()]
+                    busCalls += 1
+                    input.bus.clone()
+                },
+                "systemd-inhibit" => {
+                    assert busCalls == 3 && argv == ["systemd-inhibit", "--list", "--no-legend", "--no-pager"]
+                    input.inhibitors.clone()
+                },
+                _ => { assert false; powerTestExit(false) },
+            }
+        }
+        record(argv, out, mode)
+        out
+    }, { message => info.push(message.clone()) }, { message => warnings.push(message.clone()) })
+    if !tmp.is_empty() {
+        for entry in std.sys.Fs.list(tmp) ?? [] { assert !entry.name.starts_with("haoshoku-iosatellite-") }
+    }
+    PowerTestResult { ok, tools, calls, info, warnings }
+}
+
+priv fn powerTestRun(tmp: str, mut files: PowerTestFiles, input: PowerTestInput = PowerTestInput {})
+    -> PowerTestResult needs { std.sys.Fs, std.sys.Clock } {
+    powerTestRunWithLog(tmp, mut files, input, { _, _, _ => () })
+}
+
+priv fn assertPowerNotProtected(result: PowerTestResult) {
+    assert !result.ok && !result.warnings.is_empty()
+    assert !result.calls.contains("busctl") && !result.calls.contains("systemd-inhibit")
+    for line in result.info { assert !line.contains("active") }
+}
+
+test "iosatellite power refuses other profiles before checking any tool or command" {
+    provide { std.sys.SystemFs, std.sys.Clock.Fixed, std.sys.SystemStdio } {
+        for profile in ["pc", "laptop", "iobox", "", "unknown"] {
+            let files = PowerTestFiles {}
+            let result = powerTestRun("", mut files, PowerTestInput { profile: profile.clone() })
+            assert result.tools.is_empty() && result.calls.is_empty() && !result.ok && result.info.is_empty()
+            assert result.warnings == ["iosatellite lid power policy applies only to the iosatellite profile (got '$profile'); no changes made."]
+        }
+    }
+}
+
+test "iosatellite power requires every verification tool before the shared installer" {
+    provide { std.sys.SystemFs, std.sys.Clock.Fixed, std.sys.SystemStdio } {
+        let tools = ["systemd-analyze", "busctl", "systemd-inhibit"]
+        for index in 0..tools.len() {
+            let tool = tools[index]
+            let files = PowerTestFiles {}
+            let result = powerTestRun("", mut files, PowerTestInput { missingTool: tool.clone() })
+            assert result.tools == tools[0..index + 1].to_vec() && result.calls.is_empty()
+            assert !result.ok && result.warnings[0].contains(tool)
+        }
+    }
+}
+
+test "iosatellite power installs the exact drop-in then verifies an unchanged rerun" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed, std.sys.SystemStdio } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let files = PowerTestFiles { parent: false }
+        let probes = ["sudo timeout", "busctl", "busctl", "busctl", "systemd-inhibit"]
+        let first = powerTestRun(tmp.path(), mut files)
+        assert first.ok && files.parent && files.live == .Some(POWER_TEST_CONTENT) && files.pending.is_none()
+        assert first.tools == ["systemd-analyze", "busctl", "systemd-inhibit", "cmp", "stat", "head", "sudo", "chmod", "timeout", "systemd-analyze"]
+        assert first.calls[0..11].to_vec() == ["sudo test", "sudo test", "sudo test", "sudo test", "sudo test",
+            "sudo install", "sudo test", "sudo test", "sudo install", "sudo head", "sudo chmod"]
+        assert first.calls[11] == "sudo mv" && first.calls[12..].to_vec() == probes
+        assert first.warnings.is_empty() && first.info[0].contains("ignores are active") && first.info[0].ends_with(POWER_TEST_REVERT)
+        let again = powerTestRun(tmp.path(), mut files)
+        assert again.ok && again.info == first.info && again.warnings.is_empty()
+        assert again.calls[0..8].to_vec() == ["sudo test", "sudo test", "sudo test", "sudo test",
+            "sudo stat", "sudo test", "sudo cmp", "sudo stat"]
+        assert again.calls[8..].to_vec() == probes
+    }
+}
+
+test "iosatellite power treats a shared installer refusal as unprotected" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed, std.sys.SystemStdio } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        for prior in [Option<str>.None, .Some(POWER_TEST_OLD)] {
+            let linked = PowerTestFiles { live: prior.clone(), link: true }
+            let result = powerTestRun(tmp.path(), mut linked)
+            assertPowerNotProtected(result)
+            assert linked.link && linked.live == prior && result.warnings[0].contains(POWER_TEST_LINK)
+        }
+        let unsafeParent = PowerTestFiles { live: .Some(POWER_TEST_OLD), parentMode: "0:0:777\n" }
+        let refused = powerTestRun(tmp.path(), mut unsafeParent)
+        assertPowerNotProtected(refused)
+        assert refused.warnings[0].contains("Unsafe owner, group, or mode") && unsafeParent.live == .Some(POWER_TEST_OLD)
+        let prior = PowerTestFiles { live: .Some(POWER_TEST_OLD) }
+        let backupFailed = powerTestRun(tmp.path(), mut prior, PowerTestInput { faultAt: .Some(10) })
+        assertPowerNotProtected(backupFailed)
+        assert backupFailed.warnings[0].contains("Could not back up") && prior.live == .Some(POWER_TEST_OLD)
+    }
+}
+
+test "iosatellite power recovers after failure at each install or probe command" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed, std.sys.SystemStdio } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        for prior in [Option<str>.None, .Some(POWER_TEST_OLD)] {
+            let baseline = PowerTestFiles { parent: prior.is_some(), live: prior.clone() }
+            let clean = powerTestRun(tmp.path(), mut baseline)
+            assert clean.ok
+            for index in 0..clean.calls.len() {
+                let files = PowerTestFiles { parent: prior.is_some(), live: prior.clone() }
+                let failed = powerTestRun(tmp.path(), mut files, PowerTestInput { faultAt: .Some(index) })
+                assert !failed.ok && !failed.warnings.is_empty() && failed.calls[index] == clean.calls[index]
+                if index < clean.calls.len() - 4 {
+                    assertPowerNotProtected(failed)
+                    assert files.live == prior
+                } else { assert files.live == .Some(POWER_TEST_CONTENT) }
+                assert files.pending.is_none()
+                assert powerTestRun(tmp.path(), mut files).ok && files.live == .Some(POWER_TEST_CONTENT)
+            }
+        }
+    }
+}
+
+test "iosatellite power uses last Login assignments and rolls back an unverified policy" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed, std.sys.SystemStdio } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let config = "[Login]\nHandleLidSwitch=suspend\n$POWER_TEST_CONTENT\n # HandleLidSwitch=poweroff\n ; HandleLidSwitch=poweroff\n  HandleLidSwitch = ignore \t\r\n[Other]\nHandleLidSwitch=poweroff\n"
+        let files = PowerTestFiles { live: .Some(POWER_TEST_OLD) }
+        assert powerTestRun(tmp.path(), mut files, PowerTestInput { cat: haoshoku_runtime.Outcome { code: 0, stdout: config.clone() } }).ok
+        for rejected in [
+            haoshoku_runtime.Outcome { code: 0, stdout: "$config\n[Login]\nHandleLidSwitchDocked=suspend\n" },
+            haoshoku_runtime.Outcome { code: 0, stdout: "[Login]\nHandleLidSwitch=ignore\n" },
+            haoshoku_runtime.Outcome { code: 0, stdout: config.clone(), stdoutCapped: true },
+            haoshoku_runtime.Outcome { code: 0, stdout: config.clone(), signal: 15 },
+            haoshoku_runtime.Outcome { code: 0, stdout: config.clone(), timedOut: true },
+        ] {
+            let old = PowerTestFiles { live: .Some(POWER_TEST_OLD) }
+            let refused = powerTestRun(tmp.path(), mut old, PowerTestInput { cat: rejected.clone() })
+            assertPowerNotProtected(refused)
+            assert refused.warnings[0].contains(POWER_TEST_PATH) && refused.warnings[0].contains("systemd-analyze cat-config systemd/logind.conf")
+            assert refused.warnings[0].contains("The old file is back.") && old.live == .Some(POWER_TEST_OLD) && old.pending.is_none()
+        }
+    }
+}
+
+test "iosatellite power accepts a valid inactive reply and refuses malformed or failed bus replies" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed, std.sys.SystemStdio } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let files = PowerTestFiles { live: .Some(POWER_TEST_CONTENT) }
+        let inactive = powerTestRun(tmp.path(), mut files, PowerTestInput { bus: haoshoku_runtime.Outcome { code: 0, stdout: "s \"suspend\"\n" } })
+        assert inactive.ok && inactive.info.is_empty() && inactive.warnings[0].starts_with("Reboot required:")
+        assert inactive.warnings[0].ends_with(POWER_TEST_REVERT)
+        for out in [
+            haoshoku_runtime.Outcome { code: 0, stdout: "s ignore" },
+            haoshoku_runtime.Outcome { code: 0, stdout: "s \"ign\r ore\"" },
+            haoshoku_runtime.Outcome { code: 0, stdout: "s \"ign\nore\"" },
+            haoshoku_runtime.Outcome { code: 0, stdout: "s \"ign\"ore\"" },
+            haoshoku_runtime.Outcome { code: 0, stdout: "s \"ign\tore\"" },
+            haoshoku_runtime.Outcome { code: 0, stdout: "s \"ignoré\"" },
+            haoshoku_runtime.Outcome { code: 0, stdout: "s \"ignor�\"" },
+            haoshoku_runtime.Outcome { code: 0, stdout: "s \"ignore\" " },
+            haoshoku_runtime.Outcome { code: 0, stdout: "s \"ignore\"", stdoutCapped: true },
+            haoshoku_runtime.Outcome { code: 0, stdout: "s \"ignore\"", stderrCapped: true },
+            haoshoku_runtime.Outcome { code: 1, stdout: "s \"ignore\"" },
+            haoshoku_runtime.Outcome { code: 0, signal: 15 },
+            haoshoku_runtime.Outcome { code: 0, timedOut: true },
+        ] {
+            let refused = powerTestRun(tmp.path(), mut files, PowerTestInput { bus: out.clone() })
+            assert !refused.ok && refused.info.is_empty() && !refused.calls.contains("systemd-inhibit")
+            assert refused.warnings[0].starts_with("Cannot read running logind HandleLidSwitch;")
+            assert refused.warnings[0].ends_with(POWER_TEST_REVERT)
+        }
+    }
+}
+
+test "iosatellite power checks inhibitor word boundaries and rejects incomplete listings" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed, std.sys.SystemStdio } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let files = PowerTestFiles { live: .Some(POWER_TEST_CONTENT) }
+        for (text, owns) in [("handle-lid-switch", true), ("sleep:handle-lid-switch:idle", true),
+            ("myhandle-lid-switch", false), ("_handle-lid-switch handle-lid-switch2", false), ("handle-lid-switchhandle-lid-switch", false)] {
+            let result = powerTestRun(tmp.path(), mut files, PowerTestInput { inhibitors: haoshoku_runtime.Outcome { code: 0, stdout: text.clone() } })
+            assert result.ok && result.warnings.is_empty() != owns
+            if owns { assert result.warnings[0].contains("owns handle-lid-switch") && result.warnings[0].ends_with(POWER_TEST_REVERT) }
+        }
+        for out in [haoshoku_runtime.Outcome { code: 0, stdout: "handle-lid-switch", stdoutCapped: true },
+            haoshoku_runtime.Outcome { code: 0, stderrCapped: true },
+            haoshoku_runtime.Outcome { code: 1 }, haoshoku_runtime.Outcome { code: 0, signal: 15 },
+            haoshoku_runtime.Outcome { code: 0, timedOut: true }] {
+            let refused = powerTestRun(tmp.path(), mut files, PowerTestInput { inhibitors: out.clone() })
+            assert !refused.ok && refused.warnings.len() == 1 && refused.warnings[0].ends_with(POWER_TEST_REVERT)
+        }
+    }
+}
+
+test "iosatellite power gives each live lid probe thirty seconds" {
+    for command in ["busctl", "systemd-inhibit"] {
+        let reply = captureLidProbe([command.clone()], { argv, options, mode =>
+            assert argv == [command.clone()] && options.timeoutMs == 30_000
+            assert options.stdout is .Capture && options.stderr is .Quiet && mode is .OmitCapturedOutput
+            haoshoku_runtime.Outcome { code: 0, stdout: "complete output" }
+        })
+        assert reply == .Some("complete output")
+    }
+}
+
+test "iosatellite power rejects capped stderr from either live lid probe" {
+    for command in ["busctl", "systemd-inhibit"] {
+        let reply = captureLidProbe([command.clone()], { _, _, _ =>
+            haoshoku_runtime.Outcome { code: 0, stdout: "complete output", stderrCapped: true }
+        })
+        assert reply.is_none()
+    }
+}
+
+test "iosatellite power omits captured bytes and ignores expected negative probes in the run log" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed, std.sys.SystemStdio } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        for code in [0u8, 1u8] {
+            let log = haoshoku_runtime.startRunLog(tmp.path(), std.time.Timestamp { ns: 0 }, haoshoku_runtime.Header {})
+            let files = PowerTestFiles {}
+            let input = PowerTestInput { inhibitors: haoshoku_runtime.Outcome { code, stdout: "private-inhibitor", stderr: "private-error" } }
+            let result = powerTestRunWithLog(tmp.path(), mut files, input,
+                { argv, out, mode => recordRootFileCommand(mut log, argv, out, mode) })
+            assert result.ok == (code == 0)
+            log.finish()
+            let recorded = rootFixtureRead(log.path)?
+            assert recorded.contains("systemd-inhibit") && !recorded.contains("private-")
+            assert recorded.contains("Probe: [\"sudo\",\"-n\",\"test\",\"-d\",\"$POWER_TEST_PATH\"]\nExit: 1")
+            if code == 0 { assert !recorded.contains("failed command") }
+            else { assert recorded.contains("1 failed command/step") }
+        }
+    }
+}
