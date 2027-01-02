@@ -1,0 +1,67 @@
+namespace haoshoku_cutover
+
+priv fn execute(program: str, args: Vec<str>) -> haoshoku_versioning.ProcessResult needs { std.sys.Process } {
+    let cmd = std.sys.command(program)
+    cmd.args = args.clone()
+    cmd.stdout = .Capture
+    cmd.stderr = .Inherit
+    cmd.timeout_ns = 0
+    let result = std.sys.Process.run_status(cmd) catch {
+        std.sys.IoError { .. } => return haoshoku_versioning.ProcessResult { code: 1 },
+    }
+    let ok = !result.timed_out && result.status is .Code(0)
+    haoshoku_versioning.ProcessResult { code: if ok { 0 } else { 1 }, output: result.stdout }
+}
+
+priv fn answer(question: haoshoku_versioning.Prompt) -> Option<str> needs { std.sys.Stdio } {
+    let label = match question {
+        .BumpType => "Version bump (patch/minor/major/custom)",
+        .Version => "Version (x.y.z)",
+        .Confirm(text) => "$text [Y/n]",
+    }
+    std.sys.Stdio.write_err_bytes_no_sigpipe("$label ") catch { std.sys.IoError { .. } => return .None }
+    let bytes = std.bytes.Bytes.new()
+    while bytes.len() < 256 {
+        if (std.sys.Stdio.read_in_max(mut bytes, 1) ?? 0) == 0 { return .None }
+        let c = bytes.view_of()[bytes.len() - 1]
+        if c == 27 || c == 3 || c == 4 { return .None }
+        if c == 10 || c == 13 {
+            let line = bytes.to_str() catch { std.Malformed { .. } => return .None }
+            let text = std.text.ascii_lower_str(line.trim())
+            if question is .Confirm(_) && (text == "" || text == "y") { return .Some("yes") }
+            return .Some(text)
+        }
+    }
+    .None
+}
+
+priv layer Local: haoshoku_versioning.Release needs { std.sys.Process, std.sys.Stdio, std.sys.Fs, std.sys.Clock } {
+    fn tty() -> bool { std.sys.Stdio.is_tty(0) }
+    fn prompt(question: haoshoku_versioning.Prompt) -> Option<str> { answer(question) }
+    fn date() -> str {
+        let local = std.time.local(std.sys.Clock.wall()) catch { std.sys.IoError { .. } => return "" }
+        std.time.format_date(local.date)
+    }
+    fn read(path: str) -> str { std.sys.Fs.read_text(path) ?? "" }
+    fn apply(changes: Vec<haoshoku_versioning.Change>) -> bool {
+        for change in changes {
+            let stat = std.sys.Fs.stat(change.path) catch { std.sys.IoError { .. } => return false }
+            if !(stat.kind is .File) || (std.sys.Fs.read_text(change.path) ?? "") != change.before { return false }
+        }
+        for change in changes {
+            std.sys.Fs.write_atomic(change.path, change.after) catch { std.sys.IoError { .. } => return false }
+        }
+        true
+    }
+    fn git(args: Vec<str>) -> haoshoku_versioning.ProcessResult { execute("git", args) }
+    fn gh(args: Vec<str>) -> haoshoku_versioning.ProcessResult { execute("gh", args) }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.SystemProcess, std.sys.SystemStdio, std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemEnv, Local } {
+        let result = haoshoku_versioning.run(std.os.args())
+        if result.code == 0 { std.sys.Stdio.write_out_no_sigpipe("${result.message}\n") ?? return 1 }
+        else { std.sys.Stdio.write_err_bytes_no_sigpipe("${result.message}\n") ?? () }
+        result.code
+    }
+}
