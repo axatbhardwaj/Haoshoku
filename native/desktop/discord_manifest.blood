@@ -1,0 +1,125 @@
+namespace haoshoku_desktop
+
+struct DiscordManifestError { message: str }
+
+struct DiscordManifest {
+    source: str,
+    basename: str,
+    enabledThemes: Vec<str>,
+    theme: str,
+}
+
+fn readDiscordManifests(request: DiscordThemeRequest) -> DiscordManifest
+    needs { std.sys.Fs, std.sys.Process } fails { DiscordManifestError } {
+    let root = if request.discordManifest.is_some() && request.appearanceManifest.is_some() {
+        ""
+    } else {
+        request.projectRoot ?? discordProjectRoot()?
+    }
+    let discord = request.discordManifest ?? readDiscordManifestText(root, "configs/discord/theme.json")?
+    let (source, basename, enabledThemes) = parseDiscordManifest(discord) catch {
+        std.json.Bad { .. } => fail DiscordManifestError { message: "Invalid Discord theme manifest." },
+        _ => ?,
+    }
+    let appearance = request.appearanceManifest ?? readDiscordManifestText(root, "configs/omarchy/appearance.json")?
+    let theme = parseDiscordAppearance(appearance) catch {
+        std.json.Bad { .. } => fail DiscordManifestError { message: "Invalid Omarchy appearance manifest for Discord." },
+        _ => ?,
+    }
+    DiscordManifest { source, basename, enabledThemes, theme }
+}
+
+priv fn discordProjectRoot() -> str needs { std.sys.Process } fails { DiscordManifestError } {
+    haoshoku_files.projectRoot() catch {
+        std.sys.IoError { .. } => fail DiscordManifestError { message: "Could not locate the packaged Discord theme manifests." },
+    }
+}
+
+priv fn readDiscordManifestText(root: str, path: str) -> str needs { std.sys.Fs } fails { DiscordManifestError } {
+    let file = std.path.join(root, path)
+    try {
+        let stat = haoshoku_files.followSettingPath(file)?
+        if !(stat.kind is .File) { fail std.sys.io(.Invalid, file) }
+        let fd = std.sys.Fs.open(file, .ReadNonBlock)?
+        defer std.sys.Fs.close(move fd)?
+        if !haoshoku_files.sameSettingFile(stat, std.sys.Fs.stat_fd(fd)?) {
+            fail std.sys.io(.WouldBlock, file)
+        }
+        std.text.from_utf8(std.sys.Fs.read_exact_at(fd, 0, stat.len)?)?
+    } catch {
+        _ => fail DiscordManifestError { message: "Could not read $path for Discord." },
+    }
+}
+
+priv fn parseDiscordManifest(text: str) -> (str, str, Vec<str>) fails { DiscordManifestError, std.json.Bad } {
+    if !isDiscordJsonObject(text)? { fail invalidDiscordField("expected one object") }
+    let schema = discordField(text, "schemaVersion")?
+    if !(schema is .Some(value) && std.json.decode<f64>(value)? == 1.0) {
+        fail invalidDiscordField("schemaVersion must be 1")
+    }
+    let .Some(sourceValue) = discordField(text, "source")? else { fail invalidDiscordField("source is required") }
+    let source = std.json.decode<str>(sourceValue)?
+    if source.is_empty() || source.starts_with("/") || source.split("/").contains("..") {
+        fail invalidDiscordField("source must be a relative path without traversal")
+    }
+    let basename = std.path.file_name(source) ?? ""
+    if !validDiscordCss(basename) { fail invalidDiscordField("source must end in a safe CSS filename") }
+
+    let .Some(themes) = discordField(text, "enabledThemes")? else { fail invalidDiscordField("enabledThemes is required") }
+    let enabledThemes = std.json.decode<Vec<str>>(themes)?
+    for name in enabledThemes {
+        if !validDiscordCss(name) { fail invalidDiscordField("enabledThemes must contain safe CSS basenames") }
+    }
+    (source, basename, enabledThemes)
+}
+
+priv fn invalidDiscordField(reason: str) -> DiscordManifestError {
+    DiscordManifestError { message: "Invalid Discord theme manifest: $reason." }
+}
+
+priv fn parseDiscordAppearance(text: str) -> str fails { DiscordManifestError, std.json.Bad } {
+    let invalid = DiscordManifestError { message: "Invalid Omarchy appearance manifest for Discord: expected a safe theme.name." }
+    if !isDiscordJsonObject(text)? { fail invalid }
+    let .Some(theme) = discordField(text, "theme")? else { fail invalid }
+    if !isDiscordJsonObject(theme)? { fail invalid }
+    let .Some(value) = discordField(theme, "name")? else { fail invalid }
+    let name = std.json.decode<str>(value)?
+    if name.is_empty() || name.starts_with("-") { fail invalid }
+    for i in 0..name.len() {
+        let byte = name.byte(i)
+        if !(std.text.is_ascii_digit(byte) || (byte >= 'a' && byte <= 'z') || byte == '-') { fail invalid }
+    }
+    name
+}
+
+fn isDiscordJsonObject(text: str) -> bool fails { std.json.Bad } {
+    let document = std.json.Cursor.new(text)
+    let .Some(root) = document.next_doc()? else { return false }
+    root.kind()? == .Object && document.at_end()
+}
+
+/// JSON.parse uses the last occurrence of a key, including escaped spellings.
+priv fn discordField(text: str, key: str) -> Option<str> fails { std.json.Bad } {
+    let fields = std.json.Cursor.new(text)
+    let value: Option<str> = .None
+    while fields.next_field()? is .Some(field) {
+        if field.key_eq(key) {
+            // A raw span of the validated UTF-8 document is itself UTF-8.
+            value = .Some(std.text.from_utf8_lossy(field.value.raw()?))
+        }
+    }
+    value
+}
+
+priv fn validDiscordCss(name: str) -> bool {
+    if name.len() <= 4 || !name.ends_with(".css") || !discordAsciiAlnum(name.byte(0)) { return false }
+    for i in 1..name.len() {
+        let byte = name.byte(i)
+        if !(discordAsciiAlnum(byte) || byte == '.' || byte == '_' || byte == '-') { return false }
+    }
+    true
+}
+
+priv fn discordAsciiAlnum(byte: u8) -> bool {
+    std.text.is_ascii_digit(byte) || (byte >= 'A' && byte <= 'Z') || (byte >= 'a' && byte <= 'z')
+}
