@@ -1,0 +1,84 @@
+namespace haoshoku_omarchy
+
+pub struct LiveBarEntry {
+    section: str,
+    id: str,
+    /// None represents a plain ID. An object can have zero settings.
+    settings: Option<Vec<BarSetting>>,
+}
+
+pub struct LiveBar {
+    position: std.json.Value,
+    background: std.json.Value,
+    legacyTransparent: bool,
+    entries: Vec<LiveBarEntry>,
+}
+
+@derive(Copy)
+pub enum LiveBarIssue { ReadFailed, MalformedShell, UnsupportedVersion }
+pub enum LiveBarRead { MissingShell, AbsentBar, Unusable(LiveBarIssue), Present(LiveBar) }
+
+priv fn liveBarEntry(section: str, row: std.json.Value) -> Option<LiveBarEntry> {
+    if row is .Str { value: id } {
+        return .Some(LiveBarEntry { section: section.clone(), id: id.clone(), settings: .None })
+    }
+    let .Some(.Str { value: id }) = row.get_view("id") else { return .None }
+    .Some(LiveBarEntry {
+        section: section.clone(), id: id.clone(), settings: .Some(barSettingsOf(row, true)),
+    })
+}
+
+priv fn readLiveBarEntries(layout: std.json.Value) -> Vec<LiveBarEntry> {
+    let entries: Vec<LiveBarEntry> = []
+    if layout is .Object { keys, .. } {
+        let seen: Set<str> = Set.new()
+        for i in barPropertyOrder([keys[i].clone() for i in 0..keys.len()]) {
+            let section = keys[i]
+            if !seen.insert(section.clone()) { continue }
+            let .Some(.List { items }) = layout.get_view(section) else { continue }
+            for j in 0..items.len() {
+                if liveBarEntry(section, items[j]) is .Some(entry) { entries.push(entry) }
+            }
+        }
+    }
+    entries
+}
+
+priv fn liveBarValue(bar: std.json.Value, key: str, fallback: str) -> std.json.Value {
+    match bar.get_view(key) {
+        .None | .Some(.Null) => .Str { value: fallback.clone() },
+        .Some(value) => value.to_owned(),
+    }
+}
+
+priv fn parseLiveBar(text: str) -> LiveBarRead {
+    let shell = std.json.Value.parse(text) catch {
+        std.json.Bad { .. } => return .Unusable(.MalformedShell),
+    }
+    if !shell.is_object() { return .Unusable(.MalformedShell) }
+    if shell.get_view("version") is .Some(version) && version.as_f64() != .Some(1.0) {
+        return .Unusable(.UnsupportedVersion)
+    }
+    let .Some(bar) = shell.get_view("bar") else { return .AbsentBar }
+    if !bar.is_object() { return .AbsentBar }
+
+    let transparent = bar.get_view("transparent")
+    let defaultBackground = if transparent is .Some(.Bool { value: false }) { "opaque" } else { "none" }
+    let entries = readLiveBarEntries(bar.get_view("layout") ?? .Null)
+    .Present(LiveBar {
+        position: liveBarValue(bar, "position", "top"),
+        background: liveBarValue(bar, "background", defaultBackground),
+        legacyTransparent: transparent.is_some(), entries,
+    })
+}
+
+/// Check the resolved path, then read shell.json once without exposing its contents.
+pub fn readLiveBar(path: str) -> LiveBarRead needs { std.sys.Fs } {
+    let _ = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) catch {
+        std.sys.IoError { .. } => return .MissingShell,
+    }
+    let bytes = std.sys.Fs.read(path) catch {
+        std.sys.IoError { .. } => return .Unusable(.ReadFailed),
+    }
+    parseLiveBar(std.text.from_utf8_lossy(bytes.view_of()))
+}

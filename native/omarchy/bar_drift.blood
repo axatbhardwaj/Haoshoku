@@ -1,0 +1,140 @@
+namespace haoshoku_omarchy
+
+priv const RETIRED_TRAY: str = "xzat.tray"
+priv const STOCK_TRAY: str = "omarchy.tray"
+
+@derive(Copy)
+pub enum BarSettingBlock { PlainEntry, BrokenCharacter }
+pub struct BlockedBarSetting { source: str, target: str, key: str, reason: BarSettingBlock }
+
+pub struct BarPlan {
+    commands: Vec<Vec<str>>,
+    missingPlugins: Vec<str>,
+    blocked: Vec<BlockedBarSetting>,
+    keptClones: Vec<(str, str)>,
+}
+
+priv enum BarDrift {
+    Position(str),
+    Background(str),
+    Widget(str, str, Option<str>),
+    Setting(BlockedBarSetting, std.json.Value, bool),
+    RetiredTray,
+}
+
+priv fn barEntryId(entry: LiveBarEntry, restoreTray: bool) -> str {
+    if restoreTray && entry.id == RETIRED_TRAY { STOCK_TRAY } else { entry.id.clone() }
+}
+
+priv fn placedBarIds(live: LiveBar, restoreTray: bool) -> Set<str> {
+    let ids: Set<str> = Set.new()
+    for entry in live.entries { ids.insert(barEntryId(entry, restoreTray)) }
+    ids
+}
+
+priv fn placedBarClone(id: str, placed: Set<str>, clones: Vec<(str, str)>) -> Option<str> {
+    for (clone, source) in clones {
+        if source == id && placed.contains(clone) { return .Some(clone.clone()) }
+    }
+    .None
+}
+
+priv fn effectiveBarId(id: str, placed: Set<str>, clones: Vec<(str, str)>) -> Option<str> {
+    if placed.contains(id) { return .Some(id.clone()) }
+    placedBarClone(id, placed, clones)
+}
+
+priv const NON_INDEX_KEY: u64 = 4294967295
+
+priv fn barPropertyRank(key: str) -> u64 {
+    if key.len() > 10 || (key.len() > 1 && key.starts_with("0")) { return NON_INDEX_KEY }
+    for i in 0..key.len() {
+        let byte = key.byte(i)
+        if byte < 48 || byte > 57 { return NON_INDEX_KEY }
+    }
+    let index = std.num.parse_u64(key) ?? NON_INDEX_KEY
+    if index < NON_INDEX_KEY { index } else { NON_INDEX_KEY }
+}
+
+/// Object.entries and JSON.stringify visit array indices in numeric order,
+/// then visit the remaining keys in insertion order.
+priv fn barPropertyOrder(keys: Vec<str>) -> Vec<u64> {
+    let ranks: Vec<u64> = [barPropertyRank(key) for key in keys]
+    let order: Vec<u64> = [i for i in 0..keys.len()]
+    order.sort_by(|left, right| {
+        if ranks[left] < ranks[right] { .Less }
+        else if ranks[left] > ranks[right] { .Greater }
+        else { .Equal }
+    })
+    order
+}
+
+priv fn barSettingDrift(widget: BarWidgetSettings, live: LiveBar, placed: Set<str>,
+    plan: BarPlan, restoreTray: bool, mut drift: Vec<BarDrift>) {
+    let target = effectiveBarId(widget.id, placed, plan.keptClones) ?? widget.id.clone()
+    // Omarchy's setter addresses the first entry with the effective ID.
+    let index: Option<u64> = for i in 0..live.entries.len() {
+        if barEntryId(live.entries[i], restoreTray) == target { break .Some(i) }
+    } else { .None }
+    let settings: Option<Vec<BarSetting>> =
+        if index is .Some(i) { live.entries[i].settings } else { .None }
+    for i in barPropertyOrder([setting.key.clone() for setting in widget.values]) {
+        let desired = widget.values[i]
+        let omitted = for item in plan.blocked {
+            if item.source == widget.id && item.key == desired.key { break true }
+        } else { false }
+        if omitted { continue }
+        let matches = if desired.key == "id" && index.is_some() {
+            desired.value.as_str() == .Some(target.clone())
+        } else if settings is .Some(values) {
+            for setting in values {
+                if setting.key == desired.key { break sameBarSettingValue(setting.value, desired.value) }
+            } else { false }
+        } else { false }
+        if matches { continue }
+        let key = BlockedBarSetting {
+            source: widget.id.clone(), target: target.clone(), key: desired.key.clone(), reason: .PlainEntry,
+        }
+        drift.push(.Setting(key, desired.value.clone(), index.is_some() && settings.is_none()))
+    }
+}
+
+priv fn barDrift(manifest: BarManifest, live: LiveBar, plan: BarPlan, restoreTray: bool) -> Vec<BarDrift> {
+    let drift: Vec<BarDrift> = []
+    let placed = placedBarIds(live, restoreTray)
+    if (live.position.as_str() ?? "") != manifest.position { drift.push(.Position(manifest.position.clone())) }
+    if (live.background.as_str() ?? "") != manifest.background { drift.push(.Background(manifest.background.clone())) }
+    for section in BAR_SECTIONS {
+        let ids = manifest.widgets.get(section) ?? []
+        let after: Option<str> = .None
+        for id in ids {
+            if plan.missingPlugins.contains(id) { continue }
+            let effective = effectiveBarId(id, placed, plan.keptClones)
+            if (effective ?? "").is_empty() {
+                drift.push(.Widget(id.clone(), section.clone(), after))
+            }
+            let anchor = effective ?? id.clone()
+            after = if anchor.is_empty() { .None } else { .Some(anchor) }
+        }
+    }
+    for i in barPropertyOrder([widget.id.clone() for widget in manifest.settings]) {
+        let widget = manifest.settings[i]
+        if !plan.missingPlugins.contains(widget.id) {
+            barSettingDrift(widget, live, placed, plan, restoreTray, mut drift)
+        }
+    }
+    if placed.contains(RETIRED_TRAY) { drift.push(.RetiredTray) }
+    drift
+}
+
+/// Readback uses the original availability, blocked keys and clone order.
+/// The retired tray is only restored in the planning simulation.
+pub fn readbackBarDrift(manifest: BarManifest, live: LiveBar, plan: BarPlan) -> Vec<str> {
+    [match item {
+        .Position(_) => "position",
+        .Background(_) => "background",
+        .Widget(id, _, _) => "widget $id",
+        .Setting(key, _, _) => "setting ${key.source}.${key.key}",
+        .RetiredTray => "retired clone $RETIRED_TRAY",
+    } for item in barDrift(manifest, live, plan, false)]
+}

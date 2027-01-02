@@ -1,0 +1,129 @@
+namespace haoshoku_omarchy
+
+priv fn barJsonNumber(value: std.json.Value) -> str {
+    let .Some(number) = value.as_f64() else { return "null" }
+    if number == 0.0 { return "0" }
+    let shortest = std.json.encode(number)
+    if shortest.ends_with(".0") { return shortest[0..shortest.len() - 2].clone() }
+    let expAt = shortest.find("e") ?? shortest.len()
+    if expAt == shortest.len() { return shortest }
+    let exponent = std.num.parse_i64(shortest[expAt + 1..]) ?? 0
+    // Both encoders use the shortest round-tripping decimal. JavaScript
+    // uses decimal notation at exponents -6 through 20.
+    if exponent < -6 || exponent >= 21 { return shortest }
+    let sign = if shortest.starts_with("-") { "-" } else { "" }
+    let mantissa = shortest[sign.len()..expAt]
+    let dot = mantissa.find(".") ?? mantissa.len()
+    let digits = if dot < mantissa.len() {
+        "${mantissa[0..dot]}${mantissa[dot + 1..]}"
+    } else { mantissa.clone() }
+    if exponent < 0 {
+        let zeros = "0".repeat((-exponent - 1).to_u64())
+        return "${sign}0.$zeros$digits"
+    }
+    let point = exponent.to_u64() + 1
+    if point < digits.len() { return "$sign${digits[0..point]}.${digits[point..]}" }
+    "$sign$digits${"0".repeat(point - digits.len())}"
+}
+
+priv fn writeBarJson(mut output: str, value: std.json.Value) {
+    match value {
+        .Number { .. } => { output.push(barJsonNumber(value)) },
+        .Object { keys, .. } => {
+            output.push("{")
+            let seen: Set<str> = Set.new()
+            let properties: Vec<str> = [keys[i].clone() for i in 0..keys.len()]
+            for i in barPropertyOrder(properties) {
+                let key = keys[i]
+                let .Some(field) = value.get_view(key) else { continue }
+                if seen.contains(key) { continue }
+                if !seen.is_empty() { output.push(",") }
+                seen.insert(key.clone())
+                output.push(std.json.encode(key))
+                output.push(":")
+                writeBarJson(mut output, field.to_owned())
+            }
+            output.push("}")
+        },
+        .List { items } => {
+            output.push("[")
+            for i in 0..items.len() {
+                if i > 0 { output.push(",") }
+                writeBarJson(mut output, items[i])
+            }
+            output.push("]")
+        },
+        _ => { output.push(std.json.encode(value)) },
+    }
+}
+
+priv fn unavailableWidgets(manifest: BarManifest, live: LiveBar,
+    inventory: PluginInventory, clones: Vec<(str, str)>) -> Vec<str> {
+    let placed = placedBarIds(live, false)
+    let missing: Vec<str> = []
+    for section in BAR_SECTIONS {
+        let ids = manifest.widgets.get(section) ?? []
+        for id in ids {
+            if !inventory.installedIds.contains(id) && placedBarClone(id, placed, clones).is_none() {
+                missing.push(id.clone())
+            }
+        }
+    }
+    missing
+}
+
+/// Converge only absent widgets and declared settings. Existing widget
+/// positions and personal keys are left to Omarchy and the user.
+pub fn planBar(manifest: BarManifest, live: LiveBar, inventory: PluginInventory) -> BarPlan {
+    let commands: Vec<Vec<str>> = []
+    let keptClones: Vec<(str, str)> = []
+    for id in inventory.activeCloneIds {
+        if id == RETIRED_TRAY { continue }
+        if inventory.activeClones.lookup(id) is .Some(.Some(source)) {
+            keptClones.push((id.clone(), source.clone()))
+        }
+    }
+    let retireTray = inventory.activeClones.lookup(RETIRED_TRAY).is_some() ||
+        placedBarIds(live, false).contains(RETIRED_TRAY)
+    if retireTray { commands.push(["omarchy", "plugin", "disable", RETIRED_TRAY]) }
+
+    let missingPlugins = unavailableWidgets(manifest, live, inventory, keptClones)
+    let plan = BarPlan { commands, missingPlugins, blocked: [], keptClones }
+    for item in barDrift(manifest, live, plan, retireTray) {
+        match item {
+            .Position(value) => { plan.commands.push(["omarchy", "bar", "position", value.clone()]) },
+            .Background(value) => { plan.commands.push(["omarchy", "bar", "background", value.clone()]) },
+            .Widget(id, section, after) => {
+                let argv: Vec<str> = ["omarchy", "bar", "put", id.clone(), "--section", section.clone()]
+                if after is .Some(anchor) {
+                    argv.push("--after")
+                    argv.push(anchor.clone())
+                }
+                plan.commands.push(argv)
+            },
+            .Setting(key, value, blocked) => {
+                if blocked {
+                    plan.blocked.push(key.clone())
+                    continue
+                }
+                let argument = if value is .Str { value: text } { text.clone() } else {
+                    let json = ""
+                    writeBarJson(mut json, value)
+                    json
+                }
+                // The JSON reader replaces unpaired surrogate escapes with U+FFFD.
+                if argument.contains("�") {
+                    let skipped = key.clone()
+                    skipped.reason = .BrokenCharacter
+                    plan.blocked.push(skipped)
+                    continue
+                }
+                let argv: Vec<str> = ["omarchy", "bar", "set", key.target.clone(), key.key.clone(), argument]
+                if !value.is_str() { argv.push("--json") }
+                plan.commands.push(argv)
+            },
+            .RetiredTray => {},
+        }
+    }
+    plan
+}

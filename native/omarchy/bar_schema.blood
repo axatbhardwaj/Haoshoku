@@ -1,0 +1,134 @@
+namespace haoshoku_omarchy
+
+pub const BAR_SECTIONS: [str; 6] = ["left", "centerBegin", "center", "centerEnd", "right", "tray"]
+
+pub struct BarSetting { key: str, value: std.json.Value }
+pub struct BarWidgetSettings { id: str, values: Vec<BarSetting> }
+pub struct BarManifest {
+    position: str,
+    background: str,
+    widgets: Map<str, Vec<str>>,
+    settings: Vec<BarWidgetSettings>,
+}
+pub struct BarManifestError { message: str }
+
+priv fn invalidBarManifest(reason: str) -> BarManifestError {
+    BarManifestError { message: "Invalid configs/omarchy/bar.json ($reason)" }
+}
+
+priv fn barSettingsOf(object: std.json.Value, omitId: bool) -> Vec<BarSetting> {
+    let settings: Vec<BarSetting> = []
+    let .Object { keys, .. } = object else { return settings }
+    let seen: Set<str> = Set.new()
+    for i in 0..keys.len() {
+        let key = keys[i]
+        if (omitId && key == "id") || !seen.insert(key.clone()) { continue }
+        if object.get_view(key) is .Some(value) {
+            settings.push(BarSetting { key: key.clone(), value: value.to_owned() })
+        }
+    }
+    settings
+}
+
+/// JSON values retain their original numbers and member order for serialization.
+/// Compare settings by JSON type and structure, independently of object order.
+pub fn sameBarSettingValue(left: std.json.Value, right: std.json.Value) -> bool {
+    match (left, right) {
+        (.Number { value: a }, .Number { value: b }) => {
+            let sameSign = a.text.starts_with("-") == b.text.starts_with("-")
+            match (left.as_f64(), right.as_f64()) {
+                (.Some(x), .Some(y)) => x == y && (x != 0.0 || sameSign),
+                // Parsed numbers outside the finite range become signed infinities in Bun.
+                (.None, .None) => sameSign,
+                _ => false,
+            }
+        },
+        (.List { items: a }, .List { items: b }) => {
+            if a.len() != b.len() { return false }
+            for i in 0..a.len() {
+                if !sameBarSettingValue(a[i], b[i]) { return false }
+            }
+            true
+        },
+        (.Object { keys: a, .. }, .Object { keys: b, .. }) => {
+            for i in 0..a.len() {
+                let .Some(x) = left.get_view(a[i]) else { return false }
+                let .Some(y) = right.get_view(a[i]) else { return false }
+                if !sameBarSettingValue(x, y) { return false }
+            }
+            for i in 0..b.len() {
+                if left.get_view(b[i]).is_none() { return false }
+            }
+            true
+        },
+        _ => left == right,
+    }
+}
+
+priv fn readManifestWidgets(object: std.json.Value, mut seen: Set<str>) -> Map<str, Vec<str>>
+    fails { BarManifestError } {
+    let .Object { keys, .. } = object else { fail invalidBarManifest("widgets must be an object") }
+    let widgets: Map<str, Vec<str>> = Map.new()
+    let sections: Set<str> = Set.new()
+    for i in 0..keys.len() {
+        let section = keys[i]
+        if !sections.insert(section.clone()) { continue }
+        let known = for candidate in BAR_SECTIONS {
+            if candidate == section { break true }
+        } else { false }
+        if !known { fail invalidBarManifest("unknown widget section") }
+        let .Some(.List { items }) = object.get_view(section) else {
+            fail invalidBarManifest("widget sections must contain ID arrays")
+        }
+        let ids: Vec<str> = []
+        for j in 0..items.len() {
+            let .Str { value: id } = items[j] else { fail invalidBarManifest("widget ID must be a string") }
+            if !seen.insert(id.clone()) { fail invalidBarManifest("duplicate widget ID") }
+            ids.push(id.clone())
+        }
+        widgets.insert(section.clone(), ids)
+    }
+    for section in BAR_SECTIONS {
+        if !sections.contains(section) { widgets.insert(section.clone(), []) }
+    }
+    widgets
+}
+
+priv fn readManifestSettings(object: std.json.Value, declared: Set<str>) -> Vec<BarWidgetSettings>
+    fails { BarManifestError } {
+    let settings: Vec<BarWidgetSettings> = []
+    if object is .Null { return settings }
+    let .Object { keys, .. } = object else { fail invalidBarManifest("settings must be an object") }
+    let seen: Set<str> = Set.new()
+    for i in 0..keys.len() {
+        let id = keys[i]
+        if !seen.insert(id.clone()) { continue }
+        if !declared.contains(id) { fail invalidBarManifest("settings name an undeclared widget") }
+        let values = object.get_view(id) ?? .Null
+        if !values.is_object() { fail invalidBarManifest("widget settings must be an object") }
+        settings.push(BarWidgetSettings { id: id.clone(), values: barSettingsOf(values, false) })
+    }
+    settings
+}
+
+/// Validate the complete schema-v2 manifest before callers can plan commands.
+pub fn parseBarManifest(text: str) -> BarManifest fails { BarManifestError } {
+    let object = std.json.Value.parse(text) catch {
+        std.json.Bad { .. } => fail invalidBarManifest("malformed JSON"),
+    }
+    if !object.is_object() { fail invalidBarManifest("expected an object") }
+    let .Some(version) = object.get_view("schemaVersion") else { fail invalidBarManifest("requires schemaVersion 2") }
+    if version.as_f64() != .Some(2.0) { fail invalidBarManifest("requires schemaVersion 2") }
+    let position = (object.get_view("position") ?? .Null).as_str() ?? ""
+    if position != "top" && position != "bottom" && position != "left" && position != "right" {
+        fail invalidBarManifest("invalid position")
+    }
+    let background = (object.get_view("background") ?? .Null).as_str() ?? ""
+    if background != "opaque" && background != "glassy" && background != "none" {
+        fail invalidBarManifest("invalid background")
+    }
+    let declared: Set<str> = Set.new()
+    let widgets = readManifestWidgets(object.get_view("widgets") ?? .Null, mut declared)?
+    let settings = readManifestSettings(object.get_view("settings") ?? .Null, declared)?
+    BarManifest { position: position.clone(), background: background.clone(), widgets, settings }
+}

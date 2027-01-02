@@ -1,0 +1,125 @@
+namespace haoshoku_omarchy
+
+test "bar manifest normalizes six sections in stock order and keeps widget order" {
+    let bar = parseBarManifest(r#"{
+        "schemaVersion":2.0, "position":"left", "background":"none",
+        "widgets":{"tray":["omaconnect"],"left":["omarchy.media","omarchy.menu"]},
+        "settings":null
+    }"#)?
+    assert BAR_SECTIONS == ["left", "centerBegin", "center", "centerEnd", "right", "tray"]
+    assert bar.position == "left" && bar.background == "none"
+    assert bar.widgets.get("left")? == ["omarchy.media", "omarchy.menu"]
+    assert bar.widgets.get("tray")? == ["omaconnect"]
+    for section in ["centerBegin", "center", "centerEnd", "right"] {
+        assert bar.widgets.get(section)?.is_empty()
+    }
+    assert bar.settings.is_empty()
+}
+
+test "bar manifest retains each setting key and typed JSON value" {
+    let bar = parseBarManifest(r#"{
+        "schemaVersion":2, "position":"top", "background":"glassy",
+        "widgets":{"center":["omarchy.clock","omarchy.weather"]},
+        "settings":{
+            "omarchy.clock":{
+                "format":"08:01\\\"",
+                "options":{"steps":[null,true,-1.25,{"location":"example"}]},
+                "flag":false, "count":123456789012345678901, "unset":null, "__proto__":[]
+            },
+            "omarchy.weather":{}
+        }
+    }"#)?
+    assert bar.settings.len() == 2
+    let clock = bar.settings[0]
+    assert clock.id == "omarchy.clock"
+    assert [setting.key.clone() for setting in clock.values] ==
+        ["format", "options", "flag", "count", "unset", "__proto__"]
+    let expected = [
+        r#""08:01\\\"""#, r#"{"steps":[null,true,-1.25,{"location":"example"}]}"#,
+        "false", "123456789012345678901", "null", "[]",
+    ]
+    for i in 0..expected.len() {
+        let value = clock.values[i].value
+        assert value == std.json.Value.parse(expected[i])?
+        assert std.json.Value.parse(std.json.encode(value))? == value
+    }
+    assert bar.settings[1].id == "omarchy.weather" && bar.settings[1].values.is_empty()
+}
+
+test "bar manifest uses final decoded properties and accepts string IDs" {
+    let bar = parseBarManifest(r#"{
+        "schemaVersion":0,"schemaVersion":2,"position":"top","background":"none",
+        "widgets":{"left":false,"l\u0065ft":["","--widget","plugin/one","plugin\u0000one"]},
+        "settings":{"--widget":[],"--widget":{"count":0,"c\u006funt":2}}
+    }"#)?
+    let ids = bar.widgets.get("left")?
+    assert ids.len() == 4 && ids[0] == "" && ids[1] == "--widget" && ids[2] == "plugin/one"
+    assert ids[3].byte(6) == 0
+    assert bar.settings.len() == 1 && bar.settings[0].values.len() == 1
+    assert bar.settings[0].values[0].value.as_f64() == .Some(2.0)
+}
+
+test "bar setting comparison ignores object order and numeric spelling but keeps array order and JSON types" {
+    let value = std.json.Value.parse(r#"{"a":[1,true],"b":{"label":"example","zero":0}}"#)?
+    let equivalent = std.json.Value.parse(r#"{"b":{"zero":0.0,"label":"example"},"a":[1.0,true]}"#)?
+    assert sameBarSettingValue(value, equivalent)
+    let overflow = std.json.Value.parse("1e400")?
+    assert sameBarSettingValue(overflow, std.json.Value.parse("2e400")?)
+    assert !sameBarSettingValue(overflow, std.json.Value.parse("-2e400")?)
+    for different in [
+        r#"{"b":{"zero":0,"label":"example"},"a":[true,1]}"#,
+        r#"{"b":{"zero":0,"label":"example"},"a":["1",true]}"#,
+        r#"{"b":{"zero":-0,"label":"example"},"a":[1,true]}"#,
+        r#"{"b":{"zero":0,"label":"example"},"a":[1,true],"extra":null}"#,
+    ] {
+        assert !sameBarSettingValue(value, std.json.Value.parse(different)?)
+    }
+}
+
+priv fn barManifestFailure(text: str) -> str {
+    let _ = parseBarManifest(text) catch { BarManifestError { message } => return message }
+    ""
+}
+
+test "bar manifest rejects malformed documents and invalid schema fields" {
+    let head = r#"{"schemaVersion":2,"position":"top","background":"none","widgets":{},"meta":"#
+    let limit = "${"[".repeat(127)}0${"]".repeat(127)}"
+    assert barManifestFailure("$head$limit}").is_empty()
+    let pastLimit = "[${limit}]"
+    let nested = "${"[".repeat(257)}0${"]".repeat(257)}"
+    for text in ["", "false", "{}", "{", "[] []", "$head$pastLimit}", "$head$nested}",
+        r#"{"schemaVersion":2,"position":"top","background":"none","widgets":{},"meta":[1,]}"#,
+        r#"{"schemaVersion":1,"position":"top","background":"none","widgets":{}}"#,
+        r#"{"schemaVersion":"2","position":"top","background":"none","widgets":{}}"#,
+        r#"{"schemaVersion":2,"position":"private-marker","background":"none","widgets":{}}"#,
+        r#"{"schemaVersion":2,"position":"top","background":"transparent","widgets":{}}"#,
+        r#"{"schemaVersion":2,"position":"top","background":"none","widgets":[]}"#,
+    ] {
+        let message = barManifestFailure(text)
+        assert !message.is_empty() && !message.contains("private-marker")
+    }
+}
+
+test "bar manifest rejects invalid sections, non-string IDs and duplicate declarations" {
+    let head = r#""schemaVersion":2,"position":"top","background":"opaque","widgets":"#
+    for widgets in [
+        r#"{"private-marker":[]}"#, r#"{"left":"omarchy.clock"}"#,
+        r#"{"left":[{"id":"omarchy.clock"}]}"#,
+        r#"{"left":["omarchy.clock","omarchy.clock"]}"#,
+        r#"{"left":["omarchy.clock"],"tray":["omarchy.clock"]}"#,
+    ] {
+        let message = barManifestFailure("{$head$widgets}")
+        assert !message.is_empty() && !message.contains("private-marker")
+    }
+}
+
+test "bar manifest refuses settings for undeclared widgets and non-object settings" {
+    let head = r#""schemaVersion":2,"position":"top","background":"opaque","widgets":{"left":["omarchy.clock"]}"#
+    for settings in [
+        "[]", r#""private-marker""#, r#"{"omarchy.clock":null}"#,
+        r#"{"omarchy.clock":[]}"#, r#"{"private-marker":{"key":true}}"#,
+    ] {
+        let message = barManifestFailure("{$head,\"settings\":$settings}")
+        assert !message.is_empty() && !message.contains("private-marker")
+    }
+}
