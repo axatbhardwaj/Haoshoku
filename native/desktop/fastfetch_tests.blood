@@ -1,0 +1,171 @@
+namespace haoshoku_desktop
+
+priv const FASTFETCH_SOURCE: str = "configs/fastfetch/config.jsonc"
+priv const FASTFETCH_PATH: str = ".config/fastfetch/config.jsonc"
+
+priv fn runFastfetch(home: str, root: str, installed: bool = true)
+    -> (FastfetchResult, Vec<str>, Vec<str>)
+    needs { std.sys.Fs, std.sys.Clock } {
+    let notes: Vec<str> = []
+    let warnings: Vec<str> = []
+    let result = configureFastfetch(home, root, { => installed },
+        { msg => notes.push(msg.clone()) },
+        { msg => warnings.push(msg.clone()) })
+    (result, notes, warnings)
+}
+
+test "Fastfetch skips absent command and absent package asset" {
+    provide { std.sys.Host } {
+        withDesktopFixture(.Empty) { fixture =>
+            let root = fixture.root
+            let home = fixture.home
+            let dest = "$home/$FASTFETCH_PATH"
+            let (missing, notes, warnings) = runFastfetch(home,
+                root, false)
+            assert missing is .SkippedMissingCommand && notes.is_empty()
+            assert warnings[0] ==
+                "Fastfetch command not found. Skipping configuration."
+            assert warnings.len() == 1
+            assert !std.sys.Fs.exists("$home/.config/fastfetch")?
+            desktopFixture(dest, b"personal", 0o600)?
+            let before = std.sys.Fs.lstat(dest)?
+            let (missing, notes, warnings) = runFastfetch(home, root)
+            assert missing is .SkippedMissingSource && notes.is_empty()
+            assert warnings.len() == 1
+            assert warnings[0].contains("$root/$FASTFETCH_SOURCE")
+            assertDesktopFile(dest, b"personal", 0o600)?
+            assert std.sys.Fs.lstat(dest)?.inode == before.inode
+        }?
+    }
+}
+
+test "Fastfetch installs bytes, preserves modes and reruns quietly" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv,
+        std.sys.Clock.Fixed } {
+        withDesktopFixture(.Empty) { fixture =>
+            let root = fixture.root
+            let stamp = std.sys.Clock.wall().ns / 1000000
+            let bytes: Vec<u8> = [255, 13, 10, 128]
+            let old: Vec<u8> = [254, 0, 130]
+            desktopFixture("$root/$FASTFETCH_SOURCE", bytes)?
+            let fresh = modeUnderUmask("$root/mode-reference")?
+            let priorModes: Vec<u32> = [0o600, 0o640]
+            for index in 0..3 {
+                let home = "${fixture.home}-$index"
+                let dest = "$home/$FASTFETCH_PATH"
+                let dir = "$home/.config/fastfetch"
+                let mode = if index == 0 { fresh }
+                    else { priorModes[index - 1] }
+                if index != 0 { desktopFixture(dest, old, mode)? }
+                let (result, notes, warnings) = runFastfetch(home, root)
+                assert result is .Updated && warnings.is_empty()
+                assertDesktopFile(dest, bytes, mode)?
+                assert notes[0] == "Configuring Fastfetch..."
+                assert notes[notes.len() - 1] ==
+                    "Fastfetch user config updated."
+                if index != 0 {
+                    let saved = "$dest.bak.$stamp"
+                    assert notes.contains(
+                        "Backed up existing config.jsonc to $saved")
+                    for path in [saved, "$dest.bak",
+                        "$dest.haoshoku-first-capture"] {
+                        assertDesktopFile(path, old, mode)?
+                    }
+                }
+                let (result, notes, warnings) = runFastfetch(home, root)
+                assert result is .Unchanged
+                assert notes.is_empty() && warnings.is_empty()
+                assert std.sys.Fs.list(dir)?.len() ==
+                    (if index == 0 { 1 } else { 4 })
+            }
+        }?
+    }
+}
+
+test "Fastfetch only warns for a read-only config that differs" {
+    provide { std.sys.Host } {
+        withDesktopFixture(.Empty) { fixture =>
+            let root = fixture.root
+            desktopFixture("$root/$FASTFETCH_SOURCE", b"packaged")?
+            for matching in [false, true] {
+                let home = "${fixture.home}-$matching"
+                let dir = "$home/.config/fastfetch"
+                let dest = "$home/$FASTFETCH_PATH"
+                let bytes = if matching { "packaged" } else { "old" }
+                desktopFixture(dest, bytes, 0o444)?
+                let before = std.sys.Fs.lstat(dest)?
+                let (result, notes, warnings) = runFastfetch(home, root)
+                if matching {
+                    assert result is .Unchanged
+                    assert notes.is_empty() && warnings.is_empty()
+                } else {
+                    assert result is .Protected(_)
+                    assert warnings.len() == 1
+                    assert warnings[0].contains(dest)
+                }
+                assertDesktopFile(dest, bytes, 0o444)?
+                assert std.sys.Fs.lstat(dest)?.inode == before.inode
+                assert std.sys.Fs.list(dir)?.len() == 1
+            }
+        }?
+    }
+}
+
+test "Fastfetch follows a link and warns once for a split hard link" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv,
+        std.sys.Clock.Fixed } {
+        withDesktopFixture(.Empty) { fixture =>
+            let root = fixture.root
+            let home = fixture.home
+            let dest = "$home/$FASTFETCH_PATH"
+            let target = "$home/target"
+            let alias = "$home/alias"
+            let stamp = std.sys.Clock.wall().ns / 1000000
+            desktopFixture("$root/$FASTFETCH_SOURCE", b"packaged")?
+            desktopFixture(target, b"old", 0o600)?
+            let targetPath = std.path.OsPath.from_str(target)
+            std.sys.Fs.link_os(targetPath,
+                std.path.OsPath.from_str(alias))?
+            std.sys.Fs.make_dir_all("$home/.config/fastfetch")?
+            std.sys.Fs.symlink(target, dest)?
+            let (result, notes, warnings) = runFastfetch(home, root)
+            assert result is .Updated
+            assert warnings.len() == 1
+            assert warnings[0].starts_with(desktopHardLinkWarning(dest))
+            assert warnings[0].contains(target)
+            assert std.sys.Fs.read_link(dest)? == target
+            assertDesktopFile(target, b"packaged", 0o600)?
+            assertDesktopFile(alias, b"old", 0o600)?
+            assertDesktopFile("$dest.bak.$stamp", b"old", 0o600)?
+            assert notes.filter({ msg =>
+                msg.contains(dest) && msg.contains(target) }).len() == 1
+            let (result, notes, warnings) = runFastfetch(home, root)
+            assert result is .Unchanged
+            assert notes.is_empty() && warnings.is_empty()
+            assert std.sys.Fs.list("$home/.config/fastfetch")?
+                .len() == 4
+        }?
+    }
+}
+
+test "Fastfetch protects inaccessible config and parent folders" {
+    provide { std.sys.Host } {
+        withDesktopFixture(.Empty) { fixture =>
+            let root = fixture.root
+            desktopFixture("$root/$FASTFETCH_SOURCE", b"packaged")?
+            for suffix in [".config/fastfetch", ".config"] {
+                let home = "$root/$suffix-home"
+                let dir = "$home/$suffix"
+                std.sys.Fs.make_dir_all(dir)?
+                let fd = std.sys.Fs.open(dir, .Read)?
+                defer std.sys.Fs.close(move fd)?
+                defer std.sys.set_file_mode(fd, 0o700)?
+                std.sys.set_file_mode(fd, 0o000)?
+                let (result, _, warnings) = runFastfetch(home, root)
+                assert result is .Protected(_)
+                assert warnings.len() == 1
+                assert warnings[0].contains(dir)
+            }
+        }?
+    }
+}
