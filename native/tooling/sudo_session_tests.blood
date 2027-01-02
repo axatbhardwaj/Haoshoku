@@ -1,0 +1,57 @@
+namespace haoshoku_tooling
+
+test "sudo authentication forwards input and refresh runs quietly without a prompt" {
+    let env: Option<Vec<str>> = .Some(["HOME=/fixture"])
+    let outcomes = [
+        haoshoku_runtime.Outcome { code: 0 },
+        haoshoku_runtime.Outcome { code: 1 },
+        haoshoku_runtime.Outcome { code: 0, signal: 15 },
+        haoshoku_runtime.Outcome { code: 0, timedOut: true },
+    ]
+    for outcome in outcomes {
+        let expected = outcome.code == 0 && outcome.signal == 0 && !outcome.timedOut
+        let calls: Vec<Vec<str>> = []
+        assert authenticateSudo({ argv, opts =>
+            calls.push(argv.clone())
+            assert !opts.ignoreInput && opts.timeoutMs == 0 && opts.env == env
+            assert opts.stdout is .Forward && opts.stderr is .Forward
+            outcome.clone()
+        }, env) == expected
+        assert refreshSudo({ argv, opts =>
+            calls.push(argv.clone())
+            assert opts.ignoreInput && opts.timeoutMs == 0 && opts.env == env
+            assert opts.stdout is .Quiet && opts.stderr is .Quiet
+            outcome.clone()
+        }, env) == expected
+        assert calls == [["sudo", "-v"], ["sudo", "-n", "-v"]]
+    }
+}
+
+test "sudo session starts its timer after authentication and clears that handle" {
+    let authentication: Vec<Vec<str>> = []
+    let events: Vec<str> = []
+    let .Some(session) = startSudoSession({ argv, _ =>
+        authentication.push(argv.clone())
+        haoshoku_runtime.Outcome { code: 0 }
+    }, { interval =>
+        assert interval == 60000
+        events.push("start")
+        42u64
+    }) else { assert false; return }
+    assert authentication == [["sudo", "-v"]]
+    assert refreshSudo({ argv, _ =>
+        assert argv == ["sudo", "-n", "-v"]
+        events.push("refresh")
+        haoshoku_runtime.Outcome { code: 0 }
+    })
+    stopSudoSession(move session, { handle =>
+        assert handle == 42
+        events.push("stop")
+    })
+    assert events == ["start", "refresh", "stop"]
+    if startSudoSession({ _, _ => haoshoku_runtime.Outcome { code: 1 } },
+        { _ => assert false; 0u64 }) is .Some(unexpected) {
+        stopSudoSession(move unexpected, { _ => () })
+        assert false
+    }
+}
