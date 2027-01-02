@@ -27,10 +27,17 @@ priv fn dispatch(ctx: Context, decision: haoshoku_arguments.Decision,
         match decision.mode {
             .GamingSplitLock => if splitLock(ctx, false, execute) { 0u8 } else { 1u8 },
             .Cancelled => { info(decision.message); 0u8 },
-            .Setup => {
-                if decision.message.is_empty() { info("Starting setup for: arch") }
-                else { info("Starting setup for: cachyos"); warn(decision.message) }
-                runArchSetup(ctx, execute)?
+            .Setup => match decision.target {
+                .Arch => {
+                    if decision.message.is_empty() { info("Starting setup for: arch") }
+                    else { info("Starting setup for: cachyos"); warn(decision.message) }
+                    runArchSetup(ctx, execute)?
+                },
+                .Debian => {
+                    info("Starting setup for: debian-server")
+                    runDebianSetup(ctx, execute, askSetup)?
+                },
+                .Unknown => { log("error", "Unsupported setup target."); 1 },
             },
             _ => action(ctx, decision, { argv, options =>
                 let probe = decision.mode is .WorktreeCleanup && argv == ["systemctl", "--user", "--version"]
@@ -63,11 +70,19 @@ fn runCli(args: Vec<str>, ctx: Context,
     execute: (Vec<str>, haoshoku_runtime.Options) -> haoshoku_runtime.Outcome) -> u8
     needs { std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Net,
         std.sys.Tty, std.sys.Poll, std.sys.Signals, std.os.Libc } {
+    runCliWithPrompts(args, ctx, execute, haoshoku_runtime.promptSelect, haoshoku_runtime.promptUser)
+}
+
+fn runCliWithPrompts(args: Vec<str>, ctx: Context,
+    execute: (Vec<str>, haoshoku_runtime.Options) -> haoshoku_runtime.Outcome,
+    select: (str, Vec<str>, u64) -> haoshoku_runtime.Selection,
+    confirm: (str, bool) -> haoshoku_runtime.Confirmation) -> u8
+    needs { std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Net,
+        std.sys.Tty, std.sys.Poll, std.sys.Signals, std.os.Libc } {
     let host = haoshoku_arguments.Host { os: ctx.os, linux: ctx.linux, tty: ctx.tty }
     let decision = haoshoku_arguments.decide(args, host)
-    // Resolve the menu before opening a run log, since Debian is still unavailable.
-    if decision.mode is .SelectOS || (decision.mode is .ConfirmSetup && decision.target is .Arch) {
-        decision = setupDecision(ctx, decision, haoshoku_runtime.promptSelect, haoshoku_runtime.promptUser)
+    if decision.mode is .SelectOS || decision.mode is .ConfirmSetup {
+        decision = setupDecision(ctx, decision, select, confirm)
     }
     if unavailable(decision, args, host) {
         console("error", "This command is not available in this version.")

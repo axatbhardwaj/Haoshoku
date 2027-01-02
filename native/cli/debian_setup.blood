@@ -1,0 +1,65 @@
+namespace haoshoku_cli
+
+const MISSING_DEBIAN_STEPS: Vec<str> = [
+    "Debian SSH setup", "Fish shell setup", "Debian firewall setup", "Darkline CLI installation",
+    "Codex installation", "Hermes relay setup", "Debian T3 Code service setup",
+]
+
+fn runDebianSetup(ctx: Context, execute: (Vec<str>, haoshoku_runtime.Options) -> haoshoku_runtime.Outcome,
+    ask: (str, bool) -> Option<bool>) -> u8
+    needs { std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Net,
+        std.sys.Tty, std.sys.Poll, std.sys.Signals, std.os.Libc, Journal }
+    fails { std.sys.IoError } {
+    withSetupStatus("Debian Server", MISSING_DEBIAN_STEPS, "Debian Server setup finished.", { =>
+        info(haoshoku_runtime.formatExecuting(["sudo", "-v"]))
+        let result = haoshoku_tooling.withLiveSudoSession({ =>
+            let options = haoshoku_runtime.Options { env: .Some(ctx.env.clone()), stdout: .Forward, stderr: .Forward }
+            if !debianPackages(ctx, options, ask, { argv, opts => loggedCommand(argv, opts, execute) }) { return 130u8 }
+
+            let _ = haoshoku_tooling.configureFail2ban(temporaryRoot(ctx), haoshoku_runtime.commandExists,
+                { argv, opts, mode =>
+                    info(haoshoku_runtime.formatExecuting(argv))
+                    let out = execute(argv, opts)
+                    Journal.rootFile(argv, out, mode)
+                    out
+                }, info, warn)
+            debianApps(ctx, options, ask, { argv, opts =>
+                let probe = argv == ["systemctl", "--user", "--version"]
+                loggedCommand(argv, opts, execute, probe)
+            })?
+        }, .Some(ctx.env.clone()))?
+        let .Some(code) = result else {
+            log("error", "Sudo authentication failed. Aborting Debian Server setup.")
+            return 1u8
+        }
+        code
+    })?
+}
+
+priv fn debianPackages(ctx: Context, options: haoshoku_runtime.Options, ask: (str, bool) -> Option<bool>,
+    runner: (Vec<str>, haoshoku_runtime.Options) -> haoshoku_runtime.Outcome) -> bool
+    needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, Journal } {
+    haoshoku_tooling.installEssentials(options, runner, info, warn)
+    let docker = haoshoku_tooling.installDebianDocker({ => haoshoku_runtime.commandExists("docker") },
+        ask, ctx.value("USER"), std.sys.which("curl", .AllowScripts), options.env, runner, info, warn)
+    !(docker is .Cancelled)
+}
+
+priv fn debianApps(ctx: Context, initial: haoshoku_runtime.Options, ask: (str, bool) -> Option<bool>,
+    runner: (Vec<str>, haoshoku_runtime.Options) -> haoshoku_runtime.Outcome) -> u8
+    needs { std.sys.Clock, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Tty, std.sys.Poll, std.os.Libc, Journal }
+    fails { std.sys.IoError } {
+    let .Some(options) = gitOptions(ctx.home, false, initial, ask, runner)? else { return 130 }
+    let claude = haoshoku_tooling.installClaude(ctx.home, options, haoshoku_runtime.commandExists, runner, info, warn,
+        std.sys.which("curl", .AllowScripts))
+    let _ = ghStack(options, runner)
+    let prompt = "Enable daily disk cleanup? This enables a persistent timer that removes eligible idle worktrees, branches, build caches and temporary files."
+    let .Some(cleanup) = ask(prompt, false) else { return 130 }
+    if cleanup {
+        worktreeCleanup(ctx, options, runner) catch {
+            std.sys.IoError { path, kind } => warn("Disk cleanup setup failed at $path: ${kind.message()}. Retry: haoshoku --worktree-cleanup"),
+        }
+    }
+    if claude is .InstallFailed { warn("Developer CLI warnings: Claude (installation failed).") }
+    0
+}

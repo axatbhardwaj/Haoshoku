@@ -195,7 +195,7 @@ test "bare setup authorizes only an explicit selection or an accepted default ye
             .Chosen(index)
         }, { _, _ => assert false; .Declined })
         assert target.mode is .Setup && (target.target is .Arch) == (index == 0)
-        assert unavailable(target, [], haoshoku_arguments.Host { tty: true }) == (index == 1)
+        assert !unavailable(target, [], haoshoku_arguments.Host { tty: true })
     }
     let cancelled = setupDecision(ctx, menu, { _, _, _ => .Cancelled }, { _, _ => .Declined })
     assert cancelled.code == 130 && !unavailable(cancelled, [], haoshoku_arguments.Host { tty: true })

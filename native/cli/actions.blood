@@ -3,8 +3,8 @@ namespace haoshoku_cli
 // Check availability before starting a log or reading device settings.
 fn unavailable(decision: haoshoku_arguments.Decision, args: Vec<str>, host: haoshoku_arguments.Host) -> bool {
     match decision.mode {
-        .Setup | .ConfirmSetup => !(decision.target is .Arch),
-        .Cancelled => !(host.os is .Arch),
+        .Setup | .ConfirmSetup => decision.target is .Unknown,
+        .Cancelled => host.os is .Unknown,
         .SelectOS | .GamingSplitLock | .BraveManagedPolicies => false,
         .Help | .Version | .OmarchyDoctor | .Vicinae | .GhStack | .DeviceType | .Scripts |
         .WorktreeCleanup | .WorktreeCleanupBackup | .KdeConnectCommands | .OmarchyBar |
