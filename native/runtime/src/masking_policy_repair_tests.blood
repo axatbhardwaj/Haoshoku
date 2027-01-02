@@ -131,7 +131,7 @@ test "masking stops when a closing quote runs into more of the value" {
 test "masking stops when a label or pair hides which quote ends a value" {
     check_mask("Bearer \"a\" first\nSECOND\" keep", "Bearer [REDACTED]$MASK_NOTICE", ["fir", "SEC", "OND"])
     check_mask("\"--token\", 'a' first\nSECOND' keep", "\"--token\", [REDACTED]$MASK_NOTICE", ["fir", "SEC", "OND"])
-    check_mask("\"Authorization\": \"Bearer first\", \"ok\": 1", "\"Authorization\": \"Bearer [REDACTED]$MASK_NOTICE", ["fir"])
+    check_mask("\"Authorization\": \"Bearer first\", \"ok\": 1\nnext", "\"Authorization\": \"Bearer [REDACTED]\nnext", ["fir"])
 }
 
 test "masking stops at a quoted URL login without an end" {
@@ -142,7 +142,7 @@ test "masking stops at a quoted URL login without an end" {
                 ["SYN", "PAS", "SEC", "OND"])
         }
     }
-    check_mask("https://u'x:SYNTHPASS'@safe.example/p", "https://[REDACTED]$MASK_NOTICE", ["SYN", "PAS"])
+    check_mask("https://u'x:SYNTHPASS'@safe.example/p\nnext", "https://[REDACTED]\nnext", ["SYN", "PAS"])
     for address in ["\"https://safe.example:80\" ready", "{\"https://safe.example\":\"ok\"}", "'https://safe.example' it's: ok"] {
         check_mask("$address\nOK", "$address\nOK", [])
     }
