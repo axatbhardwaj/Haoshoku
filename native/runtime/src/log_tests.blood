@@ -144,14 +144,17 @@ test "command logs and printed summaries keep diagnostic context across mixed de
         assert result.stdout.contains("SYNTH_A")
         assert result.stdout.contains("SYNTH_B")
         run.recordOutput("error", "failure\x00token=SYNTH_C\x0c next \x1b ghp_SYNTH_H retry")
-        run.recordNextStep("repair", "retry https://token=\"foo@SYNTH_D\" safely")
+        run.recordNextStep("repair", "retry https://token=\"foo@SYNTH_D\" suffix")
+        run.recordNextStep("docs", "open https://token=foo@SYNTH_I safely")
         run.recordCommand(["tool", "--password='a'SYNTH_E"], Outcome {
             code: 2, stdout: "\x1b[漢token=SYNTH_F", stderr: "\x1b[31\nPASSWORD=SYNTH_G\ninspect",
         })
         run.finish(7)
         let disk = std.sys.Fs.read_text(run.path)?
         let printed = std.sys.Stdio.Capture.stdout_text()?
-        assert !disk.contains("SYNTH_") && !printed.contains("SYNTH_")
+        for text in [disk.clone(), printed.clone()] {
+            assert !text.contains("SYN") && !text.contains("YNTH") && !text.contains("suffix")
+        }
         assert disk.contains("MODE=x1") && disk.contains("inspect")
         assert printed.contains("safely") && printed.contains("next")
         assert disk.contains("retry") && printed.contains("retry")
@@ -166,14 +169,15 @@ test "actual argv secrets vanish before encoding, logging and summary" {
         let temp = std.r#test.TempDir.new()?
         defer temp.close_quiet()
         let argv: Vec<str> = ["/bin/sh", "-c", r#"echo "$1" >&2; exit 7"#, "test",
-            "https://user:12'PRIVATE@host/x", "--token", "PRIVATE\" tail", "safe-argument"]
+            "https://user:12'PRIVATE@host/x", "https://user:PRIVATE@safe.example/x", "--token", "PRIVATE\" tail", "safe-argument"]
         let run = startRunLog(temp.join("logs")?, std.sys.Clock.wall(), Header { argv: argv.clone() })
         let result = run.command(argv, Options { ignoreInput: true })
         assert result.code == 7 && result.stderr.contains("PRIVATE")
         run.finish(7)
         for text in [std.sys.Fs.read_text(run.path)?, std.sys.Stdio.Capture.stdout_text()?] {
             assert !text.contains("PRIVATE") && !text.contains("tail")
-            assert text.contains("safe-argument") && text.contains("[REDACTED]@host/x")
+            assert text.contains("safe-argument") && text.contains("\"https://[REDACTED]\"")
+            assert text.contains("[REDACTED]@safe.example/x")
         }
     }
 }
@@ -482,124 +486,55 @@ priv fn checkTerminalCommand(mut run: RunLog, input: str, stderr: bool, boundedS
     assert std.sys.Fs.read_text(run.path)? == "$before$command$expected\n"
 }
 
-priv fn checkTerminalPair(dir: str, complete: bool, stderr: bool, boundedStream: bool)
+priv fn checkTerminalPair(complete: bool, stderr: bool, boundedStream: bool)
     needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.sys.Clock,
         std.sys.Poll, std.sys.Signals, std.sys.Net } fails { std.sys.IoError, std.Malformed } {
-    let run = startRunLog(dir, std.time.Timestamp { ns: 0 }, Header {})
+    let temp = std.r#test.TempDir.new()?
+    defer temp.close_quiet()
+    let run = startRunLog(temp.join("logs")?, std.time.Timestamp { ns: 0 }, Header {})
     let intro = "Report ready\n\"--token\","
     let gap = "\n "
-    // The full first window cuts at the gap. The next LF is in the
-    // interior, beyond the cut, and cannot settle an unfinished pair.
-    let body = if boundedStream { std.text.repeat("A", 131050) } else { "Reading" }
+    let body = if boundedStream { std.text.repeat("A", 131050) } else { "SYNTHALPHA" }
     let close = if complete { "\"" } else { "" }
-    let input = "$intro$gap\"$body\nReady$close"
-    let completed = "Report ready\n\"--token\",\n \"[REDACTED]\""
-    let pending = if boundedStream { "Report ready\n\"--token\",\n" } else { "Report ready\n\"--token\",\n \"" }
-    let rendered = if complete { completed } else { pending }
+    let input = "$intro$gap\"$body$close\nReady"
+    let rendered = "$intro$gap[REDACTED]${if complete { "\nReady" } else { MASK_NOTICE }}"
     let notice = if boundedStream { "[output capped]\n" } else { "" }
     let heading = "Stdout (last 50 lines):\n"
-    let stdoutTail = if boundedStream && !complete { intro.clone() } else { rendered.clone() }
     let expected = if stderr { "${heading}Other ready\nStderr:\n$notice$rendered" }
-        else { "$notice$heading$stdoutTail\nStderr:\nOther ready\n" }
+        else { "$notice$heading$rendered\nStderr:\nOther ready\n" }
     let beforeGap = terminalResult(input, intro.len(), stderr, !boundedStream)
     let afterGap = terminalResult(input, intro.len() + gap.len(), stderr, !boundedStream)
     assert beforeGap.stdout == afterGap.stdout && beforeGap.stderr == afterGap.stderr
     checkTerminalCommand(mut run, input, stderr, boundedStream, beforeGap, expected)?
-    for result in [beforeGap, afterGap] {
-        assert result.code == 7
-        assert result.stdoutCapped == (boundedStream && !stderr)
-        assert result.stderrCapped == (boundedStream && stderr)
-        let opposite = if stderr { result.stdout.clone() } else { result.stderr.clone() }
-        assert opposite == "Other ready\n"
-        let actual = if stderr { result.stderr.clone() } else { result.stdout.clone() }
-        if boundedStream { assert actual == "$notice$rendered" }
-        else { assert actual == input }
-        if !boundedStream {
-            let before = std.sys.Fs.read_text(run.path)?
-            run.recordCommand(["report"], result)
-            let command = "Command: [\"report\"]\nExit: 7\nDuration: 0 ms\n"
-            assert std.sys.Fs.read_text(run.path)? == "$before$command$expected\n"
+    if boundedStream { checkProgressOutput(beforeGap, stderr, rendered) }
+    else {
+        assert (if stderr { beforeGap.stderr.clone() } else { beforeGap.stdout.clone() }) == input
+        let before = std.sys.Fs.read_text(run.path)?
+        run.recordCommand(["report"], beforeGap)
+        let command = "Command: [\"report\"]\nExit: 7\nDuration: 0 ms\n"
+        assert std.sys.Fs.read_text(run.path)? == "$before$command$expected\n"
+    }
+    let saved = std.sys.Fs.read_text(run.path)?
+    for piece in ["SYN", "ALP", "AAA"] { assert !saved.contains(piece) }
+}
+
+test "bounded streams and their log hide a private list value across both gap cuts" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Capture,
+        std.sys.SystemProcess, std.sys.Net.Live, std.sys.Clock.Live,
+        std.sys.Poll.Live, std.sys.Signals.Live } {
+        for stderr in [false, true] {
+            for complete in [false, true] { checkTerminalPair(complete, stderr, true)? }
         }
     }
 }
 
-test "bounded stdout preserves the completed pair disposition across both gap cuts" {
+test "raw streams stay intact while their log hides a private list value" {
     provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Capture,
         std.sys.SystemProcess, std.sys.Net.Live, std.sys.Clock.Live,
         std.sys.Poll.Live, std.sys.Signals.Live } {
-        let temp = std.r#test.TempDir.new()?
-        defer temp.close_quiet()
-        checkTerminalPair(temp.join("logs")?, true, false, true)?
-    }
-}
-
-test "bounded stderr preserves the completed pair disposition across both gap cuts" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Capture,
-        std.sys.SystemProcess, std.sys.Net.Live, std.sys.Clock.Live,
-        std.sys.Poll.Live, std.sys.Signals.Live } {
-        let temp = std.r#test.TempDir.new()?
-        defer temp.close_quiet()
-        checkTerminalPair(temp.join("logs")?, true, true, true)?
-    }
-}
-
-test "bounded stdout preserves the pending pair disposition across both gap cuts" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Capture,
-        std.sys.SystemProcess, std.sys.Net.Live, std.sys.Clock.Live,
-        std.sys.Poll.Live, std.sys.Signals.Live } {
-        let temp = std.r#test.TempDir.new()?
-        defer temp.close_quiet()
-        checkTerminalPair(temp.join("logs")?, false, false, true)?
-    }
-}
-
-test "bounded stderr preserves the pending pair disposition across both gap cuts" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Capture,
-        std.sys.SystemProcess, std.sys.Net.Live, std.sys.Clock.Live,
-        std.sys.Poll.Live, std.sys.Signals.Live } {
-        let temp = std.r#test.TempDir.new()?
-        defer temp.close_quiet()
-        checkTerminalPair(temp.join("logs")?, false, true, true)?
-    }
-}
-
-test "raw stdout preserves the completed pair disposition across both gap cuts" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Capture,
-        std.sys.SystemProcess, std.sys.Net.Live, std.sys.Clock.Live,
-        std.sys.Poll.Live, std.sys.Signals.Live } {
-        let temp = std.r#test.TempDir.new()?
-        defer temp.close_quiet()
-        checkTerminalPair(temp.join("logs")?, true, false, false)?
-    }
-}
-
-test "raw stderr preserves the completed pair disposition across both gap cuts" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Capture,
-        std.sys.SystemProcess, std.sys.Net.Live, std.sys.Clock.Live,
-        std.sys.Poll.Live, std.sys.Signals.Live } {
-        let temp = std.r#test.TempDir.new()?
-        defer temp.close_quiet()
-        checkTerminalPair(temp.join("logs")?, true, true, false)?
-    }
-}
-
-test "raw stdout preserves the pending pair disposition across both gap cuts" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Capture,
-        std.sys.SystemProcess, std.sys.Net.Live, std.sys.Clock.Live,
-        std.sys.Poll.Live, std.sys.Signals.Live } {
-        let temp = std.r#test.TempDir.new()?
-        defer temp.close_quiet()
-        checkTerminalPair(temp.join("logs")?, false, false, false)?
-    }
-}
-
-test "raw stderr preserves the pending pair disposition across both gap cuts" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Capture,
-        std.sys.SystemProcess, std.sys.Net.Live, std.sys.Clock.Live,
-        std.sys.Poll.Live, std.sys.Signals.Live } {
-        let temp = std.r#test.TempDir.new()?
-        defer temp.close_quiet()
-        checkTerminalPair(temp.join("logs")?, false, true, false)?
+        for stderr in [false, true] {
+            for complete in [false, true] { checkTerminalPair(complete, stderr, false)? }
+        }
     }
 }
 
@@ -615,75 +550,24 @@ priv fn checkPairCapacity(bodyBytes: u64, close: str, expected: str) {
     for result in [first, second] {
         assert result.code == 7 && result.stdoutCapped && !result.stderrCapped
         assert result.stderr == "Other ready\n"
-        assert result.stdout == "[output capped]\n$settled$expected"
+        assert result.stdout == "[output capped]\n$settled$expected" && !result.stdout.contains("AAA")
     }
 }
 
 test "a structured value closed exactly at capacity retains its fitting final fragment" {
-    checkPairCapacity(131069, "\"", " \"[REDACTED]\"")
+    checkPairCapacity(131069, "\"", " [REDACTED]")
 }
 
-test "a structured value pending at exact capacity retains only earlier records" {
-    checkPairCapacity(131070, "", "")
+test "a structured value pending at exact capacity withholds after its marker" {
+    checkPairCapacity(131070, "", " [REDACTED]$MASK_NOTICE")
 }
 
-test "a closer requiring an extra byte without progress preserves only earlier records" {
-    checkPairCapacity(131070, "\"", "")
+test "a closer one byte past capacity keeps only earlier records and the notice" {
+    checkPairCapacity(131070, "\"", "[output withheld after private value]")
 }
 
-// Resolve the last separator through the consumer, including any saved
-// CR. The only name awaiting whitespace is the one after the closed pair.
-priv fn checkWindowGap(stderr: bool, separator: str) {
-    let settled = "Report ready\n\"--token\",\n"
-    let suffix = "\" token"
-    let body = std.text.repeat("A", 131072 - 2 - suffix.len() - 1)
-    let source = std.bytes.Bytes.new()
-    source.push_str("$settled \"$body$suffix$separator")
-    let bytes = source.view_of()
-    let cut = settled.len() + 131072
-    let subject = newDrain()
-    let other = newDrain()
-    appendChunk(mut subject, bytes[0..cut], false)
-    appendChunk(mut other, b"Other ready\n", false)
-    if cut < bytes.len() { appendChunk(mut subject, bytes[cut..bytes.len()], false) }
-    let result = if stderr { outcome(mut other, mut subject, 7) } else { outcome(mut subject, mut other, 7) }
-    let expected = "[output capped]\n$settled \"[REDACTED]\" token\n"
-    assert result.stdoutCapped == !stderr && result.stderrCapped == stderr
-    if stderr { assert result.stderr == expected && result.stdout == "Other ready\n" }
-    else { assert result.stdout == expected && result.stderr == "Other ready\n" }
-    let gap = false
-    for field in subject.record.state.fields {
-        if field.gap { gap = true }
-    }
-    assert gap
-}
-
-test "bounded stdout carries the field gap across a window ending in LF" {
-    checkWindowGap(false, "\n")
-}
-
-test "bounded stderr carries the field gap across a window ending in LF" {
-    checkWindowGap(true, "\n")
-}
-
-test "bounded stdout carries the field gap across a window ending in lone CR" {
-    checkWindowGap(false, "\r")
-}
-
-test "bounded stderr carries the field gap across a window ending in lone CR" {
-    checkWindowGap(true, "\r")
-}
-
-test "bounded stdout carries the field gap across a split window CRLF" {
-    checkWindowGap(false, "\r\n")
-}
-
-test "bounded stderr carries the field gap across a split window CRLF" {
-    checkWindowGap(true, "\r\n")
-}
-
-// The quoted text excludes ordinary skipping. Only the oversized line
-// drops out, leaving the independent earlier record and one cap notice.
+// Only complete lines are retained. An oversized line drops out, leaving
+// the independent earlier record and one cap notice.
 priv fn checkProgressOutput(result: Outcome, stderr: bool, retainedText: str) {
     let expected = "[output capped]\n$retainedText"
     assert result.stdoutCapped == !stderr && result.stderrCapped == stderr
@@ -691,245 +575,65 @@ priv fn checkProgressOutput(result: Outcome, stderr: bool, retainedText: str) {
     else { assert result.stdout == expected && result.stderr == "Other ready\n" }
 }
 
-priv fn checkDeferredState(stderr: bool, comma: bool, separator: str) {
-    let earlier = "Report ready\n"
-    let suffix = if comma { " \"--token\"," } else { " \"Ready\" token" }
-    let body = std.text.repeat("A", 131071 - suffix.len())
-    let source = std.bytes.Bytes.new()
-    source.push_str("$earlier$body$suffix$separator")
-    let bytes = source.view_of()
-    let capacity = earlier.len() + 131072
-    let preserved = true
-    for cut in [capacity - 1, capacity] {
-        let subject = newDrain()
-        let other = newDrain()
-        appendChunk(mut subject, bytes[0..cut], false)
-        appendChunk(mut other, b"Other ready\n", false)
-        if cut < bytes.len() { appendChunk(mut subject, bytes[cut..bytes.len()], false) }
-        let result = if stderr { outcome(mut other, mut subject, 7) } else { outcome(mut subject, mut other, 7) }
-        checkProgressOutput(result, stderr, earlier)
-        // A stale comma in a stopped consumer cannot carry an obligation.
-        let waiting = false
-        for field in subject.record.state.fields {
-            if (comma && field.arg.comma) || (!comma && field.gap) { waiting = true }
+// The window ends on a label that still waits for its value. Every break,
+// whole or split across the cut, has to carry that need to the next line.
+test "a label at a full window break keeps the next line private" {
+    for (earlier, suffix, kept) in [("Report ready\n", " \"--token\",", ""), ("Report ready\n", " \"Ready\" token", ""),
+        ("Report ready\n\"--token\",\n", " \"A\" token", " [REDACTED]\n")] {
+        for br in ["\n", "\r", "\r\n"] {
+            let fill = if kept.is_empty() { std.text.repeat("A", 131071 - suffix.len()) } else { "" }
+            let lead = if kept.is_empty() { "" } else { " \"${std.text.repeat("A", 131071 - suffix.len() - 2)}\"" }
+            let input = "$earlier$lead$fill$suffix${br}SYNTHALPHA ok\n"
+            for stderr in [false, true] {
+                for cut in [earlier.len() + 131071, earlier.len() + 131072] {
+                    let result = terminalResult(input, cut, stderr, false)
+                    checkProgressOutput(result, stderr, "$earlier$kept[REDACTED] ok\n")
+                    assert !result.stdout.contains("SYN") && !result.stderr.contains("SYN")
+                }
+            }
         }
-        if subject.record.withheld || !waiting { preserved = false }
-    }
-    assert preserved
-}
-
-test "bounded stdout keeps the field gap active at a full window LF" {
-    checkDeferredState(false, false, "\n")
-}
-
-test "bounded stderr keeps the field gap active at a full window LF" {
-    checkDeferredState(true, false, "\n")
-}
-
-test "bounded stdout keeps the field gap active at a full window lone CR" {
-    checkDeferredState(false, false, "\r")
-}
-
-test "bounded stderr keeps the field gap active at a full window lone CR" {
-    checkDeferredState(true, false, "\r")
-}
-
-test "bounded stdout keeps the field gap active at a full window split CRLF" {
-    checkDeferredState(false, false, "\r\n")
-}
-
-test "bounded stderr keeps the field gap active at a full window split CRLF" {
-    checkDeferredState(true, false, "\r\n")
-}
-
-test "bounded stdout keeps the option comma active at a full window LF" {
-    checkDeferredState(false, true, "\n")
-}
-
-test "bounded stderr keeps the option comma active at a full window LF" {
-    checkDeferredState(true, true, "\n")
-}
-
-test "bounded stdout keeps the option comma active at a full window lone CR" {
-    checkDeferredState(false, true, "\r")
-}
-
-test "bounded stderr keeps the option comma active at a full window lone CR" {
-    checkDeferredState(true, true, "\r")
-}
-
-test "bounded stdout keeps the option comma active at a full window split CRLF" {
-    checkDeferredState(false, true, "\r\n")
-}
-
-test "bounded stderr keeps the option comma active at a full window split CRLF" {
-    checkDeferredState(true, true, "\r\n")
-}
-
-// Independently settled output needs no pending field or following value.
-priv fn checkLaterLine(stderr: bool, earlier: str, suffix: str, width: u64, expected: str) {
-    let body = std.text.repeat("A", width - suffix.len())
-    let text = "$earlier$body$suffix\nReady\n"
-    let capacity = earlier.len() + 131072
-    let before = terminalResult(text, capacity - 1, stderr, false)
-    let after = terminalResult(text, capacity, stderr, false)
-    assert before.stdout == after.stdout && before.stderr == after.stderr
-    checkProgressOutput(before, stderr, expected)
-    checkProgressOutput(after, stderr, expected)
-}
-
-test "bounded stdout keeps a later independent line after a full window break" {
-    checkLaterLine(false, "Report ready\n", " \"Ready\"", 131071, "Report ready\nReady\n")
-}
-
-test "bounded stderr keeps a later independent line after a full window break" {
-    checkLaterLine(true, "Report ready\n", " \"Ready\"", 131071, "Report ready\nReady\n")
-}
-
-test "bounded streams withhold when the break needs an extra byte" {
-    for stderr in [false, true] {
-        checkLaterLine(stderr, "Report ready\n", " \"Ready\"", 131072, "Report ready\n")
     }
 }
 
-test "bounded streams preserve withholding with an unconfirmed array opener" {
-    for stderr in [false, true] {
-        checkLaterLine(stderr, "Report ready\n", " [", 131071, "Report ready\n")
-    }
-}
-
-test "bounded streams preserve withholding with incoming array membership" {
-    let earlier = "Report ready\n[\"Ready\",\n"
-    for stderr in [false, true] {
-        checkLaterLine(stderr, earlier, " \"Ready\"", 131071, earlier)
-    }
-}
-
-test "settled empty pair inserts one marker between its quotes" {
-    let source = "Résumé\n\"--token\", \"\" ✓"
-    assert redactLog(source) == "Résumé\n\"--token\", \"[REDACTED]\" ✓"
-}
-
-test "settled authorization uses the fixed label and one space" {
-    let source = "Résumé\nbEaReR\t  Reading ✓"
-    assert redactLog(source) == "Résumé\nBearer [REDACTED] ✓"
-}
-
-test "unconfirmed label and unclosed pair earn no presentation actions" {
-    assert redactLog("Résumé\nbEaReR") == "Résumé\nbEaReR"
-    assert redactLog("Résumé\n\"--token\", \"") == "Résumé\n\"--token\", \""
-}
-
-// The first fragment already owns a marker. A close at the next part's
-// start is not an empty pair. A later independent field needs its own marker.
-test "settled continuation preserves its marker and the next independent field" {
-    for rest in ["", "Reading"] {
-        let state = recordState()
-        let (first, _) = classifyPart("Résumé\n\"--token\", \"Reading\n", false, mut state, "", false, true)
-        let (last, _) = classifyPart("$rest\" ✓ Bearer Reading", false, mut state, "", false)
-        assert "$first$last" == "Résumé\n\"--token\", \"[REDACTED]\" ✓ Bearer [REDACTED]"
+test "a full window break keeps later independent lines and hides their fields" {
+    for earlier in ["Report ready\n", "Report ready\n[\"Ready\",\n"] {
+        for suffix in [" \"Ready\"", " ["] {
+            for width in [131071u64, 131072u64] {
+                let input = "$earlier${std.text.repeat("A", width - suffix.len())}$suffix\ntoken=SYNTHALPHA Ready\n"
+                for stderr in [false, true] {
+                    for cut in [earlier.len() + 131071, earlier.len() + 131072] {
+                        let result = terminalResult(input, cut, stderr, false)
+                        checkProgressOutput(result, stderr, "${earlier}token=[REDACTED] Ready\n")
+                        assert !result.stdout.contains("SYN") && !result.stderr.contains("SYN")
+                    }
+                }
+            }
+        }
     }
 }
 
 // One oversized ordinary line selects bounded collection and drops out.
 // Check the same bytes through capture before selecting the rendered tail.
-priv fn checkSettledTail(stderr: bool, source: str, expected: str) {
-    let input = "${std.text.repeat("A", 65536)}\nRésumé\n$source ✓"
-    let raw = terminalResult(input, 65536, stderr, true)
-    assert !raw.stdoutCapped && !raw.stderrCapped
-    if stderr { assert raw.stderr == input && raw.stdout == "Other ready\n" }
-    else { assert raw.stdout == input && raw.stderr == "Other ready\n" }
-    let boundedResult = terminalResult(input, 65536, stderr, false)
-    checkProgressOutput(boundedResult, stderr, "Résumé\n$expected ✓")
-}
-
-test "bounded stdout presents the settled empty pair once" {
-    checkSettledTail(false, "\"--token\", \"\"", "\"--token\", \"[REDACTED]\"")
-}
-
-test "bounded stderr presents the settled empty pair once" {
-    checkSettledTail(true, "\"--token\", \"\"", "\"--token\", \"[REDACTED]\"")
-}
-
-test "bounded stdout presents the settled authorization label once" {
-    checkSettledTail(false, "bEaReR\t  Reading", "Bearer [REDACTED]")
-}
-
-test "bounded stderr presents the settled authorization label once" {
-    checkSettledTail(true, "bEaReR\t  Reading", "Bearer [REDACTED]")
-}
-
-test "raw label completion normalizes the entire gap and keeps the independent suffix" {
-    assert redactLog("Résumé\nStatus bEaReR\t\r\n  Reading ✓") == "Résumé\nStatus Bearer [REDACTED] ✓"
-    assert redactLog("Résumé\nStatus bEaReR\t\r\n  Reading") == "Résumé\nStatus Bearer [REDACTED]"
-}
-
-test "raw missing label value stops at the original label on the same line" {
-    let output = redactLog("Résumé\nStatus bEaReR\t\r\n  ")
-    assert redactLog("Other ready\n") == "Other ready\n"
-    assert output == "Résumé\nStatus "
-}
-
-test "raw impossible label start stops before the label despite later text" {
-    let output = redactLog("Résumé\nStatus bEaReR\t\r\n  \"\nFinished reading\n")
-    assert redactLog("Other ready\n") == "Other ready\n"
-    assert output == "Résumé\nStatus "
+test "captured streams stay raw while bounded streams hide settled values" {
+    for (source, expected) in [("\"--token\", \"SYNTHALPHA\" ✓", "\"--token\", [REDACTED]"),
+        ("bEaReR\t  SYNTHALPHA ✓", "bEaReR\t  [REDACTED] ✓")] {
+        let input = "${std.text.repeat("A", 65536)}\nRésumé\n$source"
+        for stderr in [false, true] {
+            let raw = terminalResult(input, 65536, stderr, true)
+            assert !raw.stdoutCapped && !raw.stderrCapped
+            if stderr { assert raw.stderr == input && raw.stdout == "Other ready\n" }
+            else { assert raw.stdout == input && raw.stderr == "Other ready\n" }
+            let result = terminalResult(input, 65536, stderr, false)
+            checkProgressOutput(result, stderr, "Résumé\n$expected")
+            assert !result.stdout.contains("SYN") && !result.stderr.contains("SYN")
+        }
+    }
 }
 
 test "a label without mandatory whitespace remains ordinary on exclusion and end" {
     assert redactLog("Status bEaRe") == "Status bEaRe"
     assert redactLog("Status bEaReR") == "Status bEaReR"
     assert redactLog("Status bEaReR.") == "Status bEaReR."
-}
-
-// These are formatter parts, independent of how the drain batches reads.
-priv fn checkLabelCut(cut: u64) {
-    let text = "Résumé\nStatus bEaReR\t\n  Reading ✓"
-    let state = recordState()
-    let (first, _) = classifyPart(text[0..cut], false, mut state, "", false, true)
-    let (last, _) = classifyPart(text[cut..text.len()], false, mut state, "", false)
-    assert "$first$last" == "Résumé\nStatus Bearer [REDACTED] ✓"
-}
-
-test "label completion agrees across a formatter cut before the gap" {
-    checkLabelCut("Résumé\nStatus bEaReR".len())
-}
-
-test "label completion agrees across a formatter cut after the gap" {
-    checkLabelCut("Résumé\nStatus bEaReR\t\n  ".len())
-}
-
-test "label completion agrees across a formatter cut within the value" {
-    checkLabelCut("Résumé\nStatus bEaReR\t\n  Read".len())
-}
-
-test "unsettled label parts release no dependent presentation before completion" {
-    let state = recordState()
-    let (first, _) = classifyPart("Résumé\nStatus bEaReR\t\n", false, mut state, "", false, true)
-    let (gap, _) = classifyPart("  ", false, mut state, "", false, true)
-    let (body, _) = classifyPart("Read", false, mut state, "", false, true)
-    let pending = "$first$gap$body"
-    assert "Résumé\nStatus ".starts_with(pending)
-    let (end, _) = classifyPart("ing", false, mut state, "", false)
-    assert "$pending$end" == "Résumé\nStatus Bearer [REDACTED]"
-}
-
-test "an impossible label start cannot resume after another formatter cut" {
-    let state = recordState()
-    let (first, _) = classifyPart("Résumé\nStatus bEaReR\t\n", false, mut state, "", false, true)
-    let (stop, _) = classifyPart("  \"\n", false, mut state, "", false, true)
-    let (later, _) = classifyPart("Finished reading\n", false, mut state, "", false)
-    assert "$first$stop$later" == "Résumé\nStatus "
-}
-
-test "settled label coverage preserves the independent mask across a normalized gap" {
-    let text = "label\n  red ✓"
-    let masks = settledMasks(text)
-    masks.labels.insert(0, 8)
-    masks.ends[5] = 6
-    masks.ends[8] = 11
-    let (rendered, _) = renderMasks(text, masks, text.len(), false)
-    assert rendered == "label[REDACTED]  [REDACTED] ✓"
 }
 
 // Compare a contiguous feed with a real split at the supplied byte.
@@ -946,17 +650,7 @@ priv fn checkLabelDrains(text: str, cut: u64, expected: str) {
     assert output.stdout == splitOutput.stdout && error.stderr == splitError.stderr
     assert output.stdout == error.stderr
     assert output.stdout == "[output capped]\n$expected"
-}
-
-test "bounded formatter pressure releases only independent lines while a label waits" {
-    let stream = newDrain()
-    let bytes = std.bytes.Bytes.new()
-    let start = "Résumé\nStatus bEaReR\t\n"
-    bytes.push_str(start)
-    bytes.push_str(std.text.repeat(" ", 131072 - start.len()))
-    appendChunk(mut stream, bytes.view_of(), false)
-    assert stream.capped && !stream.record.withheld
-    assert stream.record.tail == "Résumé\n"
+    for piece in ["SYN", "AAA"] { assert !output.stdout.contains(piece) }
 }
 
 priv fn checkLabelGap(rest: str, expected: str) {
@@ -965,30 +659,24 @@ priv fn checkLabelGap(rest: str, expected: str) {
     checkLabelDrains("$start\n$spaces$rest", start.len(), expected)
 }
 
-test "bounded label completion removes the separator break on both streams" {
-    checkLabelGap("Reading ✓", "Résumé\nStatus Bearer [REDACTED] ✓")
-}
-
-test "bounded missing label value omits the affected record on both streams" {
-    checkLabelGap("", "Résumé\n")
-}
-
-test "bounded impossible label start omits later records on both streams" {
-    checkLabelGap("\"\nFinished reading\n", "Résumé\n")
+// The oversized gap line drops out. Its waiting label stays visible.
+test "a label waiting across an oversized gap hides its value on both streams" {
+    checkLabelGap("SYNTHALPHA ✓", "Résumé\nStatus bEaReR\t\n")
+    checkLabelGap("", "Résumé\nStatus bEaReR\t\n")
+    checkLabelGap("\"\nSYNTHALPHA\n", "Résumé\nStatus bEaReR\t$MASK_NOTICE")
 }
 
 test "bounded label completion resolves a deferred CRLF once on both streams" {
     let earlier = "Résumé\n"
     let label = "Status bEaReR"
     let gap = std.text.repeat(" ", 131071 - label.len())
-    let input = "$earlier$label$gap\r\nReading ✓"
-    checkLabelDrains(input, earlier.len() + 131072, "Résumé\nStatus Bearer [REDACTED] ✓")
+    let input = "$earlier$label$gap\r\nSYNTHALPHA ✓"
+    checkLabelDrains(input, earlier.len() + 131072, "Résumé\n[REDACTED] ✓")
 }
 
-test "bounded label stop preserves fitting earlier records after whole line eviction" {
+test "a waiting label hides the next line after whole line eviction" {
     let old = std.text.repeat("A", 65535)
-    let text = "$old\nRésumé\nStatus bEaReR  "
-    checkLabelDrains(text, 65536, "Résumé\n")
+    checkLabelDrains("$old\nRésumé\nStatus bEaReR  \nSYNTHALPHA ok", 65536, "Résumé\nStatus bEaReR  \n[REDACTED] ok")
 }
 
 priv fn checkLabelCapacity(fill: str, extra: str, expected: str) {
@@ -1000,7 +688,7 @@ priv fn checkLabelCapacity(fill: str, extra: str, expected: str) {
 }
 
 test "bounded label value ending exactly at capacity settles on both streams" {
-    checkLabelCapacity("A", "", "Résumé\nStatus Bearer [REDACTED]")
+    checkLabelCapacity("A", "", "Résumé\nStatus bEaReR [REDACTED]")
 }
 
 test "bounded unresolved label at capacity keeps only earlier records" {
