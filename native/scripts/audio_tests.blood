@@ -1,0 +1,409 @@
+namespace haoshoku_scripts
+
+priv const AUDIO_TEST_MARKER: [u8] = b"# Managed by Haoshoku: device-routed WirePlumber drop-in\n"
+priv const AUDIO_TEST_LIVE: [str; 3] = [
+    "pipewire/pipewire.conf.d", "pipewire/pipewire-pulse.conf.d", "wireplumber/wireplumber.conf.d"
+]
+
+priv fn liveAudio(root: str, index: u64) -> str { "$root/home/.config/${AUDIO_TEST_LIVE[index]}" }
+priv fn repoAudio(root: str, index: u64, device: str = "pc") -> str {
+    let dir = if index == 2 { "wireplumber/$device" } else { AUDIO_TEST_LIVE[index].clone() }
+    "$root/repo/configs/audio/$dir"
+}
+priv fn retiredAudio(root: str) -> str { "$root/home/.config/haoshoku/backups" }
+
+priv fn seedAudio(dir: str, name: str, bytes: [u8], mode: u32 = 0o600)
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(dir)?
+    let path = "$dir/$name"
+    std.sys.Fs.write(path, bytes.to_vec())?
+    audioTestChmod(path, mode)?
+}
+
+priv fn audioTestChmod(path: str, mode: u32) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close(move fd)?
+    std.sys.set_file_mode(fd, mode)?
+}
+
+priv fn audioTestLink(src: str, dest: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.link_os(std.path.OsPath.from_str(src), std.path.OsPath.from_str(dest))?
+}
+
+priv struct AudioTestRun {
+    complete: bool,
+    info: Vec<str>,
+    warnings: Vec<str>,
+    success: Vec<str>,
+}
+
+priv fn runAudio(root: str, device: Option<str>, backup: bool = false) -> AudioTestRun
+    needs { std.sys.Fs, std.sys.Clock } {
+    let info: Vec<str> = []
+    let warnings: Vec<str> = []
+    let success: Vec<str> = []
+    let home = "$root/home"
+    let repo = "$root/repo"
+    let complete = if backup {
+        backupAudioConfig(home, repo, device, { text => info.push(text.clone()) },
+            { text => warnings.push(text.clone()) }, { text => success.push(text.clone()) })
+    } else {
+        syncAudioConfig(home, repo, device, { text => info.push(text.clone()) },
+            { text => warnings.push(text.clone()) }, { text => success.push(text.clone()) })
+    }
+    AudioTestRun { complete: complete, info: info, warnings: warnings, success: success }
+}
+
+priv fn audioMessageCount(messages: [str], needle: str) -> u64 {
+    let count: u64 = 0
+    for message in messages {
+        if message.contains(needle) { count += 1 }
+    }
+    count
+}
+
+priv fn assertAudioFile(path: str, bytes: [u8], mode: u32)
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    assert std.sys.Fs.read(path)? == bytes
+    assert (std.sys.Fs.lstat(path)?.mode.to_u32() & 0o777) == mode
+}
+
+priv layer RejectAudioIo(calls: Atomic<u64>): std.sys.Fs needs { std.sys.Fs } {
+    fn stat(path: str) -> std.sys.Stat fails { std.sys.IoError } {
+        calls.fetch_add(1, .Relaxed)
+        fail std.sys.io(.Denied, path)
+    }
+    fn stat_os(path: std.path.OsPath) -> std.sys.Stat fails { std.sys.IoError } {
+        calls.fetch_add(1, .Relaxed)
+        fail std.sys.io(.Denied, path.to_str() ?? "")
+    }
+    fn list(path: str) -> Vec<std.sys.DirEntry> fails { std.sys.IoError } {
+        calls.fetch_add(1, .Relaxed)
+        fail std.sys.io(.Denied, path)
+    }
+    fn create_dir_mode(path: str, _mode: u32) fails { std.sys.IoError } {
+        calls.fetch_add(1, .Relaxed)
+        fail std.sys.io(.Denied, path)
+    }
+    ..
+}
+
+priv fn runRejectedAudio(device: str, backup: bool, calls: Atomic<u64>) -> AudioTestRun
+    needs { std.sys.Fs, std.sys.Clock } {
+    provide { RejectAudioIo(calls) } { runAudio("/unused-audio-path", .Some(device.clone()), backup) }
+}
+
+test "audio rejects workers and invalid devices before probing or creating any folder" {
+    provide { std.sys.SystemFs, std.sys.Clock.Fixed } {
+        for device in ["iobox", "iosatellite", "desktop", "../laptop", ""] {
+            for backup in [false, true] {
+                for _run in 0..2 {
+                    let calls = Atomic.new(0u64)
+                    let result = runRejectedAudio(device, backup, calls)
+                    assert calls.load(.Relaxed) == 0
+                    assert !result.complete && result.info.is_empty() && result.success.is_empty()
+                    assert result.warnings.len() == 1
+                    if device == "iobox" || device == "iosatellite" {
+                        assert result.warnings[0] == "Audio configuration is not supported on $device."
+                    } else {
+                        assert result.warnings[0].contains("deviceType")
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "audio sync routes every group, preserves bytes and leaves an unchanged rerun quiet" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close()?
+        let raw: Vec<u8> = [0xff, 0xfe]
+        let marked = AUDIO_TEST_MARKER.to_vec()
+        for byte in raw { marked.push(byte) }
+        for device in ["pc", "laptop", "unset"] {
+            let root = "${temp.path()}/$device"
+            for index in 0..2 { seedAudio(repoAudio(root, index), "portable.conf", raw)? }
+            let shipped: [u8] = if device == "laptop" { marked } else { raw }
+            seedAudio(repoAudio(root, 2, device), "device.conf", shipped)?
+            for index in 0..2 {
+                let source = repoAudio(root, index)
+                std.sys.Fs.symlink("portable.conf", "$source/link.conf")?
+                std.sys.Fs.make_dir_all("$source/folder.conf")?
+            }
+
+            let choice: Option<str> = if device == "unset" { .None } else { .Some(device.clone()) }
+            let first = runAudio(root, choice)
+            assert first.complete && first.success.len() == 1
+            let count: u64 = if device == "unset" { 2 } else { 3 }
+            assert audioMessageCount(first.info, "Synced ") == count
+            for index in 0..count {
+                let file = if index == 2 { "device.conf" } else { "portable.conf" }
+                let dir = liveAudio(root, index)
+                let expected: [u8] = if index == 2 { marked } else { raw }
+                assert std.sys.Fs.read("$dir/$file")? == expected
+                assert std.sys.Fs.list(dir)?.len() == 1
+            }
+            if device == "unset" {
+                assert !std.sys.Fs.exists(liveAudio(root, 2))?
+                assert audioMessageCount(first.warnings, "skipping device-specific WirePlumber drop-ins") == 1
+            } else { assert first.warnings.is_empty() }
+            let dir = liveAudio(root, count - 1)
+            let file = if count == 3 { "$dir/device.conf" } else { "$dir/portable.conf" }
+            let before = std.sys.Fs.lstat(file)?
+            let rerun = runAudio(root, choice)
+            assert rerun.complete && rerun.warnings == first.warnings
+            assert audioMessageCount(rerun.info, "Synced ") == 0
+            assert std.sys.Fs.lstat(file)? == before
+        }
+    }
+}
+
+test "audio backup names in all three live drop-in folders cannot be loaded as settings" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close()?
+        let root = temp.path()
+        let stamp = std.sys.Clock.wall().ns / 1000000
+        for index in 0..3 {
+            let mode: u32 = if index == 0 { 0o600 } else { 0o640 }
+            let dir = liveAudio(root, index)
+            seedAudio(repoAudio(root, index), "active.conf", b"shipped")?
+            seedAudio(dir, "active.conf.bak.$stamp", b"occupied", mode)?
+            if index == 1 {
+                seedAudio(root, "target", b"original", mode)?
+                std.sys.Fs.symlink("$root/target", "$dir/active.conf")?
+            } else { seedAudio(dir, "active.conf", b"original", mode)? }
+        }
+
+        for suffix in ["1", "2"] {
+            let result = runAudio(root, .Some("pc"))
+            assert result.complete && result.warnings.is_empty()
+            assert audioMessageCount(result.info, "Backed up ") == 3
+            for index in 0..3 {
+                let mode: u32 = if index == 0 { 0o600 } else { 0o640 }
+                let dir = liveAudio(root, index)
+                let dest = "$dir/active.conf"
+                let target = if index == 1 { "$root/target" } else { dest.clone() }
+                let slot = "$dest.bak.$stamp.$suffix"
+                assert !slot.ends_with(".conf") && std.sys.Fs.exists(slot)?
+                assert audioMessageCount(result.info, slot) == 1
+                if index == 1 {
+                    assert audioMessageCount(result.info, "$dest (linked to $target) to $slot") == 1
+                    assert std.sys.Fs.read_link(dest)? == target
+                }
+                let saved: [u8] = if suffix == "1" { b"original" } else { b"edited" }
+                assertAudioFile(slot, saved, mode)?
+                assertAudioFile("$dest.haoshoku-first-capture", b"original", mode)?
+                assertAudioFile("$dest.bak", b"original", mode)?
+                assertAudioFile("$dest.bak.$stamp", b"occupied", mode)?
+                assert (std.sys.Fs.lstat(target)?.mode.to_u32() & 0o777) == mode
+                let backups: u64 = if suffix == "1" { 4 } else { 5 }
+                let entries = std.sys.Fs.list(dir)?
+                assert entries.len() == backups + 1
+                for entry in entries {
+                    if entry.name != "active.conf" { assert !entry.name.ends_with(".conf") }
+                }
+                if suffix == "1" { std.sys.Fs.write(target, b"edited".to_vec())? }
+            }
+        }
+        let quiet = runAudio(root, .Some("pc"))
+        assert quiet.complete && audioMessageCount(quiet.info, "Backed up ") == 0
+    }
+}
+
+test "audio sync warns on differing read-only files, unsafe links and backup aliases while continuing" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close()?
+        let root = temp.path()
+        let dir = liveAudio(root, 0)
+        let names: Vec<str> = ["same.conf", "read-only.conf", "linked.conf", "unreadable.conf", "loop.conf",
+            "alias.conf", "split.conf", "z-next.conf"]
+        for name in names { seedAudio(repoAudio(root, 0), name, b"shipped")? }
+        seedAudio(root, "linked-target", b"old", 0o444)?
+        seedAudio(dir, "same.conf", b"shipped", 0o444)?
+        seedAudio(dir, "read-only.conf", b"old", 0o444)?
+        seedAudio(dir, "unreadable.conf", b"old", 0o000)?
+        std.sys.Fs.symlink("$root/linked-target", "$dir/linked.conf")?
+        std.sys.Fs.symlink("loop.conf", "$dir/loop.conf")?
+        seedAudio(dir, "alias.conf", b"old")?
+        audioTestLink("$dir/alias.conf", "$dir/alias.conf.bak")?
+        seedAudio(dir, "split.conf", b"old", 0o640)?
+        audioTestLink("$dir/split.conf", "$root/sibling")?
+
+        for splitWarnings in [1u64, 0] {
+            let result = runAudio(root, .None)
+            assert !result.complete && result.success.is_empty()
+            assert audioMessageCount(result.warnings, "incomplete") == 1
+            assert audioMessageCount(result.warnings, "hard link") == splitWarnings
+            assert audioMessageCount(result.warnings, "linked.conf (linked to $root/linked-target)") == 1
+            for name in ["read-only.conf", "unreadable.conf", "loop.conf", "alias.conf"] {
+                assert audioMessageCount(result.warnings, name) == 1
+            }
+            assert audioMessageCount(result.warnings, "same.conf") == 0
+            assertAudioFile("$dir/same.conf", b"shipped", 0o444)?
+            assertAudioFile("$dir/read-only.conf", b"old", 0o444)?
+            assertAudioFile("$root/linked-target", b"old", 0o444)?
+            assertAudioFile("$dir/alias.conf", b"old", 0o600)?
+            assertAudioFile("$dir/split.conf", b"shipped", 0o640)?
+            assertAudioFile("$root/sibling", b"old", 0o640)?
+            assert std.sys.Fs.read_link("$dir/loop.conf")? == "loop.conf"
+            assert std.sys.Fs.read("$dir/z-next.conf")? == b"shipped"
+            for entry in std.sys.Fs.list(dir)? {
+                if !names.contains(entry.name) {
+                    assert entry.name == "alias.conf.bak" || entry.name.starts_with("split.conf.")
+                }
+            }
+        }
+    }
+}
+
+test "audio archives only managed stale WirePlumber files and retries after archive or unlink fails" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close()?
+        for blocked in ["archive", "unlink", "none"] {
+            let root = "${temp.path()}/$blocked"
+            let dir = liveAudio(root, 2)
+            let backups = retiredAudio(root)
+            let markerEdited = AUDIO_TEST_MARKER.to_vec()
+            markerEdited.push(0xff)
+            markerEdited.push(0xfe)
+            for name in ["edited.conf", "old.conf", "personal.conf", "link.conf", "folder.conf", "common.conf"] {
+                seedAudio(repoAudio(root, 2, "laptop"), name, b"legacy")?
+            }
+            if blocked == "none" {
+                let markedLegacy = AUDIO_TEST_MARKER.to_vec()
+                for byte in b"legacy" { markedLegacy.push(byte) }
+                seedAudio(repoAudio(root, 2, "laptop"), "old.conf", markedLegacy)?
+            }
+            seedAudio(repoAudio(root, 2), "common.conf", b"current")?
+            seedAudio(dir, "edited.conf", markerEdited, 0o640)?
+            seedAudio(dir, "old.conf", b"legacy", 0o444)?
+            seedAudio(dir, "personal.conf", b"private")?
+            seedAudio(root, "link-target", markerEdited)?
+            std.sys.Fs.symlink("$root/link-target", "$dir/link.conf")?
+            std.sys.Fs.make_dir_all("$dir/folder.conf")?
+            if blocked == "archive" { seedAudio("$root/home/.config/haoshoku", "backups", b"keep")? }
+            if blocked == "unlink" { audioTestChmod(dir, 0o500)? }
+
+            for attempt in 0..2 {
+                let choice: Option<str> = if blocked == "unlink" { .None } else { .Some("pc") }
+                let result = runAudio(root, choice)
+                for name in ["personal.conf", "link.conf", "folder.conf"] {
+                    assert audioMessageCount(result.warnings, name) == 1
+                }
+                assertAudioFile("$dir/personal.conf", b"private", 0o600)?
+                assert std.sys.Fs.read_link("$dir/link.conf")? == "$root/link-target"
+                assert std.sys.Fs.lstat("$dir/folder.conf")?.kind is .Dir
+                if attempt == 0 && blocked != "none" {
+                    assert !result.complete && result.success.is_empty()
+                    assertAudioFile("$dir/edited.conf", markerEdited, 0o640)?
+                    assertAudioFile("$dir/old.conf", b"legacy", 0o444)?
+                    if blocked == "archive" { std.sys.Fs.remove(backups)? }
+                    else { audioTestChmod(dir, 0o700)? }
+                    continue
+                }
+
+                assert result.complete
+                assert !std.sys.Fs.exists("$dir/edited.conf")? && !std.sys.Fs.exists("$dir/old.conf")?
+                let saved = std.sys.Fs.list(backups)?
+                let count: u64 = if blocked == "unlink" { 4 } else { 2 }
+                assert saved.len() == count
+                for entry in saved {
+                    let archive = "$backups/${entry.name}"
+                    if entry.name.starts_with("edited.conf.") { assertAudioFile(archive, markerEdited, 0o640)? }
+                    else {
+                        assert entry.name.starts_with("old.conf.")
+                        assertAudioFile(archive, b"legacy", 0o444)?
+                    }
+                }
+                if blocked != "unlink" { assert std.sys.Fs.exists("$dir/common.conf")? }
+            }
+        }
+    }
+}
+
+test "audio snapshot copies only regular confs, strips the raw marker and skips unset WirePlumber" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close()?
+        let root = temp.path()
+        let marked = AUDIO_TEST_MARKER.to_vec()
+        marked.push(0xff)
+        marked.push(0xfe)
+        for index in 0..3 {
+            let dir = liveAudio(root, index)
+            let contents: [u8] = if index == 2 { marked } else { b"live" }
+            seedAudio(dir, "live.conf", contents, 0o640)?
+            seedAudio(dir, "plain.conf", b"unmarked")?
+            for name in ["live.conf.bak", "live.conf.bak.123", "live.conf.haoshoku-first-capture", "unrelated"] {
+                seedAudio(dir, name, b"skip")?
+            }
+            std.sys.Fs.symlink("live.conf", "$dir/skipped.conf")?
+            std.sys.Fs.make_dir_all("$dir/folder.conf")?
+        }
+
+        for _run in 0..2 {
+            let unset = runAudio(root, .None, true)
+            assert unset.complete && audioMessageCount(unset.warnings, "skipping device-specific WirePlumber backup") == 1
+            assert !std.sys.Fs.exists(repoAudio(root, 2, "laptop"))?
+            assert !std.sys.Fs.exists(repoAudio(root, 2))?
+        }
+        for _run in 0..2 {
+            let snapshot = runAudio(root, .Some("pc"), true)
+            assert snapshot.complete && snapshot.warnings.is_empty()
+            for index in 0..3 {
+                let repo = repoAudio(root, index)
+                let contents: [u8] = if index == 2 { [0xff, 0xfe] } else { b"live" }
+                assertAudioFile("$repo/live.conf", contents, 0o640)?
+                assertAudioFile("$repo/plain.conf", b"unmarked", 0o600)?
+                assert std.sys.Fs.list(repo)?.len() == 2
+            }
+        }
+    }
+}
+
+priv layer DenyAudioPublish(dest: str): std.sys.Fs needs { std.sys.Fs } {
+    fn rename_os(from_: std.path.OsPath, to: std.path.OsPath) fails { std.sys.IoError } {
+        if (to.to_str() ?? "") == dest { fail std.sys.io(.Denied, dest) }
+        std.sys.Fs.rename_os(from_, to)?
+    }
+    ..
+}
+
+test "audio snapshot refuses inode aliases and leaves the repo file intact on a failed rename" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close()?
+        let root = temp.path()
+        let src = liveAudio(root, 0)
+        let repo = repoAudio(root, 0)
+        seedAudio(src, "alias.conf", b"shared")?
+        seedAudio(src, "write.conf", b"live", 0o640)?
+        seedAudio(repo, "write.conf", b"repo", 0o600)?
+        let dest = "$repo/write.conf"
+        let alias = "$repo/alias.conf"
+        for linkType in ["hard", "symbolic"] {
+            if linkType == "hard" { audioTestLink("$src/alias.conf", alias)? }
+            else { std.sys.Fs.symlink("$src/alias.conf", alias)? }
+            let before = std.sys.Fs.lstat(alias)?
+            let denied = provide { DenyAudioPublish(dest) } { runAudio(root, .None, true) }
+            assert !denied.complete && denied.success.is_empty()
+            assert audioMessageCount(denied.warnings, "same file") == 1
+            assert audioMessageCount(denied.warnings, "write.conf") == 1
+            assertAudioFile(dest, b"repo", 0o600)?
+            assert std.sys.Fs.lstat(alias)? == before && std.sys.Fs.list(repo)?.len() == 2
+            assertAudioFile("$src/alias.conf", b"shared", 0o600)?
+            std.sys.Fs.remove(alias)?
+        }
+        let fixed = runAudio(root, .None, true)
+        assert fixed.complete && fixed.success.len() == 1
+        assertAudioFile(dest, b"live", 0o640)?
+        let saved = std.sys.Fs.lstat(dest)?
+        let again = runAudio(root, .None, true)
+        assert again.complete && std.sys.Fs.lstat(dest)? == saved
+        assert std.sys.Fs.list(repo)?.len() == 2
+    }
+}
