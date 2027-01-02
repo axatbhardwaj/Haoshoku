@@ -1,12 +1,12 @@
 namespace haoshoku_runtime
 
 @derive(Copy)
-priv struct MaskConsumed { pos: u64, c: u8, labelSpace: bool = false }
+priv struct MaskConsumed { pos: u64, c: u8 }
 
 // The event index identifies a particular character, even when several
 // ambiguous characters share a visible offset or follow the final scalar.
 @derive(Copy)
-priv struct MaskEvent { pos: u64, after: u64, c: u8, labelSpace: bool = false }
+priv struct MaskEvent { pos: u64, after: u64, c: u8 }
 
 priv fn maskOrderedEvents(text: str, hidden: Vec<MaskConsumed>) -> Vec<MaskEvent> {
     let events: Vec<MaskEvent> = []
@@ -14,7 +14,7 @@ priv fn maskOrderedEvents(text: str, hidden: Vec<MaskConsumed>) -> Vec<MaskEvent
     let h: u64 = 0
     while i < text.len() || h < hidden.len() {
         if h < hidden.len() && hidden[h].pos == i {
-            events.push(MaskEvent { pos: i, after: i, c: hidden[h].c, labelSpace: hidden[h].labelSpace })
+            events.push(MaskEvent { pos: i, after: i, c: hidden[h].c })
             h += 1
         } else {
             if i == text.len() { break }
@@ -80,14 +80,11 @@ priv fn maskStripControls(value: str, mut boundaries: Set<u64>, mut hidden: Vec<
         } else if state is .Plain { clean.push_byte(c) }
         else {
             let reset = state is .Csi && sgr && c == 109
-            // An interrupted numeric CSI can swallow the label's space and
-            // the first byte of its value. Keep the space for matching only.
-            let labelSpace = state is .Csi && sgr && c == 32
             sgr = sgr && (c == 91 || c == 58 || c == 59 || std.text.is_ascii_digit(c))
             state = escapeByte(state, c)
             if reset { hidden.truncate(sequence) }
             else if !(state is .String) {
-                hidden.push(MaskConsumed { pos: clean.len(), c: std.text.ascii_lower(c), labelSpace })
+                hidden.push(MaskConsumed { pos: clean.len(), c: std.text.ascii_lower(c) })
             }
         }
     }
