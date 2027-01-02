@@ -1,0 +1,6 @@
+Package {
+    name: "haoshoku_scripts"
+    caps: [.Fs, .Process, .Clock]
+    test_caps: [.Env]
+    deps: [Dep { name: "haoshoku_files", caps: [.Fs, .Process, .Clock] }]
+}
