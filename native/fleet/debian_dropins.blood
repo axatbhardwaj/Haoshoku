@@ -31,14 +31,16 @@ priv fn publishDebianDropIn(path: str, bytes: Vec<u8>, mode: Option<u32>)
     std.sys.Fs.rename(source, path)?
 }
 
-priv fn configureDebianDropIns(home: str, uid: u64, info: str -> (), warn: str -> (),
+priv fn configureDebianDropIns(home: str, uid: u64, tailscaleContent: str, expectedTailscale: Option<Vec<u8>>,
+    info: str -> (), warn: str -> (),
     mut changed: Vec<str>) -> Option<str> needs { std.sys.Fs, std.sys.Clock } {
     let action = "prepare T3 service drop-ins"
     try {
         let dir = "${debianServiceUnit(home)}.d"
+        let serveChanged = "T3 drop-in $T3_SERVE_DROP_IN changed before writing. Inspect the service directory before retrying."
         let files: Vec<(str, str)> = [
             ("axstack-path.conf", "[Service]\nEnvironment=\"PATH=%h/.local/bin:%h/.bun/bin:%h/.grok/bin:/usr/local/bin:/usr/bin:/bin\"\n"),
-            ("axstack-tailscale.conf", "[Service]\nEnvironment=T3CODE_TAILSCALE_SERVE=true\n"),
+            (T3_SERVE_DROP_IN, tailscaleContent.clone()),
             ("axstack-loopback.conf", "[Service]\nEnvironment=\"T3CODE_HOST=127.0.0.1\"\n"),
             ("axstack-sandbox.conf", if uid == 0 { "[Service]\nEnvironment=IS_SANDBOX=1\n" } else { "" }),
             ("browser-sandbox.conf", if uid == 0 { "[Service]\nEnvironment=T3CODE_SERVER_BROWSER_SANDBOX=0\n" } else { "" }),
@@ -52,7 +54,15 @@ priv fn configureDebianDropIns(home: str, uid: u64, info: str -> (), warn: str -
                 return .Some("Cannot read T3 drop-in $name: a folder occupies the name. Check the service directory before retrying.")
             }
             action = "read T3 drop-in $name"
-            let before = readDebianFile(path)?
+            let before = if name == T3_SERVE_DROP_IN {
+                match readT3ServeDropIn(home) {
+                    .Read(bytes) => {
+                        if bytes != expectedTailscale { return .Some(serveChanged.clone()) }
+                        bytes.clone()
+                    },
+                    .Held(reason) => return .Some(reason.clone()),
+                }
+            } else { readDebianFile(path)? }
             let link = if entry is .Some(stat) { stat.kind is .Symlink } else { false }
             if link && before.is_none() {
                 action = "resolve the link for T3 drop-in $name"
@@ -70,6 +80,10 @@ priv fn configureDebianDropIns(home: str, uid: u64, info: str -> (), warn: str -
                 std.sys.Fs.close(move fd)?
             }
             edits.push(DebianDropIn { name: name.clone(), bytes, before, entry })
+        }
+        match readT3ServeDropIn(home) {
+            .Read(bytes) => if bytes != expectedTailscale { return .Some(serveChanged.clone()) },
+            .Held(reason) => return .Some(reason.clone()),
         }
         for edit in edits {
             if edit.before.is_none() { continue }
