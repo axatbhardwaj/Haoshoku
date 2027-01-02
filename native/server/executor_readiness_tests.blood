@@ -1,0 +1,169 @@
+namespace haoshoku_server
+
+const TEST_ORIGIN: str = "https://gateway.example:8444"
+const TEST_CURL: str = "/mock/curl"
+const OK_HEALTH: str = r#"{"status":"ok"}"#
+
+fn okMetadata(origin: str) -> str {
+    "{\"issuer\":\"$origin/api/auth\",\"authorization_endpoint\":\"$origin/api/auth/mcp/authorize\",\"token_endpoint\":\"$origin/api/auth/mcp/token\",\"registration_endpoint\":\"$origin/api/auth/mcp/register\"}"
+}
+
+fn flagValue(argv: Vec<str>, flag: str) -> str {
+    for i in 0..argv.len() {
+        if argv[i] == flag && i + 1 < argv.len() { return argv[i + 1].clone() }
+    }
+    assert false
+    ""
+}
+
+fn writeOut(code: str, contentType: str, url: str) -> str {
+    "$code\n$contentType\n$url"
+}
+
+fn okProbeResponse(argv: Vec<str>, origin: str, mut files: Vec<str>,
+    contentType: str = "application/json; charset=utf-8") -> haoshoku_runtime.Outcome
+    needs { std.sys.Fs } {
+    let url = flagValue(argv, "--url")
+    let out = flagValue(argv, "--output")
+    files.push(out.clone())
+    let body = if url.ends_with("/api/health") { OK_HEALTH.clone() } else { okMetadata(origin) }
+    std.sys.write_text(out, body) catch { std.sys.IoError { .. } => assert false }
+    haoshoku_runtime.Outcome {
+        code: 0, stdout: writeOut("200", contentType, url), stderr: RAW_ERR.clone(),
+    }
+}
+
+fn assertProbeArgv(argv: Vec<str>, opts: haoshoku_runtime.Options,
+    expectedUrl: str, loopback: bool, expectedEnv: Option<Vec<str>>) {
+    let out = flagValue(argv, "--output")
+    let expected: Vec<str> = [TEST_CURL, "-q", "--silent", "--show-error", "--fail"]
+    if loopback {
+        expected.push("--proto"); expected.push("=http")
+        expected.push("--noproxy"); expected.push("127.0.0.1")
+    } else {
+        expected.push("--proto"); expected.push("=https")
+    }
+    for arg in ["--max-redirs", "0", "--max-time", "5", "--max-filesize", "16384",
+        "--output", out, "--write-out", "%{http_code}\n%{content_type}\n%{url_effective}",
+        "--url", expectedUrl.clone()] {
+        expected.push(arg.clone())
+    }
+    assert argv == expected
+    for arg in argv {
+        assert arg != "-k" && arg != "--insecure" && !arg.contains("DO_NOT_LEAK")
+    }
+    assert opts.env == expectedEnv && opts.timeoutMs == 5000 && opts.ignoreInput
+    assert opts.stdout is .Capture && opts.stderr is .Quiet
+}
+
+fn assertFilesRemoved(files: Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    assert !files.is_empty()
+    for path in files { assert !std.sys.Fs.exists(path)? }
+}
+
+test "verifyExecutorReady enforces exact curl policy, order, and cleans temp files" {
+    provide { std.sys.Host } {
+        let env: Option<Vec<str>> = .Some(["PATH=/fixture", "SYNTHETIC_TOKEN=DO_NOT_LEAK"])
+        let urls: Vec<str> = []
+        let files: Vec<str> = []
+        let sleeps: Vec<u64> = []
+        let expected: Vec<(str, bool)> = [
+            ("http://127.0.0.1:4788/api/health", true),
+            ("http://127.0.0.1:4788/.well-known/oauth-authorization-server", true),
+            ("$TEST_ORIGIN/api/health", false),
+            ("$TEST_ORIGIN/.well-known/oauth-authorization-server", false),
+        ]
+        assert verifyExecutorReady(TEST_ORIGIN, TEST_CURL, env, { argv, opts =>
+            let idx = urls.len()
+            assert idx < expected.len()
+            let (wantUrl, loopback) = expected[idx]
+            assertProbeArgv(argv, opts, wantUrl, loopback, env)
+            urls.push(wantUrl.clone())
+            let ct = if idx % 2 == 0 { "APPLICATION/JSON ; charset=UTF-8" } else { "application/json" }
+            okProbeResponse(argv, TEST_ORIGIN, mut files, ct)
+        }, { ms => sleeps.push(ms) })
+        assert urls.len() == 4 && sleeps.is_empty() && files.len() == 4
+        assertFilesRemoved(files)?
+    }
+}
+
+test "verifyExecutorReady retries transient failures with 1000ms sleeps and caps at 5 attempts" {
+    provide { std.sys.Host } {
+        let calls: u64 = 0
+        let sleeps: Vec<u64> = []
+        let files: Vec<str> = []
+        assert verifyExecutorReady(TEST_ORIGIN, TEST_CURL, .None, { argv, _ =>
+            calls += 1
+            if calls == 1 {
+                files.push(flagValue(argv, "--output"))
+                return haoshoku_runtime.Outcome { code: 22, stdout: writeOut("503", "text/plain", flagValue(argv, "--url")) }
+            }
+            okProbeResponse(argv, TEST_ORIGIN, mut files)
+        }, { ms => sleeps.push(ms) })
+        assert calls == 5 && sleeps == [1000]
+        assertFilesRemoved(files)?
+
+        let failCalls: u64 = 0
+        let failSleeps: Vec<u64> = []
+        let failFiles: Vec<str> = []
+        assert !verifyExecutorReady(TEST_ORIGIN, TEST_CURL, .None, { argv, _ =>
+            failCalls += 1
+            failFiles.push(flagValue(argv, "--output"))
+            haoshoku_runtime.Outcome { code: 22, stdout: writeOut("401", "application/json", flagValue(argv, "--url")) }
+        }, { ms => failSleeps.push(ms) })
+        assert failCalls == 5 && failSleeps == [1000, 1000, 1000, 1000]
+        assertFilesRemoved(failFiles)?
+    }
+}
+
+test "verifyExecutorReady rejects HTTP, transport, content-type, redirect, and health failures" {
+    provide { std.sys.Host } {
+        let cases: Vec<(str, haoshoku_runtime.Outcome, str)> = [
+            ("401", haoshoku_runtime.Outcome { code: 0, stdout: writeOut("401", "application/json", "http://127.0.0.1:4788/api/health") }, OK_HEALTH),
+            ("500", haoshoku_runtime.Outcome { code: 0, stdout: writeOut("500", "application/json", "http://127.0.0.1:4788/api/health") }, OK_HEALTH),
+            ("redirect-302", haoshoku_runtime.Outcome { code: 0, stdout: writeOut("302", "application/json", "http://127.0.0.1:4788/api/health") }, OK_HEALTH),
+            ("wrong-url", haoshoku_runtime.Outcome { code: 0, stdout: writeOut("200", "application/json", "https://wrong.example/api/health") }, OK_HEALTH),
+            ("timeout", haoshoku_runtime.Outcome { code: 124, timedOut: true, stdout: writeOut("200", "application/json", "http://127.0.0.1:4788/api/health") }, OK_HEALTH),
+            ("signal", haoshoku_runtime.Outcome { code: 0, signal: 15, stdout: writeOut("200", "application/json", "http://127.0.0.1:4788/api/health") }, OK_HEALTH),
+            ("capped", haoshoku_runtime.Outcome { code: 0, stdoutCapped: true, stdout: writeOut("200", "application/json", "http://127.0.0.1:4788/api/health") }, OK_HEALTH),
+            ("bad-lines", haoshoku_runtime.Outcome { code: 0, stdout: "200\napplication/json" }, OK_HEALTH),
+            ("extra-line", haoshoku_runtime.Outcome { code: 0, stdout: "200\napplication/json\nhttp://127.0.0.1:4788/api/health\nextra" }, OK_HEALTH),
+            ("proxy-html", haoshoku_runtime.Outcome { code: 0, stdout: writeOut("200", "text/html; charset=utf-8", "http://127.0.0.1:4788/api/health") }, "<html>proxy</html>"),
+            ("problem-json", haoshoku_runtime.Outcome { code: 0, stdout: writeOut("200", "application/problem+json", "http://127.0.0.1:4788/api/health") }, OK_HEALTH),
+            ("bare-slash-json", haoshoku_runtime.Outcome { code: 0, stdout: writeOut("200", "/json", "http://127.0.0.1:4788/api/health") }, OK_HEALTH),
+            ("empty-json", haoshoku_runtime.Outcome { code: 0, stdout: writeOut("200", "application/json", "http://127.0.0.1:4788/api/health") }, "{}"),
+            ("degraded", haoshoku_runtime.Outcome { code: 0, stdout: writeOut("200", "application/json", "http://127.0.0.1:4788/api/health") }, r#"{"status":"degraded"}"#),
+        ]
+        for (_label, reply, body) in cases {
+            let files: Vec<str> = []
+            let sleeps: u64 = 0
+            assert !verifyExecutorReady(TEST_ORIGIN, TEST_CURL, .None, { argv, _ =>
+                let out = flagValue(argv, "--output")
+                files.push(out.clone())
+                std.sys.write_text(out, body) catch { std.sys.IoError { .. } => assert false }
+                reply.clone()
+            }, { _ => sleeps += 1 })
+            assert sleeps == 4 && files.len() == 5
+            assertFilesRemoved(files)?
+        }
+    }
+}
+
+test "verifyExecutorReady rejects non-canonical origin or empty curl without invoking runner" {
+    provide { std.sys.Host } {
+        let badOrigins = [
+            "", "http://gateway.example", "https://gateway.example/",
+            "https://gateway.example:443", "https://gateway.example/api",
+            "https://user@gateway.example", "https://gateway.example?x=1",
+            "https://gateway.example#frag", "--insecure",
+        ]
+        for bad in badOrigins {
+            assert !verifyExecutorReady(bad, TEST_CURL, .None,
+                { _, _ => assert false; haoshoku_runtime.Outcome { code: 0 } },
+                { _ => assert false })
+        }
+        assert !verifyExecutorReady(TEST_ORIGIN, "", .None,
+            { _, _ => assert false; haoshoku_runtime.Outcome { code: 0 } },
+            { _ => assert false })
+    }
+}

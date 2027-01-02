@@ -1,0 +1,114 @@
+namespace haoshoku_server
+
+priv const LOCAL_EXECUTOR_ORIGIN: str = "http://127.0.0.1:4788"
+priv const READINESS_ATTEMPTS: u64 = 5
+priv const READINESS_SLEEP_MS: u64 = 1000
+
+priv fn hasHttpsPrefix(url: str) -> bool {
+    if url.len() <= 8 { return false }
+    let want = "https://"
+    for i in 0..8 {
+        if std.text.ascii_lower(url.byte(i)) != want.byte(i) { return false }
+    }
+    true
+}
+
+priv fn normalizeHost(raw: str) -> Option<str> {
+    if raw.starts_with("[") {
+        let inner = raw[1..raw.len()].strip_suffix("]") ?? return .None
+        let ip = std.sys.Ipv6Addr.parse(inner) ?? return .None
+        return .Some("[${ip.text()}]")
+    }
+    if raw.is_empty() || raw.starts_with(".") || raw.starts_with("-") ||
+        raw.ends_with("-") || raw.contains("..") {
+        return .None
+    }
+    for i in 0..raw.len() {
+        let b = raw.byte(i)
+        if !(std.text.is_ascii_alnum(b) || b == '.' || b == '-') { return .None }
+    }
+    .Some(std.text.ascii_lower_str(raw))
+}
+
+priv fn normalizeHttpsPort(raw: str) -> Option<str> {
+    if !isAsciiDigits(raw) { return .None }
+    let port = raw.parse_u64() catch {
+        std.Overflow { .. } => return .None,
+        std.Malformed { .. } => return .None,
+    }
+    if port == 0 || port > 65535 { return .None }
+    if port == 443 { .Some("") } else { .Some(":$port") }
+}
+
+priv fn splitAuthority(authority: str) -> Option<(str, Option<str>)> {
+    if authority.is_empty() || authority.contains("@") { return .None }
+    if authority.starts_with("[") {
+        let close = authority.find("]") catch { std.NotFound { .. } => return .None }
+        let host = authority[0..close + 1].clone()
+        let tail = authority[close + 1..authority.len()].clone()
+        if tail.is_empty() { return .Some((host, .None)) }
+        return .Some((host, .Some(tail.strip_prefix(":") ?? return .None)))
+    }
+    if authority.contains("[") || authority.contains("]") { return .None }
+    match try std.text.split_once(authority, ":") {
+        .Ok(pair) => .Some((pair.before, .Some(pair.after))),
+        .Err(_) => .Some((authority.clone(), .None)),
+    }
+}
+
+priv fn parseHttpsUrlOrigin(url: str, allowPath: bool) -> Option<str> {
+    if !hasHttpsPrefix(url) { return .None }
+    for i in 0..url.len() {
+        let b = url.byte(i)
+        if b <= 32 || b == 127 || b == '?' || b == '#' || b == '\\' { return .None }
+    }
+    let rest = url[8..url.len()].clone()
+    let authority = match try rest.find("/") {
+        .Ok(slash) => { if !allowPath { return .None }; rest[0..slash].clone() },
+        .Err(_) => rest,
+    }
+    let .Some((rawHost, rawPort)) = splitAuthority(authority) else { return .None }
+    let .Some(host) = normalizeHost(rawHost) else { return .None }
+    let portSuffix = match rawPort {
+        .Some(digits) => { let .Some(norm) = normalizeHttpsPort(digits) else { return .None }; norm },
+        .None => "",
+    }
+    .Some("https://$host$portSuffix")
+}
+
+priv fn metadataOk(doc: std.json.Value, origin: str) -> bool {
+    let .Some(issuer) = (doc.get_view("issuer") ?? .Null).as_str() else { return false }
+    if parseHttpsUrlOrigin(issuer, true) != .Some(origin.clone()) { return false }
+    (doc.get_view("authorization_endpoint") ?? .Null).as_str() == .Some("$origin/api/auth/mcp/authorize") &&
+        (doc.get_view("token_endpoint") ?? .Null).as_str() == .Some("$origin/api/auth/mcp/token") &&
+        (doc.get_view("registration_endpoint") ?? .Null).as_str() == .Some("$origin/api/auth/mcp/register")
+}
+
+priv fn checkExecutorBase(base: str, loopback: bool, origin: str, curl: str, env: Option<Vec<str>>,
+    runner: (Vec<str>, haoshoku_runtime.Options) -> haoshoku_runtime.Outcome)
+    -> bool needs { std.sys.Env, std.sys.Fs } {
+    let .Some(health) = fetchExecutorJson("$base/api/health", loopback, curl, env, runner) else { return false }
+    if (health.get_view("status") ?? .Null).as_str() != .Some("ok") { return false }
+    let .Some(meta) = fetchExecutorJson(
+        "$base/.well-known/oauth-authorization-server", loopback, curl, env, runner) else { return false }
+    metadataOk(meta, origin)
+}
+
+/// Verifies local and public Executor health and OAuth discovery endpoints.
+pub fn verifyExecutorReady(
+    origin: str,
+    curl: str,
+    env: Option<Vec<str>>,
+    runner: (Vec<str>, haoshoku_runtime.Options) -> haoshoku_runtime.Outcome,
+    sleep: u64 -> (),
+) -> bool needs { std.sys.Env, std.sys.Fs } {
+    if parseHttpsUrlOrigin(origin, false) != .Some(origin.clone()) || curl.trim().is_empty() { return false }
+    for attempt in 0..READINESS_ATTEMPTS {
+        if checkExecutorBase(LOCAL_EXECUTOR_ORIGIN, true, origin, curl, env, runner) &&
+            checkExecutorBase(origin, false, origin, curl, env, runner) {
+            return true
+        }
+        if attempt + 1 < READINESS_ATTEMPTS { sleep(READINESS_SLEEP_MS) }
+    }
+    false
+}
