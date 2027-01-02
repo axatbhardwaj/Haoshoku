@@ -1,0 +1,231 @@
+namespace haoshoku_desktop
+
+test "Zed backup filters decoded sensitive keys at every settings depth" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close()?
+        let paths = zedFixturePaths(temp.path())
+        let source = "${paths.zedConfigDir}/settings.json"
+        let original = r#"{
+  "ssh_connections": [{"host": "synthetic-private-host"}],
+  "api_url": "https://example.invalid/v1",
+  "keymap": "vim",
+  "signing": true,
+  "models": [{"name": "local", "to\u006ben": "synthetic-private-token"},
+             {"auth": {"bearer": "synthetic-private-bearer", "port": 4}}],
+  "context_servers": {
+    "demo": {
+      "command": "fixture",
+      "env": {"VARIABLE": "synthetic-private-env"},
+      "args": ["one", {"PASSword": "synthetic-private-password", "keep": null}],
+      "settings": {"ssh_connections": "nested preference", "env": ["ordinary list"]}
+    }
+  },
+  "external": {
+    "my_credential": "synthetic-private-credential",
+    "access_key": "synthetic-private-access",
+    "ACCESSKEY": "synthetic-private-access2",
+    "private-key": "synthetic-private-key",
+    "APIKEY": "synthetic-private-api",
+    "api-key": "synthetic-private-api2",
+    "my_secret": "synthetic-private-secret",
+    "authorization": "synthetic-private-auth",
+    "keep": false
+  }
+}"#
+        let expected = r#"{
+  "api_url": "https://example.invalid/v1", "keymap": "vim", "signing": true,
+  "models": [{"name": "local"}, {"auth": {"port": 4}}],
+  "context_servers": {"demo": {"command": "fixture", "args": ["one", {"keep": null}],
+      "settings": {"ssh_connections": "nested preference", "env": ["ordinary list"]}}},
+  "external": {"keep": false}
+}"#
+        desktopFixture(source, original, 0o600)?
+        let messages: Vec<str> = []
+        backupZedConfig(paths, { message => messages.push(message.clone()) })?
+        let saved = std.sys.Fs.read_text("${paths.backupDir}/settings.json")?
+        assert !saved.contains("synthetic-private")
+        assert std.json.Value.parse(saved)? == std.json.Value.parse(expected)?
+        assert !std.text.join(messages, "\n").contains("synthetic-private")
+        assert std.sys.Fs.read_text(source)? == original
+        assert zedTestMode(std.sys.Fs.lstat(source)?) == 0o600
+    }
+}
+
+test "Zed backup filters credential header names and all auth schemes recursively" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close()?
+        let paths = zedFixturePaths(temp.path())
+        let source = r#"{
+  "Proxy-Authorization": "synthetic-private-proxy",
+  "context": [{"He\u0061Ders": {
+    "X-Custom": "\t bEaReR\tsynthetic-private-a", "X-Other": "Basic synthetic-private-b",
+    "A": "Digest synthetic-private-c", "B": "Negotiate synthetic-private-d",
+    "C": "OAuth synthetic-private-e", "D": "Token synthetic-private-f",
+    "E": "Dpop synthetic-private-g", "F": "Hawk synthetic-private-h",
+    "G": "\u00a0basic\u3000synthetic-private-i", "X-\u0041uth": 9,
+    "Cookie": "synthetic-private-cookie", "Session": [], "X-Signature": true,
+    "X-Key": "synthetic-private-header-key", "Content-Type": "application/json",
+    "Accept": "application/json", "Keynote": "discard with other header keys",
+    "Phrase": "use Basic examples", "EmptyScheme": "Basic   ",
+    "Custom": [{"api_key": "synthetic-private-child", "keep": 2}]
+  }}]
+}"#
+        let expected = r#"{"context": [{"HeaDers": {
+  "Content-Type": "application/json", "Accept": "application/json",
+  "Phrase": "use Basic examples", "EmptyScheme": "Basic   ", "Custom": [{"keep": 2}]
+}}]}"#
+        desktopFixture("${paths.zedConfigDir}/settings.json", source)?
+        backupZedConfig(paths, { _ => () })?
+        let saved = std.sys.Fs.read_text("${paths.backupDir}/settings.json")?
+        assert !saved.contains("synthetic-private")
+        assert std.json.Value.parse(saved)? == std.json.Value.parse(expected)?
+    }
+}
+
+test "Zed JSONC backup keeps literal comments, escapes and commas in strings" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close()?
+        let paths = zedFixturePaths(temp.path())
+        let original = r#"{
+  // a comment with ",} and ] and [[[
+  "url": "https://example.invalid/v1?note=/*literal*/",
+  /* a comment that separates tokens */ "note": "she said \"café,} ,]\" at C:\\tmp",
+  "items": [true, -4.25, null, /* after a comma */],
+  "object": {"dock": "right", /* after a comma */}, // inline
+}"#
+        let expected = r#"{
+          "url": "https://example.invalid/v1?note=/*literal*/",
+          "note": "she said \"café,} ,]\" at C:\\tmp",
+          "items": [true, -4.25, null], "object": {"dock": "right"}
+        }"#
+        desktopFixture("${paths.zedConfigDir}/settings.json", original)?
+        backupZedConfig(paths, { _ => () })?
+        let saved = std.sys.Fs.read_text("${paths.backupDir}/settings.json")?
+        assert std.json.Value.parse(saved)? == std.json.Value.parse(expected)?
+        assert !saved.ends_with("\n")
+    }
+}
+
+test "Zed backup skips malformed settings and keeps copying assets" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close()?
+        let paths = zedFixturePaths(temp.path())
+        let source = "${paths.zedConfigDir}/settings.json"
+        let saved = "${paths.backupDir}/settings.json"
+        let original = r#"{"already_saved":true}"#
+        desktopFixture("${paths.zedConfigDir}/keymap.json", "fixture-keymap\r\n")?
+        desktopFixture("${paths.zedConfigDir}/themes/ocean.json", "fixture-theme\r\n")?
+        desktopFixture(saved, original, 0o600)?
+        let prior = std.sys.Fs.lstat(saved)?
+        for malformed in [r#"{"synthetic-private-comment: unclosed"#,
+            r#"{"x": true} /* synthetic-private-comment"#, r#"{"x": tr/**/ue}"#,
+            r#"{"x": 1/**/2}"#, r#"{"x":[,]}"#, r#"{"x":[1,,]}"#, r#"{"x":01}"#,
+            r#"{"x":"\uZZZZ"}"#, r#"{"x": 1} garbage"#] {
+            desktopFixture(source, malformed)?
+            let warnings: Vec<str> = []
+            backupZedConfig(paths, { message => warnings.push(message.clone()) })?
+            assert warnings.len() == 1
+            assert !warnings[0].contains("synthetic-private")
+            assert std.sys.Fs.read_text(saved)? == original
+            assert std.sys.Fs.lstat(saved)?.inode == prior.inode
+            assert zedTestMode(std.sys.Fs.lstat(saved)?) == 0o600
+            assert std.sys.Fs.read_text("${paths.backupDir}/keymap.json")? == "fixture-keymap\r\n"
+            assert std.sys.Fs.read_text("${paths.backupDir}/themes/ocean.json")? == "fixture-theme\r\n"
+            assert std.sys.Fs.read_text(source)? == malformed
+            std.sys.Fs.remove(source)?
+            std.sys.Fs.remove("${paths.backupDir}/keymap.json")?
+            std.sys.Fs.remove("${paths.backupDir}/themes/ocean.json")?
+        }
+
+        // Invalid UTF-8 is malformed too, and skipping an absent backup is safe.
+        std.sys.Fs.remove(saved)?
+        desktopFixture(source, [123, 34, 255, 34, 58, 49, 125])?
+        backupZedConfig(paths, { _ => () })?
+        assert !std.sys.Fs.exists(saved)?
+    }
+}
+
+test "Zed backup warns with JavaScript paths and never includes settings values" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close()?
+        let paths = zedFixturePaths(temp.path())
+        let source = r#"{
+  "ssh_connections": [{"token":"synthetic-omitted-value"}],
+  "my_secret": "synthetic-root-value",
+  "models": [{"token": "synthetic-array-value"}],
+  "servers": {"demo":{"env":{"VAR":"synthetic-env-value"},
+                      "HeaDers":{"X-Custom":"Basic synthetic-header-value","Accept":"text/plain"}}},
+  "keep": "unchanged"
+}"#
+        desktopFixture("${paths.zedConfigDir}/settings.json", source)?
+        let warnings: Vec<str> = []
+        backupZedConfig(paths, { message => warnings.push(message.clone()) })?
+        assert warnings == ["stripped my_secret (sensitive)", "stripped models[0].token (sensitive)",
+            "stripped servers.demo.env (sensitive)", "stripped servers.demo.HeaDers.X-Custom (sensitive)"]
+        let saved = std.sys.Fs.read_text("${paths.backupDir}/settings.json")?
+        assert !saved.contains("synthetic-")
+        assert saved.contains("unchanged")
+    }
+}
+
+priv fn checkZedSettingsSkip(root: str, input: str, reason: str) needs { std.sys.Fs, std.sys.Clock }
+    fails { std.sys.IoError, std.Malformed } {
+    let paths = zedFixturePaths(root)
+    let source = "${paths.zedConfigDir}/settings.json"
+    let output = "${paths.backupDir}/settings.json"
+    desktopFixture(source, input)?
+    desktopFixture(output, r#"{"keep":true}"#, 0o600)?
+    let before = std.sys.Fs.lstat(output)?
+    desktopFixture("${paths.zedConfigDir}/keymap.json", "safe keymap")?
+    desktopFixture("${paths.zedConfigDir}/themes/ocean.json", "safe theme")?
+    let warnings: Vec<str> = []
+    backupZedConfig(paths, { message => warnings.push(message.clone()) })?
+    assert warnings.len() == 1
+    assert warnings[0].contains(reason)
+    assert std.sys.Fs.read_text(source)? == input
+    assert std.sys.Fs.read_text(output)? == r#"{"keep":true}"#
+    assert std.sys.Fs.lstat(output)?.inode == before.inode
+    assert zedTestMode(std.sys.Fs.lstat(output)?) == 0o600
+    assert std.sys.Fs.read_text("${paths.backupDir}/keymap.json")? == "safe keymap"
+    assert std.sys.Fs.read_text("${paths.backupDir}/themes/ocean.json")? == "safe theme"
+}
+
+test "Zed backup leaves non-object settings alone and continues unrelated transfers" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close()?
+        checkZedSettingsSkip(temp.join("array")?, r#"[{"theme":"fixture"}]"#, "JSON object")?
+        checkZedSettingsSkip(temp.join("string")?, r#""fixture""#, "JSON object")?
+        checkZedSettingsSkip(temp.join("null")?, "null", "JSON object")?
+    }
+}
+
+test "Zed backup enforces the approved 256-level nesting limit without disturbing assets" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close()?
+        let deep = "{\"data\":"
+        for _ in 0..256 { deep.push("[") }
+        deep.push("0")
+        for _ in 0..256 { deep.push("]") }
+        deep.push("}")
+        checkZedSettingsSkip(temp.join("over-limit")?, deep, "256")?
+
+        let paths = zedFixturePaths(temp.join("within-limit")?)
+        let accepted = "{\"data\":"
+        for _ in 0..255 { accepted.push("[") }
+        accepted.push("0")
+        for _ in 0..255 { accepted.push("]") }
+        accepted.push("}")
+        desktopFixture("${paths.zedConfigDir}/settings.json", accepted)?
+        let warnings: Vec<str> = []
+        backupZedConfig(paths, { message => warnings.push(message.clone()) })?
+        assert warnings.is_empty()
+        assert std.sys.Fs.read_text("${paths.backupDir}/settings.json")?.contains("0")
+    }
+}
