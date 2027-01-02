@@ -181,7 +181,7 @@ describe("Arch T3 over Tailscale", () => {
 
 	it("reloads and restarts an existing service only when the drop-in changes", async () => {
 		const f = fixture();
-		f.files.set(dropIn, "old");
+		f.files.set(dropIn, "[Service]\n");
 		expect(await configureTailscaleT3(f.options)).toBe(true);
 		expect(f.mutations.filter((event) => !event.startsWith("mkdir"))).toEqual([
 			`write ${dropIn}`,
