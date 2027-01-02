@@ -295,6 +295,57 @@ for (const [name, entrypoint] of [
 			expect(f.messages.join(" ")).toContain("migration held");
 		});
 
+		it.each([3, 4])("accepts service record protocol %j", async (protocol) => {
+			const f = fixture(entrypoint);
+			f.write(f.unit, `[Service]\nEnvironment=T3CODE_HOME=${f.base}\n`);
+			f.overrides.set(serviceShow, {
+				exitCode: 0,
+				stdout: loadedService(f.base),
+			});
+			f.write(
+				path.join(f.base, "runtime/service-state.json"),
+				JSON.stringify({ protocol, activeVersion: "0.1.0" }),
+			);
+			expect(await f.run(), JSON.stringify(f.messages)).toBe(true);
+			expect(f.effects.join("\n")).not.toContain("service install");
+		});
+
+		it.each([
+			2,
+			5,
+			"3",
+			"4",
+			null,
+			undefined,
+		])("holds service record protocol %j", async (protocol) => {
+			const f = fixture(entrypoint);
+			f.write(
+				path.join(f.base, "runtime/service-state.json"),
+				JSON.stringify({ protocol, activeVersion: "0.1.0" }),
+			);
+			expect(await f.run()).toBe(false);
+			expect(f.effects).toEqual([]);
+			expect(f.messages.join(" ")).toContain("unknown service version");
+		});
+
+		it.each([
+			["newer", { activeVersion: "0.2.0" }, "service is newer"],
+			[
+				"pending",
+				{ activeVersion: "0.1.0", update: { status: "pending" } },
+				"restart is pending",
+			],
+		])("holds a %s protocol 4 service record", async (_kind, state, reason) => {
+			const f = fixture(entrypoint);
+			f.write(
+				path.join(f.base, "runtime/service-state.json"),
+				JSON.stringify({ protocol: 4, ...state }),
+			);
+			expect(await f.run()).toBe(false);
+			expect(f.effects).toEqual([]);
+			expect(f.messages.join(" ")).toContain(reason);
+		});
+
 		it("reconciles a known older nightly service to the stable CLI", async () => {
 			const f = fixture(entrypoint);
 			f.write(f.unit, `[Service]\nEnvironment=T3CODE_HOME=${f.base}\n`);
@@ -796,6 +847,133 @@ for (const [name, entrypoint] of [
 			f.effects.length = 0;
 			expect(await f.run(), JSON.stringify(f.effects)).toBe(false);
 			expect(f.effects).toEqual([]);
+		});
+	});
+}
+
+for (const [name, entrypoint] of [
+	["Arch --tailscale-t3", configureTailscaleT3],
+	["Debian --server-t3-code", configureT3CodeServer],
+]) {
+	describe(`${name} Serve port drop-in`, () => {
+		const hidden = "fixture-hidden-value";
+		const serveOn = (port) => ({
+			exitCode: 0,
+			stdout: JSON.stringify({
+				TCP: { [port]: { HTTPS: true } },
+				Web: {
+					[`fixture.tail123.ts.net:${port}`]: {
+						Handlers: { "/": { Proxy: "http://127.0.0.1:3773" } },
+					},
+				},
+			}),
+		});
+		const serveFixture = (port) => {
+			const f = fixture(entrypoint);
+			const urls = [];
+			f.options.fetchImpl = async (url) => {
+				urls.push(url);
+				return new Response("fixture ready");
+			};
+			f.overrides.set("tailscale serve status --json", serveOn(port));
+			const dropIn = path.join(
+				f.home,
+				".config/systemd/user/t3code.service.d/axstack-tailscale.conf",
+			);
+			return { ...f, urls, dropIn };
+		};
+
+		it.each([
+			[
+				"unquoted with comments",
+				"# The default port belongs to another service.\n# Keep T3 on its own port.\n[Service]\nEnvironment=T3CODE_TAILSCALE_SERVE=true\nEnvironment=T3CODE_TAILSCALE_SERVE_PORT=8443\n",
+			],
+			[
+				"quoted",
+				'[Service]\n\nEnvironment="T3CODE_TAILSCALE_SERVE=true"\nEnvironment="T3CODE_TAILSCALE_SERVE_PORT=8443"\n',
+			],
+		])("keeps an existing %s port and checks readiness there", async (_kind, content) => {
+			const f = serveFixture(8443);
+			f.write(f.dropIn, content);
+			for (let invocation = 0; invocation < 2; invocation++)
+				expect(await f.run(), JSON.stringify(f.messages)).toBe(true);
+			expect(fs.readFileSync(f.dropIn, "utf8")).toBe(content);
+			expect(f.effects).not.toContain(`write ${f.dropIn}`);
+			expect(f.urls).toEqual(
+				Array(2).fill("https://fixture.tail123.ts.net:8443"),
+			);
+		});
+
+		it.each([
+			["Serve entry", "[Service]\n"],
+			["section header", "Environment=T3CODE_TAILSCALE_SERVE=true\n"],
+		])("adds a missing %s without dropping the port", async (_kind, prefix) => {
+			const f = serveFixture(8443);
+			f.write(
+				f.dropIn,
+				`${prefix}Environment=T3CODE_TAILSCALE_SERVE_PORT=8443\n`,
+			);
+			expect(await f.run(), JSON.stringify(f.messages)).toBe(true);
+			expect(fs.readFileSync(f.dropIn, "utf8").replaceAll('"', "")).toBe(
+				"[Service]\nEnvironment=T3CODE_TAILSCALE_SERVE=true\nEnvironment=T3CODE_TAILSCALE_SERVE_PORT=8443\n",
+			);
+		});
+
+		it("does not accept the default port when another port is configured", async () => {
+			const f = serveFixture(443);
+			f.write(
+				f.dropIn,
+				"[Service]\nEnvironment=T3CODE_TAILSCALE_SERVE=true\nEnvironment=T3CODE_TAILSCALE_SERVE_PORT=8443\n",
+			);
+			expect(await f.run()).toBe(false);
+			expect(f.urls).toEqual([]);
+		});
+
+		it.each([
+			["another variable", `Environment=OTHER=${hidden}`],
+			[
+				"two assignments",
+				`Environment=T3CODE_TAILSCALE_SERVE_PORT=8443 OTHER=${hidden}`,
+			],
+			["another directive", `ExecStartPre=${hidden}`],
+			["a semicolon comment", `; ${hidden}`],
+			["a continued entry", "Environment=T3CODE_TAILSCALE_SERVE_PORT=8443\\"],
+			["a continued comment", `# ${hidden}\\`],
+			["a NUL byte", `# ${hidden}\0`],
+			["a carriage return", `# ${hidden}\rEnvironment=OTHER=1`],
+			["a disabled Serve entry", "Environment=T3CODE_TAILSCALE_SERVE=false"],
+			["an empty port", "Environment=T3CODE_TAILSCALE_SERVE_PORT="],
+			["port zero", "Environment=T3CODE_TAILSCALE_SERVE_PORT=0"],
+			["a leading zero", "Environment=T3CODE_TAILSCALE_SERVE_PORT=08443"],
+			["an oversized port", "Environment=T3CODE_TAILSCALE_SERVE_PORT=65536"],
+			["trailing junk", "Environment=T3CODE_TAILSCALE_SERVE_PORT=8443x"],
+			["an unbalanced quote", 'Environment="T3CODE_TAILSCALE_SERVE_PORT=8443'],
+			["a conflicting port", "Environment=T3CODE_TAILSCALE_SERVE_PORT=9443"],
+		])("stops before any write for %s", async (_kind, line) => {
+			const f = serveFixture(8443);
+			const content = `[Service]\nEnvironment=T3CODE_TAILSCALE_SERVE_PORT=8443\n${line}\nEnvironment=T3CODE_TAILSCALE_SERVE=true\n`;
+			f.write(f.dropIn, content);
+			expect(await f.run()).toBe(false);
+			expect(f.effects).toEqual([]);
+			expect(fs.readFileSync(f.dropIn, "utf8")).toBe(content);
+			const messages = f.messages.join(" ");
+			expect(messages).toContain(`${f.dropIn} line 3`);
+			expect(messages).not.toContain(line);
+			expect(messages).not.toContain(hidden);
+		});
+
+		it.each([
+			"directory",
+			"dangling link",
+		])("stops before any write when the drop-in is a %s", async (kind) => {
+			const f = serveFixture(443);
+			fs.mkdirSync(path.dirname(f.dropIn), { recursive: true });
+			if (kind === "directory") fs.mkdirSync(f.dropIn);
+			else fs.symlinkSync(path.join(f.home, "absent"), f.dropIn);
+			expect(await f.run()).toBe(false);
+			expect(f.effects).toEqual([]);
+			expect(f.messages.join(" ")).toContain(f.dropIn);
+			expect(fs.existsSync(path.join(f.home, "absent"))).toBe(false);
 		});
 	});
 }

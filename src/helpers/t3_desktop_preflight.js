@@ -303,7 +303,8 @@ export async function preflightT3Desktop({
 				migrationHold("unknown service version");
 			}
 			const activeVersion = parseT3Version(state?.activeVersion);
-			if (state?.protocol !== 3 || !activeVersion)
+			// T3 kept the service record schema unchanged between protocols 3 and 4.
+			if ((state?.protocol !== 3 && state?.protocol !== 4) || !activeVersion)
 				migrationHold("unknown service version or origin");
 			if (
 				Bun.semver.order(activeVersion, stableVersion) > 0 ||

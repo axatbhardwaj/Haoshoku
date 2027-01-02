@@ -43,7 +43,7 @@ describe("T3 exposure and service guards", () => {
 describe("existing T3 service reconciliation", () => {
 	it("enables a disabled but running service and restarts it when the drop-in changed", async () => {
 		const f = fixture();
-		f.files.set(dropIn, "old");
+		f.files.set(dropIn, "[Service]\n");
 		f.overrides.set("systemctl --user is-enabled --quiet t3code.service", {
 			stdout: "",
 			exitCode: 1,

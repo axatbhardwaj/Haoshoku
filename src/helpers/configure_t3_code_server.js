@@ -11,6 +11,8 @@ import {
 	READINESS_ATTEMPTS,
 	latestT3Stable,
 	parseJson,
+	resolveServeDropIn,
+	SERVE_DROP_IN,
 	shellQuote,
 	waitForT3Tailscale,
 	writeServiceDropIn,
@@ -46,7 +48,7 @@ export async function ensureT3NodeRuntime({
 	);
 }
 
-function writeServiceDropIns(home, uid, fsImpl) {
+function writeServiceDropIns(home, uid, serveContent, fsImpl) {
 	let changed = writeServiceDropIn(
 		home,
 		"axstack-path.conf",
@@ -54,12 +56,7 @@ function writeServiceDropIns(home, uid, fsImpl) {
 		fsImpl,
 	);
 	changed =
-		writeServiceDropIn(
-			home,
-			"axstack-tailscale.conf",
-			"[Service]\nEnvironment=T3CODE_TAILSCALE_SERVE=true\n",
-			fsImpl,
-		) || changed;
+		writeServiceDropIn(home, SERVE_DROP_IN, serveContent, fsImpl) || changed;
 	changed =
 		writeServiceDropIn(
 			home,
@@ -122,6 +119,18 @@ export async function configureT3CodeServer({
 		return false;
 	};
 
+	let serve;
+	try {
+		serve = resolveServeDropIn(
+			home,
+			"[Service]\nEnvironment=T3CODE_TAILSCALE_SERVE=true\n",
+			fsImpl,
+		);
+	} catch (error) {
+		return fail(
+			`T3 setup held by its Serve drop-in: ${error.message}. Retry haoshoku --server-t3-code.`,
+		);
+	}
 	if ((await probe("tailscale status")) === null) {
 		return fail(
 			"Tailscale must be installed and logged in before T3 setup. Run tailscale status and complete login yourself, then retry haoshoku --server-t3-code.",
@@ -177,7 +186,7 @@ export async function configureT3CodeServer({
 
 	let changed;
 	try {
-		changed = writeServiceDropIns(home, uid, fsImpl);
+		changed = writeServiceDropIns(home, uid, serve.content, fsImpl);
 	} catch (error) {
 		return fail(
 			`Cannot write T3 service drop-ins: ${error.message}. Fix permissions and retry haoshoku --server-t3-code.`,
@@ -230,5 +239,7 @@ export async function configureT3CodeServer({
 		maxReadinessAttempts,
 		logger,
 		fail,
+		tailnetOnly: true,
+		expectedPort: serve.servePort,
 	});
 }

@@ -9,6 +9,9 @@ const SERVE_STATUS_COMMAND = "tailscale serve status --json";
 export const READINESS_ATTEMPTS = 30;
 const READINESS_INTERVAL_MS = 2000;
 const HTTPS_TIMEOUT_MS = 5000;
+const DEFAULT_SERVE_PORT = 443;
+const SERVICE_DROP_IN_DIR = ".config/systemd/user/t3code.service.d";
+export const SERVE_DROP_IN = "axstack-tailscale.conf";
 
 export function shellQuote(value) {
 	return `'${value.replaceAll("'", "'\\''")}'`;
@@ -99,21 +102,92 @@ export async function ensureTailscaleOperator({
 	}
 }
 
-function tailscaleHttpsUrl(config) {
-	if (config?.TCP?.[443]?.HTTPS !== true) return null;
+function tailscaleHttpsUrl(config, expectedPort = DEFAULT_SERVE_PORT) {
+	if (config?.TCP?.[expectedPort]?.HTTPS !== true) return null;
+	const tailnetHost = new RegExp(
+		`^[a-z0-9-]+\\.[a-z0-9-]+\\.ts\\.net:${expectedPort}$`,
+		"i",
+	);
 	for (const [hostPort, web] of Object.entries(config.Web ?? {})) {
 		if (
-			/^[a-z0-9-]+\.[a-z0-9-]+\.ts\.net:443$/i.test(hostPort) &&
+			tailnetHost.test(hostPort) &&
 			web?.Handlers?.["/"]?.Proxy === "http://127.0.0.1:3773"
 		) {
-			return `https://${hostPort.slice(0, -4)}`;
+			return expectedPort === DEFAULT_SERVE_PORT
+				? `https://${hostPort.slice(0, hostPort.lastIndexOf(":"))}`
+				: `https://${hostPort}`;
 		}
 	}
 	return null;
 }
 
+function readDropIn(file, fsImpl) {
+	const unlessMissing = (read) => {
+		try {
+			return read();
+		} catch (error) {
+			if (error.code === "ENOENT") return null;
+			throw error;
+		}
+	};
+	const stat = unlessMissing(() => fsImpl.statSync(file));
+	if (stat && !stat.isFile()) throw new Error(`${file} is not a regular file`);
+	const content = unlessMissing(() => fsImpl.readFileSync(file, "utf8"));
+	if (content === null && unlessMissing(() => fsImpl.lstatSync(file)))
+		throw new Error(`${file} is a broken link`);
+	return content;
+}
+
+/**
+ * Resolve the Serve port and the axstack-tailscale.conf content to keep.
+ * Only the lines Haoshoku documents are understood; anything else throws with
+ * its line number, never its text, so setup stops before changing the file.
+ */
+export function resolveServeDropIn(home, defaultContent, fsImpl = fs) {
+	const file = path.join(home, SERVICE_DROP_IN_DIR, SERVE_DROP_IN);
+	const existing = readDropIn(file, fsImpl);
+	let port = null;
+	let inService = false;
+	let serves = false;
+	let misplaced = false;
+	for (const [index, line] of (existing ?? "").split("\n").entries()) {
+		const text = line.replace(/^[ \t]+|[ \t]+$/g, "");
+		const stop = (reason) => {
+			throw new Error(`${file} line ${index + 1} ${reason}`);
+		};
+		// systemd also ends lines at NUL and carriage return.
+		if (text.includes("\0") || text.includes("\r") || text.endsWith("\\"))
+			stop("is not recognized");
+		if (text === "" || text.startsWith("#")) continue;
+		if (text === "[Service]") {
+			inService = true;
+			continue;
+		}
+		const entry =
+			/^Environment=("?)T3CODE_TAILSCALE_SERVE(?:=true|_PORT=([1-9]\d{0,4}))\1$/.exec(
+				text,
+			);
+		if (!entry || Number(entry[2]) > 65535) stop("is not recognized");
+		if (!inService) misplaced = true;
+		if (entry[2] === undefined) serves = true;
+		else if (port !== null && port !== Number(entry[2]))
+			stop("sets a second Serve port");
+		else port = Number(entry[2]);
+	}
+	return {
+		servePort: port ?? DEFAULT_SERVE_PORT,
+		content:
+			serves && !misplaced
+				? existing
+				: defaultContent +
+					(port === null
+						? ""
+						: `Environment=T3CODE_TAILSCALE_SERVE_PORT=${port}\n`),
+	};
+}
+
 export function writeServiceDropIn(home, name, content, fsImpl = fs) {
-	const directory = path.join(home, ".config/systemd/user/t3code.service.d");
+	const directory = path.join(home, SERVICE_DROP_IN_DIR);
 	const file = path.join(directory, name);
 	try {
 		if (fsImpl.readFileSync(file, "utf8") === content) return false;
@@ -165,6 +239,7 @@ export async function waitForT3Tailscale({
 	fail,
 	retryFlag = "--server-t3-code",
 	tailnetOnly = false,
+	expectedPort = DEFAULT_SERVE_PORT,
 }) {
 	const attempts =
 		Number.isInteger(maxReadinessAttempts) && maxReadinessAttempts > 0
@@ -175,7 +250,7 @@ export async function waitForT3Tailscale({
 		const url =
 			tailnetOnly && Object.values(config?.AllowFunnel ?? {}).some(Boolean)
 				? null
-				: tailscaleHttpsUrl(config);
+				: tailscaleHttpsUrl(config, expectedPort);
 		if (url) {
 			let ready = false;
 			try {
@@ -200,6 +275,6 @@ export async function waitForT3Tailscale({
 		if (attempt < attempts - 1) await sleepImpl(READINESS_INTERVAL_MS);
 	}
 	return fail(
-		`Tailscale HTTPS is not ready. Inspect ${SERVE_STATUS_COMMAND} for a tailnet HTTPS route to http://127.0.0.1:3773. Enable tailnet HTTPS certificates; non-root users need tailscale set --operator=$USER. Retry haoshoku ${retryFlag}.`,
+		`Tailscale HTTPS is not ready. Inspect ${SERVE_STATUS_COMMAND} for a tailnet HTTPS route on port ${expectedPort} to http://127.0.0.1:3773. Enable tailnet HTTPS certificates; non-root users need tailscale set --operator=$USER. Retry haoshoku ${retryFlag}.`,
 	);
 }
