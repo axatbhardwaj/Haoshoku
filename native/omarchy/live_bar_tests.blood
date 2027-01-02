@@ -1,0 +1,96 @@
+namespace haoshoku_omarchy
+
+test "bar reader separates missing shell, absent bar and empty bar with no writes" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let path = tmp.join("shell.json")?
+        assert readLiveBar(path) is .MissingShell
+        assert std.sys.Fs.list(tmp.path())?.is_empty()
+        for shell in ["{}", r#"{"version":1,"bar":null}"#, r#"{"bar":[]}"#] {
+            std.sys.write_text(path, shell)?
+            assert readLiveBar(path) is .AbsentBar
+            assert std.sys.Fs.read_text(path)? == shell
+        }
+        let shell = r#"{"version":1.0,"bar":{}}"#
+        std.sys.write_text(path, shell)?
+        let .Present(bar) = readLiveBar(path) else { assert false; return }
+        assert bar.position.as_str() == .Some("top") && bar.background.as_str() == .Some("none")
+        assert bar.entries.is_empty() && !bar.legacyTransparent
+        assert std.sys.Fs.read_text(path)? == shell && std.sys.Fs.list(tmp.path())?.len() == 1
+    }
+}
+
+test "bar reader separates broken shell, unsupported version and read errors" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let path = tmp.join("shell.json")?
+        assert readLiveBar(tmp.path()) is .Unusable(.ReadFailed)
+        for shell in [
+            "{ private-marker", "[]", "null", "{} {}", r#"{"bar":{},"unused":01}"#,
+        ] {
+            std.sys.write_text(path, shell)?
+            assert readLiveBar(path) is .Unusable(.MalformedShell)
+            assert std.sys.Fs.read_text(path)? == shell
+        }
+        for shell in [r#"{"version":2,"bar":{}}"#, r#"{"version":"private-marker"}"#, r#"{"version":null}"#] {
+            std.sys.write_text(path, shell)?
+            assert readLiveBar(path) is .Unusable(.UnsupportedVersion)
+            assert std.sys.Fs.read_text(path)? == shell
+        }
+        let bytes: Vec<u8> = [123, 34, 255, 34, 58, 48, 44, 34, 98, 97, 114, 34, 58, 123, 125, 125]
+        std.sys.Fs.write(path, bytes)?
+        assert readLiveBar(path) is .Present(_)
+        assert std.sys.Fs.read(path)? == bytes
+    }
+}
+
+test "bar reader preserves entry forms, sections, order and all per-widget settings" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let path = tmp.join("shell.json")?
+        let shell = r#"{"bar":{"position":"bottom","layout":{
+            "10":["numeric.last"],
+            "right":["omarchy.tray",{"id":"xzat.tray","embeddedWidgets":null,"privateKey":{
+                "data":[true,null,0.75],"title":"example"
+            }}],
+            "future":["personal.widget",{},false,{"id":"../unsafe"}],
+            "2":["numeric.first"],
+            "left":[{"id":"omarchy.clock"}]
+        }}}"#
+        std.sys.write_text(path, shell)?
+        let .Present(bar) = readLiveBar(path) else { assert false; return }
+        assert bar.position.as_str() == .Some("bottom")
+        assert [entry.section.clone() for entry in bar.entries] == ["2", "10", "right", "right", "future", "future", "left"]
+        assert [entry.id.clone() for entry in bar.entries] ==
+            ["numeric.first", "numeric.last", "omarchy.tray", "xzat.tray", "personal.widget", "../unsafe", "omarchy.clock"]
+        assert bar.entries[2].settings.is_none() && bar.entries[4].settings.is_none()
+        let .Some(tray) = bar.entries[3].settings else { assert false; return }
+        let .Some(clock) = bar.entries[6].settings else { assert false; return }
+        assert clock.is_empty()
+        assert [setting.key.clone() for setting in tray] == ["embeddedWidgets", "privateKey"]
+        assert tray[0].value == std.json.Value.parse("null")?
+        assert tray[1].value == std.json.Value.parse(r#"{"data":[true,null,0.75],"title":"example"}"#)?
+        assert std.sys.Fs.read_text(path)? == shell && std.sys.Fs.list(tmp.path())?.len() == 1
+    }
+}
+
+test "bar reader detects legacy transparent by presence and honors explicit background" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let path = tmp.join("shell.json")?
+        for (fields, background) in [
+            (r#""transparent":false"#, "opaque"),
+            (r#""transparent":true"#, "none"),
+            (r#""transparent":null,"background":null"#, "none"),
+            (r#""transparent":false,"background":"glassy""#, "glassy"),
+        ] {
+            std.sys.write_text(path, "{\"bar\":{$fields}}")?
+            let .Present(bar) = readLiveBar(path) else { assert false; return }
+            assert bar.legacyTransparent && (bar.background.as_str() ?? "") == background
+        }
+    }
+}
