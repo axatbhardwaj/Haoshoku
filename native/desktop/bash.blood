@@ -24,8 +24,7 @@ pub fn configureBashWithInfo(home: str, projectRoot: str, info: str -> ()) -> Ba
         info(desktopSettingNotice(rc, .Refused(initial.clone())))
         return BashResult { changed: false, bashrcChanged: false }
     }
-    let fragmentNotice = ""
-    let copied = copyDesktopAsset(source, fragment, info, { message => fragmentNotice = message.clone() })?
+    let (copied, fragmentNotice) = copyDesktopAsset(source, fragment, info)?
     let changed = copied is .Changed
     if refusal is .Some(initial) {
         if !fragmentNotice.is_empty() { info(fragmentNotice) }
