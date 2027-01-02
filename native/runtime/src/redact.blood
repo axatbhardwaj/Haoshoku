@@ -101,6 +101,8 @@ priv struct LineMasks {
     authorities: Set<u64>,
     sensitive: bool = false,
     missingValue: bool = false,
+    // From here on, nothing on this line can show where a value ends.
+    unclear: u64,
     // Some value has no end that this line can show.
     unsettled: bool = false,
 }
@@ -158,6 +160,8 @@ priv struct RecordState {
     stopped: bool = false,
     continued: bool = false,
     pending: bool = false,
+    // An option value was missing at the end of the line.
+    empty: bool = false,
     // The pending value is an environment entry that only a NUL can end.
     framed: bool = false,
 }
@@ -183,6 +187,7 @@ priv fn scanField(mut m: LineMasks, s: str, key: str, events: Vec<Event>, bounda
     let gap = false
     let closed = false
     let escaped = false
+    let empty = false
     let assigned = false
     let pair = false
     let wrapper: u8 = 0
@@ -207,10 +212,11 @@ priv fn scanField(mut m: LineMasks, s: str, key: str, events: Vec<Event>, bounda
             if !optional && !space && (assigned || behind || (gap && (flag || bearer))) {
                 m.values[i] = true
                 // Quotes behind this label, or a list pair whose quotes
-                // differ, do not show which later quote ends the value. A
-                // field that is empty before & or ; leaves the rest unclear.
-                if (bearer && (c == 34 || c == 39)) || (pair && c != wrapper) || c == 38 || c == 59 { m.unsettled = true }
+                // differ, do not show which later quote ends the value.
+                if (bearer && (c == 34 || c == 39)) || (pair && c != wrapper) { m.unsettled = true }
+                if empty && i > 0 && std.text.is_ascii_space(s.byte(i - 1)) { m.unclear = std.num.min(m.unclear, i) }
             }
+            empty = (flag && matched && c == 61) || (empty && (optional || space))
             pair = (flag && closed && c == 44) || (pair && (optional || space))
             // A closing key quote can precede JSON punctuation or an argv comma.
             assigned = (assigned && (optional || space)) || (flag && closed && c == 44) ||
@@ -255,6 +261,7 @@ priv fn scanField(mut m: LineMasks, s: str, key: str, events: Vec<Event>, bounda
             markRange(mut m.ends, start, token)
         }
     }
+    if empty { m.unclear = std.num.min(m.unclear, s.len()) }
     // A break can separate a key from its punctuation or its value.
     if field && (assigned || gap || closed || active[key.len()] != missing) {
         m.missingValue = true
@@ -314,7 +321,7 @@ priv fn formatRecords(value: str, argv: bool, mut state: RecordState, laterNul: 
             state.continued || start > 0, laterNul, mut state)
         safe.push(part)
         sensitive = flag && end == value.len()
-        if stop {
+        if stop || (state.empty && end < value.len()) {
             state.stopped = true
             break
         }
@@ -369,8 +376,11 @@ priv fn formatLine(raw: str, argv: bool, continued: bool, laterNul: bool,
     let last = text.len()
     while last > 0 && !masks.values[last - 1] { last -= 1 }
     let block = for k in 0..last {
-        if masks.values[k] && blockValue(text, k) { break k }
+        if k == masks.unclear || (masks.values[k] && blockValue(text, k)) { break k }
     } else { text.len() }
+    // An earlier value on the same run must not end before this point.
+    markRange(mut masks.ends, block, text.len())
+    state.empty = state.empty || masks.unclear == text.len()
     state.framed = last > 0 && framedValue(text, nuls, last - 1, framed)
     state.pending = state.framed || masks.missingValue || (last > 0 && valueContent(text, last - 1) == text.len())
     let safe = ""
@@ -384,7 +394,7 @@ priv fn formatLine(raw: str, argv: bool, continued: bool, laterNul: bool,
         // Each plain run is walked once, even with overlapping keys.
         // On quoted lines the first value owns the entire suffix.
         if masks.values[i] && i >= plainEnd {
-            if quoted || argv || i >= block { end = text.len() }
+            if quoted || argv { end = text.len() }
             else {
                 // A NUL after the value ends it, so earlier spaces belong to it.
                 while nul < nuls.len() && nuls[nul] < i { nul += 1 }
@@ -392,8 +402,7 @@ priv fn formatLine(raw: str, argv: bool, continued: bool, laterNul: bool,
                     else if framedValue(text, nuls, i, framed) { text.len() } else { i }
                 // Later lines of an entry end at its NUL. On its first line
                 // the text behind the NUL can still belong to the value.
-                if !framed || i != start || nuls.is_empty() { j = wordEnd(text, j) }
-                plainEnd = j
+                if !framed || i != start || nuls.is_empty() { j = wordEnd(text, j); plainEnd = j }
                 end = std.num.max(end, j)
             }
         }
@@ -418,6 +427,7 @@ priv fn formatLine(raw: str, argv: bool, continued: bool, laterNul: bool,
 priv fn scanLine(lower: str, events: Vec<Event>, boundaries: Set<u64>, ambiguous: bool) -> LineMasks {
     let masks = LineMasks {
         ends: Vec.filled(lower.len(), 0), values: Vec.filled(lower.len(), false), authorities: Set.new(),
+        unclear: lower.len() + 1,
     }
     for key in diagnosticKeys() {
         if ambiguous || lower.contains(key) { scanField(mut masks, lower, key, events, boundaries) }
