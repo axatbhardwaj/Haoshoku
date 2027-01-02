@@ -1,0 +1,104 @@
+namespace haoshoku_desktop
+
+pub enum FastfetchResult {
+    Updated,
+    Unchanged,
+    SkippedMissingCommand,
+    SkippedMissingSource,
+    Protected(str),
+}
+
+pub fn configureFastfetch(home: str, projectRoot: str,
+    hasFastfetch: () -> bool, info: str -> (), warn: str -> ())
+    -> FastfetchResult needs { std.sys.Fs, std.sys.Clock } {
+    if !hasFastfetch() {
+        warn("Fastfetch command not found. Skipping configuration.")
+        return .SkippedMissingCommand
+    }
+
+    let source = std.path.join(projectRoot,
+        "configs/fastfetch/config.jsonc")
+    let (shipped, sourceBytes) = try {
+        let shipped = haoshoku_files.followSettingPath(source)?
+        (shipped, std.sys.Fs.read(source)?)
+    } catch {
+        std.sys.IoError { kind: .NotFound, .. } => {
+            warn("Custom Fastfetch config not found at $source")
+            return .SkippedMissingSource
+        },
+        std.sys.IoError { kind, .. } => {
+            let reason = kind.message()
+            return protectFastfetch(
+                "Could not read Fastfetch config at $source ($reason).",
+                warn)
+        },
+    }
+
+    let dir = std.path.join(home, ".config/fastfetch")
+    let dest = std.path.join(dir, "config.jsonc")
+    let options = haoshoku_files.SettingOptions {
+        publication: .SwapOrInPlaceForLink,
+        backup: .Versioned,
+    }
+    let newAsset: Option<haoshoku_files.SettingLocation> = .None
+    let outcome = try {
+        std.sys.Fs.make_dir_all(dir)?
+        let outcome = haoshoku_files.updateSetting(dest, options) { input =>
+            if input.location.kind is .Live && input.before == sourceBytes { return .None }
+            info("Configuring Fastfetch...")
+            if input.location.kind is .Live { .Some(sourceBytes.clone()) }
+            else { newAsset = .Some(input.location.clone()); .None }
+        }?
+        if newAsset.is_some() {
+            let path = haoshoku_files.inspectSettingPath(dest)?
+            let publication: haoshoku_files.SettingDestination =
+                if path.state is .BrokenLink(_) { .CreateLinkedTarget } else { .Target }
+            haoshoku_files.publishSettingBytes(path, b"", sourceBytes,
+                .Some(haoshoku_files.settingMode(shipped)), publication)?
+            info("Fastfetch user config updated.")
+            return .Updated
+        }
+        outcome
+    } catch {
+        std.sys.IoError { kind, path } => {
+            let reason = kind.message()
+            return protectFastfetch(
+                "Could not configure Fastfetch at $path ($reason).",
+                warn)
+        },
+    }
+    match outcome {
+        .Written { target, backup, splitHardLinks } => {
+            if backup is .Some(saved) {
+                let message = desktopBackupMessage(dest, saved)
+                if target == dest { info(message) }
+                else {
+                    info("$message. Updated $dest at $target.")
+                }
+            }
+            if splitHardLinks {
+                let message = desktopHardLinkWarning(dest)
+                warn(if target == dest { message }
+                    else { "$message The linked target is $target." })
+            }
+            info("Fastfetch user config updated.")
+            .Updated
+        },
+        .Unchanged => .Unchanged,
+        _ => {
+            let notice = desktopSettingNotice(dest, outcome)
+            if outcome is .Denied { target: .Some(target) } &&
+                target != dest {
+                protectFastfetch(
+                    "$notice The linked target is $target.",
+                    warn)
+            } else { protectFastfetch(notice, warn) }
+        },
+    }
+}
+
+priv fn protectFastfetch(message: str, warn: str -> ())
+    -> FastfetchResult {
+    warn(message)
+    .Protected(message.clone())
+}
