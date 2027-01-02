@@ -5,6 +5,20 @@ priv const SPLIT_LOCK_NEW: str = "/etc/sudoers.d/.haoshoku-split-lock.new"
 priv const SPLIT_LOCK_BACKUPS: str = "/var/backups/haoshoku"
 priv const SPLIT_LOCK_BACKUP_LIMIT: u64 = 100
 
+@derive(Copy, Eq)
+pub enum SplitLockLogMode { LogFailureOutput, OmitCapturedOutput }
+
+pub fn recordSplitLockCommand(mut run: haoshoku_runtime.RunLog, argv: Vec<str>,
+    out: haoshoku_runtime.Outcome, logMode: SplitLockLogMode) needs { std.sys.Fs, std.sys.Stdio } {
+    let recorded = match logMode {
+        .LogFailureOutput => out.clone(),
+        .OmitCapturedOutput => haoshoku_runtime.Outcome {
+            code: out.code, signal: out.signal, timedOut: out.timedOut, elapsedMs: out.elapsedMs,
+        },
+    }
+    run.recordCommand(argv, recorded)
+}
+
 priv fn validSplitLockUser(username: str) -> bool {
     if username.is_empty() { return false }
     let first = true
@@ -208,8 +222,10 @@ priv fn installSplitLockRule(stage: str, rule: str, initial: std.sys.Stat,
     true
 }
 
+/// RunLog callers execute the command separately and route the outcome through
+/// recordSplitLockCommand with the supplied log mode before returning the original outcome.
 pub fn configureSplitLockSudoers(username: str, tmpDir: str, nonInteractiveSudo: bool,
-    which: str -> bool, runner: (Vec<str>, haoshoku_runtime.Options) -> haoshoku_runtime.Outcome,
+    which: str -> bool, runner: (Vec<str>, haoshoku_runtime.Options, SplitLockLogMode) -> haoshoku_runtime.Outcome,
     info: str -> (), warn: str -> ()) -> bool needs { std.sys.Fs, std.sys.Clock } {
     if !validSplitLockUser(username) { warn("Refusing unexpected username"); return false }
     for tool in ["cmp", "stat", "head", "sudo"] {
@@ -230,7 +246,8 @@ pub fn configureSplitLockSudoers(username: str, tmpDir: str, nonInteractiveSudo:
             let argv: Vec<str> = if nonInteractiveSudo { ["sudo", "-n"] } else { ["sudo"] }
             for arg in args { argv.push(arg.clone()) }
             let stderr: haoshoku_runtime.OutputMode = if output is .Capture { .Quiet } else { output }
-            runner(argv, haoshoku_runtime.Options { stdout: output, stderr })
+            let logMode: SplitLockLogMode = if output is .Capture { .OmitCapturedOutput } else { .LogFailureOutput }
+            runner(argv, haoshoku_runtime.Options { stdout: output, stderr }, logMode)
         }, info, warn)
     } catch {
         std.sys.IoError { .. } => { warn("Could not stage the split-lock sudoers rule; not installed."); false },
