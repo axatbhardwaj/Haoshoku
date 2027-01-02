@@ -297,3 +297,27 @@ test "selectionNeverReplacesUnreadableConfig" {
         assert std.sys.Fs.read_text("/home/settings")? == original
     }
 }
+
+test "saving a device warns only when the write splits hard links" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let input = selectionFixture(tmp.path(), "unknown")
+        let path = tmp.join(".haoshoku.json")?
+        let alias = tmp.join("other")?
+        let warnings: Vec<str> = []
+        input.forced = "pc"
+        let _ = promptDeviceType(input, noDetection, noSelection, { _ => () }) { _ => assert false }?
+        input.forced = "laptop"
+        let _ = promptDeviceType(input, noDetection, noSelection, { _ => () }) { _ => assert false }?
+        let old = std.sys.Fs.read_text(path)?
+        std.sys.Fs.link_os(std.path.OsPath.from_str(path), std.path.OsPath.from_str(alias))?
+        assert std.sys.Fs.lstat(path)?.nlink == 2
+        input.forced = "pc"
+        let _ = promptDeviceType(input, noDetection, noSelection, { _ => () }) { w => warnings.push(w.clone()) }?
+        assert warnings == ["Replaced hard-linked file $path. Each other name still holds the old content and is no longer linked to this file."]
+        assert std.sys.Fs.read_text(alias)? == old && std.sys.Fs.lstat(path)?.nlink == 1
+        input.forced = ""
+        assert promptDeviceType(input, noDetection, noSelection, { _ => () }) { _ => assert false }? == .Some("pc")
+    }
+}
