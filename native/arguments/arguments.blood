@@ -39,7 +39,6 @@ priv fn switches() -> Vec<Switch> {
         Switch { flag: "--vicinae", mode: .Vicinae },
         Switch { flag: "--icon-theme", mode: .IconTheme, operand: "<name>" },
         Switch { flag: "--discord-theme", mode: .DiscordTheme },
-        Switch { flag: "--3-4-migrate", mode: .Migrate },
         Switch { flag: "--brave-managed-policies", mode: .BraveManagedPolicies },
         Switch { flag: "--share-log", mode: .ShareLog, operand: "[path]" }
     ]
