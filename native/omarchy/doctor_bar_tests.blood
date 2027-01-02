@@ -1,0 +1,126 @@
+namespace haoshoku_omarchy
+
+priv const DOCTOR_TEST_BAR_MANIFEST: str = r#"{"schemaVersion":2,"position":"top","background":"none","widgets":{"left":["omarchy.a"]}}"#
+priv const DOCTOR_TEST_INVENTORY: str = r#"[{"id":"omarchy.a"}]"#
+
+test "doctor distinguishes missing shell, unreadable shell and empty bar before catalog reads" {
+    for i in 0..8 {
+        let repoReads: Vec<str> = []
+        let shellReads: Vec<str> = []
+        let probes: u64 = 0
+        let findings = runOmarchyDoctorBar(.Common(.Desktop), true, [], { file =>
+            repoReads.push(file.clone())
+            if file == "configs/omarchy/bar.json" { .Some(DOCTOR_TEST_BAR_MANIFEST) } else { .Some("[]") }
+        }, { file =>
+            shellReads.push(file.clone())
+            match i {
+                0 => .MissingShell, 1 => .Unusable(.ReadFailed), 2 => parseLiveBar("{ bad"),
+                3 => parseLiveBar("[]"), 4 => parseLiveBar(r#"{"version":2}"#), 5 => parseLiveBar("{}"),
+                6 => parseLiveBar(r#"{"bar":[]}"#), _ => parseLiveBar(r#"{"bar":{"layout":false}}"#),
+            }
+        }, { argv, _ =>
+            assert argv == ["omarchy", "plugin", "list", "--json"]
+            probes += 1
+            haoshoku_runtime.Outcome { code: 0, stdout: DOCTOR_TEST_INVENTORY }
+        })
+        assert findings.len() == 1 && findings[0].area == "bar"
+        assert shellReads == [".config/omarchy/shell.json"]
+        if i == 0 {
+            assert repoReads.is_empty() && probes == 1
+            assert findings[0].class is .Unverified
+            assert findings[0].message == "shell.json is absent; the bar has not been written yet."
+        } else if i <= 4 {
+            assert repoReads.is_empty() && probes == 0
+            assert findings[0].class is .Broken
+            assert findings[0].message == "shell.json is malformed; Omarchy cannot read the bar."
+            assert findings[0].evidence == "~/.config/omarchy/shell.json"
+        } else {
+            assert repoReads == ["configs/omarchy/bar.json", "common/omarchy-plugins.json"] && probes == 1
+            assert findings[0].class is .Personal
+            assert findings[0].message == "Declared widget is missing from the bar."
+            assert findings[0].evidence == "omarchy.a"
+        }
+    }
+}
+
+test "doctor inventory failures preserve independent bar drift and quote fixed reasons" {
+    let outcomes: Vec<haoshoku_runtime.Outcome> = [
+        haoshoku_runtime.Outcome { code: 3, stderr: "FIXTURE_SECRET" },
+        haoshoku_runtime.Outcome { code: 0, stdout: "{ FIXTURE_SECRET" },
+        haoshoku_runtime.Outcome { code: 0, stdout: r#"{"id":"omarchy.a"}"# },
+        haoshoku_runtime.Outcome { code: 0, stdout: "[]" },
+        haoshoku_runtime.Outcome { code: 124, timedOut: true, stdout: DOCTOR_TEST_INVENTORY },
+        haoshoku_runtime.Outcome { code: 0, signal: 2, stdout: DOCTOR_TEST_INVENTORY },
+        haoshoku_runtime.Outcome { code: 0, stdoutCapped: true, stdout: DOCTOR_TEST_INVENTORY },
+    ]
+    let reasons: Vec<str> = ["plugin list exited 3", "plugin list returned invalid JSON", "plugin list is not a JSON array",
+        "plugin list has no first-party plugin ids", "plugin list exited 124", "plugin list was interrupted", "exit 0"]
+    for i in 0..outcomes.len() {
+        let findings = runOmarchyDoctorBar(.Common(.Desktop), true, [], { file =>
+            assert file == "configs/omarchy/bar.json"
+            .Some(DOCTOR_TEST_BAR_MANIFEST)
+        }, { _ => parseLiveBar(r#"{"bar":{"transparent":true,"layout":{"left":["omarchy.a","ghost"]}}}"#) },
+            { _, _ => outcomes[i].clone() })
+        assert findings.len() == 3 && findings[0].area == "plugins"
+        assert findings[0].evidence == reasons[i]
+        assert findings[1].class is .SchemaDrift && findings[1].evidence == "bar.transparent"
+        assert findings[2].class is .Personal && findings[2].evidence == "ghost"
+        if i == 6 {
+            assert findings[0].class is .Broken
+            assert findings[0].message == "Omarchy plugin list output was too long to read fully."
+            assert doctorExitCode(findings) == 1
+        } else {
+            assert findings[0].class is .Unverified
+            assert doctorExitCode(findings) == 0
+        }
+    }
+}
+
+test "doctor skips inventory without capability and skips catalog with bad manifest" {
+    let bar = r#"{"bar":{"layout":{"left":["omarchy.a","ghost"]}}}"#
+    let noBar = runOmarchyDoctorBar(.Common(.Desktop), false, [], { file =>
+        assert file == "configs/omarchy/bar.json"
+        .Some(DOCTOR_TEST_BAR_MANIFEST)
+    }, { _ => parseLiveBar(bar) }, { _, _ => assert false; haoshoku_runtime.Outcome { code: 127 } })
+    assert noBar.len() == 2 && noBar[0].class is .Unverified && noBar[0].evidence == "bar capability is missing"
+    assert noBar[1].class is .Personal && doctorExitCode(noBar) == 0
+    let badManifests: Vec<Option<str>> = [.None, .Some("{ bad")]
+    for input in badManifests {
+        let invalid = doctorBarFixture(bar, input, "[null]", DOCTOR_TEST_INVENTORY)
+        assert invalid.len() == 1 && invalid[0].class is .Unverified
+        assert invalid[0].message == "configs/omarchy/bar.json is unreadable."
+    }
+}
+
+test "doctor inventory keeps missing, retired and outside-catalog widgets in observed order" {
+    let live = r#"{"bar":{"layout":{"left":["omarchy.a","ghost","later","ghost"]}}}"#
+    let plugins = r#"[false,null,{}, {"id":9},{"id":"xzat.tray"},{"id":"omarchy.a"},{"id":"known"},{"id":"unknown"},{"id":"crmne.hyprmoncfg"},{"id":"unknown"}]"#
+    let catalog = r#"[{},true,[],{"id":9},{"id":"known"}]"#
+    let findings = doctorBarFixture(live, .Some(DOCTOR_TEST_BAR_MANIFEST), catalog, plugins)
+    assert doctorBarEvidence(findings) == ["ghost", "later", "ghost", "ghost, later", "xzat.tray", "unknown", "crmne.hyprmoncfg"]
+    assert findings[3].class is .Broken && findings[3].area == "bar"
+    assert findings[4].message == "Retired plugin is still installed."
+    assert findings[5].message == "Plugin installed outside the manifest."
+    let badCatalog = doctorBarFixture(live, .Some(DOCTOR_TEST_BAR_MANIFEST), "[null]", plugins)
+    assert doctorBarEvidence(badCatalog) == ["ghost", "later", "ghost", "ghost, later", ""]
+    assert badCatalog[4].class is .Unverified && badCatalog[4].message == "common/omarchy-plugins.json is unreadable."
+}
+
+priv fn doctorBarFixture(shell: str, manifest: Option<str>, catalog: str, list: str) -> Vec<DoctorFinding> {
+    runOmarchyDoctorBar(.Common(.Desktop), true, [], { file =>
+        if file == "configs/omarchy/bar.json" { manifest.clone() } else {
+            assert file == "common/omarchy-plugins.json"
+            .Some(catalog.clone())
+        }
+    }, { file =>
+        assert file == ".config/omarchy/shell.json"
+        parseLiveBar(shell)
+    }, { argv, _ =>
+        assert argv == ["omarchy", "plugin", "list", "--json"]
+        haoshoku_runtime.Outcome { code: 0, stdout: list.clone() }
+    })
+}
+
+priv fn doctorBarEvidence(findings: Vec<DoctorFinding>) -> Vec<str> {
+    [findings[i].evidence.clone() for i in 0..findings.len()]
+}
