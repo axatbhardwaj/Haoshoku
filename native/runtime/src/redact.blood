@@ -290,7 +290,7 @@ priv fn formatRecords(value: str, argv: bool, mut state: RecordState, laterNul: 
     while start < value.len() {
         let end = start
         while end < value.len() && value.byte(end) != 10 && value.byte(end) != 13 { end += 1 }
-        let (part, flag, stop) = formatLine(value[start..end], argv && start == 0,
+        let (part, flag, stop) = formatLine(value[start..end], argv,
             state.continued || start > 0, laterNul, mut state)
         safe.push(part)
         sensitive = flag && end == value.len()
@@ -367,7 +367,7 @@ priv fn formatLine(raw: str, argv: bool, continued: bool, laterNul: bool,
         // Each plain run is walked once, even with overlapping keys.
         // On quoted lines the first value owns the entire suffix.
         if masks.values[i] && i >= plainEnd {
-            if quoted { end = text.len() }
+            if quoted || argv { end = text.len() }
             else {
                 let j = i
                 while j < text.len() {
@@ -384,8 +384,10 @@ priv fn formatLine(raw: str, argv: bool, continued: bool, laterNul: bool,
             safe.push(text[covered..i])
             safe.push("[REDACTED]")
         }
-        if quoted {
-            let stop = swallowed || block || masks.unsettled || editedEscape(text, boundaries) ||
+        // Inside one argument nothing shows where a private value ends, so
+        // it owns the rest, including any later lines.
+        if quoted || (argv && masks.values[i]) {
+            let stop = (argv && last > 0) || swallowed || block || masks.unsettled || editedEscape(text, boundaries) ||
                 openReading(text, i, masks)
             return (safe.replace("\x01", " "), masks.sensitive, stop)
         }
