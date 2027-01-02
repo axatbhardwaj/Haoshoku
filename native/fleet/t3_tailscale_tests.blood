@@ -46,6 +46,18 @@ test "T3 operator setup verifies the preference and reports the caller's retry f
     }
 }
 
+test "T3 operator setup refuses unsafe users before running commands" {
+    for user in ["", " ", "sample\tuser", "sample\u{00a0}user", "sample\u{0}", "sample\u{007f}", "-sample"] {
+        let calls: Vec<Vec<str>> = []
+        let warnings: Vec<str> = []
+        assert !ensureTailscaleOperator(user, "--server-t3-code", [], { argv, _ =>
+            calls.push(argv.clone())
+            haoshoku_runtime.Outcome { code: 0, stdout: "{}" }
+        }, { msg => warnings.push(msg.clone()) })
+        assert calls.is_empty() && warnings.len() == 1
+    }
+}
+
 priv fn t3TestPort(body: str, owned: Vec<u64>) -> T3PortStatus {
     checkT3PortAvailable(owned, FLEET_TEST_ENV, { argv, opts =>
         assert argv == ["ss", "-Hltpn", "sport = :3773"]
@@ -148,6 +160,53 @@ test "T3 Funnel reports exact raw and TLS-terminated TCP close commands in both 
         assertPublicT3(t3TestForeground(plain), 8443, "tcp")
         assertPublicT3(t3TestForeground(tls), 8443, "tls-terminated-tcp")
     }
+}
+
+test "T3 Funnel recognizes mapped IPv6 and localhost names in Web and TCP targets" {
+    for target in ["[::ffff:127.0.0.1]:3773", "[::ffff:7f00:1]:3773",
+        "[::ffff:0.0.0.0]:3773", "localhost.:3773", "t3.localhost:3773"] {
+        assertPublicT3(t3WebFunnel(443, "http://$target"), 443, "https")
+        assertPublicT3(t3TcpFunnel(8443, target), 8443, "tcp")
+    }
+}
+
+test "T3 Funnel holds unknown hosts only on the T3 target port" {
+    for host in ["127.1", "0", "192.0.2.1"] {
+        assert t3TestFunnel(t3WebFunnel(443, "http://$host:3773")) is .NotConfirmed
+        assert t3TestFunnel(t3TcpFunnel(8443, "$host:3773")) is .NotConfirmed
+    }
+    assert t3TestFunnel(t3WebFunnel(443, "http://192.0.2.1:4788")) is .Closed
+    assert t3TestFunnel(t3TcpFunnel(8443, "192.0.2.1:5432")) is .Closed
+}
+
+test "T3 Funnel confirms public routes before or after unknown entries" {
+    let h = "$FLEET_TEST_HOST:443"
+    let confirmed = "\"$h\":true"
+    let dangling = "\"missing.example.test:8443\":true"
+    let web = "\"Web\":{\"$h\":{\"Handlers\":{\"/\":{\"Proxy\":\"3773\"}}}}"
+    let session = "\"ready\":{\"AllowFunnel\":{$confirmed},$web}"
+    let proxy = "\"/t3\":{\"Proxy\":\"3773\"}"
+    let broken = "\"/broken\":null"
+    let cases: Vec<str> = [
+        "{\"AllowFunnel\":{$dangling,$confirmed},$web}", "{\"AllowFunnel\":{$confirmed,$dangling},$web}",
+        "{\"AllowFunnel\":{$dangling},\"Foreground\":{$session}}",
+        "{\"AllowFunnel\":{$confirmed},$web,\"Foreground\":null}",
+        "{\"Foreground\":{\"broken\":null,$session}}", "{\"Foreground\":{$session,\"broken\":null}}",
+        "{\"AllowFunnel\":{$confirmed},\"TCP\":{\"443\":null},$web}",
+        "{\"AllowFunnel\":{$confirmed},\"TCP\":null,$web}",
+        "{\"AllowFunnel\":{$confirmed},\"Web\":{\"$h\":{\"Handlers\":{$broken,$proxy}}}}",
+        "{\"AllowFunnel\":{$confirmed},\"Web\":{\"$h\":{\"Handlers\":{$proxy,$broken}}}}",
+    ]
+    for body in cases {
+        assertPublicT3(body, 443, "https")
+        let warnings: Vec<str> = []
+        assert !waitForT3Tailscale(443, [], 3, { argv, _ =>
+            assert argv == FLEET_TEST_STATUS
+            haoshoku_runtime.Outcome { code: 0, stdout: body.clone() }
+        }, { _ => assert false }, { _ => assert false }, { msg => warnings.push(msg.clone()) })
+        assert warnings.len() == 1 && warnings[0].contains("tailscale funnel --https=443 off")
+    }
+    assertPublicT3("{\"AllowFunnel\":{$confirmed},\"TCP\":{\"443\":{\"TCPForward\":\"3773\"}},\"Web\":null}", 443, "tcp")
 }
 
 test "T3 Funnel reports unreadable or dangling public entries as unconfirmed" {
