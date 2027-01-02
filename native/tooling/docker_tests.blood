@@ -1,0 +1,251 @@
+namespace haoshoku_tooling
+
+priv const DOCKER_TEST_USER: str = "fixture-user_1"
+priv const DOCKER_TEST_ENV: Vec<str> = ["HOME=/fixture"]
+
+priv fn dockerTestFailures() -> Vec<haoshoku_runtime.Outcome> {
+    [
+        haoshoku_runtime.Outcome { code: 1 },
+        haoshoku_runtime.Outcome { code: 0, signal: 15 },
+        haoshoku_runtime.Outcome { code: 0, timedOut: true },
+    ]
+}
+
+priv fn checkDockerGroupWarning(warnings: Vec<str>) {
+    assert warnings.len() == 1
+    assert warnings[0].contains(DOCKER_TEST_USER)
+    assert warnings[0].contains("was added to the docker group")
+    assert warnings[0].contains("logging out and back in")
+    assert warnings[0].contains("gives root rights without a password")
+    assert warnings[0].contains("published container ports can bypass the firewall")
+}
+
+test "Docker Arch skips an absent executable before prompting" {
+    let result = enableArchDocker({ => false }, { _, _ => assert false; .None },
+        DOCKER_TEST_USER, .None,
+        { _, _ => assert false; haoshoku_runtime.Outcome { code: 1 } }, { _ => assert false })
+    assert result is .Skipped
+}
+
+test "Docker Arch and Debian distinguish a declined prompt from cancellation" {
+    let answers: Vec<Option<bool>> = [.Some(false), .None]
+    provide { std.sys.Host } {
+        for answer in answers {
+            let prompts: Vec<str> = []
+            let arch = enableArchDocker({ => true }, { question, initial =>
+                assert initial
+                prompts.push(question.clone())
+                answer
+            }, DOCKER_TEST_USER, .None,
+                { _, _ => assert false; haoshoku_runtime.Outcome { code: 1 } }, { _ => assert false })
+            let debian = installDebianDocker({ => assert false; true }, { question, initial =>
+                assert initial
+                prompts.push(question.clone())
+                answer
+            }, DOCKER_TEST_USER, .Some("/fixture/curl"), .None,
+                { _, _ => assert false; haoshoku_runtime.Outcome { code: 1 } },
+                { _ => assert false }, { _ => assert false })
+            assert prompts == ["Enable Docker?", "Install Docker?"]
+            if answer.is_none() { assert arch is .Cancelled && debian is .Cancelled }
+            else { assert arch is .Declined && debian is .Declined }
+        }
+    }
+}
+
+test "Docker Arch service failure blocks group membership" {
+    for outcome in dockerTestFailures() {
+        let warnings: Vec<str> = []
+        let calls: Vec<Vec<str>> = []
+        let result = enableArchDocker({ => true }, { _, _ => .Some(true) },
+            DOCKER_TEST_USER, .Some(DOCKER_TEST_ENV), { argv, options =>
+                assert options.env == .Some(DOCKER_TEST_ENV) && options.ignoreInput
+                calls.push(argv.clone())
+                outcome.clone()
+            }, { line => warnings.push(line.clone()) })
+        assert calls == [["sudo", "-n", "systemctl", "enable", "--now", "docker"]]
+        let .Failed(message) = result else { assert false; return }
+        assert warnings == [message.clone()]
+        assert message.contains("sudo systemctl status docker")
+        assert !message.contains("was added")
+    }
+}
+
+test "Docker Arch reports group changes only after usermod succeeds" {
+    let outcomes = dockerTestFailures()
+    outcomes.push(haoshoku_runtime.Outcome { code: 0 })
+    for outcome in outcomes {
+        let warnings: Vec<str> = []
+        let calls: Vec<Vec<str>> = []
+        let result = enableArchDocker({ => true }, { question, initial =>
+            assert question == "Enable Docker?" && initial
+            .Some(true)
+        }, DOCKER_TEST_USER, .Some(DOCKER_TEST_ENV), { argv, options =>
+            assert options.env == .Some(DOCKER_TEST_ENV) && options.ignoreInput
+            calls.push(argv.clone())
+            if calls.len() == 1 { haoshoku_runtime.Outcome { code: 0 } }
+            else { outcome.clone() }
+        }, { line => warnings.push(line.clone()) })
+        assert calls == [
+            ["sudo", "-n", "systemctl", "enable", "--now", "docker"],
+            ["sudo", "-n", "usermod", "-aG", "docker", DOCKER_TEST_USER],
+        ]
+        assert result is .Enabled
+        if outcome.code != 0 || outcome.signal != 0 || outcome.timedOut {
+            assert warnings.len() == 1
+            assert warnings[0].contains("sudo usermod -aG docker ${DOCKER_TEST_USER}")
+            assert !warnings[0].contains("was added")
+        } else {
+            checkDockerGroupWarning(warnings)
+        }
+    }
+}
+
+test "Docker Debian reports an existing installation after confirmation" {
+    provide { std.sys.Host } {
+        let probes: u64 = 0
+        let prompts: u64 = 0
+        let infos: Vec<str> = []
+        let result = installDebianDocker({ =>
+            probes += 1
+            true
+        }, { question, initial =>
+            assert question == "Install Docker?" && initial
+            prompts += 1
+            .Some(true)
+        }, DOCKER_TEST_USER, .None, .None,
+            { _, _ => assert false; haoshoku_runtime.Outcome { code: 1 } },
+            { line => infos.push(line.clone()) }, { _ => assert false })
+        assert result is .AlreadyInstalled
+        assert prompts == 1 && probes == 1
+        assert infos == ["Docker already installed."]
+    }
+}
+
+priv fn checkDockerDownload(argv: Vec<str>, options: haoshoku_runtime.Options) -> str {
+    let path = argv[10]
+    assert argv == ["/fixture/curl", "-q", "--proto", "=https", "--proto-redir", "=https",
+        "--connect-timeout", "30", "-fsSL", "-o", path.clone(), "https://get.docker.com"]
+    assert options.env == .Some(DOCKER_TEST_ENV) && options.ignoreInput && options.timeoutMs == 0
+    path.clone()
+}
+
+test "Docker Debian never runs a partial or empty download" {
+    provide { std.sys.Host } {
+        for partial in [true, false] {
+            let warnings: Vec<str> = []
+            let infos: Vec<str> = []
+            let paths: Vec<str> = []
+            let result = installDebianDocker({ => false }, { _, _ => .Some(true) },
+                DOCKER_TEST_USER, .Some("/fixture/curl"), .Some(DOCKER_TEST_ENV), { argv, options =>
+                    assert paths.is_empty()
+                    let path = checkDockerDownload(argv, options)
+                    paths.push(path.clone())
+                    if partial { std.sys.write_text(path, "partial fixture") ?? assert false }
+                    haoshoku_runtime.Outcome { code: if partial { 1 } else { 0 } }
+                }, { line => infos.push(line.clone()) }, { line => warnings.push(line.clone()) })
+            let .Failed(message) = result else { assert false; return }
+            assert infos == ["Installing Docker..."]
+            assert paths.len() == 1 && !std.sys.Fs.exists(paths[0])?
+            assert warnings == [message.clone()]
+            assert message.contains("sudo apt -f install")
+            assert !message.contains("was added")
+        }
+    }
+}
+
+test "Docker Debian reports missing curl without invoking commands" {
+    provide { std.sys.Host } {
+        let warnings: Vec<str> = []
+        let result = installDebianDocker({ => false }, { _, _ => .Some(true) },
+            DOCKER_TEST_USER, .None, .None,
+            { _, _ => assert false; haoshoku_runtime.Outcome { code: 1 } },
+            { _ => () }, { line => warnings.push(line.clone()) })
+        let .Failed(message) = result else { assert false; return }
+        assert warnings == [message.clone()]
+        assert message.contains("Install curl")
+    }
+}
+
+test "Docker Debian runs group change only after a successful installer" {
+    provide { std.sys.Host } {
+        let outcomes = dockerTestFailures()
+        outcomes.push(haoshoku_runtime.Outcome { code: 0 })
+        for outcome in outcomes {
+            let calls: Vec<Vec<str>> = []
+            let warnings: Vec<str> = []
+            let result = installDebianDocker({ => false }, { _, _ => .Some(true) },
+                DOCKER_TEST_USER, .Some("/fixture/curl"), .Some(DOCKER_TEST_ENV), { argv, options =>
+                    calls.push(argv.clone())
+                    assert options.env == .Some(DOCKER_TEST_ENV)
+                    match calls.len() {
+                        1 => {
+                            let path = checkDockerDownload(argv, options)
+                            std.sys.write_text(path, "fixture script") ?? assert false
+                            haoshoku_runtime.Outcome { code: 0 }
+                        },
+                        2 => {
+                            let path = calls[0][10]
+                            assert argv == ["sh", path.clone()] && options.timeoutMs == 0
+                            assert (std.sys.Fs.read_text(path) ?? "") == "fixture script"
+                            outcome.clone()
+                        },
+                        _ => {
+                            assert !options.ignoreInput
+                            haoshoku_runtime.Outcome { code: 0 }
+                        },
+                    }
+                }, { _ => () }, { line => warnings.push(line.clone()) })
+            assert calls.len() >= 2
+            let path = calls[0][10]
+            assert !std.sys.Fs.exists(path)?
+            if outcome.code != 0 || outcome.signal != 0 || outcome.timedOut {
+                assert calls.len() == 2
+                let .Failed(message) = result else { assert false; return }
+                assert warnings == [message.clone()]
+                assert message.contains("sudo systemctl status docker")
+                assert !message.contains("was added")
+            } else {
+                assert calls.len() == 3
+                assert calls[2] == ["sudo", "usermod", "-aG", "docker", DOCKER_TEST_USER]
+                assert result is .Installed
+                checkDockerGroupWarning(warnings)
+            }
+        }
+    }
+}
+
+test "Docker Arch and Debian skip group changes for root, empty or unsafe names" {
+    provide { std.sys.Host } {
+        for user in ["root", "", "-flag", " fixture", "fixture user", "user\tname",
+            "user\nname", "user\rname", "user\0name", "user name", "user;name", "user$"] {
+            let archWarnings: Vec<str> = []
+            let arch = enableArchDocker({ => true }, { _, _ => .Some(true) }, user, .None,
+                { argv, _ =>
+                    assert argv == ["sudo", "-n", "systemctl", "enable", "--now", "docker"]
+                    haoshoku_runtime.Outcome { code: 0 }
+                }, { line => archWarnings.push(line.clone()) })
+            let debianWarnings: Vec<str> = []
+            let calls: Vec<Vec<str>> = []
+            let debian = installDebianDocker({ => false }, { _, _ => .Some(true) }, user,
+                .Some("/fixture/curl"), .Some(DOCKER_TEST_ENV), { argv, options =>
+                    calls.push(argv.clone())
+                    if calls.len() == 1 {
+                        let path = checkDockerDownload(argv, options)
+                        std.sys.write_text(path, "fixture script") ?? assert false
+                    } else {
+                        assert calls.len() == 2 && argv == ["sh", calls[0][10].clone()]
+                    }
+                    haoshoku_runtime.Outcome { code: 0 }
+                }, { _ => () }, { line => debianWarnings.push(line.clone()) })
+            assert arch is .Enabled && debian is .Installed
+            assert calls.len() == 2 && archWarnings == debianWarnings
+            if user.is_empty() || user == "root" {
+                assert archWarnings.is_empty()
+            } else {
+                assert archWarnings.len() == 1
+                assert archWarnings[0].contains("unsafe login name")
+                assert !archWarnings[0].contains("was added")
+            }
+        }
+    }
+}

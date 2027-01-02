@@ -1,0 +1,95 @@
+namespace haoshoku_tooling
+
+pub enum ArchDockerResult { Skipped, Declined, Cancelled, Enabled, Failed(str) }
+pub enum DebianDockerResult { Declined, Cancelled, AlreadyInstalled, Installed, Failed(str) }
+
+priv fn validDockerLogin(username: str) -> bool {
+    if username.starts_with("-") { return false }
+    for i in 0..username.len() {
+        let byte = username.byte(i)
+        // Allow ASCII letters, digits, hyphens, periods and underscores.
+        if !std.text.is_ascii_alnum(byte) && byte != 45 && byte != 46 && byte != 95 {
+            return false
+        }
+    }
+    true
+}
+
+priv fn addUserToDockerGroup(username: str, nonInteractiveSudo: bool, env: Option<Vec<str>>,
+    runner: (Vec<str>, haoshoku_runtime.Options) -> haoshoku_runtime.Outcome,
+    warn: str -> ()) {
+    if username.is_empty() || username == "root" { return }
+    if !validDockerLogin(username) {
+        warn("Skipping Docker group membership for an unsafe login name.")
+        return
+    }
+
+    let argv: Vec<str> = if nonInteractiveSudo {
+        ["sudo", "-n", "usermod", "-aG", "docker", username.clone()]
+    } else {
+        ["sudo", "usermod", "-aG", "docker", username.clone()]
+    }
+    let result = runner(argv, haoshoku_runtime.Options {
+        env: env.clone(), ignoreInput: nonInteractiveSudo, stdout: .Forward, stderr: .Forward,
+    })
+    if setupStepSucceeded(result) {
+        let risk = "Docker group membership gives root rights without a password, and published container ports can bypass the firewall."
+        warn("$username was added to the docker group. This takes effect after logging out and back in. $risk")
+    } else {
+        warn("Could not add $username to the docker group. To retry, run: sudo usermod -aG docker $username")
+    }
+}
+
+/// The prompt callback returns `.Some(false)` for non-interactive input and `.None` on cancellation.
+pub fn enableArchDocker(hasDocker: () -> bool, prompt: (str, bool) -> Option<bool>,
+    username: str, env: Option<Vec<str>>,
+    runner: (Vec<str>, haoshoku_runtime.Options) -> haoshoku_runtime.Outcome,
+    warn: str -> ()) -> ArchDockerResult {
+    if !hasDocker() { return .Skipped }
+    match prompt("Enable Docker?", true) {
+        .None => return .Cancelled,
+        .Some(false) => return .Declined,
+        .Some(true) => (),
+    }
+
+    let result = runner(["sudo", "-n", "systemctl", "enable", "--now", "docker"],
+        haoshoku_runtime.Options {
+            env: env.clone(), ignoreInput: true, stdout: .Forward, stderr: .Forward,
+        })
+    if !setupStepSucceeded(result) {
+        let message = "Could not enable and start Docker. Check: sudo systemctl status docker"
+        warn(message)
+        return .Failed(message.clone())
+    }
+    addUserToDockerGroup(username, true, env, runner, warn)
+    .Enabled
+}
+
+pub fn installDebianDocker(hasDocker: () -> bool, prompt: (str, bool) -> Option<bool>,
+    username: str, curl: Option<str>, env: Option<Vec<str>>,
+    runner: (Vec<str>, haoshoku_runtime.Options) -> haoshoku_runtime.Outcome,
+    info: str -> (), warn: str -> ()) -> DebianDockerResult needs { std.sys.Fs } {
+    match prompt("Install Docker?", true) {
+        .None => return .Cancelled,
+        .Some(false) => return .Declined,
+        .Some(true) => (),
+    }
+    if hasDocker() {
+        info("Docker already installed.")
+        return .AlreadyInstalled
+    }
+
+    info("Installing Docker...")
+    match downloadAndRunInstaller(curl, "https://get.docker.com",
+        { script => ["sh", script.clone()] }, env.clone(), runner) {
+        .Ok => {
+            addUserToDockerGroup(username, false, env, runner, warn)
+            .Installed
+        },
+        .MissingCurl(reason) | .DownloadFailed(reason) | .RunFailed(reason) => {
+            let message = "Docker installation failed. $reason Check sudo systemctl status docker or run sudo apt -f install."
+            warn(message)
+            .Failed(message.clone())
+        },
+    }
+}
