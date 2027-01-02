@@ -16,9 +16,9 @@ priv struct DebianDropIn {
     entry: Option<std.sys.Stat>,
 }
 
-priv fn publishDebianDropIn(path: str, bytes: Vec<u8>, mode: Option<u32>)
+priv fn publishDebianDropIn(path: str, bytes: Vec<u8>, mode: Option<u32>, createMode: u32)
     needs { std.sys.Fs } fails { std.sys.IoError } {
-    let stage = std.sys.AtomicFile.create(path, mode ?? 0o666)?
+    let stage = std.sys.AtomicFile.create(path, mode ?? createMode)?
     let (temp, fd) = stage.into_parts()
     errdefer { std.sys.Fs.remove_os(temp) ?? () }
     {
@@ -31,8 +31,8 @@ priv fn publishDebianDropIn(path: str, bytes: Vec<u8>, mode: Option<u32>)
     std.sys.Fs.rename(source, path)?
 }
 
-priv fn configureDebianDropIns(home: str, uid: u64, tailscaleContent: str, expectedTailscale: Option<Vec<u8>>,
-    info: str -> (), warn: str -> (),
+priv fn configureDebianDropIns(home: str, uid: u64, tailscaleContent: str,
+    expectedTailscale: Option<Vec<u8>>, savedPort: bool, info: str -> (), warn: str -> (),
     mut changed: Vec<str>) -> Option<str> needs { std.sys.Fs, std.sys.Clock } {
     let action = "prepare T3 service drop-ins"
     try {
@@ -115,10 +115,13 @@ priv fn configureDebianDropIns(home: str, uid: u64, tailscaleContent: str, expec
             if edit.bytes is .Some(bytes) {
                 action = "write T3 drop-in ${edit.name}"
                 let regular: Option<std.sys.Stat> = if edit.entry is .Some(entry) && entry.kind is .File { .Some(entry) } else { .None }
-                // Kept comments from a linked Serve file retain the source permissions.
-                let mode: Option<u32> = if edit.name == T3_SERVE_DROP_IN { tailscaleMode }
-                    else if regular is .Some(entry) { .Some(entry.mode.to_u32() & 0o777) } else { .None }
-                publishDebianDropIn(path, bytes, mode)?
+                let mode: Option<u32> = if regular is .Some(entry) { .Some(entry.mode.to_u32() & 0o777) } else { .None }
+                // Kept content from a link is restricted by source mode and umask.
+                let createMode = if edit.name == T3_SERVE_DROP_IN && savedPort &&
+                    edit.entry is .Some(entry) && entry.kind is .Symlink {
+                    (tailscaleMode ?? 0o666) & 0o666
+                } else { 0o666 }
+                publishDebianDropIn(path, bytes, mode, createMode)?
                 changed.push(edit.name.clone())
                 if regular is .Some(entry) && entry.nlink > 1 {
                     warn("Replaced ${edit.name}. Other names still hold the old content and no longer link to this file.")
