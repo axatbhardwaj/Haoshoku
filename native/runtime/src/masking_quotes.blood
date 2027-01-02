@@ -1,0 +1,185 @@
+namespace haoshoku_runtime
+
+// One way to read the quotes on a line. Private text can be shell, JSON
+// or a serialized mix, so no single reading settles where a value ends.
+@derive(Copy, Eq)
+priv struct MaskReading {
+    shell: bool = true,
+    // Inside the first word of a private value, where an escaped quote
+    // can be a serialized delimiter and an apostrophe is never prose.
+    word: bool = false,
+    quote: u8 = 0,
+    escaped: bool = false,
+    escapedQuote: u8 = 0,
+}
+
+// A backslash is literal inside a shell single quote, but consumes the
+// next character in the other reading.
+priv fn MaskReading.advance(mut r: MaskReading, s: str, i: u64) {
+    let c = s.byte(i)
+    if r.word && (c < 128 || c >= 192) && std.text.is_whitespace(std.text.decode_char(s, i).c) { r.word = false }
+    if r.escaped {
+        r.escaped = false
+        if r.escapedQuote == c { r.escapedQuote = 0 }
+        else if (c == 34 || c == 39) && r.escapedQuote == 0 && r.word && r.quote == 0 { r.escapedQuote = c }
+    } else if c == 92 && !(r.shell && r.quote == 39) { r.escaped = true }
+    else if r.escapedQuote != 0 { return }
+    else if r.quote != 0 {
+        if r.quote == c { r.quote = 0 }
+    } else if c == 34 || c == 39 {
+        let prose = !r.word && c == 39 && i > 0 && i + 1 < s.len() &&
+            std.text.is_ascii_alnum(s.byte(i - 1)) && std.text.is_ascii_alpha(s.byte(i + 1))
+        if !prose { r.quote = c }
+    }
+}
+
+// Whether more of the same word follows a quote. Edits and joining
+// punctuation can sit between them, but other punctuation ends a value.
+priv fn maskContinues(s: str, start: u64) -> bool {
+    let i = start
+    while i < s.len() && (s.byte(i) == 1 || s.byte(i) == 46 || s.byte(i) == 58) { i += 1 }
+    i < s.len() && maskWordPart(s, i)
+}
+
+priv fn maskWordPart(s: str, i: u64) -> bool {
+    match s.byte(i) {
+        33 | 35 | 36 | 37 | 40 | 42 | 43 | 45 | 47 | 61 | 63 | 64 | 91 | 94 | 95 | 123 | 126 => true,
+        c if c >= 128 => !std.text.is_whitespace(std.text.decode_char(s, i).c),
+        c => std.text.is_ascii_alnum(c),
+    }
+}
+
+// For each offset, whether the next double (1) or single (2) quote in
+// the same word is followed by more of it, so it may open, not close.
+priv fn maskOpeners(s: str) -> Vec<u8> {
+    let openers: Vec<u8> = Vec.filled(s.len(), 0)
+    let ahead: u8 = 0
+    let i = s.len()
+    while i > 0 {
+        i -= 1
+        let c = s.byte(i)
+        if (c < 128 || c >= 192) && std.text.is_whitespace(std.text.decode_char(s, i).c) { ahead = 0 }
+        if c == 34 || c == 39 {
+            let bit: u8 = if c == 34 { 1 } else { 2 }
+            ahead = (ahead & (3 - bit)) | (if maskContinues(s, i + 1) { bit } else { 0 })
+        }
+        openers[i] = ahead
+    }
+    openers
+}
+
+// A value inside an open quote belongs to that quote, unless it begins
+// with the same delimiter or that delimiter can open more of the value.
+priv fn MaskReading.admits(r: MaskReading, s: str, i: u64, openers: u8) -> bool {
+    let open = if r.escapedQuote != 0 { r.escapedQuote } else { r.quote }
+    if open == 0 || openers & (if open == 34 { 1 } else { 2 }) != 0 { return true }
+    let at = if r.escapedQuote != 0 && s.byte(i) == 92 { i + 1 } else { i }
+    at < s.len() && s.byte(at) == open && (r.escapedQuote == 0 || at > i)
+}
+
+priv fn maskAddReading(mut readings: Vec<MaskReading>, reading: MaskReading) {
+    for known in readings { if known == reading { return } }
+    readings.push(reading)
+}
+
+// Follow every distinct reading in one pass. Each private value starts
+// fresh ones, so quotes in earlier text cannot settle a later value.
+priv fn maskOpenReading(s: str, first: u64, masks: MaskLine) -> bool {
+    let readings: Vec<MaskReading> = [MaskReading {}, MaskReading { shell: false }]
+    let openers = maskOpeners(s)
+    for i in 0..s.len() {
+        let value = masks.values[i]
+        if i == first || (i > first && (value || masks.ends[i] > i)) {
+            let fresh = i == first || for r in readings {
+                if r.admits(s, i, openers[i]) { break true }
+            } else { false }
+            if fresh {
+                maskAddReading(mut readings, MaskReading {})
+                maskAddReading(mut readings, MaskReading { shell: false })
+                if value { maskAddReading(mut readings, MaskReading { word: true }) }
+            }
+            if fresh && value && maskRunsOn(s, i) { return true }
+        }
+        let next: Vec<MaskReading> = []
+        for r in readings {
+            let reading = r
+            reading.advance(s, i)
+            maskAddReading(mut next, reading)
+        }
+        readings = next
+    }
+    for r in readings {
+        if r.quote != 0 || r.escaped || r.escapedQuote != 0 { return true }
+    }
+    false
+}
+
+// An apostrophe inside a quoted value looks like its closing quote, but
+// more of the same word follows. The actual close can be on a later line.
+// Letters before a whole pair are a shell word, except string prefixes.
+priv fn maskRunsOn(s: str, start: u64) -> bool {
+    let i = start
+    let literal = true
+    while i < s.len() && i < start + 2 && std.text.is_ascii_alpha(s.byte(i)) {
+        let c = std.text.ascii_lower(s.byte(i))
+        literal = literal && (c == 98 || c == 102 || c == 114 || c == 117)
+        i += 1
+    }
+    let serialized = i < s.len() && s.byte(i) == 92
+    if serialized { i += 1 }
+    if i >= s.len() || (s.byte(i) != 34 && s.byte(i) != 39) { return false }
+    let quote = s.byte(i)
+    let first = i + 1
+    let slash = false
+    for j in first..s.len() {
+        let c = s.byte(j)
+        if c == 92 { slash = !slash; continue }
+        if c == quote && slash == serialized { return (literal || j == first) && maskContinues(s, j + 1) }
+        slash = false
+    }
+    false
+}
+
+// A YAML block indicator is not the value. Its indented lines follow.
+priv fn maskBlockValue(s: str, start: u64) -> bool {
+    let i = start
+    while i < s.len() && (s.byte(i) == 33 || s.byte(i) == 38) {
+        while i < s.len() && s.byte(i) != 32 && s.byte(i) != 9 { i += 1 }
+        i = maskSpaces(s, i)
+    }
+    if i >= s.len() || (s.byte(i) != 124 && s.byte(i) != 62) { return false }
+    i += 1
+    while i < s.len() && (std.text.is_ascii_digit(s.byte(i)) || s.byte(i) == 43 || s.byte(i) == 45) { i += 1 }
+    let rest = maskSpaces(s, i)
+    rest == s.len() || (rest > i && s.byte(rest) == 35)
+}
+
+// A quote inside user information can run past the line, before any @
+// shows where it ends. Return its start, or the end of text without one.
+priv fn maskQuotedUser(s: str, start: u64) -> u64 {
+    let scheme = start.saturating_sub(3)
+    while scheme > 0 && std.text.is_ascii_alnum(s.byte(scheme - 1)) { scheme -= 1 }
+    let wrapper: u8 = if scheme > 0 { s.byte(scheme - 1) } else { 0 }
+    let from = start
+    let colon = false
+    let quoted = false
+    let digits = false
+    if s.matches_at(start, "[") { return s.len() }
+    for i in start..s.len() {
+        let c = s.byte(i)
+        if c == 64 { return s.len() }
+        if c == 47 || c == 63 || c == 35 || c == 32 || c == 9 { break }
+        if c == 34 || c == 39 {
+            // A closing quote after a host or a port ends the address.
+            let joined = i + 1 < s.len() && maskWordPart(s, i + 1)
+            if !joined && (c == wrapper || (!colon && i > start) || (digits && i > from)) { break }
+            quoted = true
+        }
+        if c == 58 && !colon {
+            colon = true
+            digits = true
+            if !quoted { from = i + 1 }
+        } else { digits = digits && std.text.is_ascii_digit(c) }
+    }
+    if colon && quoted { from } else { s.len() }
+}
