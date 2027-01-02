@@ -27,6 +27,15 @@ priv fn paritySystem(home: str, mode: str, argv: Vec<str>, options: haoshoku_run
         if mode == "capped-login" { return parityCappedOutput() }
         return parityReply(if mode == "logged-out" { 1 } else { 0 })
     }
+    if argv == ["tailscale", "serve", "status", "--json"] {
+        assert options.stdout is .Capture && options.stderr is .Quiet && options.ignoreInput
+        parityEvent(home, "serve-status")
+        if mode == "serve-exit" { return parityReply(1, "SYNTHETIC_PRIVATE") }
+        if mode == "serve-timeout" { return haoshoku_runtime.Outcome { code: 0, timedOut: true, stdout: "{}" } }
+        if mode == "serve-signal" { return haoshoku_runtime.Outcome { code: 0, signal: 15, stdout: "{}" } }
+        if mode == "serve-capped" { return haoshoku_runtime.Outcome { code: 0, stdoutCapped: true, stdout: "{}" } }
+        return parityReply(0, std.sys.Fs.read_text("$home/serve-status") ?? "{}")
+    }
     if argv == ["node", "--version"] {
         assert options.timeoutMs == 5000
         parityEvent(home, "node")
@@ -102,7 +111,7 @@ priv fn paritySystem(home: str, mode: str, argv: Vec<str>, options: haoshoku_run
         (argv[2] == "is-active" && (mode == "inactive" || mode == "crashing")) { 1 } else { 0 })
 }
 
-priv fn paritySetup(home: str, mode: str, root: bool, mut events: Vec<str>)
+priv fn paritySetup(home: str, mode: str, root: bool, mut events: Vec<str>, servePort: u16 = 443)
     -> DebianT3Result needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
     let env: Vec<str> = ["HOME=$home", "PATH=$home/.local/bin:$home/tools", "TOKEN=SYNTHETIC_PRIVATE"]
     std.sys.write_text("$home/parity-events", "") ?? assert false
@@ -129,7 +138,18 @@ priv fn paritySetup(home: str, mode: str, root: bool, mut events: Vec<str>)
         assert !(std.sys.Fs.exists("$home/.local/.haoshoku-t3-install") ?? true)
         if mode == "desktop-held" || mode == "masked" { .None }
         else { .Some(DebianT3Desktop { baseDir: "$home/.t3", serviceLoaded: debianExists(debianServiceUnit(home)) }) }
-    }, { _ => parityEvent(home, "operator"); false }, { _, _ => parityEvent(home, "https"); mode != "https-fails" },
+    }, { _ =>
+        parityEvent(home, "operator")
+        if mode == "serve-race" {
+            std.sys.write_text("${debianServiceUnit(home)}.d/axstack-tailscale.conf",
+                "[Service]\nEnvironment=CUSTOM_FLAG=SYNTHETIC_PRIVATE\n") ?? assert false
+        }
+        false
+    }, { _, _, port =>
+        parityEvent(home, "https")
+        assert port == servePort
+        mode != "https-fails"
+    },
         { message =>
             assert !message.contains("SYNTHETIC_PRIVATE")
             if message.starts_with("Backed up T3") { parityEvent(home, message) }
@@ -153,7 +173,7 @@ test "debianParity commits the CLI before a failed service install and reuses it
         cliNpmFixture("$home/.local", "0.0.99", "bin/t3.js", "old CLI")?
         let first: Vec<str> = []
         let .Held(report, reason) = paritySetup(home, "install-fails", false, mut first) else { assert false; return }
-        assert first == ["login", "node", "stable", "download", "desktop", "connect", "unlink", "connect", "operator", "operator-warning", "install"]
+        assert first == ["login", "serve-status", "node", "stable", "download", "desktop", "connect", "unlink", "connect", "operator", "operator-warning", "install"]
         assert report.cli == .Some("0.1.4") && report.dropIns.len() == 3
         assert report.connectUnlinked && report.commands.len() == 1 && report.commands[0].ends_with(" connect unlink")
         assert reason.contains("service install --base-dir") && !reason.contains("SYNTHETIC_PRIVATE")
@@ -161,7 +181,7 @@ test "debianParity commits the CLI before a failed service install and reuses it
         assert std.sys.Fs.read_link("$home/.local/bin/t3")? == "../lib/node_modules/t3/bin/t3.mjs"
         let second: Vec<str> = []
         assert paritySetup(home, "normal", false, mut second) is .Ready
-        assert second == ["login", "node", "stable", "desktop", "connect", "operator", "operator-warning", "install", "is-active", "https"]
+        assert second == ["login", "serve-status", "node", "stable", "desktop", "connect", "operator", "operator-warning", "install", "is-active", "https"]
         assert std.sys.Fs.read_text("$home/.local/bin/t3")? == "current CLI"
     }
 }
@@ -177,7 +197,7 @@ test "debianParity retains CLI recovery for bad staged downloads and versions" {
             let events: Vec<str> = []
             let .Held(report, _) = paritySetup(home, mode, false, mut events) else { assert false; return }
             assert report.cli.is_none() && report.dropIns.is_empty()
-            assert events == ["login", "node", "stable", "download"]
+            assert events == ["login", "serve-status", "node", "stable", "download"]
             assert std.sys.Fs.read_text("$home/.local/bin/t3")? == "old CLI"
             assert !std.sys.Fs.exists("$home/.local/.haoshoku-t3-install")?
         }
@@ -192,7 +212,7 @@ test "debianOutput accepts a successful login with capped stdout" {
         parityHome(home)?
         let events: Vec<str> = []
         assert paritySetup(home, "capped-login", true, mut events) is .Ready
-        assert events == ["login", "node", "stable", "desktop", "connect", "unlink", "connect", "install", "is-active", "https"]
+        assert events == ["login", "serve-status", "node", "stable", "desktop", "connect", "unlink", "connect", "install", "is-active", "https"]
     }
 }
 
@@ -204,7 +224,7 @@ test "debianOutput accepts a successful service install with capped stdout" {
         parityHome(home)?
         let events: Vec<str> = []
         let .Ready(report) = paritySetup(home, "capped-install", true, mut events) else { assert false; return }
-        assert events == ["login", "node", "stable", "desktop", "connect", "unlink", "connect", "install", "is-active", "https"]
+        assert events == ["login", "serve-status", "node", "stable", "desktop", "connect", "unlink", "connect", "install", "is-active", "https"]
         assert report.commands.len() == 2 && report.commands[1].contains("service install --base-dir")
     }
 }
@@ -217,7 +237,7 @@ test "debianOutput captures large valid Connect status privately" {
         parityHome(home)?
         let events: Vec<str> = []
         let .Ready(report) = paritySetup(home, "large-connect", true, mut events) else { assert false; return }
-        assert events == ["login", "node", "stable", "desktop", "connect", "install", "is-active", "https"]
+        assert events == ["login", "serve-status", "node", "stable", "desktop", "connect", "install", "is-active", "https"]
         assert !report.connectUnlinked && report.commands.len() == 1
         assert !report.commands[0].contains("SYNTHETIC_PRIVATE")
     }
@@ -232,7 +252,7 @@ test "debianOutput refuses incomplete or malformed Connect status before effects
             parityHome(home)?
             let events: Vec<str> = []
             let .Held(report, reason) = paritySetup(home, mode, true, mut events) else { assert false; return }
-            assert events == ["login", "node", "stable", "desktop", "connect"]
+            assert events == ["login", "serve-status", "node", "stable", "desktop", "connect"]
             assert report.dropIns.is_empty() && report.commands.is_empty()
             assert reason.contains("connect status --json") && !reason.contains("SYNTHETIC_PRIVATE")
         }
@@ -248,7 +268,7 @@ test "debianOutput holds on a nonzero signaled or timed-out service install" {
             parityHome(home)?
             let events: Vec<str> = []
             let .Held(report, reason) = paritySetup(home, mode, true, mut events) else { assert false; return }
-            assert events == ["login", "node", "stable", "desktop", "connect", "unlink", "connect", "install"]
+            assert events == ["login", "serve-status", "node", "stable", "desktop", "connect", "unlink", "connect", "install"]
             assert report.dropIns.len() == 5 && report.commands.len() == 1
             assert reason.contains("service install --base-dir") && !reason.contains("SYNTHETIC_PRIVATE")
         }
@@ -263,7 +283,7 @@ test "debianOutput preserves Node installer forwarding and inherited input" {
         parityHome(home)?
         let events: Vec<str> = []
         assert paritySetup(home, "node-install-recovers", true, mut events) is .Ready
-        assert events == ["login", "node", "node-install", "node-package", "node", "stable", "desktop",
+        assert events == ["login", "serve-status", "node", "node-install", "node-package", "node", "stable", "desktop",
             "connect", "unlink", "connect", "install", "is-active", "https"]
     }
 }
