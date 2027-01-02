@@ -46,7 +46,7 @@ test "cliArchFreshGuard checks the runtime, rechecks identity before publication
     }
 }
 
-test "cliArchServiceRefusal restores an exact nightly alias whose target is absent" {
+test "cliArchAliasReadback restores the exact dangling nightly symlink when the published alias fails verification" {
     provide { std.sys.Host } {
         let tmp = std.r#test.TempDir.new()?
         defer tmp.close()?
@@ -58,24 +58,27 @@ test "cliArchServiceRefusal restores an exact nightly alias whose target is abse
         fakeCliFile("$system/t3", "stable")?
         let alias = "$prefix/bin/t3"
         std.sys.Fs.symlink("$system/t3-nightly", alias)?
+        let aliasChecks: u64 = 0
         let result = prepareCli(home, ["PATH=$prefix/bin:$system"], "0.1.4",
             .Some(ArchCliPaths { stable: "$system/t3", nightly: "$system/t3-nightly", pacman: "$system/pacman" }),
             { => true }, { argv, _ =>
-                let out = if argv == ["$system/pacman", "-Qqo", "$system/t3"] { "t3code-bin" }
-                    else {
-                        assert argv == ["$system/t3", "--version"] || argv == [alias.clone(), "--version"]
-                        "0.1.4"
-                    }
-                haoshoku_runtime.Outcome { code: 0, stdout: out }
-            }, { c =>
-                assert c.executable == alias
-                assert (std.sys.Fs.read_text(alias) ?? "") == "stable"
-                false
-            })
+                if argv == ["$system/pacman", "-Qqo", "$system/t3"] {
+                    haoshoku_runtime.Outcome { code: 0, stdout: "t3code-bin" }
+                } else if argv == ["$system/t3", "--version"] {
+                    haoshoku_runtime.Outcome { code: 0, stdout: "0.1.4" }
+                } else {
+                    assert argv == [alias.clone(), "--version"]
+                    assert (std.sys.Fs.read_link(alias) ?? "") == "$system/t3"
+                    aliasChecks += 1
+                    haoshoku_runtime.Outcome { code: 1 }
+                }
+            }, { _ => assert false; false })
         let .Held(reason) = result else { assert false; return }
-        assert reason.contains("service")
+        assert aliasChecks == 1 && reason.contains("published T3 alias failed version readback")
         assert std.sys.Fs.read_link(alias)? == "$system/t3-nightly"
+        assert cliEntry("$system/t3-nightly")?.is_none()
         assert std.sys.Fs.read_text("$system/t3")? == "stable"
-        assert !std.sys.Fs.exists("$prefix/.haoshoku-t3-install")?
+        let state = "$prefix/.haoshoku-t3-install"
+        assert cliEntry(state)?.is_none() && cliEntry("$state-owner")?.is_none()
     }
 }
