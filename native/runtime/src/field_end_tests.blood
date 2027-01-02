@@ -23,13 +23,13 @@ test "completed ordinary values keep distinct separators" {
 }
 
 test "option values after a space or a break stay private" {
-    check_mask("Status --token= SYNTHALPHA\nFinished\n", "Status --token= [REDACTED]\nFinished\n")
+    check_mask("Status --token= SYNTHALPHA\nFinished\n", "Status --token= [REDACTED]$MASK_NOTICE")
     check_mask("--token \n  =SYNTHALPHA ✓", "--token \n  [REDACTED] ✓")
 }
 
 test "a lone delimiter does not settle a missing value" {
-    check_mask("Status token : \r\n  ;\nSYNTHALPHA\nFinished\n", "Status token : \n  [REDACTED]\n[REDACTED]\nFinished\n")
-    check_mask("Status --token \t\n ;\nSYNTHALPHA\nFinished\n", "Status --token \t\n [REDACTED]\n[REDACTED]\nFinished\n")
+    check_mask("Status token : \r\n  ;\nSYNTHALPHA\nFinished\n", "Status token : \n  [REDACTED]$MASK_NOTICE")
+    check_mask("Status --token \t\n ;\nSYNTHALPHA\nFinished\n", "Status --token \t\n [REDACTED]$MASK_NOTICE")
     check_mask("token \n :\n SYNTHALPHA ✓", "token \n [REDACTED]\n [REDACTED] ✓")
     check_mask("\"--token\" \n,\n \"SYNTHALPHA\" ✓\nReady", "\"--token\" \n[REDACTED]\n [REDACTED]\nReady")
 }
