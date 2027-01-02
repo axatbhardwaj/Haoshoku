@@ -18,7 +18,7 @@ priv fn blockBeforeAllow(rules: Vec<FirewallRule>, family: FirewallFamily, order
     for rule in rules {
         if (rule.family != family && rule.family != .Unstated) || !onTailscale0(rule.interface) { continue }
         if !rule.permits() { return .Some(rule.clone()) }
-        if ordered && !rule.limited && !rule.unclear { return .None }
+        if ordered && rule.interface == "tailscale0" && !rule.limited && !rule.unclear { return .None }
     }
     .None
 }
