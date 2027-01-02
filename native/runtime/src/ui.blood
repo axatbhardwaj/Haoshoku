@@ -15,7 +15,7 @@ pub fn cliHelp(version: str) -> str {
     help.push(r#"  -V, --version                      output the version number
   --os <type>                        Specify the target OS (arch, debian-server)
   --fleet-ssh                        Configure Tailscale SSH and managed SSH files on an Arch fleet host
-  --server-t3-code                   Configure the T3 Code headless service over Tailscale on Debian
+  --server-t3-code                   Configure the T3 Code headless service over Tailscale on Debian (keeps Grok CLI on PATH)
   --tailscale-t3                     Configure Tailscale login and T3 Code phone access on Arch
   --server-hermes-relay              Configure Hermes relay transport on Debian
   --server-executor <https-origin>   Provision Executor on Debian (opt-in; HTTPS origin (Tailscale Serve or public proxy))
