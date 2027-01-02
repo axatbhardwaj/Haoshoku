@@ -166,7 +166,7 @@ pub fn configureWarp(home: str, projectRoot: str, info: str -> (), warn: str -> 
         if allDeployed { info("Deployed Warp tab configs.") }
     }
     if independentWarpPath(pref, protected, info)? && independentWarpPath(capture, protected, info)? &&
-        configureXdgTerminalPreferenceWithInfo(pref, "dev.warp.Warp.desktop", info)? {
+        configureXdgTerminalPreferenceWithInfo(pref, "dev.warp.Warp.desktop", info)? is .Some(true) {
         info("Set Warp as the XDG terminal default.")
     }
     let theme = std.path.join(source, "themes/elysian.yaml")
