@@ -19,6 +19,27 @@ test "updates or removes defaults across repeated sections without changing othe
     assert withDefaultHandler(updated, b"inode/directory", handler) == updated
 }
 
+test "keeps raw bytes in an unowned default and comment when changing a handler" {
+    let unowned = std.bytes.Bytes.new()
+    unowned.push_bytes(b"application/pdf=")
+    unowned.push_byte(0xff)
+    unowned.push_bytes(b"\r\n# keep ")
+    unowned.push_byte(0xff)
+    unowned.push_bytes(b"\r\n")
+
+    let source = std.bytes.Bytes.new()
+    source.push_bytes(b"[Default Applications]\r\ninode/directory=local.desktop\r\n")
+    source.push_bytes(unowned.view_of())
+    let expected = std.bytes.Bytes.new()
+    expected.push_bytes(b"[Default Applications]\r\ninode/directory=folio.desktop\r\n")
+    expected.push_bytes(unowned.view_of())
+
+    let rawHandler: Vec<u8> = [0xff]
+    assert defaultHandler(source.view_of(), b"application/pdf") == .Some(rawHandler)
+    let handler = Option<Vec<u8>>.Some(b"folio.desktop".to_vec())
+    assert withDefaultHandler(source.view_of(), b"inode/directory", handler) == expected.view_of()
+}
+
 test "inserts below the first default header using that header's line ending" {
     let source = b"[ Added Associations ]\ninode/directory=keep.desktop;\n\t[Default Applications] \r\n# keep\r\n[Default Applications]\napplication/pdf=reader.desktop"
     let expected = b"[ Added Associations ]\ninode/directory=keep.desktop;\n\t[Default Applications] \r\ninode/directory=folio.desktop\r\n# keep\r\n[Default Applications]\napplication/pdf=reader.desktop"
