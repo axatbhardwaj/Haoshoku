@@ -1,10 +1,6 @@
 namespace haoshoku_fleet
 
-/// An active rule that lets SSH in. IPv6 is false for a rule that covers IPv4.
-@derive(Copy)
-priv struct UfwSshRule { tailnet: bool, ipv6: bool }
-
-priv struct UfwRow { to: str, from: str, incoming: bool }
+priv struct UfwRow { action: FirewallAction, to: str, from: str, incoming: bool }
 
 /// The two lines above the rules, in the C locale.
 priv fn ufwTableHead(line: str) -> bool {
@@ -18,11 +14,12 @@ priv fn ufwRow(line: str) -> Option<UfwRow> {
     while at < line.len() {
         let start = std.text.skip_bytes(line, at, { b => std.text.is_ascii_space(b) })
         let end = std.text.skip_bytes(line, start, { b => !std.text.is_ascii_space(b) })
-        let action = line[start..end].clone()
+        let word = line[start..end].clone()
         let from = line[end..line.len()].trim()
-        if start > 0 && !from.is_empty() && ufwOneOf(action, ["ALLOW", "LIMIT", "DENY", "REJECT"]) {
-            let incoming = (action == "ALLOW" || action == "LIMIT") && !from.starts_with("OUT ") && !from.starts_with("FWD ")
-            return .Some(UfwRow { to: line[0..start].trim(), from, incoming })
+        if start > 0 && !from.is_empty() && word == std.text.ascii_upper_str(word) && ufwAction(std.text.ascii_lower_str(word)) is .Some(action) {
+            let incoming = !from.starts_with("OUT ") && !from.starts_with("FWD ")
+            if from.starts_with("IN ") { from = from[3..from.len()].trim() }
+            return .Some(UfwRow { action, to: line[0..start].trim(), from, incoming })
         }
         at = end
     }
@@ -45,28 +42,40 @@ priv fn ufwSuffix(word: str) -> (str, Option<str>) {
     (word[0..at].clone(), .Some(last))
 }
 
-/// The SSH access one active row without its comment gives, or none for a row that gives no incoming SSH.
-priv fn ufwStatusRule(line: str, mut profiles: FirewallProfiles, lookup: str -> Option<str>) -> Option<UfwSshRule> fails { UfwRefusal } {
+/// One active row without its comment, or none if it does not cover incoming SSH.
+priv fn ufwStatusRule(line: str, mut profiles: FirewallProfiles, lookup: str -> Option<str>) -> Option<FirewallRule> fails { UfwRefusal } {
     let .Some(row) = ufwRow(line) else { fail UfwRefusal { reason: "unknown line" } }
     if !row.incoming { return .None }
+    let rule = ufwNewRule(row.action)
+    let covers = ufwStatusSsh(row, mut rule, mut profiles, lookup) catch { UfwRefusal { reason } => ufwUnread(mut rule, reason)? }
+    if covers { .Some(rule) } else { .None }
+}
+
+/// Fill in the rule from the columns of its row. True if it covers SSH.
+priv fn ufwStatusSsh(row: UfwRow, mut rule: FirewallRule, mut profiles: FirewallProfiles, lookup: str -> Option<str>) -> bool fails { UfwRefusal } {
     let (port, interface) = ufwInterface(row.to.replace("(v6)", "").trim())
+    rule.interface = interface
     if port.is_empty() { fail UfwRefusal { reason: "missing destination" } }
     let address = port.split_whitespace()[0].clone()
     let (location, _) = ufwSuffix(address)
     let bits = ufwAddressBits(location)?
-    let ipv6 = bits == 128 || line.contains("(v6)")
-
+    let marked = row.to.contains("(v6)") || row.from.contains("(v6)")
     // With a source port the protocol is shown under From only.
     let source = row.from.clone()
     for mark in [" (v6)", " (log)", " (log-all)"] { source = source.replace(mark, "") }
     let (from, _) = ufwInterface(source)
+    // An address on either side decides the family. UFW can leave out the (v6) mark beside an address.
+    let (place, _) = ufwSuffix(from.split_whitespace().get_cloned(0) ?? "")
+    let sourceBits = (try ufwAddressBits(place)).ok() ?? 0
+    rule.family = if bits == 128 || sourceBits == 128 || (marked && bits + sourceBits == 0) { .Ipv6 } else { .Ipv4 }
+    rule.limited = bits > 0 || !std.text.eq_ignore_ascii_case(place, "anywhere")
     let protocol = "any"
     for value in [address.clone(), port.clone(), from] {
         let words = value.split_whitespace()
         if words.is_empty() { continue }
         let (ports, found) = ufwSuffix(words[words.len() - 1])
         let .Some(suffix) = found else { continue }
-        let _ = ufwProtocol(suffix, ipv6, ufwPorts(ports)?.is_some())?
+        let _ = ufwProtocol(suffix, bits == 128 || marked, ufwPorts(ports)?.is_some())?
         if protocol != "any" && suffix != protocol { fail UfwRefusal { reason: "conflicting protocols" } }
         protocol = suffix
     }
@@ -77,8 +86,7 @@ priv fn ufwStatusRule(line: str, mut profiles: FirewallProfiles, lookup: str -> 
     } else if std.text.eq_ignore_ascii_case(location, "anywhere") { port = "any" }
     if !ufwProtocol(protocol, false, false)? {
         if port != "any" && ufwPorts(port)?.is_none() { fail UfwRefusal { reason: "invalid port for the protocol" } }
-        return .None
+        return false
     }
-    if !ufwOpensSsh(port, false, mut profiles, lookup)? { return .None }
-    .Some(UfwSshRule { tailnet: interface == "tailscale0", ipv6 })
+    ufwOpensSsh(port, false, mut profiles, lookup)?
 }
