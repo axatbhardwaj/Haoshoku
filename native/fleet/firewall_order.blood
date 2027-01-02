@@ -1,0 +1,28 @@
+namespace haoshoku_fleet
+
+/// The first deny or reject rule that comes, or might come, before the rule that allows SSH over Tailscale. A new allow
+/// rule goes to the end of the list, so without an earlier one every block counts.
+priv fn findBlockingRule(view: FirewallView) -> Option<FirewallRule> {
+    for family in [FirewallFamily.Ipv4, .Ipv6] {
+        if view.active && blockBeforeAllow(view.activeRules, family, true) is .Some(rule) { return .Some(rule) }
+        // UFW shows the saved IPv6 order only while it is on, so the saved list decides IPv6 if no active rule does.
+        let shown = view.active && view.activeRules.any({ rule => rule.family == .Ipv6 })
+        if family == .Ipv6 && shown { continue }
+        if blockBeforeAllow(view.savedRules, family, family == .Ipv4) is .Some(rule) { return .Some(rule) }
+    }
+    .None
+}
+
+/// Without a certain order an allow clears nothing.
+priv fn blockBeforeAllow(rules: Vec<FirewallRule>, family: FirewallFamily, ordered: bool) -> Option<FirewallRule> {
+    for rule in rules {
+        if (rule.family != family && rule.family != .Unstated) || !onTailscale0(rule.interface) { continue }
+        if !rule.permits() { return .Some(rule.clone()) }
+        if ordered && !rule.limited && !rule.unclear { return .None }
+    }
+    .None
+}
+
+priv fn onTailscale0(interface: str) -> bool {
+    interface.is_empty() || interface == "tailscale0" || (interface.ends_with("+") && "tailscale0".starts_with(interface[0..interface.len() - 1]))
+}
