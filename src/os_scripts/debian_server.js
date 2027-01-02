@@ -236,25 +236,47 @@ findtime = 600
 `;
 }
 
-async function configureFail2ban() {
-	log.info("Configuring Fail2ban for SSH protection...");
-	const stagingPath = path.join(tmpdir(), "jail.local");
+export async function configureFail2ban({
+	tmpDir = tmpdir(),
+	fsImpl = fs,
+	runCommandImpl = runCommand,
+	logger = log,
+} = {}) {
+	logger.info("Configuring Fail2ban for SSH protection...");
+	const stageDir = fsImpl.mkdtempSync(path.join(tmpDir, "haoshoku-fail2ban-"));
+	try {
+		fsImpl.chmodSync(stageDir, 0o700);
+		const stagePath = path.join(stageDir, "jail.local");
+		fsImpl.writeFileSync(stagePath, buildFail2banJail(), {
+			mode: 0o600,
+			flag: "wx",
+		});
 
-	fs.writeFileSync(stagingPath, buildFail2banJail());
-
-	const moved = await runCommand(
-		`sudo mv ${stagingPath} /etc/fail2ban/jail.local`,
-	);
-	if (!moved) {
-		log.warning(
-			"Could not install /etc/fail2ban/jail.local — skipping fail2ban enable/restart.",
-		);
-		return;
+		const installed = await runCommandImpl([
+			"sudo",
+			"install",
+			"-o",
+			"root",
+			"-g",
+			"root",
+			"-m",
+			"0644",
+			stagePath,
+			"/etc/fail2ban/jail.local",
+		]);
+		if (!installed) {
+			logger.warning(
+				"Could not install /etc/fail2ban/jail.local — skipping fail2ban enable/restart.",
+			);
+			return;
+		}
+	} finally {
+		fsImpl.rmSync(stageDir, { recursive: true, force: true });
 	}
 
-	await runCommand("sudo systemctl enable fail2ban");
-	await runCommand("sudo systemctl restart fail2ban");
-	log.success("Fail2ban configured for SSH protection.");
+	await runCommandImpl("sudo systemctl enable fail2ban");
+	await runCommandImpl("sudo systemctl restart fail2ban");
+	logger.success("Fail2ban configured for SSH protection.");
 }
 
 export async function runDebianServerSetup({

@@ -133,9 +133,9 @@ export function runDefaultSetupWithSafeDoubles({
 			"Enable UFW now?",
 			"Enable daily disk cleanup? This enables a persistent timer that removes eligible idle worktrees, branches, build caches and temporary files.",
 		]);
+		const tempRoot = path.resolve(process.env.TMPDIR);
 		const writeFileSync = actualFs.writeFileSync.bind(actualFs);
 		actualFs.writeFileSync = (target, ...args) => {
-			const tempRoot = path.resolve(process.env.TMPDIR);
 			const resolvedTarget = path.resolve(target);
 			if (!resolvedTarget.startsWith(tempRoot + path.sep)) {
 				throw new Error("test attempted a write outside its temp directory: " + resolvedTarget);
@@ -149,7 +149,18 @@ export function runDefaultSetupWithSafeDoubles({
 				events.push({ type: "prompt", message, initial });
 				return message === "Enable UFW now?" ? ${JSON.stringify(firewall.enable ?? true)} : promptAnswers.has(message);
 			},
-			runCommand: async (command) => { events.push({ type: "command", command }); return !${JSON.stringify(firewall.runFailures ?? [])}.includes(command); },
+			runCommand: async (command) => {
+				if (Array.isArray(command) && command[0] === "sudo" && command[1] === "install" && command.at(-1) === "/etc/fail2ban/jail.local") {
+					const stagePath = path.resolve(command.at(-2));
+					if (!stagePath.startsWith(tempRoot + path.sep)) {
+						throw new Error("test attempted an install from outside its temp directory: " + stagePath);
+					}
+					events.push({ type: "fail2ban-install", stagePath, contents: actualFs.readFileSync(stagePath, "utf8") });
+				}
+				const commandText = Array.isArray(command) ? command.join(" ") : command;
+				events.push({ type: "command", command: commandText });
+				return !${JSON.stringify(firewall.runFailures ?? [])}.includes(commandText);
+			},
 			runCommandCapture: async (command) => {
 				events.push({ type: "probe", command });
 				if (${JSON.stringify(missingTailscale)}) return { exitCode: 127, failed: true, stdout: "", stderr: "tailscale: command not found" };
@@ -218,11 +229,12 @@ export function runDefaultSetupWithSafeDoubles({
 		expect(child.exitCode, output).toBe(0);
 		const encodedEvents = output.match(/DEBIAN_EVENTS=(.*)/)?.[1];
 		expect(encodedEvents).toBeDefined();
-		expect(fs.readFileSync(path.join(home, "jail.local"), "utf8")).toBe(
-			buildFail2banJail(),
-		);
+		const events = JSON.parse(encodedEvents);
+		const jailInstall = events.find(({ type }) => type === "fail2ban-install");
+		expect(jailInstall?.contents).toBe(buildFail2banJail());
+		expect(fs.existsSync(path.dirname(jailInstall.stagePath))).toBe(false);
 		return {
-			events: JSON.parse(encodedEvents),
+			events,
 			result: JSON.parse(output.match(/DEBIAN_RESULT=(.*)/)?.[1] ?? "null"),
 		};
 	} finally {
