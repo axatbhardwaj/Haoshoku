@@ -4,6 +4,7 @@ priv const EXPECTED_SSHD_JAIL: str = "[sshd]\nenabled = true\nport = ssh\nfilter
 priv const CHECK_JAIL: str = "sudo fail2ban-client -t"
 priv const ENABLE_FAIL2BAN: str = "sudo systemctl enable fail2ban"
 priv const RESTART_FAIL2BAN: str = "sudo systemctl restart fail2ban"
+priv const FAIL2BAN_CONFIGURED: str = "Fail2ban was enabled and restarted with the SSH jail. Check it with: sudo fail2ban-client status sshd"
 
 priv struct Fail2banFixtureRun {
     result: Fail2banResult,
@@ -62,6 +63,7 @@ priv fn runFail2banFixture(tmp: str, fixture: RootFixture, files: RootFixtureFil
 }
 
 priv fn assertFail2banUnconfirmed(run: Fail2banFixtureRun) {
+    assert !run.infos.contains(FAIL2BAN_CONFIGURED) && !run.warnings.contains(FAIL2BAN_CONFIGURED)
     for line in run.infos { assert !line.contains("active for SSH logins") && !line.contains("are protected") }
     let warnings = std.text.join(run.warnings, "\n")
     assert warnings.contains("SSH logins are not confirmed as protected")
@@ -89,7 +91,7 @@ test "Debian Fail2ban tells operators about SSH bans and how to lift one" {
         defer tmp.close()?
         let fixture = RootFixture {}
         let run = runFail2banFixture(tmp.path(), fixture, rootFixtureFiles(tmp.path(), fixture)?)
-        assert std.text.join(run.infos, "\n").contains("active for SSH logins")
+        assert run.infos.contains(FAIL2BAN_CONFIGURED)
         let warnings = std.text.join(run.warnings, "\n")
         assert warnings.contains("1 hour") && warnings.contains("3600s")
         assert warnings.contains("5 failed logins") && warnings.contains("10 minutes")
