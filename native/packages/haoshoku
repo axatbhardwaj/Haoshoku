@@ -1,0 +1,22 @@
+#!/bin/sh
+set -eu
+
+fail() {
+    echo "haoshoku: $*" >&2
+    exit 1
+}
+
+os=$(uname -s)
+[ "$os" = Linux ] || fail "Unsupported operating system: $os"
+machine=$(uname -m)
+case "$machine" in
+    x86_64|amd64) arch=x64 ;;
+    aarch64|arm64) arch=arm64 ;;
+    *) fail "Unsupported architecture: $machine" ;;
+esac
+
+selector=$(readlink -f -- "$0") || fail "Cannot resolve $0"
+root=${selector%/native/packages/haoshoku}
+program=$root/haoshoku-linux-$arch
+[ -f "$program" ] && [ -x "$program" ] || fail "Missing executable: $program"
+exec "$program" "$@"
