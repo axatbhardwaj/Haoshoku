@@ -61,7 +61,8 @@ const SPACE = /\s/g;
 const BLOCK_SCALAR = /[|>][-+\d]*(?=[\s&;]|$)/y;
 const LIST_STRING =
 	/(?:"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*')(?=\s*(?:[,\]]|$))/my;
-const ALREADY_MASKED = /["']?\[REDACTED\](?=[\s&;"',\]}]|$)/y;
+// An element of JSON argv whose value is already masked.
+const MASKED_ARGUMENT = /\[REDACTED\](?="(?:,"|\]))/y;
 
 function matchAt(pattern, text, index) {
 	pattern.lastIndex = index;
@@ -227,7 +228,11 @@ function scan({ text, gaps, hidden }) {
 	let valueFrom = 0;
 	let valueEnd = 0;
 	const addValue = (start, wordPattern, from = start, inList = false) => {
-		if (matchAt(ALREADY_MASKED, text, start)) return;
+		if (
+			matchAt(MASKED_ARGUMENT, text, start) &&
+			encloses(quotes[firstFrom(quotes, start)], start)
+		)
+			return;
 		if (matchAt(BLOCK_SCALAR, text, start))
 			blockEnd = Math.min(blockEnd, endOfLine(start));
 		const item = inList && matchAt(LIST_STRING, text, start);
