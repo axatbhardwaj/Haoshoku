@@ -6,6 +6,8 @@ priv struct MaskLine {
     authorities: Set<u64>,
     sensitive: bool = false,
     missingValue: bool = false,
+    // Some value has no end that this line can show.
+    unsettled: bool = false,
     joined: u64,
 }
 
@@ -31,6 +33,8 @@ priv fn maskScan(mut m: MaskLine, s: str, key: str, events: Vec<MaskEvent>, boun
     let gap = false
     let closed = false
     let assigned = false
+    let pair = false
+    let wrapper: u8 = 0
     let token: u64 = 0
     for index in 0..events.len() {
         let event = events[index]
@@ -39,18 +43,30 @@ priv fn maskScan(mut m: MaskLine, s: str, key: str, events: Vec<MaskEvent>, boun
         let c = event.c
         if field {
             let matched = active[key.len()] != missing
-            let space = c == 1 || (bearer && event.labelSpace) ||
+            // An interrupted terminal code can swallow the space behind a
+            // label and the first byte of its value. The gap still counts.
+            let space = c == 1 || (optional && c == 32 && (flag || bearer)) ||
                 (!optional && std.text.is_whitespace(std.text.decode_char(s, i).c))
             let delimiter = !bearer && (c == 61 || c == 58)
+            // A terminal code directly behind an option can stand in for
+            // its space. Closing punctuation still belongs to the option.
+            let behind = (flag || bearer) && matched && !delimiter && boundaries.contains(i) &&
+                c != 44 && c != 41 && c != 93 && c != 125 &&
+                !((c == 34 || c == 39) && active[key.len()] > 0 && s.byte(active[key.len()] - 1) == c)
             if flag && active[key.len()] == 0 && delimiter {
                 m.joined = std.num.min(m.joined, event.after)
             }
-            if !optional && !space && (assigned || (gap && (flag || bearer))) {
+            if !optional && !space && (assigned || behind || (gap && (flag || bearer))) {
                 m.values[i] = true
+                // Quotes behind this label, or a list pair whose quotes
+                // differ, do not show which later quote ends the value.
+                if (bearer && (c == 34 || c == 39)) || (pair && c != 34) { m.unsettled = true }
             }
+            pair = (flag && closed && wrapper == 34 && c == 44) || (pair && (optional || space))
             // A closing key quote can precede JSON punctuation or an argv comma.
             assigned = (assigned && (optional || space)) || (flag && closed && c == 44) ||
                 (delimiter && (matched || (!flag && (gap || closed))))
+            if matched && (c == 34 || c == 39) { wrapper = c }
             closed = (matched && (c == 34 || c == 39)) || (closed && (optional || space))
             gap = (space && (matched || gap)) || (optional && gap)
         }
@@ -69,7 +85,13 @@ priv fn maskScan(mut m: MaskLine, s: str, key: str, events: Vec<MaskEvent>, boun
         let end = event.after
         if flag && start == 0 && end == s.len() { m.sensitive = true }
         if field { continue }
-        if url { if completes { let _ = m.authorities.insert(index) } }
+        if url {
+            if completes {
+                let _ = m.authorities.insert(index)
+                let user = maskQuotedUser(s, end)
+                if user < s.len() { m.values[user] = true; m.unsettled = true }
+            }
+        }
         else if login { if start < s.len() { m.values[start] = true } }
         else if start >= token {
             token = end
@@ -146,6 +168,8 @@ priv fn maskValueContent(text: str, start: u64) -> u64 {
     while i < text.len() {
         match text.byte(i) {
             34 | 39 | 40 | 41 | 44 | 58 | 59 | 61 | 91 | 93 | 123 | 125 | 38 => i = maskSpaces(text, i + 1),
+            // A list marker needs a space. Otherwise it is part of the value.
+            45 if maskSpaces(text, i + 1) > i + 1 || i + 1 == text.len() => i = maskSpaces(text, i + 1),
             _ => break,
         }
     }
