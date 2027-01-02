@@ -1,0 +1,144 @@
+namespace haoshoku_desktop
+
+const DISCORD_TEST_CSS: str = "aurora.theme.css"
+priv const DISCORD_TEST_MANIFEST: str = "{\"schemaVersion\":1,\"source\":\"vencord/aurora.theme.css\",\"enabledThemes\":[\"aurora.theme.css\"]}"
+priv const DISCORD_TEST_APPEARANCE: str = "{\"theme\":{\"name\":\"aurora\"}}"
+
+struct DiscordFixture {
+    home: str,
+    vesktop: str,
+    vencord: str,
+    source: str,
+}
+
+fn discordFixture(root: str) -> DiscordFixture {
+    let home = "$root/discord home"
+    DiscordFixture {
+        home,
+        vesktop: "$home/.config/vesktop",
+        vencord: "$home/.config/Vencord",
+        source: "$home/.config/omarchy/themes/aurora/vencord/$DISCORD_TEST_CSS",
+    }
+}
+
+fn discordRequest(fixture: DiscordFixture) -> DiscordThemeRequest {
+    DiscordThemeRequest {
+        home: fixture.home.clone(),
+        discordManifest: .Some(DISCORD_TEST_MANIFEST),
+        appearanceManifest: .Some(DISCORD_TEST_APPEARANCE),
+    }
+}
+
+fn discordTestWrite(path: str, data: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let parent = std.path.parent(path) catch { _ => fail std.sys.io(.Invalid, path) }
+    std.sys.Fs.make_dir_all(parent)?
+    std.sys.Fs.write(path, std.bytes.of_str(data))?
+}
+
+fn discordTestQuiet(_message: str) {}
+
+fn runDiscordTest(request: DiscordThemeRequest) -> DiscordThemeResult
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } fails { std.sys.IoError } {
+    configureDiscordTheme(request, discordTestQuiet, discordTestQuiet, discordTestQuiet)?
+}
+
+test "Discord configures Vesktop then Vencord using the packaged manifests" {
+    provide { std.sys.Host, std.os.Libc } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close()?
+        let fixture = discordFixture(temp.path())
+        let root = std.sys.Env.var("HAOSHOKU_DISCORD_TEST_ASSETS") ?? "${temp.path()}/assets"
+        if std.sys.Env.var("HAOSHOKU_DISCORD_TEST_ASSETS").is_none() {
+            discordTestWrite("$root/configs/discord/theme.json", DISCORD_TEST_MANIFEST)?
+            discordTestWrite("$root/configs/omarchy/appearance.json", DISCORD_TEST_APPEARANCE)?
+        }
+        discordTestWrite(fixture.source, "fixture CSS")?
+        let vesktop = fixture.vesktop
+        let vencord = fixture.vencord
+        let settings = "$vesktop/settings/settings.json"
+        let old = "{\"nested\":{\"enabledThemes\":[\"private.css\"]},\"unrelated\":true}\r\n"
+        discordTestWrite(settings, old)?
+        std.sys.Fs.make_dir_all(vencord)?
+        let request = DiscordThemeRequest { home: fixture.home, projectRoot: .Some(root) }
+        assert runDiscordTest(request)? == .Configured(["Vesktop", "Vencord"])
+        for client in [vesktop, vencord.clone()] {
+            let deployed = "$client/themes/$DISCORD_TEST_CSS"
+            assert std.sys.Fs.read_link(deployed)? == fixture.source
+            assert std.sys.Fs.read_text(deployed)? == "fixture CSS"
+        }
+        assert std.sys.Fs.read_text(settings)? ==
+            "{\"nested\":{\"enabledThemes\":[\"private.css\"]},\"unrelated\":true, \"enabledThemes\":[\"aurora.theme.css\"]}\r\n"
+        assert std.sys.Fs.read_text("$vencord/settings/settings.json")? ==
+            "{\n\t\"enabledThemes\": [\n\t\t\"aurora.theme.css\"\n\t]\n}\n"
+    }
+}
+
+test "Discord leaves clients untouched for missing, malformed or unsafe manifests" {
+    provide { std.sys.Host, std.os.Libc } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close()?
+        let fixture = discordFixture(temp.path())
+        let root = "${temp.path()}/assets"
+        discordTestWrite(fixture.source, "fixture CSS")?
+        std.sys.Fs.make_dir_all(fixture.vesktop)?
+        let packaged = DiscordThemeRequest { home: fixture.home.clone(), projectRoot: .Some(root.clone()) }
+        let discord = "$root/configs/discord/theme.json"
+        let appearance = "$root/configs/omarchy/appearance.json"
+        assert runDiscordTest(packaged)? == .InvalidManifest
+        discordTestWrite(discord, "{broken")?
+        assert runDiscordTest(packaged)? == .InvalidManifest
+        discordTestWrite(discord, DISCORD_TEST_MANIFEST)?
+        assert runDiscordTest(packaged)? == .InvalidManifest
+        discordTestWrite(appearance, "{broken")?
+        assert runDiscordTest(packaged)? == .InvalidManifest
+        for manifest in [
+            "{}",
+            "[]",
+            DISCORD_TEST_MANIFEST.replace("1", "2"),
+            DISCORD_TEST_MANIFEST.replace("vencord/", "../"),
+            DISCORD_TEST_MANIFEST.replace("vencord/", "vencord/../"),
+            DISCORD_TEST_MANIFEST.replace("vencord/", "/"),
+            DISCORD_TEST_MANIFEST.replace("vencord/aurora.theme.css", ""),
+            DISCORD_TEST_MANIFEST.replace("vencord/aurora", "vencord/.aurora"),
+            DISCORD_TEST_MANIFEST.replace("css", "txt"),
+            DISCORD_TEST_MANIFEST.replace("[\"aurora.theme.css\"]", "\"aurora.theme.css\""),
+            DISCORD_TEST_MANIFEST.replace("[\"aurora.theme.css\"]", "[42]"),
+            DISCORD_TEST_MANIFEST.replace("[\"aurora.theme.css\"]", "[\"dir/aurora.theme.css\"]"),
+            DISCORD_TEST_MANIFEST.replace("[\"aurora.theme.css\"]", "[\"../aurora.theme.css\"]"),
+        ] {
+            let request = discordRequest(fixture)
+            request.discordManifest = .Some(manifest.clone())
+            assert runDiscordTest(request)? == .InvalidManifest
+        }
+        for appearanceJson in ["{}", "{\"theme\":[]}", "{\"theme\":{\"name\":3}}",
+            DISCORD_TEST_APPEARANCE.replace("aurora", "../aurora"),
+            DISCORD_TEST_APPEARANCE.replace("aurora", "Aurora"),
+            DISCORD_TEST_APPEARANCE.replace("aurora", "-aurora"),
+        ] {
+            let request = discordRequest(fixture)
+            request.appearanceManifest = .Some(appearanceJson.clone())
+            assert runDiscordTest(request)? == .InvalidManifest
+        }
+        assert std.sys.Fs.list(fixture.vesktop)?.is_empty()
+    }
+}
+
+test "Discord checks the CSS source before client discovery and skips absent clients" {
+    provide { std.sys.Host, std.os.Libc } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close()?
+        let fixture = discordFixture(temp.path())
+        let request = discordRequest(fixture)
+        assert runDiscordTest(request)? == .SourceMissing
+        std.sys.Fs.make_dir_all(fixture.vesktop)?
+        assert runDiscordTest(request)? == .SourceMissing
+        assert std.sys.Fs.list(fixture.vesktop)?.is_empty()
+        std.sys.Fs.remove(fixture.vesktop)?
+        discordTestWrite(fixture.source, "fixture CSS")?
+        assert runDiscordTest(request)? == .NoClients
+        std.sys.Fs.symlink("missing-client", fixture.vencord)?
+        std.sys.Fs.make_dir_all(fixture.vesktop)?
+        assert runDiscordTest(request)? == .Configured(["Vesktop"])
+        assert std.sys.Fs.read_link(fixture.vencord)? == "missing-client"
+    }
+}

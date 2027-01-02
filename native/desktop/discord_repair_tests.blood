@@ -1,0 +1,119 @@
+namespace haoshoku_desktop
+
+test "Discord preserves invalid UTF-8 bytes and accepts a literal replacement character" {
+    provide { std.sys.Host, std.os.Libc } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close()?
+        for malformed in [true, false] {
+            let fixture = discordFixture("${temp.path()}/$malformed")
+            let path = "${fixture.vesktop}/settings/settings.json"
+            let old = if malformed { "{\"keep\":\"X\",\"enabledThemes\":null}\r\n" }
+                else { "{\"keep\":\"�\",\"enabledThemes\":null}\r\n" }
+            let bytes = std.bytes.of_str(old)
+            if malformed { bytes[9] = 0xff }
+            discordTestWrite(fixture.source, "CSS")?
+            std.sys.Fs.make_dir_all("${fixture.vesktop}/settings")?
+            std.sys.Fs.make_dir_all(fixture.vencord)?
+            std.sys.Fs.write(path, bytes)?
+            discordTestMode(path, 0o640)?
+            for _ in 0..2 {
+                let warnings: Vec<str> = []
+                let outcome = configureDiscordTheme(discordRequest(fixture), discordTestQuiet,
+                    { message => warnings.push(message.clone()) }, discordTestQuiet)?
+                if malformed {
+                    assert outcome == .SettingsInvalid("Vesktop")
+                    assert warnings.len() == 1 && warnings[0].contains("Vesktop") &&
+                        warnings[0].contains("UTF-8") && !warnings[0].contains("keep")
+                    assert std.sys.Fs.read(path)? == bytes
+                } else {
+                    assert outcome == .Configured(["Vesktop", "Vencord"]) && warnings.is_empty()
+                    assert std.sys.Fs.read_text(path)? == old.replace("null", "[\"aurora.theme.css\"]")
+                }
+                assert std.sys.Fs.lstat(path)?.mode & 0o777 == 0o640
+                assert std.sys.Fs.read_link("${fixture.vesktop}/themes/$DISCORD_TEST_CSS")? == fixture.source
+                assert std.sys.Fs.read_text("${fixture.vencord}/settings/settings.json")?.contains("\"aurora.theme.css\"")
+            }
+        }
+    }
+}
+
+test "Discord continues past a broken settings directory and returns the first client I/O failure" {
+    provide { std.sys.Host, std.os.Libc } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close()?
+        for shape in ["occupied", "dangling", "mixed"] {
+            let fixture = discordFixture("${temp.path()}/$shape")
+            checkDiscordClientIo(fixture, shape)?
+        }
+    }
+}
+
+priv fn checkDiscordClientIo(fixture: DiscordFixture, shape: str)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc, std.test.Asserts }
+    fails { std.sys.IoError, std.Malformed } {
+    let first = fixture.vesktop
+    let second = fixture.vencord
+    let firstSettings = "$first/settings"
+    let secondSettings = "$second/settings"
+    discordTestWrite(fixture.source, "CSS")?
+    std.sys.Fs.make_dir_all(first)?
+    std.sys.Fs.make_dir_all(second)?
+    if shape == "occupied" { discordTestWrite(firstSettings, "personal file")? }
+    else if shape == "dangling" { std.sys.Fs.symlink("missing-folder", firstSettings)? }
+    else {
+        discordTestWrite("$first/themes/$DISCORD_TEST_CSS", "old CSS")?
+        discordTestWrite("$first/theme-backups", "blocked backup")?
+        discordTestWrite("$firstSettings/settings.json", "{\"keep\":true}")?
+        std.sys.Fs.symlink("missing-folder", secondSettings)?
+    }
+    for _ in 0..2 {
+        let warnings: Vec<str> = []
+        let successes: Vec<str> = []
+        let result = try configureDiscordTheme(discordRequest(fixture), discordTestQuiet,
+            { message => warnings.push(message.clone()) }, { message => successes.push(message.clone()) })
+        let .Err(error) = result else { assert false; return }
+        assert error.path.contains(first) && successes.is_empty()
+        assert warnings[0].contains("Vesktop")
+        assert std.sys.Fs.read_link("$second/themes/$DISCORD_TEST_CSS")? == fixture.source
+        if shape == "mixed" {
+            assert error.path.contains("theme-backups")
+            assert warnings.len() == 2 && warnings[1].contains("Vencord")
+            assert std.sys.Fs.read_text("$first/themes/$DISCORD_TEST_CSS")? == "old CSS"
+            assert std.sys.Fs.read_text("$firstSettings/settings.json")? == "{\"keep\":true}"
+            assert std.sys.Fs.read_link(secondSettings)? == "missing-folder"
+        } else {
+            assert warnings.len() == 1
+            if shape == "occupied" { assert std.sys.Fs.read_text(firstSettings)? == "personal file" }
+            else { assert std.sys.Fs.read_link(firstSettings)? == "missing-folder" }
+            assert std.sys.Fs.read_link("$first/themes/$DISCORD_TEST_CSS")? == fixture.source
+            assert std.sys.Fs.read_text("$secondSettings/settings.json")?.contains("\"aurora.theme.css\"")
+        }
+    }
+}
+
+test "Discord treats its source entry exposed through a linked themes directory as installed" {
+    provide { std.sys.Host, std.os.Libc } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close()?
+        let fixture = discordFixture(temp.path())
+        let source = fixture.source
+        let config = fixture.vesktop
+        let sourceDir = std.path.parent(source) catch { _ => fail std.sys.io(.Invalid, source) }
+        discordTestWrite(source, "source CSS")?
+        discordTestMode(source, 0o640)?
+        std.sys.Fs.make_dir_all(config)?
+        std.sys.Fs.make_dir_all(fixture.vencord)?
+        std.sys.Fs.symlink(sourceDir, "$config/themes")?
+        let prior = std.sys.Fs.lstat(source)?
+        for _ in 0..2 {
+            assert runDiscordTest(discordRequest(fixture))? == .Configured(["Vesktop", "Vencord"])
+            let live = std.sys.Fs.lstat(source)?
+            assert live.kind is .File && live.inode == prior.inode && live.mode == prior.mode
+            assert std.sys.Fs.read_text(source)? == "source CSS"
+            assert std.sys.Fs.read_link("$config/themes")? == sourceDir
+            assert !std.sys.Fs.exists("$config/theme-backups")?
+            assert std.sys.Fs.read_text("$config/settings/settings.json")?.contains("\"aurora.theme.css\"")
+            assert std.sys.Fs.read_text("${fixture.vencord}/themes/$DISCORD_TEST_CSS")? == "source CSS"
+        }
+    }
+}
