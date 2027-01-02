@@ -7,12 +7,17 @@ pub enum GamingUpdate { Steam(bool), Omakade(bool) }
 @derive(Copy)
 pub struct GamingSyncResult { pub changed: bool, pub skipped: bool, pub ok: bool }
 
-/// The adapter owns filesystem publication and backups. It may permit
-/// read-only replacement only when the edit accepts the observed bytes.
+@derive(Copy, Eq)
+pub enum GamingReadOnlyPolicy { Refuse, ReplaceOwnWorkspaces }
+
+/// The adapter owns filesystem publication and backups. If the edit requests
+/// a write to a live file that is not writable for any reason (mode bits,
+/// ownership, group, or ACL), return `.Denied` unless
+/// `allowGamingReadOnly(request.readOnly, before)` accepts the same snapshot.
 pub struct GamingFileRequest {
     pub path: str,
     pub replaceLink: bool,
-    pub allowReadOnlyOwned: bool,
+    pub readOnly: GamingReadOnlyPolicy,
     pub backup: haoshoku_files.SettingBackup,
     pub freshMode: u32,
     pub modeCeiling: Option<u32>,
@@ -140,6 +145,10 @@ fn isOwnWorkspacesLua(before: [u8]) -> bool {
     std.bytes.starts_with(before, b"-- Haoshoku workspace")
 }
 
+pub fn allowGamingReadOnly(policy: GamingReadOnlyPolicy, before: [u8]) -> bool {
+    policy == .ReplaceOwnWorkspaces && isOwnWorkspacesLua(before)
+}
+
 fn applyGamingAutostartToText(before: [u8], policy: GamingPolicy) -> Vec<u8> {
     let size = before.len()
     let newline: [u8] = if std.bytes.find(before, 0, size, b"\r\n") < size { b"\r\n" } else { b"\n" }
@@ -223,7 +232,7 @@ priv fn runGamingEdit(request: GamingFileRequest, folder: str, folderMode: u32, 
             .Missing => { skipped = true; .None },
             .Invalid => { failure = "Invalid $label. Expected a UTF-8 JSON object with boolean autostart settings."; .None },
             .Write(after) => {
-                if (mode & 0o222) == 0 && !(request.allowReadOnlyOwned && isOwnWorkspacesLua(input.before)) {
+                if (mode & 0o222) == 0 && !allowGamingReadOnly(request.readOnly, input.before) {
                     failure = "Skipped $label because it is read-only."
                     return .None
                 }
@@ -294,7 +303,7 @@ priv fn updateGamingConfig(home: str, update: Option<GamingUpdate>,
             return false
         },
     }
-    let request = GamingFileRequest { path, replaceLink: true, allowReadOnlyOwned: false,
+    let request = GamingFileRequest { path, replaceLink: true, readOnly: .Refuse,
         backup: .None, freshMode: 0o600, modeCeiling: .Some(0o600) }
     runGamingEdit(request, folder, mode, false, { input => planGamingConfig(input, update) }, updateFile, log).ok
 }
@@ -324,7 +333,7 @@ pub fn syncDeployedGamingAutostart(home: str,
             return gamingStop(false)
         },
     }
-    let request = GamingFileRequest { path, replaceLink: true, allowReadOnlyOwned: true,
+    let request = GamingFileRequest { path, replaceLink: true, readOnly: .ReplaceOwnWorkspaces,
         backup: .Versioned, freshMode: 0o666, modeCeiling: .None }
     runGamingEdit(request, folder, haoshoku_files.settingMode(mode), true, { input =>
         if input.location.kind != .Live { return .Missing }
