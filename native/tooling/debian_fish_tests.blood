@@ -1,0 +1,384 @@
+namespace haoshoku_tooling
+
+priv const FISH_FIXTURE_PATH: str = "/fixture/bin/fish"
+priv const FISH_FIXTURE_USER: str = "fixture-user_2.local"
+priv const FISH_FIXTURE_SOURCE: str = "project/configs/fish/config.fish"
+priv const FISH_FIXTURE_CONFIG: str = "home/.config/fish/config.fish"
+priv const FISH_FIXTURE_STARSHIP: str = "home/.config/starship.toml"
+priv const FISH_FIXTURE_PRESET: str = "add_newline = false\n"
+priv const FISHER_FIXTURE_URL: str =
+    "https://raw.githubusercontent.com/jorgebucaran/fisher/main/functions/fisher.fish"
+
+priv struct FishFixture {
+    answer: Option<bool> = .Some(false),
+    fish: str = FISH_FIXTURE_PATH,
+    username: str = FISH_FIXTURE_USER,
+    fishInstalled: bool = true,
+    repositoryTool: bool = true,
+    starshipInstalled: bool = true,
+    aptCode: u8 = 0,
+    probe: haoshoku_runtime.Outcome = haoshoku_runtime.Outcome { code: 0 },
+    chsh: haoshoku_runtime.Outcome = haoshoku_runtime.Outcome { code: 0 },
+    partialDownload: bool = false,
+    fisherCode: u8 = 0,
+    pluginCode: u8 = 0,
+    preset: haoshoku_runtime.Outcome =
+        haoshoku_runtime.Outcome { code: 0, stdout: FISH_FIXTURE_PRESET },
+}
+
+priv fn runFishFixture(root: str, fixture: FishFixture = FishFixture {})
+    -> (FishSetupResult, Vec<Vec<str>>, Vec<str>, Vec<str>)
+    needs { std.sys.Fs, std.sys.Clock } {
+    let calls: Vec<Vec<str>> = []
+    let notes: Vec<str> = []
+    let warnings: Vec<str> = []
+    let env: Option<Vec<str>> = .Some(["HOME=$root/home"])
+    let result = configureFishShell(FishSetupInputs {
+        home: "$root/home", projectRoot: "$root/project", osReleasePath: "$root/os-release",
+        shellsPath: "$root/shells", username: fixture.username.clone(), curl: .Some("/fixture/curl"),
+        env: env.clone(),
+    }, { name => match name {
+        "fish" => fixture.fishInstalled,
+        "add-apt-repository" => fixture.repositoryTool,
+        "starship" => fixture.starshipInstalled,
+        _ => { assert false; false },
+    } }, { => fixture.fish.clone() },
+    { question, defaultYes =>
+        assert question == "Set Fish as the default shell?" && defaultYes
+        fixture.answer
+    }, { argv, options =>
+        calls.push(argv.clone())
+        assert options.env == env
+        if argv[0] == "/fixture/curl" {
+            assert argv.len() == 12 && options.ignoreInput && options.timeoutMs == 0
+            let script = argv[10]
+            assert script.starts_with("/tmp/")
+            let parent = std.path.parent(script) ?? assert false
+            assert ((std.sys.Fs.stat(parent) ?? assert false).mode & 0o777) == 0o700
+            assert argv == ["/fixture/curl", "-q", "--proto", "=https",
+                "--proto-redir", "=https", "--connect-timeout", "30",
+                "-fsSL", "-o", script.clone(), argv[11].clone()]
+            assert argv[11] == FISHER_FIXTURE_URL || argv[11] == "https://starship.rs/install.sh"
+            assert ((std.sys.Fs.stat(script) ?? assert false).mode & 0o777) == 0o600
+            std.sys.write_text(script, "synthetic installer bytes") ?? assert false
+            haoshoku_runtime.Outcome { code: if fixture.partialDownload { 1 } else { 0 } }
+        } else if argv == [fixture.fish.clone(), "-c", "true"] {
+            fixture.probe.clone()
+        } else if argv == ["sudo", "chsh", "-s", fixture.fish.clone(), fixture.username.clone()] {
+            fixture.chsh.clone()
+        } else if argv == ["sudo", "apt", "install", "-y", "fish"] {
+            haoshoku_runtime.Outcome { code: fixture.aptCode }
+        } else if argv == ["sudo", "apt-add-repository", "-y", "ppa:fish-shell/release-3"] ||
+            argv == ["sudo", "apt", "update"] {
+            haoshoku_runtime.Outcome { code: 0 }
+        } else if argv == ["starship", "preset", "nerd-font-symbols"] {
+            assert options.stdout is .Capture
+            fixture.preset.clone()
+        } else if argv[0] == "sh" || (argv[0] == "fish" && argv.len() == 5 &&
+            argv[2].starts_with("source ")) {
+            let download = calls[calls.len() - 2]
+            let script = download[10]
+            assert download[0] == "/fixture/curl"
+            assert (std.sys.Fs.read_text(script) ?? "") == "synthetic installer bytes"
+            if argv[0] == "sh" {
+                assert download[11] == "https://starship.rs/install.sh"
+                assert argv == ["sh", script.clone(), "-y"]
+                haoshoku_runtime.Outcome { code: 0 }
+            } else {
+                assert download[11] == FISHER_FIXTURE_URL
+                assert argv == ["fish", "-c",
+                    r#"source $argv[1] && fisher install jorgebucaran/fisher"#,
+                    "--", script.clone()]
+                haoshoku_runtime.Outcome { code: fixture.fisherCode }
+            }
+        } else {
+            assert argv.len() == 5 && argv[0] == "fish" && argv[1] == "-c"
+            assert argv[2] == r#"fisher install $argv[1]"# && argv[3] == "--"
+            haoshoku_runtime.Outcome { code: fixture.pluginCode }
+        }
+    }, { notice => notes.push(notice.clone()) }, { notice => warnings.push(notice.clone()) })
+    (result, calls, notes, warnings)
+}
+
+priv fn fishSetupCommand(calls: Vec<Vec<str>>, name: str) -> Vec<Vec<str>> {
+    calls.filter({ argv => argv.len() > 1 && argv[0] == "sudo" && argv[1] == name })
+}
+
+priv fn assertFishLoginHeld(result: FishSetupResult, calls: Vec<Vec<str>>,
+    notes: Vec<str>, warnings: Vec<str>, attempted: bool = false) {
+    assert !result.shellChanged && !result.cancelled && !result.complete
+    assert fishSetupCommand(calls, "chsh").len() == (if attempted { 1 } else { 0 })
+    assert notes.filter({ note => note.contains("default shell") }).is_empty()
+    assert warnings.filter({ warning => warning.contains("Login shell was not changed.") }).len() == 1
+}
+
+priv fn fishSetupFile(path: str, contents: str, mode: u32) needs { std.sys.Fs }
+    fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(std.path.parent(path) ?? "")?
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 0o600)?
+    defer std.sys.Fs.close(move fd)?
+    std.sys.Fs.write_all(fd, contents)?
+    std.sys.set_file_mode(fd, mode)?
+}
+
+priv fn assertFishSetupFile(path: str, contents: str, mode: u32)
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    assert std.sys.Fs.read(path)? == std.bytes.of_str(contents)
+    assert (std.sys.Fs.stat(path)?.mode & 0o777) == mode
+}
+
+test "Debian Fish chooses the Ubuntu repository only on the Ubuntu family" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new_in("/tmp", "fish-setup")?
+        defer temp.close()?
+        let root = temp.path()
+        for (release, ppa, tool) in [("", false, true), ("ID=debian\n", false, true),
+            ("ID=ubuntu\n", true, true), ("ID='UBUNTU'\n", true, true),
+            ("ID=derivative\nID_LIKE=\"debian\tUbUnTu\"\n", true, true),
+            ("ID_LIKE='debian ubuntu-based'\n", false, true), ("ID=ubuntu\n", false, false)] {
+            if !release.is_empty() { std.sys.write_text("$root/os-release", release)? }
+            let (_, calls, notes, _) = runFishFixture(root,
+                FishFixture { fishInstalled: false, repositoryTool: tool })
+            let sudo = calls.filter({ argv => argv[0] == "sudo" })
+            let apt: Vec<str> = ["sudo", "apt", "install", "-y", "fish"]
+            let expected: Vec<Vec<str>> = if ppa { [
+                ["sudo", "apt-add-repository", "-y", "ppa:fish-shell/release-3"],
+                ["sudo", "apt", "update"], apt.clone(),
+            ] } else { [apt.clone()] }
+            assert sudo == expected
+            assert notes.contains("Installing Fish shell...")
+        }
+        let (result, _, _, warnings) = runFishFixture(root,
+            FishFixture { fishInstalled: false, fish: "", aptCode: 1 })
+        assert !result.complete && warnings.filter({ warning => warning.contains("install Fish") }).len() == 1
+    }
+}
+
+test "Debian Fish decline continues and cancel stops before further work" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new_in("/tmp", "fish-setup")?
+        defer temp.close()?
+        for answer in [Option<bool>.Some(false), Option<bool>.None] {
+            let (result, calls, _, warnings) = runFishFixture(temp.path(), FishFixture { answer: answer })
+            assert !result.shellChanged && result.cancelled == answer.is_none()
+            assert result.complete == answer.is_some() && warnings.is_empty()
+            assert fishSetupCommand(calls, "chsh").is_empty()
+            assert calls.is_empty() == answer.is_none()
+        }
+    }
+}
+
+test "Debian Fish blocks chsh for unavailable fish and unsafe shell or login names" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new_in("/tmp", "fish-setup")?
+        defer temp.close()?
+        let root = temp.path()
+        std.sys.write_text("$root/shells", "$FISH_FIXTURE_PATH\n")?
+        for fish in ["", "fish", "/fixture/fish bin", "/fixture/fish\u{0}",
+            "/fixture/fish\u{7f}", "/fixture/fish\u{a0}", "/fixture/fish\u{85}"] {
+            let (result, calls, notes, warnings) = runFishFixture(root,
+                FishFixture { answer: .Some(true), fish: fish.clone() })
+            assertFishLoginHeld(result, calls, notes, warnings)
+            assert calls == [["starship", "preset", "nerd-font-symbols"]]
+        }
+        for user in ["", "-fixture", "fixture user", "fixture:other", "fixturé", "fixture\u{0}"] {
+            let (result, calls, notes, warnings) = runFishFixture(root,
+                FishFixture { answer: .Some(true), username: user.clone() })
+            assertFishLoginHeld(result, calls, notes, warnings)
+            assert warnings.filter({ warning => warning.contains("login name") }).len() == 1
+        }
+    }
+}
+
+test "Debian Fish requires a readable exact shells entry and a successful start" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new_in("/tmp", "fish-setup")?
+        defer temp.close()?
+        let root = temp.path()
+        let shells = "$root/shells"
+        for scenario in ["missing", "comment", "prefix", "unreadable", "exit", "timeout", "signal"] {
+            if scenario != "missing" {
+                let content = match scenario {
+                    "comment" => "  # $FISH_FIXTURE_PATH\n",
+                    "prefix" => "$FISH_FIXTURE_PATH-other\n",
+                    _ => "$FISH_FIXTURE_PATH\n",
+                }
+                fishSetupFile(shells, content, if scenario == "unreadable" { 0o000 } else { 0o600 })?
+            }
+            let probe = haoshoku_runtime.Outcome {
+                code: if scenario == "exit" { 1 } else { 0 },
+                timedOut: scenario == "timeout", signal: if scenario == "signal" { 15 } else { 0 },
+            }
+            let (result, calls, notes, warnings) = runFishFixture(root,
+                FishFixture { answer: .Some(true), probe: probe })
+            assertFishLoginHeld(result, calls, notes, warnings)
+            assert calls.contains(["starship", "preset", "nerd-font-symbols"])
+            if scenario == "exit" || scenario == "timeout" || scenario == "signal" {
+                assert calls == [[FISH_FIXTURE_PATH, "-c", "true"], ["starship", "preset", "nerd-font-symbols"]]
+            }
+            if scenario != "missing" { std.sys.Fs.remove(shells)? }
+        }
+    }
+}
+
+test "Debian Fish reports a changed login shell only after chsh succeeds" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new_in("/tmp", "fish-setup")?
+        defer temp.close()?
+        let root = temp.path()
+        std.sys.write_text("$root/shells", "\n # fixture\n\t $FISH_FIXTURE_PATH \r\n")?
+        for command in ["exit", "timeout", "signal", "success"] {
+            let response = haoshoku_runtime.Outcome {
+                code: if command == "exit" { 1 } else { 0 },
+                timedOut: command == "timeout", signal: if command == "signal" { 15 } else { 0 },
+            }
+            let (result, calls, notes, warnings) = runFishFixture(root,
+                FishFixture { answer: .Some(true), chsh: response })
+            assert calls[0] == [FISH_FIXTURE_PATH, "-c", "true"]
+            assert calls[1] == ["sudo", "chsh", "-s", FISH_FIXTURE_PATH, FISH_FIXTURE_USER]
+            if command == "success" {
+                assert result.shellChanged && result.complete && !result.cancelled
+                assert warnings.is_empty()
+                assert notes.filter({ note => note.contains("default shell") }).len() == 1
+            } else {
+                assertFishLoginHeld(result, calls, notes, warnings, true)
+                assert warnings.filter({ warning => warning.contains("sudo chsh -s") &&
+                    warning.contains(FISH_FIXTURE_PATH) && warning.contains(FISH_FIXTURE_USER) }).len() == 1
+            }
+        }
+    }
+}
+
+test "Debian Fish stages both installers first and Fisher gates exact plugin installs" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new_in("/tmp", "fish-setup")?
+        defer temp.close()?
+        let root = temp.path()
+        for scenario in ["partial", "fisher fails", "plugin fails", "complete"] {
+            let (result, calls, _, warnings) = runFishFixture(root, FishFixture {
+                starshipInstalled: false, partialDownload: scenario == "partial",
+                fisherCode: if scenario == "fisher fails" { 1 } else { 0 },
+                pluginCode: if scenario == "plugin fails" { 1 } else { 0 },
+            })
+            assert result.complete == (scenario == "complete")
+            assert warnings.is_empty() == (scenario == "complete")
+            let downloads = calls.filter({ argv => argv[0] == "/fixture/curl" })
+            assert downloads.len() == 2 && downloads[0][11] == FISHER_FIXTURE_URL
+            assert downloads[1][11] == "https://starship.rs/install.sh"
+            for download in downloads { assert !std.sys.Fs.exists(download[10])? }
+            let installs = calls.filter({ argv => argv[0] == "fish" || argv[0] == "sh" })
+            if scenario == "partial" { assert installs.is_empty() }
+            else if scenario == "fisher fails" { assert installs.len() == 2 }
+            else {
+                let plugins: Vec<str> = ["meaningful-ooo/sponge", "jorgebucaran/nvm.fish",
+                    "franciscolourenco/done", "joseluisq/gitnow@2.12.0"]
+                assert installs.len() == 6
+                for index in 0..plugins.len() { assert installs[index + 1][4] == plugins[index] }
+            }
+            assert calls.contains(["starship", "preset", "nerd-font-symbols"])
+        }
+    }
+}
+
+test "Debian Fish settings keep private modes, save backups and stay quiet when unchanged" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed } {
+        let temp = std.r#test.TempDir.new_in("/tmp", "fish-setup")?
+        defer temp.close()?
+        let root = temp.path()
+        let stamp = std.sys.Clock.wall().ns / 1000000
+        fishSetupFile("$root/$FISH_FIXTURE_SOURCE", "packaged", 0o644)?
+        let settings: Vec<(str, u32, str)> = [(FISH_FIXTURE_CONFIG, 0o600, "packaged"),
+            (FISH_FIXTURE_STARSHIP, 0o640, FISH_FIXTURE_PRESET)]
+        for (suffix, mode, _) in settings { fishSetupFile("$root/$suffix", "personal", mode)? }
+        let (result, _, notes, warnings) = runFishFixture(root)
+        assert result.complete && warnings.is_empty()
+        for (suffix, mode, content) in settings {
+            let path = "$root/$suffix"
+            assertFishSetupFile(path, content, mode)?
+            for backup in ["$path.bak", "$path.haoshoku-first-capture", "$path.bak.$stamp"] {
+                assertFishSetupFile(backup, "personal", mode)?
+            }
+            assert notes.filter({ note => note.contains("$path.bak.$stamp") }).len() == 1
+        }
+        let (_, _, repeat, warnings) = runFishFixture(root)
+        assert warnings.is_empty()
+        assert repeat.filter({ notice => notice.contains(".toml") || notice.contains("config.fish") }).is_empty()
+        assert std.sys.Fs.list("$root/home/.config")?.len() == 5
+        assert std.sys.Fs.list("$root/home/.config/fish")?.len() == 4
+    }
+}
+
+test "Debian Fish settings skip read-only files and warn once per hard-link split" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new_in("/tmp", "fish-setup")?
+        defer temp.close()?
+        let modes: Vec<(u32, bool)> = [(0o444, false), (0o600, true)]
+        for (mode, split) in modes {
+            let root = temp.join("case-$mode")?
+            fishSetupFile("$root/$FISH_FIXTURE_SOURCE", "packaged", 0o644)?
+            for suffix in [FISH_FIXTURE_CONFIG, FISH_FIXTURE_STARSHIP] {
+                let path = "$root/$suffix"
+                fishSetupFile(path, "personal", mode)?
+                if split { std.sys.Fs.link_os(std.path.OsPath.from_str(path),
+                    std.path.OsPath.from_str("$path.alias"))? }
+            }
+            let (result, _, _, warnings) = runFishFixture(root)
+            assert result.complete == split
+            for (suffix, content) in [(FISH_FIXTURE_CONFIG, "packaged"),
+                (FISH_FIXTURE_STARSHIP, FISH_FIXTURE_PRESET)] {
+                let path = "$root/$suffix"
+                assert warnings.filter({ warning => warning.contains(path) &&
+                    warning.contains(if split { "hard link" } else { "read-only" }) }).len() == 1
+                assertFishSetupFile(path, if split { content } else { "personal" }, mode)?
+                if split { assertFishSetupFile("$path.alias", "personal", mode)? }
+                else { assert !std.sys.Fs.exists("$path.bak")? }
+            }
+        }
+    }
+}
+
+test "Debian Fish preserves Starship on failed or empty presets and publishes packaged Fish mode" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new_in("/tmp", "fish-setup")?
+        defer temp.close()?
+        for (kind, response) in [("failed", haoshoku_runtime.Outcome { code: 1, stdout: "partial" }),
+            ("empty", haoshoku_runtime.Outcome { code: 0 })] {
+            let root = temp.join(kind)?
+            let starship = "$root/$FISH_FIXTURE_STARSHIP"
+            let fish = "$root/$FISH_FIXTURE_CONFIG"
+            let fresh = if kind == "empty" { "$root/home/new-fish" } else { fish.clone() }
+            fishSetupFile(starship, "personal", 0o640)?
+            fishSetupFile("$root/$FISH_FIXTURE_SOURCE", "packaged", 0o644)?
+            if kind == "empty" {
+                std.sys.Fs.make_dir_all("$root/home/.config/fish")?
+                std.sys.Fs.symlink(fresh, fish)?
+            }
+            let (result, _, _, warnings) = runFishFixture(root, FishFixture { preset: response.clone() })
+            assert !result.complete && warnings.filter({ notice => notice.contains("preset") }).len() == 1
+            assertFishSetupFile(starship, "personal", 0o640)?
+            assert !std.sys.Fs.exists("$starship.bak")?
+            assertFishSetupFile(fresh, "packaged", 0o644)?
+            if kind == "empty" { assert std.sys.Fs.read_link(fish)? == fresh }
+        }
+    }
+}
+
+test "Debian Fish isolates an inaccessible Fish directory from Starship configuration" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new_in("/tmp", "fish-setup")?
+        defer temp.close()?
+        let root = temp.path()
+        let dir = "$root/home/.config/fish"
+        fishSetupFile("$root/$FISH_FIXTURE_SOURCE", "packaged", 0o644)?
+        std.sys.Fs.make_dir_all(dir)?
+        let fd = std.sys.Fs.open(dir, .Read)?
+        defer std.sys.Fs.close(move fd)?
+        defer std.sys.set_file_mode(fd, 0o700)?
+        std.sys.set_file_mode(fd, 0o000)?
+        let (result, calls, _, warnings) = runFishFixture(root)
+        assert !result.complete && !result.cancelled
+        assert warnings.filter({ notice => notice.contains(dir) }).len() > 0
+        assert calls.filter({ argv => argv[0] == "fish" || argv[0] == "/fixture/curl" }).is_empty()
+        assert std.sys.Fs.read_text("$root/$FISH_FIXTURE_STARSHIP")? == FISH_FIXTURE_PRESET
+    }
+}
