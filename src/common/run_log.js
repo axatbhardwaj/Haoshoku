@@ -51,14 +51,14 @@ const LINK = /[^\s"'\\]*/y;
 // Each match ends where its value starts, so a value is scanned for labels too.
 // The last form has no delimiter and counts only where a control sequence was.
 const LABEL =
-	/bearer[\s\ufdd0]+|(?:password|token)["'\\\]]*[\s\ufdd0]*[:=]+>?[\s\ufdd0]*|--(?:password|token)(?:["'\\]+[\s\ufdd0]*,[\s\ufdd0]*|["'\\]*[\s\ufdd0]+)|(?:--(?:password|token)|bearer)(?!["'\\]+[\s\ufdd0]*[,\]]|["'\\\]]*(?:[\s:=\ufdd0]|$))/gi;
+	/bearer[\s\ufdd0]+|(?:password|token)["'\\\]]*[\s\ufdd0]*[:=]+(?:>(?![-+\d]*[^\S\n]*(?:\n|$)))?[\s\ufdd0]*|--(?:password|token)(?:["'\\]+[\s\ufdd0]*,[\s\ufdd0]*|["'\\]*[\s\ufdd0]+)|(?:--(?:password|token)|bearer)(?!["'\\]+[\s\ufdd0]*[,\]]|["'\\\]]*(?:[\s:=\ufdd0]|$))/gi;
 const AUTHORITY = /[^\s/]*/y;
 const PORT = /^\d*[.,)\];!:>}|&]*$/;
 const WORD = /[^\s&;]*/y;
 const WHOLE_WORD = /\S*/y;
 const STRUCTURED = /["'`\\$]/g;
 const SPACE = /\s/g;
-const BLOCK_SCALAR = /^[|>][-+\d]*$/;
+const BLOCK_SCALAR = /[|>][-+\d]*(?=[\s&;]|$)/y;
 const LIST_STRING =
 	/(?:"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*')(?=\s*(?:[,\]]|$))/my;
 const ALREADY_MASKED = /["']?\[REDACTED\](?=[\s&;"',\]}]|$)/y;
@@ -228,6 +228,8 @@ function scan({ text, gaps, hidden }) {
 	let valueEnd = 0;
 	const addValue = (start, wordPattern, from = start, inList = false) => {
 		if (matchAt(ALREADY_MASKED, text, start)) return;
+		if (matchAt(BLOCK_SCALAR, text, start))
+			blockEnd = Math.min(blockEnd, endOfLine(start));
 		const item = inList && matchAt(LIST_STRING, text, start);
 		if (!item) starts.push(start);
 		// The value of a label inside a masked value is masked already.
@@ -243,8 +245,6 @@ function scan({ text, gaps, hidden }) {
 		valueFrom = start;
 		valueEnd = structured ? endOfLine(start) : wordEnd;
 		ranges.push({ start, end: valueEnd });
-		if (BLOCK_SCALAR.test(word))
-			blockEnd = Math.min(blockEnd, endOfLine(start));
 	};
 
 	for (const { index, 0: token } of text.matchAll(TOKEN))
