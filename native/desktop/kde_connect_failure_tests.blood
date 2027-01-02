@@ -7,13 +7,14 @@ test "KDE Connect separates untouched, partial and plugin failures per device" {
         let home = temp.path()
         let base = "$home/.config/kdeconnect"
         let ready = kdeTestIni(kdeTestJson("{model-id}"), false)
+        let broken = "broken_personal_phone_abcdefghijklmnopqrstuvwxyz_abcdefghijklmnopqrstuvwxyz"
         let malformed = "[General]\ncommands=synthetic-secret\n"
         let invalidUtf8: Vec<u8> = [255]
         let duplicate = kdeTestIni("{\"first\":$KDE_TEST_OLD,\"second\":$KDE_TEST_OLD}", true)
-        let early = "[broken]\n[duplicate]\n[invalid-utf8]\n[exit_error]\n[missing_effect]\n"
+        let early = "[$broken]\n[duplicate]\n[invalid-utf8]\n[exit_error]\n[missing_effect]\n"
         let late = "[changed_but_unverified]\n[set_failed]\n[status_timed_out]\n[status_capped]\n[ready]\n[raced_ready]\n"
         kdeTestFixture("$base/trusted_devices", "${early}$late")?
-        kdeTestFixture(kdeTestCommands(home, "broken"), malformed)?
+        kdeTestFixture(kdeTestCommands(home, broken), malformed)?
         kdeTestFixture(kdeTestCommands(home, "duplicate"), duplicate)?
         kdeTestFixture(kdeTestCommands(home, "invalid-utf8"), invalidUtf8)?
         kdeTestFixture(kdeTestCommands(home, "set_failed"), ready)?
@@ -55,7 +56,7 @@ test "KDE Connect separates untouched, partial and plugin failures per device" {
 
         assert result.configured.is_empty()
         assert result.unchanged == ["ready", "raced_ready"]
-        assert result.failed == ["broken", "duplicate", "invalid-utf8", "exit_error", "missing_effect",
+        assert result.failed == [broken.clone(), "duplicate", "invalid-utf8", "exit_error", "missing_effect",
             "changed_but_unverified", "set_failed", "status_timed_out", "status_capped"]
         assert calls == [kdeTestQml("/fixture", "exit_error"), kdeTestQml("/fixture", "missing_effect"),
             kdeTestQml("/fixture", "changed_but_unverified"), kdeTestDbus("changed_but_unverified", true),
@@ -72,12 +73,13 @@ test "KDE Connect separates untouched, partial and plugin failures per device" {
                 else { "Screens Off is stored, but plugin enablement is not confirmed." }
             assert warnings[i].ends_with(recovery)
         }
+        assert warnings[0].contains("failed for $broken (KDE Connect commands config:")
         assert warnings[1].contains("multiple commands are named Screens Off")
         assert warnings[3].contains("KDE CommandsModel writer exited 65: Loading Qt module\nModule missing token=[REDACTED]")
         assert !warnings[3].contains("\x1b")
         assert warnings[8].contains("gdbus reply was too long to read fully")
         assert warnings[4].contains("KDE CommandsModel did not persist Screens Off")
-        assert std.sys.Fs.read_text(kdeTestCommands(home, "broken"))? == malformed
+        assert std.sys.Fs.read_text(kdeTestCommands(home, broken))? == malformed
         assert std.sys.Fs.read_text(kdeTestCommands(home, "duplicate"))? == duplicate
         assert std.sys.Fs.read(kdeTestCommands(home, "invalid-utf8"))? == invalidUtf8
         assert !std.sys.Fs.exists(kdeTestCommands(home, "missing_effect"))?
