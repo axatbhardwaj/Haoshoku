@@ -43,7 +43,7 @@ pub fn configureDiscordTheme(request: DiscordThemeRequest, info: str -> (), warn
     let clients: Vec<str> = []
     let skipped: Vec<str> = []
     let invalid: Option<str> = .None
-    let cssError: Option<std.sys.IoError> = .None
+    let firstError: Option<std.sys.IoError> = .None
     for client in [
         DiscordClient { name: "Vesktop", directory: "$config/vesktop" },
         DiscordClient { name: "Vencord", directory: "$config/Vencord" },
@@ -52,14 +52,16 @@ pub fn configureDiscordTheme(request: DiscordThemeRequest, info: str -> (), warn
             info("Skipping ${client.name} because its config directory does not exist.")
             continue
         }
-        deployDiscordCss(client, source, manifest.basename, info, warn) catch {
+        let settings = try {
+            deployDiscordCss(client, source, manifest.basename, info, warn)?
+            configureDiscordSettings("${client.directory}/settings/settings.json",
+                manifest.enabledThemes, client.name, backupDirectories, warn)?
+        } catch {
             std.sys.IoError { kind, path } => {
-                if cssError.is_none() { cssError = .Some(std.sys.io(kind, path)) }
+                if firstError.is_none() { firstError = .Some(std.sys.io(kind, path)) }
                 continue
             },
         }
-        let settings = configureDiscordSettings("${client.directory}/settings/settings.json",
-            manifest.enabledThemes, client.name, backupDirectories, warn)?
         match settings {
             .Invalid => { if invalid.is_none() { invalid = .Some(client.name.clone()) } },
             .Updated => clients.push(client.name.clone()),
@@ -67,7 +69,7 @@ pub fn configureDiscordTheme(request: DiscordThemeRequest, info: str -> (), warn
         }
     }
 
-    if cssError is .Some(error) { fail error }
+    if firstError is .Some(error) { fail error }
     if invalid is .Some(name) { return .SettingsInvalid(name) }
     if !skipped.is_empty() { return .ReadOnly(clients, skipped) }
     if clients.is_empty() {
@@ -97,6 +99,9 @@ priv fn deployDiscordCss(client: DiscordClient, source: str, basename: str, info
             if std.path.normalize(resolved) == source { return }
         }
         if existing.is_some() {
+            // A linked themes directory can expose the source entry itself.
+            if haoshoku_files.physicalSettingEntry(destination)? ==
+                haoshoku_files.physicalSettingEntry(source)? { return }
             let backups = "${client.directory}/theme-backups"
             std.sys.Fs.make_dir_all(backups)?
             let folder = reserveDiscordBackup(backups)?
