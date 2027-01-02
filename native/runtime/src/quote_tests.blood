@@ -1,21 +1,19 @@
 namespace haoshoku_runtime
 
-test "consumed outer quotes own inner fragments through the real closer or EOF" {
+// Consumed or unbalanced quotes never prove where the value ends, so
+// the line suffix and everything after it have to stay private.
+priv fn check_stop(input: str, label: str) {
+    check_mask("Report ready\n$input\nSYNTHLATER", "Report ready\n$label[REDACTED]$MASK_NOTICE")
+}
+
+test "consumed outer quotes withhold through every inner fragment and closer" {
     for q in ["'", "\""] {
         for inner in [q.clone(), "\\$q", "'", "\""] {
             for close in [q.clone(), "\\$q"] {
-                for start in ["token=", "token=abc", "--password ", "Bearer "] {
+                for (label, lead) in [("token=", ""), ("token=", "abc"), ("--password ", ""), ("Bearer ", "")] {
                     for escape in ["", "\\"] {
-                        let value = "$escape\x1bO$q${inner}é$inner private$close"
                         for suffix in ["", " keep"] {
-                            let safe = redactLog("$start$value$suffix")
-                            // A lone escaped delimiter cannot close a plain outer field.
-                            if escape.is_empty() && close != q && !suffix.is_empty() {
-                                assert safe.ends_with("[REDACTED]")
-                                assert redactLog("$start$value$suffix\nretry").ends_with("[REDACTED]\nretry")
-                            } else {
-                                assert safe.ends_with("[REDACTED]$suffix")
-                            }
+                            check_stop("$label$lead$escape\x1bO$q${inner}é$inner SYNTHALPHA$close$suffix", label)
                         }
                     }
                 }
@@ -24,74 +22,64 @@ test "consumed outer quotes own inner fragments through the real closer or EOF" 
     }
 }
 
-test "an incomplete outer claim survives a paired claim at the same offset" {
-    for value in ["\x1bO\"\x1bO'a' private", "\x1bO'\x1bO\"a\" private"] {
-        assert redactLog("token=$value") == "token=[REDACTED]"
-        assert redactLog("Bearer $value\nretry") == "Bearer [REDACTED]\nretry"
+test "consumed openers of both kinds at one offset withhold the value" {
+    for value in ["\x1bO\"\x1bO'a' SYNTHALPHA", "\x1bO'\x1bO\"a\" SYNTHALPHA"] {
+        for label in ["token=", "Bearer "] { check_stop("$label$value", label) }
     }
 }
 
-test "edits inside JSON escapes retain the pending backslash" {
+test "edits inside JSON escapes withhold the remaining arguments" {
     for edit in ["\x07", "\x00", "\x08", "\x7f", "\u{0085}", "\x1b[2K", "\x1bO\\", ""] {
         for key in ["--token", "--password"] {
-            let input = "[\"$key\",\"ab\\$edit\"private\nsecret\",\"keep\"]"
-            assert redactLog(input) == "[\"$key\",\"[REDACTED]\",\"keep\"]"
+            check_stop("[\"$key\",\"ab\\$edit\"SYNTHALPHA\nSYNTHBETA\",\"keep\"]", "[\"$key\",")
         }
     }
 }
 
-test "optional backslashes preserve both parities without a depth limit" {
+test "consumed backslashes withhold at any depth" {
     let slashes = ""
     for i in 0..9 {
         slashes.push("\x1bO\\")
-        let s = "[\"--token\",\"$i$slashes\"private\",\"keep\"]"
-        assert redactLog(s) == r#"["--token","[REDACTED]","keep"]"#
-    }
-}
-
-test "optional escape parity inside a consumed field cannot expose the tail" {
-    for q in ["'", "\""] {
-        let edits = ""
-        for i in 0..7 {
-            edits.push("\x1bO\\")
+        check_stop("[\"--token\",\"$i$slashes\"SYNTHALPHA\",\"keep\"]", "[\"--token\",")
+        for q in ["'", "\""] {
             for slash in ["", "\\"] {
-                let s = "token=\x1bO${q}a$i$slash$edits$q private$q keep"
-                assert redactLog(s) == "token=[REDACTED] keep"
+                check_stop("token=\x1bO${q}a$i$slash$slashes$q SYNTHALPHA$q keep", "token=")
             }
         }
     }
 }
 
-test "renaming words never changes whether the outer field is unresolved" {
+test "the words between quotes never change what is withheld" {
     for q in ["'", "\""] {
         for word in ["word", "試", "sample phrase"] {
             for tail in ["next", "other text"] {
-                let v = "\x1bO$q${q}a$q $word\\$q $tail"
-                assert redactLog("token=$v\nretry") == "token=[REDACTED]\nretry"
+                check_stop("token=\x1bO$q${q}a$q $word SYNTHALPHA\\$q $tail", "token=")
             }
         }
-        assert redactLog("Bearer \x1bO$q$q private\nretry") == "Bearer [REDACTED]\nretry"
-        assert redactLog("token=\x1bO${q}a\\$q private\\$q keep") == "token=[REDACTED] keep"
+        check_stop("Bearer \x1bO$q$q SYNTHALPHA", "Bearer ")
+        check_stop("token=\x1bO${q}a\\$q SYNTHALPHA\\$q keep", "token=")
     }
 }
 
-test "optional escapes preserve inner and outer delimiter roles" {
+test "only a plain escaped double quote keeps the next line" {
     for q in ["'", "\""] {
         for slash in ["\\", "\x1bO\\", "\x1b[31\\"] {
             for open in [q.clone(), "\x1bO$q"] {
-                assert redactLog("token=${open}a$slash$q private$q keep") == "token=[REDACTED] keep"
-                assert redactLog("token=${open}a$slash$q private\nnext") == "token=[REDACTED]\nnext"
+                if slash == "\\" && open == "\"" {
+                    check_mask("token=${open}a$slash$q SYNTHALPHA$q keep\nReady", "token=[REDACTED]\nReady")
+                } else { check_stop("token=${open}a$slash$q SYNTHALPHA$q keep", "token=") }
+                check_stop("token=${open}a$slash$q SYNTHALPHA", "token=")
             }
             for body in ["${q}a$slash$q b$q", "${q}a$q b$slash$q", "\\${q}a\\$q b$slash$q"] {
-                assert redactLog("token=\x1bO$q$body private$q keep") == "token=[REDACTED] keep"
+                check_stop("token=\x1bO$q$body SYNTHALPHA$q keep", "token=")
             }
         }
     }
 }
 
-test "a completed mixed fragment can extend a shorter consumed claim" {
+test "mixed fragments after a consumed opener withhold the value" {
     for edit in ["", "\x1bO"] {
-        assert redactLog("token=\x1bO\"a$edit'b\" private' keep") == "token=[REDACTED] keep"
-        assert redactLog("token=\x1bO'a$edit\"b' private\" keep") == "token=[REDACTED] keep"
+        check_stop("token=\x1bO\"a$edit'b\" SYNTHALPHA' keep", "token=")
+        check_stop("token=\x1bO'a$edit\"b' SYNTHALPHA\" keep", "token=")
     }
 }
