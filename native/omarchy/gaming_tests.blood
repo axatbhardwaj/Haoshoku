@@ -1,0 +1,456 @@
+namespace haoshoku_omarchy
+
+test "gaming Lua inserts the enabled autostarts after the Steam comment in order" {
+    let source = b"-- Steam lives in special:steam\no.rebind()"
+    let steam = haoshoku_shared.STEAM_AUTOSTART_LINE
+    let omakade = haoshoku_shared.OMAKADE_AUTOSTART_LINE
+    let expected = std.bytes.of_str("-- Steam lives in special:steam\n$steam\n$omakade\no.rebind()")
+    let policy = GamingPolicy { omakadeAutostart: true }
+    assert applyGamingAutostartToText(source, policy) == expected
+}
+
+priv const GAMING_DEFAULT_JSON: str = "{\n  \"steamAutostart\": true,\n  \"omakadeAutostart\": false\n}\n"
+
+priv fn gamingTestWrite(request: GamingFileRequest,
+    edit: haoshoku_files.SettingInput -> Option<Vec<u8>>) -> haoshoku_files.SettingResult
+    needs { std.sys.Fs, std.sys.Clock } {
+    haoshoku_files.updateSetting(request.path, haoshoku_files.SettingOptions {
+        backup: request.backup, freshMode: request.freshMode, modeCeiling: request.modeCeiling,
+    }, edit) catch {
+        std.sys.IoError { kind, path } => .WriteFailed { target: path, backup: .None, kind: kind },
+    }
+}
+
+priv fn gamingTestConfig(home: str) -> str { "$home/.config/haoshoku/gaming.json" }
+
+test "gaming config creates the default policy with private permissions" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close()?
+        let home = temp.path()
+        assert ensureGamingConfig(home, gamingTestWrite, { _ => () })
+        let path = gamingTestConfig(home)
+        assert std.sys.Fs.read_text(path)? == GAMING_DEFAULT_JSON
+        assert haoshoku_files.settingMode(std.sys.Fs.lstat(path)?) == 0o600
+    }
+}
+
+priv fn gamingTestOverlay(home: str) -> str { "$home/.config/hypr/haoshoku/workspaces.lua" }
+
+priv fn gamingFixture(path: str, bytes: Vec<u8>, mode: u32) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(haoshoku_files.settingParent(path)?)?
+    std.sys.Fs.write(path, bytes)?
+    backupFixtureMode(path, mode)?
+}
+
+test "gaming config keeps unknown JSON bytes and updates the last escaped key" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close()?
+        let home = temp.path()
+        let path = gamingTestConfig(home)
+        let source = r#"  { "owner" : { "note":"\u0061", "numbers" : [1e+07,-0,1e400] }, "steamAutostart":"ignored", "steam\u0041utostart" : true   }   "#
+        gamingFixture(path, std.bytes.of_str(source), 0o600)?
+        assert setGamingConfig(home, .Steam(false), gamingTestWrite, { _ => () })
+        let expected = r#"  { "owner" : { "note":"\u0061", "numbers" : [1e+07,-0,1e400] }, "steamAutostart":"ignored", "steam\u0041utostart" : false,"omakadeAutostart":false   }   "#
+        assert std.sys.Fs.read_text(path)? == expected
+        let policy = readGamingConfig(home, { _ => assert false }) ?? GamingPolicy {}
+        assert !policy.steamAutostart && !policy.omakadeAutostart
+        assert setGamingConfig(home, .Omakade(true), gamingTestWrite, { _ => () })
+        assert std.sys.Fs.read_text(path)? == expected.replace("\"omakadeAutostart\":false", "\"omakadeAutostart\":true")
+    }
+}
+
+test "gaming config changes the first boolean without changing the later fields or comma spacing" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close()?
+        let home = temp.path()
+        let path = gamingTestConfig(home)
+        let spaced = r#"{ "steamAutostart" : true  , "omakadeAutostart" : false }"#
+        for source in [GAMING_DEFAULT_JSON, spaced] {
+            gamingFixture(path, std.bytes.of_str(source), 0o600)?
+            assert setGamingConfig(home, .Steam(false), gamingTestWrite, { _ => () })
+            assert std.sys.Fs.read_text(path)? == source.replace("true", "false")
+        }
+    }
+}
+
+test "gaming config fixes a wide mode without changing bytes and a rerun keeps the inode" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close()?
+        let home = temp.path()
+        let path = gamingTestConfig(home)
+        let bytes = std.bytes.of_str(GAMING_DEFAULT_JSON)
+        gamingFixture(path, bytes, 0o644)?
+        assert setGamingConfig(home, .Steam(true), gamingTestWrite, { _ => () })
+        assert std.sys.Fs.read(path)? == bytes
+        let repaired = std.sys.Fs.lstat(path)?
+        assert haoshoku_files.settingMode(repaired) == 0o600
+        assert ensureGamingConfig(home, gamingTestWrite, { _ => assert false })
+        assert std.sys.Fs.lstat(path)?.inode == repaired.inode
+        assert std.sys.Fs.list(haoshoku_files.settingParent(path)?)?.len() == 1
+    }
+}
+
+test "gaming config skips a requested edit to a read-only file and accepts a no-op" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close()?
+        let home = temp.path()
+        let path = gamingTestConfig(home)
+        let bytes = std.bytes.of_str(GAMING_DEFAULT_JSON)
+        gamingFixture(path, bytes, 0o400)?
+        let before = std.sys.Fs.lstat(path)?
+        assert ensureGamingConfig(home, gamingTestWrite, { _ => assert false })
+        let notices: Vec<str> = []
+        assert !setGamingConfig(home, .Steam(false), gamingTestWrite, { message => notices.push(message.clone()) })
+        assert std.sys.Fs.read(path)? == bytes && std.sys.Fs.lstat(path)? == before
+        assert notices.len() == 1 && notices[0].contains(path) && notices[0].contains("read-only")
+        assert std.sys.Fs.list(haoshoku_files.settingParent(path)?)?.len() == 1
+    }
+}
+
+test "gaming config leaves a complete read-only policy with wide permissions untouched" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close()?
+        let home = temp.path()
+        let path = gamingTestConfig(home)
+        let bytes = std.bytes.of_str(GAMING_DEFAULT_JSON)
+        gamingFixture(path, bytes, 0o444)?
+        let before = std.sys.Fs.lstat(path)?
+        let notices: Vec<str> = []
+        assert !ensureGamingConfig(home, gamingTestWrite, { message => notices.push(message.clone()) })
+        assert std.sys.Fs.read(path)? == bytes && std.sys.Fs.lstat(path)? == before
+        assert notices.len() == 1 && notices[0].contains(path) && notices[0].contains("read-only")
+        assert std.sys.Fs.list(haoshoku_files.settingParent(path)?)?.len() == 1
+    }
+}
+
+test "gaming sync leaves the Lua file and its folder alone when the folder is closed" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close()?
+        let home = temp.path()
+        let path = gamingTestOverlay(home)
+        let folder = haoshoku_files.settingParent(path)?
+        let bytes = std.bytes.of_str("-- Haoshoku workspaces\nreturn M\n")
+        gamingFixture(path, bytes, 0o600)?
+        backupFixtureMode(folder, 0o500)?
+        defer backupFixtureMode(folder, 0o700)?
+        let notices: Vec<str> = []
+        let result = syncDeployedGamingAutostart(home, gamingTestWrite, { message => notices.push(message.clone()) })
+        assert !result.ok && result.skipped && !result.changed
+        assert std.sys.Fs.read(path)? == bytes && std.sys.Fs.list(folder)?.len() == 1
+        assert notices.len() == 1 && notices[0].contains(folder)
+    }
+}
+
+test "gaming config refuses bad JSON and sync leaves the deployed overlay alone" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close()?
+        let home = temp.path()
+        let path = gamingTestConfig(home)
+        let overlay = gamingTestOverlay(home)
+        gamingFixture(overlay, std.bytes.of_str("return M\n"), 0o600)?
+        let deep = "{\"unknown\":"
+        for _ in 0..129 { deep.push("[") }
+        deep.push("0")
+        for _ in 0..129 { deep.push("]") }
+        deep.push("}")
+        let invalid: Vec<Vec<u8>> = [
+            [255u8, 254u8],
+            std.bytes.of_str("{"),
+            std.bytes.of_str("{\"unknown\":1,}"),
+            std.bytes.of_str("{} {}"),
+            std.bytes.of_str("[]"),
+            std.bytes.of_str(r#"{"steamAutostart":true,"steam\u0041utostart":"yes"}"#),
+            std.bytes.of_str(deep),
+        ]
+        for bytes in invalid {
+            gamingFixture(path, bytes, 0o644)?
+            let before = std.sys.Fs.lstat(path)?
+            let warnings: Vec<str> = []
+            let result = syncDeployedGamingAutostart(home, gamingTestWrite, { message => warnings.push(message.clone()) })
+            assert !result.ok && result.skipped && !result.changed
+            assert !ensureGamingConfig(home, gamingTestWrite, { message => warnings.push(message.clone()) })
+            assert warnings.len() == 2 && warnings[0].contains(path) && warnings[1].contains(path)
+            assert std.sys.Fs.read(path)? == bytes && std.sys.Fs.lstat(path)? == before
+            assert std.sys.Fs.read_text(overlay)? == "return M\n"
+            assert std.sys.Fs.list(haoshoku_files.settingParent(overlay)?)?.len() == 1
+        }
+    }
+}
+
+test "gaming Lua migrates legacy runs and keeps CRLF and non-UTF-8 comment bytes" {
+    let source = std.bytes.of_str("  $KDECONNECT_AUTOSTART\r\n\t$LEGACY_OMAKADE_AUTOSTART_LINE \r\n-- ")
+    source.push(255u8)
+    source.push(13u8)
+    source.push(10u8)
+    let omakade = haoshoku_shared.OMAKADE_AUTOSTART_LINE
+    let expected = std.bytes.of_str("  $KDECONNECT_AUTOSTART\r\n$omakade\r\n-- ")
+    expected.push(255u8)
+    expected.push(13u8)
+    expected.push(10u8)
+    let policy = GamingPolicy { steamAutostart: false, omakadeAutostart: true }
+    let patched = applyGamingAutostartToText(source, policy)
+    assert patched == expected
+    assert applyGamingAutostartToText(patched, policy) == expected
+}
+
+test "gaming Lua falls back to the end and preserves an unterminated last line" {
+    let steam = haoshoku_shared.STEAM_AUTOSTART_LINE
+    let source = std.bytes.of_str("local config = {}\rreturn config")
+    assert applyGamingAutostartToText(source, GamingPolicy {}) == std.bytes.of_str("local config = {}\nreturn config\n$steam")
+    assert applyGamingAutostartToText(std.bytes.of_str(steam), GamingPolicy { steamAutostart: false }).is_empty()
+}
+
+test "gaming Lua leaves the shipped overlay unchanged by default" {
+    provide { std.sys.Host } {
+        let shipped = std.sys.Fs.read("../configs/omarchy/haoshoku/workspaces.lua") catch {
+            // The native CI archive omits configs. Use the shipped autostart section there.
+            std.sys.IoError { kind, path } => {
+                if kind != .NotFound { fail std.sys.io(kind, path) }
+                let steam = haoshoku_shared.STEAM_AUTOSTART_LINE
+                std.bytes.of_str("-- Haoshoku workspaces for Omarchy 4.6\n$KDECONNECT_AUTOSTART\n-- Steam lives in special:steam\n$steam\no.launch_on_start(T3_LAUNCH)\n")
+            },
+        }
+        assert isOwnWorkspacesLua(shipped)
+        assert applyGamingAutostartToText(shipped, GamingPolicy {}) == shipped
+    }
+}
+
+test "gaming sync skips an absent or dangling overlay without making a file" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close()?
+        let home = temp.path()
+        let path = gamingTestOverlay(home)
+        let folder = haoshoku_files.settingParent(path)?
+        let absent = syncDeployedGamingAutostart(home, gamingTestWrite, { _ => assert false })
+        assert absent.ok && absent.skipped && !absent.changed
+        std.sys.Fs.make_dir_all(folder)?
+        std.sys.Fs.symlink("missing.lua", path)?
+        let dangling = syncDeployedGamingAutostart(home, gamingTestWrite, { _ => assert false })
+        assert dangling.ok && dangling.skipped && !dangling.changed
+        assert std.sys.Fs.read_link(path)? == "missing.lua" && std.sys.Fs.list(folder)?.len() == 1
+        std.sys.Fs.remove(path)?
+        std.sys.Fs.symlink("missing-folder/target.lua", path)?
+        let missingFolder = syncDeployedGamingAutostart(home, gamingTestWrite, { _ => assert false })
+        assert missingFolder.ok && missingFolder.skipped && !missingFolder.changed
+        assert std.sys.Fs.read_link(path)? == "missing-folder/target.lua" && std.sys.Fs.list(folder)?.len() == 1
+    }
+}
+
+test "gaming sync preserves old hard-link bytes and reports the real backup only on change" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close()?
+        let home = temp.path()
+        let path = gamingTestOverlay(home)
+        let folder = haoshoku_files.settingParent(path)?
+        let alias = "$folder/alias.lua"
+        let bytes = std.bytes.of_str("-- Haoshoku workspace behavior for Omarchy.\nreturn M\n")
+        gamingFixture(path, bytes, 0o640)?
+        std.sys.Fs.link_os(std.path.OsPath.from_str(path), std.path.OsPath.from_str(alias))?
+        let original = std.sys.Fs.lstat(alias)?
+        let messages: Vec<str> = []
+        let result = syncDeployedGamingAutostart(home, gamingTestWrite, { message => messages.push(message.clone()) })
+        assert result.ok && result.changed && !result.skipped
+        let deployed = std.sys.Fs.lstat(path)?
+        assert deployed.inode != original.inode && haoshoku_files.settingMode(deployed) == 0o640
+        assert std.sys.Fs.lstat(alias)?.inode == original.inode && std.sys.Fs.read(alias)? == bytes
+        let saved = for entry in std.sys.Fs.list(folder)? {
+            if entry.name.starts_with("workspaces.lua.bak.") { break "$folder/${entry.name}" }
+        } else { "" }
+        assert !saved.is_empty() && std.sys.Fs.read(saved)? == bytes
+        assert haoshoku_files.settingMode(std.sys.Fs.lstat(saved)?) == 0o640
+        assert messages[0].contains(path) && messages[0].contains(saved) && messages[2].contains("hard links")
+        assert std.sys.Fs.read(path)? == applyGamingAutostartToText(bytes, GamingPolicy {})
+        let count = std.sys.Fs.list(folder)?.len()
+        let rerun = syncDeployedGamingAutostart(home, gamingTestWrite, { _ => assert false })
+        assert rerun.ok && !rerun.changed && !rerun.skipped
+        assert std.sys.Fs.lstat(path)?.inode == deployed.inode && std.sys.Fs.list(folder)?.len() == count
+    }
+}
+
+test "gaming keeps a concurrent same-size policy edit found by the shared writer" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close()?
+        let home = temp.path()
+        let path = gamingTestConfig(home)
+        let original = std.bytes.of_str(r#"{"owner":"old"}"#)
+        let concurrent = std.bytes.of_str(r#"{"owner":"new"}"#)
+        gamingFixture(path, original, 0o600)?
+        let messages: Vec<str> = []
+        let ok = ensureGamingConfig(home, { request, edit =>
+            gamingTestWrite(request, { input =>
+                let planned = runGamingTestEdit(input, edit)
+                std.sys.Fs.write(path, concurrent) catch { _ => assert false }
+                planned
+            })
+        }, { message => messages.push(message.clone()) })
+        assert !ok && std.sys.Fs.read(path)? == concurrent
+        assert messages.len() == 1 && messages[0].contains(path) && messages[0].contains("changed during setup")
+        assert std.sys.Fs.list(haoshoku_files.settingParent(path)?)?.len() == 1
+    }
+}
+
+priv fn runGamingTestEdit(input: haoshoku_files.SettingInput,
+    edit: haoshoku_files.SettingInput -> Option<Vec<u8>>) -> Option<Vec<u8>> {
+    edit(input)
+}
+
+priv fn gamingSeamInput(target: str, source: str, mode: u32, kind: haoshoku_files.SettingKind, linked: bool)
+    -> haoshoku_files.SettingInput {
+    haoshoku_files.SettingInput {
+        location: haoshoku_files.SettingLocation { kind, target: target.clone(), fileId: .None, mode: .Some(mode), isLink: linked },
+        before: std.bytes.of_str(source),
+    }
+}
+
+test "gaming Lua requests link replacement, names the target and backup, and recognizes read-only ownership" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close()?
+        let home = temp.path()
+        let path = gamingTestOverlay(home)
+        let target = "$home/actual workspace.lua"
+        let saved = "$path.bak.42.1"
+        std.sys.Fs.make_dir_all(haoshoku_files.settingParent(path)?)?
+        for owned in [false, true] {
+            let notices: Vec<str> = []
+            let header = if owned { "-- Haoshoku workspaces for Omarchy 4.6" } else { "-- Custom config" }
+            let source = "$header\nreturn M\n"
+            assert isOwnWorkspacesLua(std.bytes.of_str(source)) == owned
+            let sync = syncDeployedGamingAutostart(home, { request, edit =>
+                assert request.path == path && request.replaceLink && request.readOnly == .ReplaceOwnWorkspaces
+                assert request.backup is .Versioned && request.freshMode == 0o666 && request.modeCeiling.is_none()
+                let result = runGamingTestEdit(gamingSeamInput(target, source, 0o400, .Live, true), edit)
+                if !owned { assert result.is_none(); return .Unchanged }
+                assert result.is_some()
+                .Written { target: target.clone(), backup: .Some(saved.clone()), splitHardLinks: false }
+            }, { message => notices.push(message.clone()) })
+            assert sync.ok == owned && sync.changed == owned && sync.skipped != owned
+            assert notices[0].contains(path) && notices[0].contains(target)
+            if owned {
+                assert notices.len() == 2 && notices[0].contains(saved)
+                assert !notices[1].contains("hard links")
+            } else {
+                assert notices.len() == 1 && notices[0].contains("read-only")
+            }
+        }
+        assert isOwnWorkspacesLua(b"-- Haoshoku workspace behavior for Omarchy.")
+        assert !isOwnWorkspacesLua(b"\n-- Haoshoku workspace behavior for Omarchy.")
+    }
+}
+
+test "gaming Lua requires ownership when file access denies writes despite writable mode bits" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close()?
+        let home = temp.path()
+        let path = gamingTestOverlay(home)
+        let target = "$home/target.lua"
+        std.sys.Fs.make_dir_all(haoshoku_files.settingParent(path)?)?
+        for owned in [false, true] {
+            let header = if owned { "-- Haoshoku workspaces for Omarchy 4.6" } else { "-- Custom config" }
+            let source = "$header\nreturn M\n"
+            let published: Option<Vec<u8>> = .None
+            let notices: Vec<str> = []
+            let sync = syncDeployedGamingAutostart(home, { request, edit =>
+                let input = gamingSeamInput(target, source, 0o644, .Live, true)
+                let .Some(after) = runGamingTestEdit(input, edit) else { return .Unchanged }
+                // Model a file whose ownership or ACL denies writes with these mode bits.
+                if !allowGamingReadOnly(request.readOnly, input.before) {
+                    return .Denied { target: .Some(target.clone()) }
+                }
+                published = .Some(after)
+                .Written { target: target.clone(), backup: .None, splitHardLinks: false }
+            }, { message => notices.push(message.clone()) })
+            assert sync.ok == owned && sync.changed == owned && sync.skipped != owned
+            if owned {
+                let expected = "$source${haoshoku_shared.STEAM_AUTOSTART_LINE}\n"
+                assert published == .Some(std.bytes.of_str(expected))
+            } else {
+                assert published.is_none()
+                assert notices.len() == 1 && notices[0].contains(path) && notices[0].contains(target)
+            }
+        }
+    }
+}
+
+test "gaming JSON requests private link replacement with no read-only override" {
+    assert !allowGamingReadOnly(.Refuse, b"-- Haoshoku workspace\n")
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close()?
+        let home = temp.path()
+        let path = gamingTestConfig(home)
+        let target = "$home/old settings"
+        let ok = ensureGamingConfig(home, { request, edit =>
+            assert request.path == path && request.replaceLink && request.readOnly == .Refuse
+            assert request.backup is .None && request.freshMode == 0o600 && request.modeCeiling == .Some(0o600)
+            let planned = runGamingTestEdit(gamingSeamInput(target, "", 0o600, .MissingTarget, true), edit)
+            assert planned == .Some(std.bytes.of_str(GAMING_DEFAULT_JSON))
+            .Written { target: target.clone(), backup: .None, splitHardLinks: false }
+        }, { message => assert message.contains(path) && message.contains(target) })
+        assert ok
+    }
+}
+
+test "gaming sync reports unreadable policy or workspace bytes and only skips that step" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close()?
+        let home = temp.path()
+        let config = gamingTestConfig(home)
+        let overlay = gamingTestOverlay(home)
+        gamingFixture(config, std.bytes.of_str(GAMING_DEFAULT_JSON), 0o600)?
+        let configFd = std.sys.Fs.open(config, .Read)?
+        defer std.sys.Fs.close(move configFd)?
+        std.sys.set_file_mode(configFd, 0o000)?
+        let bytes = std.bytes.of_str("-- Haoshoku workspaces\nreturn M\n")
+        gamingFixture(overlay, bytes, 0o600)?
+        let notices: Vec<str> = []
+        let rejectedPolicy = syncDeployedGamingAutostart(home, { _, _ => assert false; .Unchanged },
+            { message => notices.push(message.clone()) })
+        assert !rejectedPolicy.ok && rejectedPolicy.skipped && !rejectedPolicy.changed
+        assert notices.len() == 1 && notices[0].contains(config)
+
+        std.sys.set_file_mode(configFd, 0o600)?
+        let fd = std.sys.Fs.open(overlay, .Read)?
+        defer std.sys.Fs.close(move fd)?
+        std.sys.set_file_mode(fd, 0o000)?
+        let rejectedOverlay = syncDeployedGamingAutostart(home, gamingTestWrite, { message => notices.push(message.clone()) })
+        std.sys.set_file_mode(fd, 0o600)?
+        assert !rejectedOverlay.ok && rejectedOverlay.skipped && !rejectedOverlay.changed
+        assert notices.len() == 2 && notices[1].contains(overlay)
+        assert std.sys.Fs.read(overlay)? == bytes && std.sys.Fs.list(haoshoku_files.settingParent(overlay)?)?.len() == 1
+    }
+}
+
+test "gaming sync reports the retained backup if shared publication fails" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close()?
+        let home = temp.path()
+        let path = gamingTestOverlay(home)
+        let target = "$home/target.lua"
+        let saved = "$path.bak.42"
+        std.sys.Fs.make_dir_all(haoshoku_files.settingParent(path)?)?
+        let notices: Vec<str> = []
+        let result = syncDeployedGamingAutostart(home, { _, edit =>
+            let plan = runGamingTestEdit(gamingSeamInput(target, "return M\n", 0o600, .Live, true), edit)
+            assert plan.is_some()
+            .WriteFailed { target: target.clone(), backup: .Some(saved.clone()), kind: .Denied }
+        }, { message => notices.push(message.clone()) })
+        assert !result.ok && result.skipped && !result.changed
+        assert notices.len() == 2 && notices[0].contains(path) && notices[0].contains(target) && notices[0].contains(saved)
+        assert notices[1].contains(path) && notices[1].contains(target)
+    }
+}
