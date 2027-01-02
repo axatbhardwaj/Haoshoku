@@ -1,0 +1,14 @@
+namespace haoshoku_server
+
+pub enum ExecutorPreflightResult {
+    Ok,
+    Exposed(str),
+    Conflict(str),
+    TimedOut(str),
+}
+
+pub fn preflightExecutorRuntime(_dir: str, _digest: Option<str>,
+    _runner: (Vec<str>, haoshoku_runtime.Options) -> haoshoku_runtime.Outcome)
+    -> ExecutorPreflightResult {
+    .Conflict("not implemented")
+}
