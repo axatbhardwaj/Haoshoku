@@ -1,0 +1,110 @@
+namespace haoshoku_omarchy
+
+priv fn barDeployFileWithMode(path: str, text: str, mode: u32) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 0o600)?
+    defer std.sys.Fs.close(move fd)?
+    std.sys.Fs.write_all(fd, text)?
+    std.sys.set_file_mode(fd, mode)?
+}
+
+test "bar deployment attempts put and set for absent, dangling, looping and inaccessible shell paths" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let root = tmp.path()
+        let opts = barDeployFixture(root)?
+        std.sys.Fs.symlink("missing-target", "$root/dangling")?
+        std.sys.Fs.symlink("loop", "$root/loop")?
+        let closed = "$root/closed"
+        std.sys.Fs.create_dir(closed)?
+        std.sys.write_text("$closed/shell.json", DEPLOY_CLOCK_SHELL)?
+        let folder = std.sys.Fs.open(closed, .Read)?
+        defer std.sys.Fs.close(move folder)?
+        std.sys.set_file_mode(folder, 0o600)?
+        defer std.sys.set_file_mode(folder, 0o700)?
+        for name in ["missing", "dangling", "loop", "closed/shell.json"] {
+            let options = opts.clone()
+            options.liveShellPath = "$root/$name"
+            options.readbackTimeoutMs = 3
+            options.readbackIntervalMs = 2
+            let trace = BarDeployTrace {}
+            let result = traceBarDeploy(options, mut trace, barDeployFixtureRunner)
+            assert trace.calls == [DEPLOY_LIST, DEPLOY_PUT, DEPLOY_SET]
+            assert trace.sleeps == [2, 2] && trace.successes.is_empty()
+            assert result.status is .Refused && result.changed && result.partial
+            assert result.commands == [DEPLOY_PUT, DEPLOY_SET]
+            assert result.failed.is_empty()
+            assert result.unconverged == ["widget omarchy.clock", "setting omarchy.clock.format"]
+            assert trace.warnings == [result.message.clone()]
+            assert readLiveBar(options.liveShellPath) is .MissingShell
+        }
+        assert !std.sys.Fs.exists("$root/missing-target")?
+        assert std.sys.Fs.lstat("$root/dangling")?.kind is .Symlink
+        assert std.sys.Fs.lstat("$root/loop")?.kind is .Symlink
+        assert std.sys.Fs.lstat(closed)?.mode.to_u32() & 0o777 == 0o600
+        std.sys.set_file_mode(folder, 0o700)?
+        assert std.sys.Fs.read_text("$closed/shell.json")? == DEPLOY_CLOCK_SHELL
+    }
+}
+
+test "bar deployment refuses reachable unreadable or malformed shells before any mutating argv" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let root = tmp.path()
+        let opts = barDeployFixture(root)?
+        std.sys.Fs.create_dir("$root/folder")?
+        std.sys.write_text("$root/corrupt", "{ private-marker")?
+        std.sys.write_text("$root/version", r#"{"version":2}"#)?
+        barDeployFileWithMode("$root/unreadable", DEPLOY_CLOCK_SHELL, 0)?
+        for name in ["folder", "corrupt", "version", "unreadable"] {
+            let options = opts.clone()
+            options.liveShellPath = "$root/$name"
+            let before = std.sys.Fs.lstat(options.liveShellPath)?
+            let trace = BarDeployTrace {}
+            let result = traceBarDeploy(options, mut trace, barDeployFixtureRunner)
+            assert result.status is .Refused && !result.changed && !result.partial
+            assert trace.calls == [DEPLOY_LIST] && trace.sleeps.is_empty() && trace.successes.is_empty()
+            assert result.message.contains("unusable") && !result.message.contains("private-marker")
+            assert trace.warnings == [result.message.clone()]
+            let after = std.sys.Fs.lstat(options.liveShellPath)?
+            assert before.inode == after.inode && before.mode == after.mode && before.len == after.len
+        }
+    }
+}
+
+test "bar deployment reads through a working link and leaves its read-only target untouched" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let root = tmp.path()
+        let options = barDeployFixture(root)?
+        options.readbackTimeoutMs = 1
+        let target = "$root/target.json"
+        barDeployFileWithMode(target, DEPLOY_STALE_SHELL, 0o400)?
+        std.sys.Fs.symlink("target.json", options.liveShellPath)?
+        let trace = BarDeployTrace {}
+        let result = traceBarDeploy(options, mut trace, barDeployFixtureRunner)
+        assert trace.calls == [DEPLOY_LIST, DEPLOY_SET] && trace.sleeps == [250]
+        assert result.status is .Refused && result.changed && result.partial
+        assert result.unconverged == ["setting omarchy.clock.format"]
+        assert std.sys.Fs.lstat(options.liveShellPath)?.kind is .Symlink
+        assert std.sys.Fs.lstat(target)?.mode.to_u32() & 0o777 == 0o400
+        assert std.sys.Fs.read_text(target)? == DEPLOY_STALE_SHELL
+    }
+}
+
+test "bar deployment with an absent bar uses stock defaults and makes actual attempts" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let options = barDeployFixture(tmp.path())?
+        options.readbackTimeoutMs = 0
+        std.sys.write_text(options.liveShellPath, r#"{"bar":null}"#)?
+        let trace = BarDeployTrace {}
+        let result = traceBarDeploy(options, mut trace, barDeployFixtureRunner)
+        assert result.status is .Refused && result.changed && result.partial
+        assert trace.calls == [DEPLOY_LIST, DEPLOY_PUT, DEPLOY_SET] && trace.sleeps == [250]
+        assert std.sys.Fs.read_text(options.liveShellPath)? == r#"{"bar":null}"#
+    }
+}
