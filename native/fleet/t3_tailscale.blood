@@ -22,6 +22,14 @@ priv fn t3OptionalText(doc: std.json.Value, key: str) -> Option<str> {
 
 pub fn ensureTailscaleOperator(user: str, retryFlag: str, env: Vec<str>,
     runner: (Vec<str>, haoshoku_runtime.Options) -> haoshoku_runtime.Outcome, warn: str -> ()) -> bool {
+    let safe = !user.is_empty() && !user.starts_with("-")
+    for c in user.chars() {
+        if c < 0x20 || (c >= 0x7f && c <= 0x9f) || std.text.is_whitespace(c) || c == 0xfeff { safe = false; break }
+    }
+    if !safe {
+        warn("Tailscale operator configuration requires a valid user name.")
+        return false
+    }
     let opts = t3ProbeOptions(env)
     let prefs: Vec<str> = ["tailscale", "debug", "prefs"]
     let operator = "--operator=$user"
@@ -118,7 +126,11 @@ priv fn t3ProxyTarget(target: str) -> Option<bool> {
     let split = target.find("://") ?? target.len()
     let address = if split < t3AuthorityEnd(target) { target[split + 3..target.len()].clone() } else { target.clone() }
     let (host, port) = t3Authority(address[0..t3AuthorityEnd(address)]) ?? return .None
-    .Some(port == 3773 && (t3Loopback(host) || host == "localhost" || host == "" || host == "0.0.0.0" || host == "::"))
+    if port != 3773 { return .Some(false) }
+    let ip = host.strip_prefix("::ffff:") ?? host.clone()
+    let name = host.strip_suffix(".") ?? host.clone()
+    if t3Loopback(ip) || ip == "0.0.0.0" || ip == "::" || ip.is_empty() ||
+        name == "localhost" || name.ends_with(".localhost") { .Some(true) } else { .None }
 }
 
 priv fn t3Map(doc: std.json.Value, key: str) -> Option<std.json.Value> {
@@ -129,40 +141,43 @@ priv fn t3Map(doc: std.json.Value, key: str) -> Option<std.json.Value> {
 priv fn t3WebTarget(web: std.json.Value) -> Option<bool> {
     let .Object { values: handlers, .. } = web.get_view("Handlers") ?? .Null else { return .None }
     if handlers.len() == 0 { return .None }
-    let local = false
+    let local = Option<bool>.Some(false)
     for i in 0..handlers.len() {
         let handler = handlers[i]
-        if !(handler is .Object { .. }) { return .None }
-        let proxy = t3OptionalText(handler, "Proxy") ?? return .None
-        if !proxy.is_empty() {
-            local = (t3ProxyTarget(proxy) ?? return .None) || local
-        } else if (t3OptionalText(handler, "Path") ?? "").is_empty() &&
+        if !(handler is .Object { .. }) { local = .None; continue }
+        let proxy = t3OptionalText(handler, "Proxy")
+        if proxy is .Some(target) && !target.is_empty() {
+            let route = t3ProxyTarget(target)
+            if route == .Some(true) { return route }
+            if route.is_none() { local = .None }
+        } else if proxy.is_none() || ((t3OptionalText(handler, "Path") ?? "").is_empty() &&
             (t3OptionalText(handler, "Text") ?? "").is_empty() &&
-            (t3OptionalText(handler, "Redirect") ?? "").is_empty() { return .None }
+            (t3OptionalText(handler, "Redirect") ?? "").is_empty()) { local = .None }
     }
-    .Some(local)
+    local
+}
+
+priv fn t3TcpMode(tcp: std.json.Value, port: u16, hasWeb: bool) -> Option<str> {
+    let absent: Option<str> = if hasWeb { .Some("") } else { .None }
+    let listener = tcp.get_view("$port") ?? return absent
+    if !(listener is .Object { .. }) { return .None }
+    let forward = t3OptionalText(listener, "TCPForward") ?? return .None
+    if forward.is_empty() { return absent }
+    let tls = t3OptionalText(listener, "TerminateTLS") ?? return .None
+    if forward.starts_with("unix:") || !(t3ProxyTarget(forward) ?? return .None) { return .Some("") }
+    .Some(if tls.is_empty() { "tcp" } else { "tls-terminated-tcp" })
 }
 
 priv fn t3FunnelEntry(tcp: std.json.Value, web: std.json.Value, hostPort: str) -> Option<T3FunnelStatus> {
     let (host, port) = t3Authority(hostPort) ?? return .None
     if host.is_empty() { return .None }
-    let mode = ""
-    let hasForward = false
-    if tcp.get_view("$port") is .Some(listener) {
-        if !(listener is .Object { .. }) { return .None }
-        let forward = t3OptionalText(listener, "TCPForward") ?? return .None
-        hasForward = !forward.is_empty()
-        if hasForward {
-            let tls = t3OptionalText(listener, "TerminateTLS") ?? return .None
-            if !forward.starts_with("unix:") && (t3ProxyTarget(forward) ?? return .None) {
-                mode = if tls.is_empty() { "tcp" } else { "tls-terminated-tcp" }
-            }
-        }
+    let server = web.get_view(hostPort)
+    let tcpMode = t3TcpMode(tcp, port, server.is_some())
+    let mode = tcpMode ?? ""
+    if mode.is_empty() {
+        if server is .Some(value) && (t3WebTarget(value) ?? return .None) { mode = "https" }
+        else if tcpMode.is_none() { return .None }
     }
-    if web.get_view(hostPort) is .Some(server) {
-        let local = t3WebTarget(server) ?? return .None
-        if local && mode.is_empty() { mode = "https" }
-    } else if !hasForward { return .None }
     .Some(if mode.is_empty() { .Closed } else { .PublicT3 {
         hostPort: hostPort.clone(), closeCommand: "tailscale funnel --$mode=$port off",
     } })
@@ -170,27 +185,33 @@ priv fn t3FunnelEntry(tcp: std.json.Value, web: std.json.Value, hostPort: str) -
 
 priv fn t3FunnelScope(scope: std.json.Value) -> Option<T3FunnelStatus> {
     if !(scope is .Object { .. }) { return .None }
-    let tcp = t3Map(scope, "TCP") ?? return .None
-    let web = t3Map(scope, "Web") ?? return .None
+    let tcp = t3Map(scope, "TCP")
+    let web = t3Map(scope, "Web")
     let .Object { keys, values } = t3Map(scope, "AllowFunnel") ?? .Null else { return .None }
-    let found = T3FunnelStatus.Closed
+    let sawUnknown = tcp.is_none() || web.is_none()
     for i in 0..keys.len() {
-        if !(values[i].as_bool() ?? return .None) { continue }
-        let entry = t3FunnelEntry(tcp, web, keys[i]) ?? return .None
-        if found is .Closed { found = entry }
+        let enabled = values[i].as_bool()
+        if enabled.is_none() { sawUnknown = true }
+        if enabled != .Some(true) { continue }
+        let entry = t3FunnelEntry(tcp ?? .Null, web ?? .Null, keys[i])
+        if entry is .Some(found) && found is .PublicT3 { return entry }
+        if entry.is_none() { sawUnknown = true }
     }
-    .Some(found)
+    if sawUnknown { .None } else { .Some(.Closed) }
 }
 
 priv fn t3FunnelDocument(doc: std.json.Value) -> T3FunnelStatus {
     let unknown = T3FunnelStatus.NotConfirmed(T3_FUNNEL_UNKNOWN)
-    let found = t3FunnelScope(doc) ?? return unknown
+    let root = t3FunnelScope(doc)
+    if root is .Some(found) && found is .PublicT3 { return root ?? unknown }
     let .Object { values: sessions, .. } = t3Map(doc, "Foreground") ?? .Null else { return unknown }
+    let sawUnknown = root.is_none()
     for i in 0..sessions.len() {
-        let foreground = t3FunnelScope(sessions[i]) ?? return unknown
-        if found is .Closed { found = foreground }
+        let foreground = t3FunnelScope(sessions[i])
+        if foreground is .Some(found) && found is .PublicT3 { return foreground ?? unknown }
+        if foreground.is_none() { sawUnknown = true }
     }
-    found
+    if sawUnknown { unknown } else { .Closed }
 }
 
 pub fn checkT3FunnelClosed(env: Vec<str>,
