@@ -1,0 +1,283 @@
+namespace haoshoku_tooling
+
+@derive(Copy, Eq)
+pub enum RootFileTarget { SplitLockRule, LogindLidPolicy, Fail2banJail }
+@derive(Copy, Eq)
+pub enum RootFileLogMode { LogFailureOutput, Probe, OmitCapturedOutput }
+@derive(Copy, Eq)
+pub enum RootFileOutcome { Unchanged, Installed, Failed }
+
+pub struct RootFileCheck { pub proves: str, pub failureMessage: str }
+pub struct RootFileSpec {
+    pub target: RootFileTarget,
+    pub label: str,
+    pub content: str,
+    pub nonInteractiveSudo: bool,
+    pub preCheck: Option<RootFileCheck> = .None,
+    pub postCheck: Option<RootFileCheck> = .None,
+}
+
+priv const ROOT_FILE_BACKUPS: str = "/var/backups/haoshoku"
+priv const ROOT_FILE_BACKUP_LIMIT: u64 = 100
+
+priv struct RootFileLayout {
+    path: str,
+    pending: str,
+    mode: str,
+    parent: Option<str>,
+    stagePrefix: str,
+    leaf: str,
+    preCheckArgv: Option<(str, str)>,
+}
+
+priv fn rootFileLayout(target: RootFileTarget) -> RootFileLayout {
+    let (parent, leaf, mode, stagePrefix) = match target {
+        .SplitLockRule => ("/etc/sudoers.d", "haoshoku-split-lock", "0440", "haoshoku-sudoers"),
+        .LogindLidPolicy => ("/etc/systemd/logind.conf.d", "90-haoshoku-iosatellite.conf", "0644", "haoshoku-iosatellite"),
+        .Fail2banJail => ("/etc/fail2ban", "jail.local", "0644", "haoshoku-fail2ban"),
+    }
+    // The dot prefix and .new suffix keep the sibling outside config discovery.
+    RootFileLayout { path: "$parent/$leaf", pending: "$parent/.$leaf.new", mode, stagePrefix, leaf,
+        parent: if target is .LogindLidPolicy { .Some(parent) } else { .None },
+        preCheckArgv: if target is .SplitLockRule { .Some(("visudo", "-cf")) } else { .None } }
+}
+
+pub fn recordRootFileCommand(mut run: haoshoku_runtime.RunLog, argv: Vec<str>,
+    out: haoshoku_runtime.Outcome, logMode: RootFileLogMode) needs { std.sys.Fs, std.sys.Stdio } {
+    let recorded = match logMode {
+        .LogFailureOutput | .Probe => out.clone(),
+        .OmitCapturedOutput => haoshoku_runtime.Outcome {
+            code: out.code, signal: out.signal, timedOut: out.timedOut, elapsedMs: out.elapsedMs,
+        },
+    }
+    run.recordCommand(argv, recorded, logMode is .Probe)
+}
+
+priv fn rootFileStageDir(tmpDir: str, prefix: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let root = std.sys.Fs.resolve(tmpDir)?
+    let parent = std.sys.Fs.stat(root)?
+    if !(parent.kind is .Dir) || parent.mode.to_u32() & 0o222 == 0 || parent.mode.to_u32() & 0o111 == 0 {
+        fail std.sys.io(.Denied, root)
+    }
+    let (pid, seed) = std.sys.Fs.temp_seed(prefix)
+    for attempt in 0..32 {
+        let path = std.path.join(root, "$prefix-$pid-${seed + attempt}")
+        std.sys.Fs.create_dir_mode(path, 0o700) catch {
+            std.sys.IoError { kind: .Exists, .. } => continue,
+            _ => ?,
+        }
+        return path
+    }
+    fail std.sys.io(.Exists, root)
+}
+
+priv fn writeRootFileStage(stage: str, content: str) -> std.sys.Stat
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(stage), .CreateNew, 0o600)?
+    defer std.sys.Fs.close(move fd)?
+    std.sys.set_file_mode(fd, 0o600)?
+    std.sys.Fs.write_all(fd, content)?
+    let initial = std.sys.Fs.stat_fd(fd)?
+    if initial.file_id().is_none() || initial.mode.to_u32() & 0o7777 != 0o600 || initial.len != content.len() {
+        fail std.sys.io(.Invalid, stage)
+    }
+    initial
+}
+
+priv fn verifyRootFileStage(stage: str, initial: std.sys.Stat, content: str) -> bool
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(stage, .ReadNonBlockNoFollow)?
+    defer std.sys.Fs.close(move fd)?
+    let current = std.sys.Fs.stat_fd(fd)?
+    current.kind is .File && current.file_id() == initial.file_id() &&
+        current.mode.to_u32() & 0o7777 == 0o600 && current.len == initial.len &&
+        std.bytes.cmp(std.sys.Fs.read_exact_at(fd, 0, current.len)?, std.bytes.of_str(content)) == .Equal
+}
+
+priv enum RootFilePrior { Missing, Identical, Metadata(Vec<str>), Backup(Vec<str>), Refuse }
+
+priv fn rootFileExit(out: haoshoku_runtime.Outcome) -> Option<u8> {
+    if out.signal != 0 || out.timedOut { .None } else { .Some(out.code) }
+}
+
+priv fn rootFileMetadata(out: haoshoku_runtime.Outcome) -> Option<Vec<str>> {
+    if !archCommandSucceeded(out) || out.stdoutCapped || out.stdout.len() > 64 { return .None }
+    let end = out.stdout.len() - (if out.stdout.ends_with("\n") { 1 } else { 0 })
+    let fields = out.stdout[0..end].clone().split(":")
+    if fields.len() != 3 { return .None }
+    for i in 0..3 {
+        if fields[i].is_empty() { return .None }
+        for byte in std.bytes.of_str(fields[i]) {
+            if !std.text.is_ascii_digit(byte) || (i == 2 && byte > '7') { return .None }
+        }
+    }
+    .Some(fields)
+}
+
+priv fn inspectRootFile(layout: RootFileLayout, stage: str, canRollback: bool,
+    run: (Vec<str>, haoshoku_runtime.OutputMode) -> haoshoku_runtime.Outcome) -> RootFilePrior {
+    let path = layout.path.clone()
+    let link = match rootFileExit(run(["test", "-L", path.clone()], .Quiet)) {
+        .Some(0) => true, .Some(1) => false, _ => return .Refuse,
+    }
+    match rootFileExit(run(["test", "-f", path.clone()], .Quiet)) {
+        .Some(0) => (),
+        .Some(1) => return if archCommandSucceeded(run(["test", "!", "-e", path.clone()], .Quiet)) { .Missing } else { .Refuse },
+        _ => return .Refuse,
+    }
+    let defaults: Vec<str> = ["root", "root", layout.mode.clone()]
+    if link { return .Backup(defaults) }
+    let same = match rootFileExit(run(["cmp", "-s", stage.clone(), path.clone()], .Quiet)) {
+        .Some(0) => true, .Some(1) => false, _ => return .Refuse,
+    }
+    if !same && !canRollback { return .Backup(defaults) }
+    let .Some(fields) = rootFileMetadata(run(["stat", "-c", "%u:%g:%a", path], .Capture)) else { return .Refuse }
+    if !same { .Backup(fields) } else if fields == ["0", "0", layout.mode[1..].clone()] { .Identical } else { .Metadata(fields) }
+}
+
+priv fn backupRootFile(layout: RootFileLayout, run: (Vec<str>, haoshoku_runtime.OutputMode) -> haoshoku_runtime.Outcome)
+    -> Option<str> needs { std.sys.Clock } {
+    if !archCommandSucceeded(run(["install", "-d", "-o", "root", "-g", "root", "-m", "0700", ROOT_FILE_BACKUPS], .Quiet)) {
+        return .None
+    }
+    let stem = "$ROOT_FILE_BACKUPS/${layout.leaf}.bak.${std.sys.Clock.wall().ns / 1000000}"
+    for suffix in 0..ROOT_FILE_BACKUP_LIMIT {
+        let path = if suffix == 0 { stem.clone() } else { "$stem.$suffix" }
+        match rootFileExit(run(["test", "!", "-e", path.clone()], .Quiet)) {
+            .Some(0) => return if archCommandSucceeded(run(["install", "-T", "-o", "root", "-g", "root",
+                "-m", "0400", layout.path.clone(), path.clone()], .Quiet)) { .Some(path) } else { .None },
+            .Some(1) => (),
+            _ => return .None,
+        }
+    }
+    .None
+}
+
+priv fn publishRootFile(spec: RootFileSpec, layout: RootFileLayout, stage: str,
+    run: (Vec<str>, haoshoku_runtime.OutputMode) -> haoshoku_runtime.Outcome, warn: str -> ()) -> bool {
+    let label = spec.label
+    let live = if spec.target is .SplitLockRule { "live rule" } else { "live file" }
+    if layout.parent is .Some(parent) &&
+        !archCommandSucceeded(run(["install", "-d", "-o", "root", "-g", "root", "-m", "0755", parent.clone()], .Forward)) {
+        warn("Could not create $parent; the $live was left as it was.")
+        return false
+    }
+    let staged = run(["install", "-T", "-o", "root", "-g", "root", "-m", layout.mode.clone(), stage.clone(), layout.pending.clone()], .Forward)
+    let untouched = "the $live was left as it was."
+    let message = if !archCommandSucceeded(staged) { "Could not stage the new $label; $untouched" }
+    else {
+        // Read one extra byte to catch appended data.
+        let copied = run(["head", "-c", "${spec.content.len() + 1}", layout.pending.clone()], .Capture)
+        if !archCommandSucceeded(copied) || copied.stdoutCapped || copied.stdout != spec.content {
+            "Could not verify the staged root-owned $label; $untouched"
+        } else if layout.preCheckArgv is .Some((tool, flag)) &&
+            !archCommandSucceeded(run([tool.clone(), flag.clone(), layout.pending.clone()], .Forward)) {
+            "Could not validate the new $label; $untouched"
+        } else {
+            let renamed = run(["mv", "-fT", layout.pending.clone(), layout.path.clone()], .Forward)
+            if archCommandSucceeded(renamed) { return true }
+            if renamed.signal != 0 || renamed.timedOut { "Could not confirm replacing the $label; check the $live." }
+            else { "Could not replace the $label; $untouched" }
+        }
+    }
+    let removed = run(["rm", "-f", layout.pending.clone()], .Quiet)
+    warn(if archCommandSucceeded(removed) { message } else { "$message Could not remove ${layout.pending}." })
+    false
+}
+
+priv fn rollbackRootFile(layout: RootFileLayout, restore: Option<(str, Vec<str>)>, post: RootFileCheck,
+    run: (Vec<str>, haoshoku_runtime.OutputMode) -> haoshoku_runtime.Outcome, warn: str -> ()) {
+    let failure = "${post.failureMessage} ${post.proves}"
+    if restore is .Some((source, fields)) {
+        let copy: Vec<str> = ["install", "-T", "-o", fields[0].clone(), "-g", fields[1].clone(), "-m",
+            fields[2].clone(), source.clone(), layout.pending.clone()]
+        let swap: Vec<str> = ["mv", "-fT", layout.pending.clone(), layout.path.clone()]
+        if archCommandSucceeded(run(copy, .Quiet)) && archCommandSucceeded(run(swap, .Quiet)) {
+            warn("$failure The old file is back.")
+        } else {
+            let removed = run(["rm", "-f", layout.pending.clone()], .Quiet)
+            let leftover = if archCommandSucceeded(removed) { "" } else { " Could not remove ${layout.pending}." }
+            warn("Rollback failed.$leftover $failure\nRun the following command to recover.\nsudo ${std.text.join(copy, " ")} && sudo ${std.text.join(swap, " ")}")
+        }
+    } else if archCommandSucceeded(run(["rm", "-f", layout.path.clone()], .Quiet)) {
+        warn("$failure The new file was removed.")
+    } else {
+        warn("Rollback failed. $failure\nRun the following command to recover.\nsudo rm -f ${layout.path}")
+    }
+}
+
+priv fn installStagedRootFile(spec: RootFileSpec, layout: RootFileLayout, stage: str, initial: std.sys.Stat,
+    run: (Vec<str>, haoshoku_runtime.OutputMode) -> haoshoku_runtime.Outcome, afterSwap: () -> bool,
+    info: str -> (), warn: str -> ()) -> RootFileOutcome needs { std.sys.Fs, std.sys.Clock } {
+    if layout.preCheckArgv is .Some((tool, flag)) && spec.preCheck is .Some(pre) &&
+        !archCommandSucceeded(run([tool.clone(), flag.clone(), stage.clone()], .Capture)) {
+        warn(pre.failureMessage)
+        return .Failed
+    }
+    let path = layout.path.clone()
+    match rootFileExit(run(["test", "-d", path.clone()], .Quiet)) {
+        .Some(0) => { warn("Refusing to replace directory $path."); return .Failed },
+        .Some(1) => (),
+        _ => { warn("Could not check whether $path is a directory."); return .Failed },
+    }
+    let restore: Option<(str, Vec<str>)> = match inspectRootFile(layout, stage, spec.postCheck.is_some(), run) {
+        .Identical => return .Unchanged,
+        .Missing => .None,
+        .Metadata(fields) => .Some((path, fields)),
+        .Refuse => { warn("Could not identify the existing ${spec.label}; not installed."); return .Failed },
+        .Backup(fields) => {
+            let .Some(saved) = backupRootFile(layout, run) else {
+                warn("Could not back up $path. A sudo command may have failed or the $ROOT_FILE_BACKUP_LIMIT backup name checks may be exhausted. The rule was not installed.")
+                return .Failed
+            }
+            info("Backed up existing $path to $saved.")
+            .Some((saved, fields))
+        },
+    }
+    if !(verifyRootFileStage(stage, initial, spec.content) ?? false) {
+        warn("Could not re-verify the staged ${spec.label}; not installed.")
+        return .Failed
+    }
+    if !publishRootFile(spec, layout, stage, run, warn) { return .Failed }
+    if spec.postCheck is .Some(post) && !afterSwap() {
+        rollbackRootFile(layout, restore, post, run, warn)
+        return .Failed
+    }
+    .Installed
+}
+
+pub fn installRootFile(spec: RootFileSpec, tmpDir: str, which: str -> bool,
+    runner: (Vec<str>, haoshoku_runtime.Options, RootFileLogMode) -> haoshoku_runtime.Outcome,
+    afterSwap: () -> bool, info: str -> (), warn: str -> ()) -> RootFileOutcome needs { std.sys.Fs, std.sys.Clock } {
+    let layout = rootFileLayout(spec.target)
+    if layout.preCheckArgv.is_some() != spec.preCheck.is_some() {
+        warn("The pre-check for ${spec.label} does not match the target; not installed.")
+        return .Failed
+    }
+    for tool in ["cmp", "stat", "head", "sudo"] {
+        if !which(tool) {
+            warn("$tool is required to configure the ${spec.label}; not installed.")
+            return .Failed
+        }
+    }
+    try {
+        let dir = rootFileStageDir(tmpDir, layout.stagePrefix)?
+        let stageLabel = if spec.target is .SplitLockRule { "split-lock" } else { spec.label.clone() }
+        defer std.sys.Fs.remove_tree(dir) catch {
+            std.sys.IoError { .. } => warn("Could not remove $stageLabel staging directory $dir.")
+        }
+        let stage = std.path.join(dir, layout.leaf)
+        let initial = writeRootFileStage(stage, spec.content)?
+        installStagedRootFile(spec, layout, stage, initial, { args, output =>
+            let argv: Vec<str> = if spec.nonInteractiveSudo { ["sudo", "-n"] } else { ["sudo"] }
+            for arg in args { argv.push(arg.clone()) }
+            let stderr: haoshoku_runtime.OutputMode = if output is .Capture { .Quiet } else { output }
+            let logMode: RootFileLogMode = if output is .Capture { .OmitCapturedOutput }
+                else if output is .Quiet && (args[0] == "test" || args[0] == "cmp") { .Probe }
+                else { .LogFailureOutput }
+            runner(argv, haoshoku_runtime.Options { stdout: output, stderr }, logMode)
+        }, afterSwap, info, warn)
+    } catch {
+        std.sys.IoError { .. } => { warn("Could not stage the ${spec.label}; not installed."); .Failed },
+    }
+}
