@@ -1,0 +1,135 @@
+namespace haoshoku_omarchy
+
+priv const COMPLETE_DOCTOR_PROBES: Vec<Vec<str>> = [
+    ["omarchy", "version"], ["omarchy", "icons", "list"], ["omarchy", "icons", "current"],
+    ["omarchy", "plugin", "list", "--json"], ["systemctl", "--user", "is-active", "hyprmoncfgd.service"],
+    ["hyprctl", "configerrors"],
+]
+priv const COMPLETE_DOCTOR_ENV: Vec<str> = ["HOME=/fixture", "PATH=/fixture/bin", "OMARCHY_PATH=/shim",
+    "HYPRLAND_INSTANCE_SIGNATURE=fixture"]
+
+test "complete doctor suppresses all other work when Omarchy is absent" {
+    let lookups: Vec<str> = []
+    let report = runOmarchyDoctor("pc", COMPLETE_DOCTOR_ENV, { name, path =>
+        assert path == "/fixture/bin"
+        lookups.push(name.clone())
+        false
+    }, { _, _ => assert false; haoshoku_runtime.Outcome { code: 127 } },
+        { _ => assert false; .None }, { _ => assert false; .None }, { _ => assert false; false },
+        { _ => assert false; .None }, { _ => assert false; .None }, { _ => assert false; .MissingShell })
+    assert lookups == ["omarchy"] && report.findings.is_empty()
+    assert report.scope is .Skipped(.OmarchyAbsent)
+    assert doctorExitCode(report.findings) == 0
+}
+
+test "complete doctor suppresses all desktop reads and probes for both engineering workers" {
+    for role in ["iobox", "iosatellite"] {
+        let probes: Vec<Vec<str>> = []
+        let reads: Vec<str> = []
+        let report = runOmarchyDoctor(role, COMPLETE_DOCTOR_ENV,
+            { name, _ => name == "omarchy" || name.starts_with("omarchy-icons-") },
+            { argv, _ =>
+                probes.push(argv.clone())
+                let stdout = if argv == COMPLETE_DOCTOR_PROBES[0] { "4.6" } else { "Fixture" }
+                haoshoku_runtime.Outcome { code: 0, stdout }
+            }, { file => reads.push(file.clone()); .Some(r#"{"iconSet":"Fixture"}"#) },
+            { _ => assert false; .None }, { _ => assert false; false }, { _ => assert false; .None },
+            { _ => assert false; .None }, { _ => assert false; .MissingShell })
+        assert reads == ["configs/omarchy/appearance.json"]
+        assert probes == [COMPLETE_DOCTOR_PROBES[0].clone(), COMPLETE_DOCTOR_PROBES[1].clone(),
+            COMPLETE_DOCTOR_PROBES[2].clone()]
+        assert report.scope is .Complete(.Worker) && report.findings.is_empty()
+        assert formatDoctorReport(report) == "Omarchy doctor: no drift found."
+    }
+}
+
+test "complete desktop doctor runs six fixed probes and keeps findings in phase order" {
+    let first = runCompleteDoctorFixture(true)
+    let second = runCompleteDoctorFixture(true)
+    assert first == second
+    assert first.contains("broken (3)\n  - version: Haoshoku needs Omarchy 4.6 or newer. [4.5]")
+    assert first.contains("\n  - bar: The bar shows widgets whose plugin is not installed. [ghost]")
+    assert first.contains("\n  - hyprland: Hyprland reports config errors; run hyprctl configerrors. [1 line(s)]")
+    assert first.contains("\nschema-drift (3)\n  - workspaces:")
+    assert first.contains("\npersonal (1)\n  - bar: Live-only bar widget. [ghost]")
+    assert !first.contains("FIXTURE_SECRET")
+    assert runCompleteDoctorFixture(false) == "Omarchy doctor: no drift found."
+}
+
+priv fn runCompleteDoctorFixture(drift: bool) -> str {
+    let probes: Vec<Vec<str>> = []
+    let repoReads: Vec<str> = []
+    let homeReads: Vec<str> = []
+    let stockLists: Vec<str> = []
+    let barReads: Vec<str> = []
+    let report = runOmarchyDoctor("pc", COMPLETE_DOCTOR_ENV, { _, path =>
+        assert path == "/fixture/bin"
+        true
+    }, { argv, opts =>
+        assert COMPLETE_DOCTOR_PROBES.contains(argv)
+        assert opts.env == .Some(["HOME=/fixture", "PATH=/fixture/bin", "HYPRLAND_INSTANCE_SIGNATURE=fixture",
+            "OMARCHY_PATH=/usr/share/omarchy"])
+        assert opts.ignoreInput && opts.cwd == ""
+        probes.push(argv.clone())
+        let stdout = if argv == COMPLETE_DOCTOR_PROBES[0] {
+            if drift { "4.5" } else { "4.6" }
+        } else if argv == COMPLETE_DOCTOR_PROBES[3] {
+            r#"[{"id":"omarchy.a"}]"#
+        } else if argv == COMPLETE_DOCTOR_PROBES[4] {
+            "active"
+        } else if argv == COMPLETE_DOCTOR_PROBES[5] {
+            if drift { "FIXTURE_SECRET" } else { "" }
+        } else { "Fixture" }
+        haoshoku_runtime.Outcome { code: 0, stdout, stderr: "FIXTURE_SECRET" }
+    }, { file =>
+        repoReads.push(file.clone())
+        match file {
+            "configs/omarchy/appearance.json" => .Some(r#"{"iconSet":"Fixture"}"#),
+            "configs/omarchy/haoshoku/bindings.lua" | "configs/omarchy/haoshoku/workspaces.lua" => .Some(""),
+            "configs/omarchy/keybinding-swaps.json" => if drift {
+                .Some(r#"{"swaps":[{"previous_binding":"older","hl_unbind":"fixture"}]}"#)
+            } else { .Some(r#"{"swaps":[]}"#) },
+            "configs/omarchy/bar.json" => .Some(DOCTOR_TEST_BAR_MANIFEST),
+            "common/omarchy-plugins.json" => .Some("[]"),
+            _ => { assert false; .None },
+        }
+    }, { file =>
+        homeReads.push(file.clone())
+        match file {
+            ".config/hypr/hyprland.lua" => .Some("require(\"hypr.haoshoku.bindings\")\nrequire(\"hypr.haoshoku.workspaces\")\ndofile(\"hyprmoncfg-monitors.lua\")"),
+            ".config/hypr/haoshoku/bindings.lua" | ".config/hypr/haoshoku/workspaces.lua" => .Some(""),
+            ".config/hypr/hyprmoncfg-monitors.lua" => if drift {
+                .Some("omarchy_monitor_panel_settings = false")
+            } else { .None },
+            _ => { assert false; .None },
+        }
+    }, { file => drift && file == ".config/hypr/haoshoku/dictation.lua" }, { dir =>
+        stockLists.push(dir.clone())
+        .Some([])
+    }, { _ => assert false; .None }, { file =>
+        barReads.push(file.clone())
+        parseLiveBar(if drift { r#"{"bar":{"layout":{"left":["omarchy.a","ghost"]}}}"# } else {
+            r#"{"bar":{"layout":{"left":["omarchy.a"]}}}"#
+        })
+    })
+
+    assert repoReads == ["configs/omarchy/appearance.json", "configs/omarchy/haoshoku/bindings.lua",
+        "configs/omarchy/haoshoku/workspaces.lua", "configs/omarchy/keybinding-swaps.json", "configs/omarchy/bar.json",
+        "common/omarchy-plugins.json"]
+    assert stockLists == ["/usr/share/omarchy/default/hypr"] && barReads == [".config/omarchy/shell.json"]
+    let expectedHome: Vec<str> = [".config/hypr/hyprland.lua", ".config/hypr/haoshoku/bindings.lua",
+        ".config/hypr/haoshoku/workspaces.lua", ".config/hypr/hyprmoncfg-monitors.lua"]
+    if drift {
+        expectedHome.push(".config/hypr/hyprland.lua")
+        assert probes == COMPLETE_DOCTOR_PROBES
+        assert [report.findings[i].area.clone() for i in 0..report.findings.len()] ==
+            ["version", "workspaces", "keybindings", "bar", "bar", "monitors", "hyprland"]
+        assert doctorExitCode(report.findings) == 1
+    } else {
+        assert probes == [COMPLETE_DOCTOR_PROBES[0].clone(), COMPLETE_DOCTOR_PROBES[1].clone(),
+            COMPLETE_DOCTOR_PROBES[2].clone(), COMPLETE_DOCTOR_PROBES[3].clone(), COMPLETE_DOCTOR_PROBES[5].clone()]
+        assert report.findings.is_empty()
+    }
+    assert homeReads == expectedHome && report.scope is .Complete(.Desktop)
+    formatDoctorReport(report)
+}
