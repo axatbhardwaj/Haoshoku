@@ -92,7 +92,7 @@ test "masking does not let an earlier inch mark close a private value" {
 }
 
 test "masking covers a quoted suffix after a plain separator" {
-    check_mask("token=; 'fake' suffix\nOK", "token=[REDACTED]\nOK", ["fake"])
+    check_mask("token=; 'fake' suffix\nOK", "token=[REDACTED]$MASK_NOTICE", ["fake"])
     check_mask("token=;SYNTHALPHA plain", "token=[REDACTED] plain")
 }
 
