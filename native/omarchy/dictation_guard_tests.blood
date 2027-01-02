@@ -11,7 +11,7 @@ test "dictation retires old backends on every Omarchy role and matches only inte
             ("io", "iobox", false), ("iobox", "iobox", false), ("iosatellite", "iosatellite", false),
             ("axat-vps", "pc", false), ("io-extra", "pc", false), ("IO", "pc", false), (".io", "pc", false),
         ] {
-            let trace = dictationTestFixture(tmp.path(), DictationFixture { host: host.clone(), device: .Some(device.clone()) })
+            let trace = dictationTestFixture(tmp.path(), DictationFixture { host: host.clone(), device: device.clone() })
             let stop: u64 = if desktop { 11 } else { 4 }
             assert trace.calls == DICTATION_TEST_COMMANDS.slice(0, stop)
             assert trace.result.ok && trace.result.desktop == .Some(desktop) && trace.warnings.is_empty()
@@ -23,24 +23,14 @@ test "dictation retires old backends on every Omarchy role and matches only inte
     }
 }
 
-test "dictation uses explicit device or the shared configured device and PC default" {
+test "dictation uses the explicit device when the home records a different device" {
     provide { std.sys.Host } {
         let tmp = std.r#test.TempDir.new()?
         defer tmp.close()?
         let home = tmp.path()
         dictationTestHome(home)?
-        let config = "$home/.haoshoku.json"
-        let fallback = dictationTestFixture(home, DictationFixture { device: .None })
-        assert fallback.result.desktop == .Some(true) && fallback.warnings.is_empty()
-        std.sys.write_text(config, r#"{"deviceType":"unknown"}"#)?
-        assert dictationTestFixture(home, DictationFixture { device: .None }).result.desktop == .Some(true)
-        std.sys.write_text(config, r#"{"deviceType":"laptop"}"#)?
-        assert dictationTestFixture(home, DictationFixture { device: .None }).result.desktop == .Some(false)
-        assert dictationTestFixture(home, DictationFixture {}).result.desktop == .Some(true)
-        std.sys.write_text(config, "{PRIVATE_FIXTURE")?
-        let malformed = dictationTestFixture(home, DictationFixture { device: .None })
-        assert malformed.result.desktop == .Some(true) && malformed.warnings.len() == 1
-        assert !malformed.warnings[0].contains("PRIVATE_FIXTURE")
+        std.sys.write_text("$home/.haoshoku.json", r#"{"deviceType":"laptop"}"#)?
+        assert dictationTestFixture(home, DictationFixture { device: "pc" }).result.desktop == .Some(true)
     }
 }
 
