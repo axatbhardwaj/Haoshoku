@@ -26,8 +26,8 @@ priv fn parseLidSettings(config: str) -> Map<str, str> {
 
 priv fn captureLidProbe(argv: Vec<str>,
     runner: (Vec<str>, haoshoku_runtime.Options, RootFileLogMode) -> haoshoku_runtime.Outcome) -> Option<str> {
-    let out = runner(argv, haoshoku_runtime.Options { stdout: .Capture, stderr: .Quiet }, .OmitCapturedOutput)
-    if archCommandSucceeded(out) && !out.stdoutCapped { .Some(out.stdout.clone()) }
+    let out = runner(argv, haoshoku_runtime.Options { stdout: .Capture, stderr: .Quiet, timeoutMs: 30_000 }, .OmitCapturedOutput)
+    if archCommandSucceeded(out) && !out.stdoutCapped && !out.stderrCapped { .Some(out.stdout.clone()) }
     else { .None }
 }
 
