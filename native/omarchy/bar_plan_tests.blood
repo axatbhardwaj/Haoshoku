@@ -155,3 +155,95 @@ test "bar planner removes missing widgets, stale entries and settings before pic
     ]
     assert plan.blocked.is_empty()
 }
+
+test "bar planner names blocked source, target and key for plain sources and clones" {
+    let manifest = parseBarManifest(r#"{
+        "schemaVersion":2,"position":"top","background":"none",
+        "widgets":{"center":["omarchy.clock","omarchy.weather"]},
+        "settings":{"omarchy.clock":{"id":"personal.clock","format":"new"},"omarchy.weather":{"format":"brief"}}
+    }"#)?
+    let live = barPlanLive(r#"{"bar":{"layout":{"center":["personal.clock","omarchy.weather"]}}}"#)?
+    let inventory = barPlanInventory(r#"{"id":"personal.clock","enabled":true,"clonedFrom":"omarchy.clock"}"#)?
+    let plan = planBar(manifest, live, inventory)
+    assert plan.commands.is_empty() && plan.blocked.len() == 2
+    assert plan.blocked[0].source == "omarchy.clock" && plan.blocked[0].target == "personal.clock"
+    assert plan.blocked[1].source == "omarchy.weather" && plan.blocked[1].target == "omarchy.weather"
+    assert [item.key.clone() for item in plan.blocked] == ["format", "format"]
+    assert plan.blocked[0].reason is .PlainEntry
+}
+
+test "bar planner treats wrong appearance types as drift and omits empty anchors" {
+    let manifest = parseBarManifest(r#"{"schemaVersion":2,"position":"top","background":"none",
+        "widgets":{"left":["","omarchy.clock"]},"settings":{"":{"id":null}}}"#)?
+    let live = barPlanLive(r#"{"bar":{"position":{},"background":false,"layout":{"left":[""]}}}"#)?
+    let plan = planBar(manifest, live, barPlanInventory(r#"{"id":""}"#)?)
+    assert plan.commands == [
+        ["omarchy","bar","position","top"], ["omarchy","bar","background","none"],
+        ["omarchy","bar","put","","--section","left"],
+        ["omarchy","bar","put","omarchy.clock","--section","left"],
+    ]
+    assert plan.blocked.len() == 1 && plan.blocked[0].key == "id"
+}
+
+test "bar planner skips a broken desired value and repairs a broken live value" {
+    let manifest = parseBarManifest(r#"{"schemaVersion":2,"position":"top","background":"none",
+        "widgets":{"left":["omarchy.clock"]},
+        "settings":{"omarchy.clock":{"nested":{"text":"\uD800"},"format":"healthy"}}}"#)?
+    let live = barPlanLive(r#"{"ignored":"\uDC00","bar":{"layout":{"left":[
+        {"id":"omarchy.clock","format":"\uD800"}
+    ]}}}"#)?
+    let plan = planBar(manifest, live, barPlanInventory(r#"{"id":"personal.widget"}"#)?)
+    assert plan.commands == [["omarchy","bar","set","omarchy.clock","format","healthy"]]
+    assert plan.blocked.len() == 1 && plan.blocked[0].source == "omarchy.clock"
+    assert plan.blocked[0].key == "nested" && plan.blocked[0].reason is .BrokenCharacter
+}
+
+test "bar readback keeps initial omissions and matches landed settings on the original clone" {
+    let manifest = parseBarManifest(r#"{
+        "schemaVersion":2,"position":"top","background":"glassy",
+        "widgets":{"center":["omarchy.clock","omarchy.weather","missing.widget"]},
+        "settings":{"omarchy.clock":{"format":"new"},"omarchy.weather":{"format":"brief"},"missing.widget":{"mode":null}}
+    }"#)?
+    let initial = barPlanLive(r#"{"bar":{"layout":{"center":[{"id":"personal.clock"},"omarchy.weather"]}}}"#)?
+    let landed = barPlanLive(r#"{"bar":{"background":"glassy","layout":{"center":[
+        {"id":"personal.clock","format":"new"},{"id":"omarchy.weather"},{"id":"missing.widget"}
+    ]}}}"#)?
+    let inventory = barPlanInventory(r#"{"id":"personal.clock","enabled":true,"clonedFrom":"omarchy.clock"}"#)?
+    let plan = planBar(manifest, initial, inventory)
+    assert readbackBarDrift(manifest, landed, plan).is_empty()
+    let unlanded = barPlanLive(r#"{"bar":{"background":"glassy","layout":{"center":[
+        {"id":"personal.clock"},{"id":"omarchy.weather"}
+    ]}}}"#)?
+    assert readbackBarDrift(manifest, unlanded, plan) == ["setting omarchy.clock.format"]
+}
+
+test "bar readback reports remaining appearance, missing puts, unlanded settings and retired tray" {
+    let manifest = parseBarManifest(r#"{
+        "schemaVersion":2,"position":"bottom","background":"glassy",
+        "widgets":{"center":["omarchy.clock","omarchy.weather"],"right":["omarchy.tray"]},
+        "settings":{"omarchy.clock":{"format":"new"}}
+    }"#)?
+    let initial = barPlanLive(r#"{"bar":{"layout":{"center":[{"id":"personal.clock"}],"right":["xzat.tray"]}}}"#)?
+    let inventory = barPlanInventory(r#"
+        {"id":"xzat.tray","enabled":true,"clonedFrom":"omarchy.tray"},
+        {"id":"personal.clock","enabled":true,"clonedFrom":"omarchy.clock"}"#)?
+    let plan = planBar(manifest, initial, inventory)
+    let partial = barPlanLive(r#"{"bar":{"layout":{"center":["personal.clock"],
+        "right":["omarchy.tray","xzat.tray"]}}}"#)?
+    assert readbackBarDrift(manifest, partial, plan) == [
+        "position", "background", "widget omarchy.weather",
+        "setting omarchy.clock.format", "retired clone xzat.tray",
+    ]
+}
+
+test "bar readback does not omit a widget whose original placed clone disappeared" {
+    let manifest = parseBarManifest(r#"{
+        "schemaVersion":2,"position":"top","background":"none",
+        "widgets":{"center":["clone.only"]},"settings":{"clone.only":{"mode":null}}
+    }"#)?
+    let initial = barPlanLive(r#"{"bar":{"layout":{"center":[{"id":"personal.clone","mode":null}]}}}"#)?
+    let inventory = barPlanInventory(r#"{"id":"personal.clone","enabled":true,"clonedFrom":"clone.only"}"#)?
+    let plan = planBar(manifest, initial, inventory)
+    assert readbackBarDrift(manifest, barPlanLive(r#"{"bar":{}}"#)?, plan) ==
+        ["widget clone.only", "setting clone.only.mode"]
+}
