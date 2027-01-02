@@ -234,6 +234,7 @@ test "Debian Fish reports a changed login shell only after chsh succeeds" {
             }
             let (result, calls, notes, warnings) = runFishFixture(root,
                 FishFixture { answer: .Some(true), chsh: response })
+            assert fishSetupCommand(calls, "apt").is_empty()
             assert calls[0] == [FISH_FIXTURE_PATH, "-c", "true"]
             assert calls[1] == ["sudo", "chsh", "-s", FISH_FIXTURE_PATH, FISH_FIXTURE_USER]
             if command == "success" {
@@ -245,6 +246,37 @@ test "Debian Fish reports a changed login shell only after chsh succeeds" {
                 assert warnings.filter({ warning => warning.contains("sudo chsh -s") &&
                     warning.contains(FISH_FIXTURE_PATH) && warning.contains(FISH_FIXTURE_USER) }).len() == 1
             }
+        }
+    }
+}
+
+test "Debian Fish blocks chsh after a failed install and retries on a later run" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new_in("/tmp", "fish-setup")?
+        defer temp.close()?
+        let fish = "/usr/bin/fish"
+        for present in [false, true] {
+            let home = temp.join("retry-$present")?
+            std.sys.Fs.make_dir_all(home)?
+            std.sys.write_text("$home/shells", "$fish\n")?
+            let (first, failedCalls, failedNotes, failedWarnings) =
+                runFishFixture(home, FishFixture {
+                    answer: .Some(true), fish: fish.clone(),
+                    fishInstalled: false, aptCode: 1,
+                })
+            assert failedCalls.contains(["sudo", "apt", "install", "-y", "fish"])
+            assert failedCalls.contains([fish.clone(), "-c", "true"])
+            assertFishLoginHeld(first, failedCalls, failedNotes, failedWarnings)
+            assert failedWarnings.contains(
+                "Fish installation did not complete. Login shell was not changed.")
+            let (second, calls, _, warnings) = runFishFixture(home, FishFixture {
+                answer: .Some(true), fish: fish.clone(), fishInstalled: present,
+            })
+            assert second.complete && second.shellChanged && !second.cancelled
+            assert fishSetupCommand(calls, "apt").len() == (if present { 0 } else { 1 })
+            assert fishSetupCommand(calls, "chsh") ==
+                [["sudo", "chsh", "-s", fish.clone(), FISH_FIXTURE_USER]]
+            assert warnings.is_empty()
         }
     }
 }
@@ -337,6 +369,92 @@ test "Debian Fish settings skip read-only files and warn once per hard-link spli
     }
 }
 
+priv fn fishSettingNotes(messages: Vec<str>, dest: str) -> Vec<str> {
+    messages.filter({ message => message.contains(dest) })
+}
+
+test "Debian Fish settings name both paths for writable and read-only links" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed } {
+        let temp = std.r#test.TempDir.new_in("/tmp", "fish-setup")?
+        defer temp.close()?
+        let stamp = std.sys.Clock.wall().ns / 1000000
+        for (setting, suffix, desired) in [
+            ("fish", FISH_FIXTURE_CONFIG, "packaged"),
+            ("starship", FISH_FIXTURE_STARSHIP, FISH_FIXTURE_PRESET),
+        ] {
+            for mode in [0o640u32, 0o444u32] {
+                let root = temp.join("$setting-$mode")?
+                fishSetupFile("$root/$FISH_FIXTURE_SOURCE", "packaged", 0o644)?
+                let dest = "$root/$suffix"
+                let target = "$dest.target"
+                fishSetupFile(target, "personal", mode)?
+                std.sys.Fs.symlink(target, dest)?
+                let (result, _, notes, warnings) = runFishFixture(root)
+                let saved = "$dest.bak.$stamp"
+                assert std.sys.Fs.read_link(dest)? == target
+                if mode == 0o444 {
+                    assert !result.complete && !std.sys.Fs.exists(saved)?
+                    assertFishSetupFile(target, "personal", mode)?
+                    assert fishSettingNotes(notes, dest).is_empty()
+                    assert fishSettingNotes(warnings, dest) ==
+                        ["Skipped read-only setting $dest at $target."]
+                } else {
+                    assert result.complete && fishSettingNotes(warnings, dest).is_empty()
+                    assertFishSetupFile(target, desired, mode)?
+                    assertFishSetupFile(saved, "personal", mode)?
+                    assert fishSettingNotes(notes, dest) == [
+                        "Backed up $dest at $target to $saved", "Updated $dest at $target.",
+                    ]
+                }
+            }
+        }
+    }
+}
+
+priv layer InterruptFishSetting(target: str, changed: bool): std.sys.Fs
+    needs { std.sys.Fs } {
+    fn rename(r#from: str, to: str) fails { std.sys.IoError } {
+        if to == target {
+            if changed { fail std.sys.io(.WouldBlock, to) }
+            fail std.sys.io(.NotPermitted, to)
+        }
+        std.sys.Fs.rename(r#from, to)?
+    }
+    ..
+}
+
+test "Debian Fish settings name both paths and their backup after a write interruption" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed } {
+        let temp = std.r#test.TempDir.new_in("/tmp", "fish-setup")?
+        defer temp.close()?
+        for changed in [false, true] {
+            for (setting, suffix) in [
+                ("fish", FISH_FIXTURE_CONFIG), ("starship", FISH_FIXTURE_STARSHIP),
+            ] {
+                let root = temp.join("failed-$changed-$setting")?
+                fishSetupFile("$root/$FISH_FIXTURE_SOURCE", "packaged", 0o644)?
+                let dest = "$root/$suffix"
+                let target = "$dest.target"
+                fishSetupFile(target, "personal", 0o640)?
+                std.sys.Fs.symlink(target, dest)?
+                let stamp = std.sys.Clock.wall().ns / 1000000
+                let saved = "$dest.bak.$stamp"
+                provide { InterruptFishSetting(target, changed) } {
+                    let (result, _, notes, warnings) = runFishFixture(root)
+                    assert !result.complete
+                    assert fishSettingNotes(notes, dest) ==
+                        ["Backed up $dest at $target to $saved"]
+                    assert fishSettingNotes(warnings, dest) ==
+                        ["Could not finish updating $dest at $target."]
+                }
+                assertFishSetupFile(target, "personal", 0o640)?
+                assertFishSetupFile(saved, "personal", 0o640)?
+                assert std.sys.Fs.read_link(dest)? == target
+            }
+        }
+    }
+}
+
 test "Debian Fish preserves Starship on failed or empty presets and publishes packaged Fish mode" {
     provide { std.sys.Host } {
         let temp = std.r#test.TempDir.new_in("/tmp", "fish-setup")?
@@ -353,12 +471,15 @@ test "Debian Fish preserves Starship on failed or empty presets and publishes pa
                 std.sys.Fs.make_dir_all("$root/home/.config/fish")?
                 std.sys.Fs.symlink(fresh, fish)?
             }
-            let (result, _, _, warnings) = runFishFixture(root, FishFixture { preset: response.clone() })
+            let (result, _, notes, warnings) = runFishFixture(root, FishFixture { preset: response.clone() })
             assert !result.complete && warnings.filter({ notice => notice.contains("preset") }).len() == 1
             assertFishSetupFile(starship, "personal", 0o640)?
             assert !std.sys.Fs.exists("$starship.bak")?
             assertFishSetupFile(fresh, "packaged", 0o644)?
-            if kind == "empty" { assert std.sys.Fs.read_link(fish)? == fresh }
+            if kind == "empty" {
+                assert std.sys.Fs.read_link(fish)? == fresh
+                assert fishSettingNotes(notes, fish) == ["Updated $fish at $fresh."]
+            }
         }
     }
 }
